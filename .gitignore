@@ -3,4 +3,9 @@ target/
 /ripgrep
 /payload/*.exe
 *.log
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/skills/
+!.claude/hooks/
+!.claude/agents/
+__pycache__/

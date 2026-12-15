@@ -9,10 +9,8 @@ O que mudou: `FORK.md`. O que falta: `PENDENTES.md`.
 - Testes: `cargo test --release --workspace`
 - A Busca é um projeto à parte: rode `cargo test --release` em `plugins/rust-search`
 - Só o `common`: `cargo test --release -p winrust-common --features text`
-- Testar sem tocar no real: aponte `LOCALAPPDATA` e `APPDATA` para uma pasta temporária
-- Nessa pasta, `WinRust/style.txt` com `brasa` ou `zinco` escolhe o visual; sem isso, sai o padrão antigo
-- Painéis da barra para foto: `topbar.exe --preview claude` (também `mem`, `cpu`, `cal`, `quick`, `start`, `bar`)
-- Gerenciador para foto: `rtaskmgr-win32.exe --preview`
+- Formato: `cargo fmt --all`. Lint: `cargo clippy --release --workspace --all-targets -- -D warnings`. Repita os dois em `plugins/rust-search` e `plugins/chrome-rs`
+- Ver uma janela sem abrir nada na tela: skill `foto`
 
 ## Estrutura
 
@@ -33,6 +31,12 @@ O que mudou: `FORK.md`. O que falta: `PENDENTES.md`.
 - Exe que acabou de ser encerrado ainda prende o arquivo: copie com `proc::copy_over`.
 - O notebook do usuário é mais lento que o PC de mesa: meça o tempo por quadro antes e depois.
 
+## Automação (`.claude/`)
+
+- Ao editar um `.rs`, o rustfmt formata o arquivo. Ao terminar, o Clippy precisa passar sem avisos.
+- Uma trava recusa escrever no repositório do Lemxy e rodar o instalador. Não contorne: conte ao usuário.
+- Antes de publicar ou depois de mexer em processos, instalação ou threads: agente `revisor-winrust`.
+
 ## Regras
 
 - Nunca enviar nada ao `upstream` (Lemxy).
@@ -41,11 +45,7 @@ O que mudou: `FORK.md`. O que falta: `PENDENTES.md`.
 
 ## Publicar uma versão
 
-1. Testes, depois `scripts/build-all.ps1`.
-2. Copie `plugin-launcher.exe` para `../WinRust-fork-entrega/WinRust-fork.exe` e refaça o `SHA256SUMS.txt`.
-3. Com aprovação: commit, push e `gh release create v0.8.3-fork.N -R carabalonepedro/Winrust-Carabalone-Fork --latest`.
-4. Baixe de volta e compare com o original.
-5. Quem instala é o usuário; nunca rode o instalador.
+Siga `.claude/skills/publicar/SKILL.md`, só com aprovação do usuário.
 
 ## Agent skills
 
