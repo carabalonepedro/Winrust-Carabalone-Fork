@@ -10,7 +10,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - Lista: cor e letra por arquivo (verde pronto para o commit, amarelo alterado, azul novo, vermelho conflito). Só na visão de detalhes.
   - Menu da pasta > Git: commit, preparar tudo, pull, push, fetch, histórico, página do repositório, trocar de ramo. Menu do arquivo: alterações, histórico, preparar ou tirar do commit.
   - No WSL, commit e histórico abrem num terminal, porque as janelas do Git do Windows não abrem repositórios do Linux.
-- **Segurança:** só olhar uma pasta não roda nada que veio com ela (`core.fsmonitor`, filtros) nem segue configuração que aponte para outro computador. Repositório com `[include]` na própria configuração fica sem Git no explorador. Pastas de rede também. E os que usam objetos de outro repositório (`git clone --shared` ou `--reference`). Nada do que o explorador lê sozinho pode baixar dados.
+- **Segurança:** só olhar uma pasta não roda nada que veio com ela (`core.fsmonitor`, filtros) nem segue configuração que aponte para outro computador. Repositório com `[include]` na própria configuração fica sem Git no explorador. Pastas de rede também. E os que usam objetos de outro repositório (`git clone --shared` ou `--reference`). Nada do que o explorador lê sozinho pode baixar dados. A configuração é conferida fora do repositório antes de o Git entrar nele, e repositórios aninhados e submódulos são conferidos antes do `git status`. Com mais de 20 mil pastas novas, os arquivos novos deixam de ser marcados.
 - **Testado:** repositório com armadilhas e repositório de verdade no Ubuntu. **Falta ver na tela:** cores, menus, commit, pull, push e troca de ramo.
 
 ### Ícones de código e pastas recentes no explorador
