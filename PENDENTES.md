@@ -58,12 +58,13 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - **Rótulos da área de trabalho** usam GDI+ com `AntiAliasGridFit`; podem passar para `text::draw_text`.
   - **Design dos apps:** revisão visual de cada app (espaçamentos, ícones, estados de hover), pedida junto.
 
+### Revisão de design (depois de implementar tudo)
+- **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.
+- **Selos dos apps:** hoje usam a cor de destaque, com pouco contraste. Rever cor, tamanho e borda junto com o resto (referência: o selo vermelho do Windows 11).
+
 ## Resíduos no PC do usuário (não precisam de código)
 - **Backup antigo do DoSvc:** a instalação anterior deixou os valores `DoSvc=2` e `DoSvcState=4` em `HKLM\SOFTWARE\plugin-launcher\rust-explorer`. Eles são inofensivos: ao desinstalar, restauram o valor que o serviço já tem. A versão nova não grava mais esses valores quando o Windows recusa a mudança.
 - **Arquivos antigos em `C:\ProgramData\WinRust`:** os de estilo, cores, tamanhos e idioma passam a valer só como origem da cópia para `%LOCALAPPDATA%\WinRust`. Podem ser apagados depois que a versão nova rodar uma vez.
 
 ## Descartado
 - **Ferramenta própria de print:** o usuário prefere a que já vem no WinRust (PrtSc na barra, `plugins/topbar/src/clip.rs`).
-
-### Revisão de design
-- **Selos dos apps:** hoje usam a cor de destaque, com pouco contraste. Rever cor, tamanho e borda junto com o resto (referência: o selo vermelho do Windows 11).
