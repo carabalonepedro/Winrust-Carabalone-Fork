@@ -35,8 +35,7 @@ unsafe fn version_string(buf: &[u8], lang: &str, key: &str) -> Option<String> {
     if ok == 0 || p.is_null() || len == 0 {
         return None;
     }
-    let s = unsafe { std::slice::from_raw_parts(p as *const u16, len as usize) };
-    let s = String::from_utf16_lossy(s).trim_end_matches('\0').trim().to_string();
+    let s = String::from_utf16_lossy(&winrust_common::proc::units_in(buf, p.cast(), len)).trim_end_matches('\0').trim().to_string();
     (!s.is_empty()).then_some(s)
 }
 
@@ -58,7 +57,7 @@ fn load(path: &str) -> Res {
                 let q = wide(r"\VarFileInfo\Translation");
                 let mut langs: Vec<String> = vec![];
                 if VerQueryValueW(buf.as_ptr() as *const _, q.as_ptr(), &mut p, &mut len) != 0 && len >= 4 {
-                    let pairs = std::slice::from_raw_parts(p as *const u16, (len / 2) as usize);
+                    let pairs = winrust_common::proc::units_in(&buf, p.cast(), len / 2);
                     for c in pairs.as_chunks::<2>().0 {
                         langs.push(format!("{:04x}{:04x}", c[0], c[1]));
                     }

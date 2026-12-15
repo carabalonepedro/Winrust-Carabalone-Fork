@@ -496,9 +496,44 @@ fn keep_visible(now: i32, i: usize, h: i32) -> i32 {
 
 const BRIDGE: &str = "WinRustBarRows"; // the hidden window rust-settings finds the bar by
 const ASK: usize = 0x5752; // WM_COPYDATA's number, both ways
-const DO: u32 = 0x8000 + 1; // WM_APP + 1: wParam = section << 16 | row, lParam = the chip, -1 for the row itself
+const DO: u32 = 0x8000 + 1; // WM_APP + 1: see `order`
 const DONE: u32 = 0x8000 + 4; // what rust-settings reads its page again on
-thread_local! { static ASKER: Cell<HWND> = const { Cell::new(null_mut()) }; }
+thread_local! {
+    static ASKER: Cell<HWND> = const { Cell::new(null_mut()) }; // rust-settings' window, once checked
+    static KEY: Cell<u64> = const { Cell::new(0) }; // handed to that window only; an order without it is not followed
+}
+
+/// A DO message as (section, row, confirmed, chip): a message does not say who sent it, so it carries the key, one half in
+/// the top of wParam and one in the top of lParam. wParam's low half is confirmed << 31 | section << 16 | row, lParam's
+/// the chip, -1 for the row itself.
+fn order(wp: WPARAM, lp: LPARAM, key: u64) -> Option<(usize, usize, bool, i32)> {
+    let (wp, lp) = (wp as u64, lp as u64);
+    let got = wp & 0xFFFF_FFFF_0000_0000 | lp >> 32;
+    (key != 0 && got == key).then_some(((wp >> 16 & 0x7FFF) as usize, (wp & 0xFFFF) as usize, wp >> 31 & 1 == 1, lp as u32 as i32))
+}
+
+/// Is `h` a window of the rust-settings installed beside this bar? Both folders are in Program Files, which only
+/// administrators write to; the path comes from the bar's own place, not from a variable the user's programs can change.
+unsafe fn is_ours(h: HWND) -> bool {
+    if fly::PREVIEW.load(Relaxed) {
+        return true; // a picture of the bar, started by hand
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, &mut pid);
+    let want = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join(r"rust-settings\rust-settings.exe")));
+    let got = winrust_common::proc::exe_path(pid);
+    want.zip(got).is_some_and(|(w, g)| w.to_string_lossy().eq_ignore_ascii_case(&g))
+}
+
+fn new_key() -> u64 {
+    #[link(name = "bcryptprimitives", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn ProcessPrng(buf: *mut u8, len: usize) -> i32;
+    }
+    let mut b = [0; 8];
+    unsafe { ProcessPrng(b.as_mut_ptr(), 8) };
+    u64::from_ne_bytes(b)
+}
 
 /// Every section but the language (rust-settings has that one), as text: one line per row, the fields split by tabs.
 /// The first line is what the picture of the bar shows.
@@ -528,19 +563,26 @@ unsafe fn rows_text() -> String {
 unsafe extern "system" fn bridge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         crate::WM_COPYDATA if lp != 0 && (*(lp as *const crate::Cds)).dw == ASK => {
+            if !is_ours(wp as HWND) {
+                return 0;
+            }
             ASKER.set(wp as HWND);
-            let t = rows_text();
+            if KEY.get() == 0 {
+                KEY.set(new_key());
+            }
+            let t = format!("K\t{}\n{}", KEY.get(), rows_text());
             let cd = crate::Cds { dw: ASK, cb: t.len() as u32, p: t.as_ptr() };
             let mut got = 0;
             SendMessageTimeoutW(wp as HWND, crate::WM_COPYDATA, h as usize, &cd as *const _ as isize, SMTO_ABORTIFHUNG, 1000, &mut got);
             1
         }
         DO => {
-            let (s, i) = (wp >> 16, wp & 0xFFFF);
+            let Some((s, i, sure, chip)) = order(wp, lp, KEY.get()) else { return 0 };
             // a row of another process: only what the section has now, only the chips it shows
             if let Some(r) = (s < 8 && s != 6).then(|| rows(s)).and_then(|v| v.into_iter().nth(i)).filter(Row::live) {
                 match &r.kind {
-                    Kind::Choice(o, _) if lp >= 0 && (lp as usize) < o.len() => (r.act)(lp as usize),
+                    _ if (r.confirm || matches!(r.kind, Kind::Danger)) && !sure => {} // asked for without the second click
+                    Kind::Choice(o, _) if chip >= 0 && (chip as usize) < o.len() => (r.act)(chip as usize),
                     Kind::Choice(..) => {}
                     _ => (r.act)(0),
                 }
@@ -946,6 +988,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_order_needs_the_key() {
+        let key = 0x1234_5678_9ABC_DEF0u64;
+        let msg = |key: u64, sure: usize, chip: i32| ((key as usize & !0xFFFF_FFFF) | sure << 31 | 7 << 16 | 1, ((key & 0xFFFF_FFFF) << 32 | chip as u32 as u64) as isize);
+        let (w, l) = msg(key, 1, -1);
+        assert_eq!(super::order(w, l, key), Some((7, 1, true, -1)));
+        let (w, l) = msg(key, 0, 3);
+        assert_eq!(super::order(w, l, key), Some((7, 1, false, 3)));
+        assert_eq!(super::order(w, l, key ^ 1), None);
+        assert_eq!(super::order(w, l, key ^ 1 << 40), None);
+        assert_eq!(super::order(7 << 16, -1, 0), None, "no key handed out yet");
+    }
+
     use super::*;
 
     #[test]

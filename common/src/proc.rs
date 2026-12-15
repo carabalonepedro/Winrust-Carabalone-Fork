@@ -75,6 +75,14 @@ pub fn exe_path(pid: u32) -> Option<String> {
     }
 }
 
+/// The `units` UTF-16 units at `p`, which points into `buf`, cut where `buf` ends: the length in a program's version
+/// resource is whatever its author wrote there. Empty when `p` is outside.
+pub fn units_in(buf: &[u8], p: *const c_void, units: u32) -> Vec<u16> {
+    let at = (p as usize).checked_sub(buf.as_ptr() as usize);
+    let Some(rest) = at.and_then(|at| buf.get(at..)) else { return vec![] };
+    rest.as_chunks::<2>().0.iter().take(units as usize).map(|c| u16::from_le_bytes(*c)).collect()
+}
+
 /// Ends every process started from the exe at `path`. By path, not by name: `taskkill /im wiztree.exe` also ends the real
 /// WizTree (its 32-bit exe is WizTree.exe), and names are no proof of anything. Returns how many were ended.
 pub fn kill_exe(path: &std::path::Path) -> usize {
@@ -185,6 +193,16 @@ pub fn start_shell_explorer() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_version_text_never_reaches_past_its_buffer() {
+        let b = [1u8, 0, 2, 0, 3, 0, 9];
+        let at = |i: usize| b.as_ptr().wrapping_add(i).cast::<std::ffi::c_void>();
+        assert_eq!(super::units_in(&b, at(2), 2), [2, 3]);
+        assert_eq!(super::units_in(&b, at(2), u32::MAX), [2, 3]);
+        assert!(super::units_in(&b, at(8), 4).is_empty());
+        assert!(super::units_in(&b, std::ptr::null(), 4).is_empty());
+    }
+
     use super::is_shell_cmdline;
 
     #[test]

@@ -4,7 +4,7 @@ use super::*;
 
 pub const WM_COPYDATA: u32 = 0x4A;
 const ASK: usize = 0x5752;
-const DO: u32 = 0x8000 + 1; // WM_APP + 1, to the bar's window
+const DO: u32 = 0x8000 + 1; // WM_APP + 1, to the bar's window (topbar's settings.rs, `order`)
 
 #[repr(C)]
 struct Cds {
@@ -27,6 +27,7 @@ pub struct BarRow {
 }
 
 thread_local! {
+    static KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; // the bar gives it to this window; it goes back with every click
     static ANSWER: RefCell<Option<String>> = const { RefCell::new(None) };
     static LOOK: std::cell::Cell<[u8; 7]> = const { std::cell::Cell::new([0, 1, 0, 0, 1, 1, 1]) }; // edge, size, icons left, Start left, CPU, memory, Claude
 }
@@ -76,7 +77,8 @@ fn ask() -> Option<Vec<BarRow>> {
     let cd = Cds { dw: ASK, cb: 0, p: null() };
     unsafe { SendMessageTimeoutW(bar, WM_COPYDATA, me as usize, &cd as *const _ as isize, SMTO_ABORTIFHUNG, 1500, null_mut()) };
     let text = ANSWER.take()?;
-    if let Some(p) = text.lines().next().filter(|l| l.starts_with("P\t")) {
+    KEY.set(text.lines().find_map(|l| l.strip_prefix("K\t")?.parse().ok()).unwrap_or(0));
+    if let Some(p) = text.lines().find(|l| l.starts_with("P\t")) {
         let mut look = LOOK.get();
         for (v, t) in look.iter_mut().zip(p.split('\t').skip(1)) {
             *v = t.parse().unwrap_or(0);
@@ -135,14 +137,15 @@ pub fn choices(sec: u8, row: u16) -> Option<(Vec<String>, Option<usize>)> {
     APP.with_borrow(|a| find(a, sec, row).map(|b| (b.opts.clone(), usize::try_from(b.now).ok())))
 }
 
-/// Does the row (`chip` -1) or takes one of its choices. The bar answers with WM_REFRESH when it is done.
-pub fn act(sec: u8, row: u16, chip: isize) {
+/// Does the row (`chip` -1) or takes one of its choices; `sure`: it was clicked a second time. The bar answers with WM_REFRESH when it is done.
+pub fn act(sec: u8, row: u16, chip: i32, sure: bool) {
+    let key = KEY.get();
     let bar = window();
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(bar, &mut pid);
         AllowSetForegroundWindow(pid); // the colour dialog is the bar's
-        PostMessageW(bar, DO, (sec as usize) << 16 | row as usize, chip);
+        PostMessageW(bar, DO, key as usize & !0xFFFF_FFFF | (sure as usize) << 31 | (sec as usize) << 16 | row as usize, ((key << 32) | chip as u32 as u64) as isize);
     }
 }
 

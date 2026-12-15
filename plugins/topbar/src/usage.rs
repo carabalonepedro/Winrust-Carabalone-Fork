@@ -146,12 +146,14 @@ fn described(pid: u32) -> Option<String> {
         if len == 0 { return None; }
         let mut data = vec![0u32; len as usize / 4 + 1];
         if GetFileVersionInfoW(path.as_ptr(), 0, len, data.as_mut_ptr().cast()) == 0 { return None; }
+        let bytes = std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4);
+        let units = winrust_common::proc::units_in;
         let (mut p, mut l): (*mut std::ffi::c_void, u32) = (null_mut(), 0);
         if VerQueryValueW(data.as_ptr().cast(), wide(r"\VarFileInfo\Translation").as_ptr(), &mut p, &mut l) == 0 || l < 4 { return None; }
-        let (lang, page) = (*p.cast::<u16>(), *p.cast::<u16>().add(1));
+        let [lang, page] = units(bytes, p, 2)[..] else { return None };
         if VerQueryValueW(data.as_ptr().cast(), wide(&format!(r"\StringFileInfo\{lang:04x}{page:04x}\FileDescription")).as_ptr(), &mut p, &mut l) == 0 || l < 2 { return None; }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p.cast::<u16>(), l as usize - 1));
-        let s = s.trim_matches(['\0', ' ']).to_string();
+        let s = String::from_utf16_lossy(&units(bytes, p, l));
+        let s = s.split('\0').next().unwrap_or_default().trim().to_string();
         (!s.is_empty() && s.chars().count() <= 40).then_some(s)
     }
 }

@@ -421,7 +421,7 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             }
         }
         (Op::Night, _) => ext::set_night(ext::NIGHT_STEPS.get(i).copied().unwrap_or(0)),
-        (Op::Bar(s, r), _) => barra::act(s, r, i as isize),
+        (Op::Bar(s, r), _) => barra::act(s, r, i as i32, false),
         (Op::Plan, _) => power::set_plan(i),
         (Op::Screen, _) => power::set_timeout(power::Timeout::Screen, i),
         (Op::Sleep, _) => power::set_timeout(power::Timeout::Sleep, i),
@@ -2455,8 +2455,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let _ = if open { std::fs::remove_file(m) } else { std::fs::create_dir_all(m.parent().unwrap_or(&m)).and_then(|_| std::fs::write(&m, "")) };
                     }
                     Some(Act::Bar(s, i, confirm)) => {
+                        let sure = confirm.is_some();
                         if confirm.is_none_or(|l| once_more(&l)) {
-                            barra::act(s, i, -1);
+                            barra::act(s, i, -1, sure);
                         }
                     }
                     Some(Act::Do(Op::Radio)) => {

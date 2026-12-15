@@ -14,6 +14,11 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Testado em área invisível:** fotos das telas e cliques nos painéis. **Falta ver na tela:** a barra inteira funcionando, 125 % e 150 %, encaixar e maximizar janelas, instalar de verdade, a página Barra mudando a barra, e o mapa do disco numa unidade real.
 - **Não feito do desenho:** o menu Iniciar largo (664 px) só ganhou as cores e formas novas; arrastar ícones da bandeja continua como era; o painel de notificações usa um ícone genérico em vez do ícone de cada programa.
 
+### Correções da revisão de segurança (fork.3)
+- **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
+- **Limite:** um programa já rodando na conta do usuário que consiga entrar no processo das Configurações ainda alcança essas opções.
+- **Falta ver na tela:** a página Barra com os programas instalados, porque a conferência do caminho só vale na instalação.
+
 ### Gasto da barra parada
 - **Medido na versão instalada (15/12/2026):** 5,3 % de um núcleo com o PC em uso: 2,6 % numa thread (pela análise, a consulta do idioma a cada 80 ms), 1,25 % em outra (a leitura da lista de notificações, 84 ms de processador a cada 4 s, pela análise) e 1,15 % na principal.
 - **Feito:** o idioma só é consultado quando o teclado muda (no chinês, sempre); a lista de notificações só é lida depois que o Windows grava no banco delas, e uma vez por minuto; a posição da ilha do OpenBot vem numa pergunta só.
