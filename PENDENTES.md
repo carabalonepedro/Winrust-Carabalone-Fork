@@ -28,9 +28,10 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## A fazer
 
-### Selos de notificação na barra (como o do WhatsApp)
-- **Pedido:** o número ou ponto de não lidas sobre o ícone, como na barra do Windows.
-- **Caminho:** os apps definem o selo com `ITaskbarList3::SetOverlayIcon` (apps Win32) ou com badges de notificação (apps UWP/empacotados, como o WhatsApp da Store). O primeiro chega à barra como mensagem para o dono da barra. O segundo vem da plataforma de notificações (`Windows.UI.Notifications.BadgeUpdateManager`).
+### Selos de notificação
+- **Feito:** o ícone de cada app na barra mostra, num selo vermelho, quantas notificações dele estão na central (até "9+"). A barra relê a central a cada 4 s e identifica o app pelo ID ou pelo pacote.
+- **Falta ver na tela:** posição e tamanho do selo nas barras horizontal e vertical; o WhatsApp, quando chegar mensagem.
+- **Limite:** são as notificações da central, não o número que o app desenharia no ícone (SetOverlayIcon vai para a barra do Explorer, que não aparece). Apps sem ID próprio nas notificações não ganham selo.
 
 ### Mostrar a janela ao passar o mouse na miniatura (peek)
 - **Pedido:** ao passar o mouse na miniatura da barra, a janela aparece na tela e as outras ficam transparentes, como no Windows.

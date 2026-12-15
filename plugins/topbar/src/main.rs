@@ -2030,6 +2030,70 @@ unsafe fn win_meta(w: HWND) -> (String, HICON) {
     v
 }
 
+thread_local! {
+    static FAMILY: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new()); // pid -> package family, "" if none
+}
+
+/// The package family of a window's process (a Store app such as WhatsApp), lower-case; "" for an unpackaged one.
+unsafe fn pkg_family(w: HWND) -> String {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    if let Some(f) = FAMILY.with_borrow(|m| m.get(&pid).cloned()) {
+        return f;
+    }
+    let p = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    let mut f = String::new();
+    if !p.is_null() {
+        let (mut b, mut n) = ([0u16; 256], 256u32);
+        if windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName(p, &mut n, b.as_mut_ptr()) == 0 {
+            f = String::from_utf16_lossy(&b[..n.saturating_sub(1) as usize]).to_lowercase();
+        }
+        CloseHandle(p);
+    }
+    FAMILY.with_borrow_mut(|m| {
+        if m.len() > 512 {
+            m.clear();
+        }
+        m.insert(pid, f.clone());
+    });
+    f
+}
+
+/// How many notifications wait for a button's app: matched by its windows' AppUserModelID and package, and its pin's.
+unsafe fn waiting(b: &Btn) -> usize {
+    if !notif::any() {
+        return 0;
+    }
+    let mut ids: Vec<String> = b.wins.iter().flat_map(|&w| [win_meta(w).0, pkg_family(w)]).collect();
+    if let Some(p) = b.pin {
+        PINS.with_borrow(|pins| ids.extend(pins.get(p).map(|p| p.aumid.clone())));
+    }
+    notif::waiting(&ids)
+}
+
+/// The count of waiting notifications on the top right corner of an app's icon.
+unsafe fn badge(dc: HDC, ix: i32, iy: i32, isz: i32, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let label = if n > 9 { "9+".to_string() } else { n.to_string() };
+    let h = (isz * 9 / 16).max(sc(10));
+    let w = if n > 9 { h * 3 / 2 } else { h };
+    let (right, top) = (ix + isz + h / 4, iy - h / 4);
+    let r = RECT { left: right - w, top, right, bottom: top + h };
+    // a ring in the bar's colour keeps the badge apart from the icon under it
+    let ring = sc(1).max(1);
+    fill(dc, RECT { left: r.left - ring, top: r.top - ring, right: r.right + ring, bottom: r.bottom + ring }, pal().bg, h);
+    fill(dc, r, 0x0038_38E0, h); // red, as Windows' own badges
+    let face = wide(ui_face());
+    let f = CreateFontW(-(h * 3 / 4), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let old = SelectObject(dc, f as _);
+    SetBkMode(dc, TRANSPARENT as _);
+    text(dc, &label, r, 0x00FF_FFFF, DT_CENTER);
+    SelectObject(dc, old);
+    DeleteObject(f as _);
+}
+
 /// A minimized window that Windows left as a caption stub on the desktop (it sits at the bottom left with its restore /
 /// maximize / close buttons) goes off screen, as explorer's taskbar would have done. Restoring it is unaffected.
 unsafe fn hide_stub(w: HWND) {
@@ -2075,6 +2139,8 @@ fn refresh_status() {
         }
         if !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
             notif::poll(); // Explorer shows the pop-ups itself when it is there (#223)
+        } else if n % 4 == 3 {
+            notif::refresh(); // the badges on the apps' buttons
         }
         // no icons yet (apps started before us, or explorer restarted): ask them to register again. Every 4 s for the first
         // minute, then once a minute: a PC with no tray apps at all should not wake every window in the session forever
@@ -3202,6 +3268,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             if !ic.is_null() {
                 DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
+            badge(dc, cx - isz / 2, mid - isz / 2, isz, waiting(b));
             if !b.wins.is_empty() {
                 // the running-app pill stands on the edge facing the screen's border
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
@@ -3519,6 +3586,7 @@ unsafe fn paint(hwnd: HWND) {
                 if !ic.is_null() {
                     DrawIconEx(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
                 }
+                badge(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, isz, waiting(b));
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
                 text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
@@ -3532,6 +3600,7 @@ unsafe fn paint(hwnd: HWND) {
                 if !ic.is_null() {
                     DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
                 }
+                badge(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, isz, waiting(b));
                 if !b.wins.is_empty() {
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                     let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
