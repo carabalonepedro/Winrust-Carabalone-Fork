@@ -354,7 +354,7 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
     let rows_snap: Vec<(String, i32)> = ST.with(|c| {
         let Ok(mut st) = c.try_borrow_mut() else { return vec![] };
         let crate::State { dir, rows, .. } = &mut *st;
-        rows.iter_mut().map(|r| { if r.icon < 0 && !r.hdr { r.icon = crate::icon_of(&dir.join(&r.name), r.dir); } (shown_name(&r.name, true), r.icon) }).collect()
+        rows.iter_mut().map(|r| { if r.icon < 0 && !r.hdr { r.icon = crate::icon_now(&dir.join(&r.name), r.dir); } (shown_name(&r.name, true), r.icon) }).collect()
     });
     let (scale, font_px) = (crate::desktop_scale() as i32, label_font_px());
     let icon_px = ui::sc((32 * scale + 50) / 100).max(1);

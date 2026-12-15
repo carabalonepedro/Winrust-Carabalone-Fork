@@ -50,7 +50,9 @@ thread_local! {
     static KIT: RefCell<Option<Result<Kit, ()>>> = const { RefCell::new(None) };
 }
 
-fn kit() -> Result<Kit, ()> {
+fn kit() -> Result<Kit, ()> { kit_with(D2D1_ALPHA_MODE_IGNORE) }
+
+fn kit_with(alpha: D2D1_ALPHA_MODE) -> Result<Kit, ()> {
     unsafe {
         let d2: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(drop)?;
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(drop)?;
@@ -58,7 +60,7 @@ fn kit() -> Result<Kit, ()> {
             // many small pieces of text bound to GDI surfaces: on the CPU, a GPU round trip per label costs more than it saves
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             // the DC's own pixels are the background: blending against them, not against transparent black
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha },
             dpiX: 96.0,
             dpiY: 96.0, // the DC is in pixels: one DIP is one pixel
             usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
@@ -86,7 +88,7 @@ pub unsafe fn draw_text(dc: *mut c_void, s: *const u16, n: i32, rc: *mut windows
     let done = KIT.with_borrow_mut(|k| {
         let k = k.get_or_insert_with(kit);
         let Ok(k) = k else { return None };
-        unsafe { draw(k, HDC(dc), text, &mut r, flags) }
+        unsafe { draw(k, HDC(dc), text, &mut r, flags, true) }
     });
     match done {
         Some(h) => {
@@ -94,6 +96,89 @@ pub unsafe fn draw_text(dc: *mut c_void, s: *const u16, n: i32, rc: *mut windows
             h
         }
         None => gdi(),
+    }
+}
+
+/// Everything the picture of a text depends on: text, face, height, weight, italic, colour, box, flags.
+type LayerKey = (Vec<u16>, [u16; 32], i32, i32, u8, u32, (i32, i32), u32);
+
+#[derive(Default)]
+struct Layers {
+    kit: Option<Result<Kit, ()>>,
+    made: HashMap<LayerKey, (isize, i32, i32)>, // bitmap, width, height
+    bytes: usize,
+}
+
+const LAYER_BYTES: usize = 12 << 20;
+
+thread_local! { static LAYERS: RefCell<Layers> = RefCell::default(); }
+
+/// `draw_text` for what is drawn over and over, like the rows of a list being scrolled: Direct2D takes some 0.35 ms to open
+/// and close for each piece, so a text is drawn once into a picture of its own and blended from there. Single lines on a
+/// transparent background, on a surface whose alpha nobody reads.
+///
+/// # Safety
+/// As `draw_text`.
+pub unsafe fn draw_text_kept(dc: *mut c_void, text: &[u16], rc: &windows_sys::Win32::Foundation::RECT, flags: u32) {
+    let done = LAYERS.with_borrow_mut(|l| unsafe { kept(l, HDC(dc), text, rc, flags) });
+    if done.is_none() {
+        let mut r = *rc;
+        unsafe { draw_text(dc, text.as_ptr(), text.len() as i32, &mut r, flags) };
+    }
+}
+
+unsafe fn kept(l: &mut Layers, dc: HDC, text: &[u16], rc: &windows_sys::Win32::Foundation::RECT, flags: u32) -> Option<()> {
+    use windows::Win32::Graphics::Gdi::{
+        AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if text.is_empty() || w <= 0 || h <= 0 { return Some(()); }
+    if flags & DT_SINGLELINE == 0 || flags & (DT_CALCRECT | DT_NOCLIP) != 0 || flags & !KNOWN != 0 { return None; }
+    unsafe {
+        let font = GetCurrentObject(dc, OBJ_FONT);
+        let mut lf = LOGFONTW::default();
+        if GetObjectW(font, size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as *mut c_void)) == 0 { return None; }
+        let color = GetTextColor(dc);
+        let key = (text.to_vec(), lf.lfFaceName, lf.lfHeight, lf.lfWeight, lf.lfItalic, color.0, (w, h), flags);
+        let src = CreateCompatibleDC(Some(dc));
+        let (bmp, bw, bh) = match l.made.get(&key) {
+            Some(&m) => m,
+            None => {
+                let Ok(k) = l.kit.get_or_insert_with(|| kit_with(D2D1_ALPHA_MODE_PREMULTIPLIED)) else { let _ = DeleteDC(src); return None };
+                let of = SelectObject(src, font);
+                let mut need = RECT { left: 0, top: 0, right: w, bottom: h };
+                let line = draw(k, src, text, &mut need, flags | DT_CALCRECT, false);
+                // a line taller than its box spills over it (see `draw`): not from a picture the size of the box
+                if line.is_none_or(|line| line > h) { SelectObject(src, of); let _ = DeleteDC(src); return None; }
+                let bw = if flags & (DT_CENTER | DT_RIGHT) == 0 { w.min(need.right + 4) } else { w };
+                let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: bw, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+                let mut bits = std::ptr::null_mut();
+                let Ok(bmp) = CreateDIBSection(Some(src), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { SelectObject(src, of); let _ = DeleteDC(src); return None };
+                let ob = SelectObject(src, bmp.into()); // a new section is all zero: transparent
+                SetBkMode(src, TRANSPARENT);
+                SetTextColor(src, color);
+                let ok = draw(k, src, text, &mut RECT { left: 0, top: 0, right: bw, bottom: h }, flags, false).is_some();
+                let _ = GdiFlush();
+                SelectObject(src, ob);
+                SelectObject(src, of);
+                if !ok { let _ = DeleteObject(bmp.into()); let _ = DeleteDC(src); l.kit = None; return None; }
+                let size = (bw * h * 4) as usize;
+                if l.bytes + size > LAYER_BYTES {
+                    for (_, (b, ..)) in l.made.drain() { let _ = DeleteObject(HBITMAP(b as *mut c_void).into()); }
+                    l.bytes = 0;
+                }
+                l.bytes += size;
+                l.made.insert(key, (bmp.0 as isize, bw, h));
+                (bmp.0 as isize, bw, h)
+            }
+        };
+        let old = SelectObject(src, HBITMAP(bmp as *mut c_void).into());
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let ok = AlphaBlend(dc, rc.left, rc.top, bw, bh, src, 0, 0, bw, bh, blend).as_bool();
+        SelectObject(src, old);
+        let _ = DeleteDC(src);
+        ok.then_some(())
     }
 }
 
@@ -117,7 +202,7 @@ fn shown(text: &[u16], flags: u32) -> Vec<u16> {
     out
 }
 
-unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32) -> Option<i32> {
+unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32, keep_alpha: bool) -> Option<i32> {
     let text = shown(text, flags);
     // the font of the DC: its face, its weight, and its em height (what CreateFontW's negative height asked for)
     let font = HFONT(unsafe { GetCurrentObject(dc, OBJ_FONT) }.0);
@@ -208,7 +293,7 @@ unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32) -> 
     let rgb = |c: u32| D2D1_COLOR_F { r: (c & 0xFF) as f32 / 255.0, g: ((c >> 8) & 0xFF) as f32 / 255.0, b: ((c >> 16) & 0xFF) as f32 / 255.0, a: 1.0 };
     let bk = unsafe { GetBkColor(dc) }.0;
     unsafe {
-        let keep = KeepAlpha::new(dc, r);
+        let keep = if keep_alpha { KeepAlpha::new(dc, r) } else { None };
         k.rt.BindDC(dc, r).ok()?;
         k.rt.BeginDraw();
         if opaque {
@@ -384,6 +469,52 @@ mod tests {
         assert_eq!(shown(&w("&Arquivo && mais"), 0), w("Arquivo & mais"));
         assert_eq!(shown(&w("a&"), 0), w("a"));
         assert_eq!(shown(&w("&Arquivo"), DT_NOPREFIX), w("&Arquivo"));
+    }
+
+    #[test]
+    fn a_kept_text_looks_like_a_fresh_one() {
+        use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
+        let (w, h) = (200, 30);
+        let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+        let draw = |text: &str, align: u32, color: u32, kept: bool| unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            SelectObject(dc, bmp);
+            let all = RECT { left: 0, top: 0, right: w, bottom: h };
+            let b = CreateSolidBrush(0x0030_2820);
+            FillRect(dc, &all, b);
+            DeleteObject(b);
+            let face: Vec<u16> = "Segoe UI".encode_utf16().chain([0]).collect();
+            let font = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            let of = SelectObject(dc, font);
+            SetBkMode(dc, 1);
+            SetTextColor(dc, color);
+            let t: Vec<u16> = text.encode_utf16().collect();
+            let mut r = RECT { left: 10, top: 2, right: 150, bottom: 28 };
+            if kept {
+                draw_text_kept(dc, &t, &r, flags | align); // makes the picture
+                FillRect(dc, &all, { let b = CreateSolidBrush(0x0030_2820); b });
+                draw_text_kept(dc, &t, &r, flags | align); // uses it
+            } else {
+                draw_text(dc, t.as_ptr(), t.len() as i32, &mut r, flags | align);
+            }
+            GdiFlush();
+            let px: Vec<u32> = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|p| p & 0xFF_FFFF).collect();
+            SelectObject(dc, of);
+            DeleteObject(font);
+            DeleteDC(dc);
+            DeleteObject(bmp);
+            px
+        };
+        for (text, align, color) in [("Relatório gq.pdf", 0, 0xF0F0F0), ("um nome bem comprido que nao cabe na coluna", 0, 0xF0F0F0), ("12,4 MB", DT_RIGHT, 0x80A0FF), ("M", DT_CENTER, 0x101010)] {
+            let (a, b) = (draw(text, align, color, false), draw(text, align, color, true));
+            assert!(a.iter().any(|&p| p != a[0]), "{text}: nothing drawn");
+            let worst = a.iter().zip(&b).flat_map(|(x, y)| [0, 8, 16].map(|s| ((x >> s & 255) as i32 - (y >> s & 255) as i32).abs())).max().unwrap();
+            assert!(worst <= 3, "{text}: off by {worst}");
+        }
     }
 
     #[test]

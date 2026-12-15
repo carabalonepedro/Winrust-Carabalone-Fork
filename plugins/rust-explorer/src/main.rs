@@ -162,6 +162,7 @@ const THUMB: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale thumbnails are dropped
 static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+const WM_ICON: u32 = WM_APP + 12; // icon worker -> UI: wp = Box<(path, icon index)>
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
@@ -1148,7 +1149,52 @@ fn wstr(p: *const u16) -> String {
 
 pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
 
-/// System image-list index. Extension-based (no disk access) except for files that carry their own icon.
+fn own_icon(p: &Path, dir: bool) -> bool {
+    !dir && p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["exe", "lnk", "ico", "url", "scr"].iter().any(|k| e.eq_ignore_ascii_case(k)))
+}
+
+static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, PathBuf)>> = std::sync::OnceLock::new();
+
+thread_local! {
+    static OWN_ICONS: RefCell<std::collections::HashMap<PathBuf, i32>> = RefCell::default();
+    static TYPE_ICONS: RefCell<std::collections::HashMap<(bool, String), i32>> = RefCell::default(); // by extension; emptied with every listing
+}
+
+/// Reads the icons files carry themselves away from the window: a shortcut takes some 10-100 ms (its target is looked up,
+/// the antivirus looks too), and a folder of them froze the list while it was drawn.
+fn start_icons(main: isize) -> std::sync::mpsc::Sender<(u32, PathBuf)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, PathBuf)>();
+    std::thread::spawn(move || {
+        sh::init();
+        for (era, path) in rx {
+            if era != GEN.load(Relaxed) { continue; } // another folder by now; what is still shown is asked for again
+            let icon = icon_of(&path, false);
+            let p = Box::into_raw(Box::new((path, icon)));
+            if unsafe { PostMessageW(main as HWND, WM_ICON, p as usize, 0) } == 0 { drop(unsafe { Box::from_raw(p) }); }
+        }
+    });
+    tx
+}
+
+/// The icon to draw at once: what is known of the file, else that of its type until the worker has read its own (WM_ICON).
+fn icon_now(p: &PathBuf, dir: bool) -> i32 {
+    if is_bin(p) { return icon_of(p, dir); }
+    if own_icon(p, dir) {
+        // read again with every listing: the program behind a shortcut may have a new icon
+        if let Some(tx) = ICON_TX.get() { let _ = tx.send((GEN.load(Relaxed), p.clone())); } else { return icon_of(p, dir); }
+        if let Some(i) = OWN_ICONS.with_borrow(|m| m.get(p).copied()) { return i; }
+    }
+    let ext = if dir { String::new() } else { p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() };
+    TYPE_ICONS.with_borrow_mut(|m| *m.entry((dir, ext)).or_insert_with(|| type_icon(p, dir)))
+}
+
+fn type_icon(p: &Path, dir: bool) -> i32 {
+    let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), if dir { 0x10 } else { 0x80 }, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) };
+    fi.iIcon
+}
+
+/// System image-list index. Extension-based (no disk access) except for files that carry their own icon: those take time.
 fn icon_of(p: &PathBuf, dir: bool) -> i32 {
     if is_bin(p) {
         use windows_sys::Win32::UI::Shell::{SHGSI_SYSICONINDEX, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL, SHGetStockIconInfo};
@@ -1159,13 +1205,11 @@ fn icon_of(p: &PathBuf, dir: bool) -> i32 {
         unsafe { SHGetStockIconInfo(id, SHGSI_SYSICONINDEX, &mut si) };
         return si.iSysImageIndex;
     }
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let own = !dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr");
-    let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
-    let attr = if dir { 0x10 } else { 0x80 }; // DIRECTORY / NORMAL
-    let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | if own { 0 } else { SHGFI_USEFILEATTRIBUTES };
-    unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, flags) };
-    fi.iIcon
+    if own_icon(p, dir) {
+        let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        if unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), 0x80, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON) } != 0 { return fi.iIcon; }
+    }
+    type_icon(p, dir)
 }
 
 /// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.
@@ -1205,6 +1249,48 @@ fn window_target() -> (PathBuf, Option<String>) {
 fn up_target(path: &Path) -> Option<PathBuf> {
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
         .or_else(|| path.has_root().then(|| THIS_PC.into()))
+}
+
+/// How long each step of opening RX_DIR takes. By hand.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn folder_times() {
+    use std::time::Instant;
+    sh::init();
+    let d = PathBuf::from(env::var_os("RX_DIR").unwrap());
+    for round in 0..2 {
+        let t = Instant::now();
+        let rows = rows_of(&d).unwrap();
+        println!("round {round}: {} rows {:?}", rows.len(), t.elapsed());
+        let all = Instant::now();
+        for r in &rows {
+            let t = Instant::now();
+            icon_of(&d.join(&r.name), r.dir);
+            if t.elapsed().as_millis() >= 5 { println!("  icon {} {:?}", r.name, t.elapsed()); }
+        }
+        println!("  icons {:?}", all.elapsed());
+        let t = Instant::now();
+        for r in &rows { let _ = (type_text(&r.name, r.dir), ui::friendly_date(r.time), size_text(r.size)); }
+        println!("  texts {:?}", t.elapsed());
+    }
+    // what drawing a screen of rows costs
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let screen = GetDC(ptr::null_mut());
+        let (dc, bmp) = (CreateCompatibleDC(screen), CreateCompatibleBitmap(screen, 1600, 1200));
+        SelectObject(dc, bmp as _);
+        SelectObject(dc, ui::font(14, 400, "Segoe UI") as _);
+        for round in 0..3 {
+            let t = Instant::now();
+            for i in 0..30 { for c in 0..4 { ui::row_text(dc, &format!("um nome de arquivo {i} {c}"), RECT { left: c * 400, top: i * 36, right: c * 400 + 390, bottom: i * 36 + 36 }, 0xFFFFFF, DT_LEFT); } }
+            let a = t.elapsed();
+            let t = Instant::now();
+            for i in 0..30 { ui::fill(dc, RECT { left: 6, top: i * 36, right: 1500, bottom: i * 36 + 34 }, 0x303030, 10); }
+            println!("round {round}: 30 rows of text {a:?}, 30 pills {:?}", t.elapsed());
+        }
+        DeleteDC(dc); DeleteObject(bmp as _); ReleaseDC(ptr::null_mut(), screen);
+    }
 }
 
 #[cfg(test)]
@@ -1443,8 +1529,10 @@ fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
 
 /// Drops all thumbnails and invalidates in-flight ones; call whenever the rows are replaced.
 fn reset_thumbs() {
+    TYPE_ICONS.with_borrow_mut(|m| m.clear());
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let himl = ST.with_borrow(|st| st.himl);
+    // a row drawn before this line asked in the old era: it has to ask again
+    let himl = ST.with_borrow_mut(|st| { st.rows.iter_mut().for_each(|r| r.icon = -1); st.himl });
     unsafe { ImageList_Remove(himl as _, -1) };
 }
 
@@ -2916,7 +3004,7 @@ mod desk {
         let sys_idx = ST.with_borrow_mut(|st| {
             let dir = st.dir.clone();
             let r = st.rows.get_mut(usize::try_from(first).ok()?)?;
-            if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
+            if r.icon < 0 { r.icon = icon_now(&dir.join(&r.name), r.dir); }
             Some(r.icon)
         }).unwrap_or(-1);
         unsafe {
@@ -3233,6 +3321,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let mut fi: SHFILEINFOW = std::mem::zeroed();
                 let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
                 put(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
+                let _ = ICON_TX.set(start_icons(h as isize));
                 if desk() {
                     SetWindowTheme(list, w("Explorer").as_ptr(), ptr::null()); // modern translucent selection instead of classic solid blue
                     apply_icon_size(list);
@@ -3484,7 +3573,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                             } else if it.mask & LVIF_IMAGE != 0 {
-                                if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
+                                if r.icon < 0 { r.icon = icon_now(&dir.join(&r.name), r.dir); }
                                 it.iImage = if desk() { desktop_icon(r.icon) } else { r.icon };
                             }
                         });
@@ -3566,7 +3655,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 let sys = ST.with_borrow_mut(|st| {
                                     let dir = st.dir.clone();
                                     let r = st.rows.get_mut(usize::try_from(i).ok()?)?;
-                                    if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
+                                    if r.icon < 0 { r.icon = icon_now(&dir.join(&r.name), r.dir); }
                                     Some(r.icon)
                                 }).unwrap_or(-1);
                                 let px = ui::sc((32 * desktop_scale() as i32 + 50) / 100).max(1);
@@ -3710,6 +3799,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
                 }
                 windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
+                0
+            }
+            WM_ICON => {
+                let (path, icon) = *Box::from_raw(wp as *mut (PathBuf, i32));
+                let (list, hit) = ST.with_borrow_mut(|st| {
+                    let dir = &st.dir;
+                    let hit = st.rows.iter_mut().enumerate().find(|(_, r)| r.icon >= 0 && !r.hdr && r.icon != icon && dir.join(&r.name) == path).map(|(i, r)| { r.icon = icon; i });
+                    (st.list, hit)
+                });
+                OWN_ICONS.with_borrow_mut(|m| { if m.len() > 4000 { m.clear(); } m.insert(path, icon); });
+                if let Some(i) = hit { if desk() { desk_alpha::invalidate_wallpaper(list); } else { put(list, LVM_REDRAWITEMS, i, i as isize); } }
                 0
             }
             WM_GO => {

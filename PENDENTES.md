@@ -4,6 +4,11 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Abrir pastas com atalhos e rolar a lista (rust-explorer)
+- **Causa:** o ícone de cada atalho ou programa era lido do disco durante o desenho da lista (0,7 s numa Área de Trabalho com 31 atalhos), e cada texto era redesenhado do zero a cada passo da rolagem (uns 45 ms por tela).
+- **Feito:** os ícones próprios são lidos em outra thread; até chegarem aparece o ícone do tipo, e nas próximas vezes o que já foi lido (`icon_now` e `start_icons` em `plugins/rust-explorer/src/main.rs`). Os textos das linhas ficam guardados como imagem, até 12 MB (`draw_text_kept` em `common/src/text.rs`): uns 5 ms por tela.
+- **Falta ver na tela:** ícones trocando depois de abrir a pasta, rolagem e os ícones da área de trabalho ao iniciar.
+
 ### Botão direito rápido no explorador
 - **Causa da lentidão:** o Windows espera um programa auxiliar de cada app que põe item no menu (Copilot, Acrobat, OneDrive). Eram uns 2 segundos por clique com a janela congelada, porque os auxiliares fecham depois de poucos segundos sem uso.
 - **Feito:** o menu abre na hora com os itens comuns e os do WinRust. Os itens dos outros programas (WinRAR, OneDrive, Kaspersky, Enviar para, Compartilhar) ficam em **Mais opções**, montados em outra thread enquanto o menu já está aberto. Shift + botão direito abre o menu inteiro de uma vez, como antes (e com a espera). Código: `sh::quick` e `sh::Full` em `plugins/rust-explorer/src/main.rs`. Vale também para a área de trabalho.

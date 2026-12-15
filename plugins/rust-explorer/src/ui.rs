@@ -296,7 +296,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let mut st = c.try_borrow_mut().ok()?;
                 let State { dir, rows, .. } = &mut *st;
                 let r = rows.get_mut(i)?;
-                if r.icon < 0 && !r.hdr { r.icon = icon_of(&dir.join(&r.name), r.dir); }
+                if r.icon < 0 && !r.hdr { r.icon = icon_now(&dir.join(&r.name), r.dir); }
                 Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr))
             });
             let Some((name, is_dir, time, size, icon, hdr)) = row else { return CDRF_DODEFAULT as isize };
@@ -344,17 +344,17 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
             let shown = if drives { drive_text(&name, 0) } else if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
             let git = if drives || hit_of_search { None } else { crate::git::mark(&name) };
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom), git.map_or(pal().text, |m| m.color()), DT_LEFT);
-            if let Some(m) = git { text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER); }
+            row_text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom), git.map_or(pal().text, |m| m.color()), DT_LEFT);
+            if let Some(m) = git { row_text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER); }
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
-            text(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
+            row_text(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
             let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
-            text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
+            row_text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
             if drives || !is_dir {
                 let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
-                text(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT);
+                row_text(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT);
             }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
@@ -573,6 +573,13 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
 pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+/// `text` for the list's rows, which are drawn again at every step of a scroll.
+pub(crate) unsafe fn row_text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
+    SetTextColor(dc, c);
+    let t: Vec<u16> = s.encode_utf16().collect();
+    winrust_common::text::draw_text_kept(dc, &t, &r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 /// A rounded highlight that eases in on hover and flashes in the accent colour on click; `base` is what it sits on.
