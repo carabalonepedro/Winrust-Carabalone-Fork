@@ -14,6 +14,14 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Testado em área invisível:** fotos das telas e cliques nos painéis. **Falta ver na tela:** a barra inteira funcionando, 125 % e 150 %, encaixar e maximizar janelas, instalar de verdade, a página Barra mudando a barra, e o mapa do disco numa unidade real.
 - **Não feito do desenho:** o menu Iniciar largo (664 px) só ganhou as cores e formas novas; arrastar ícones da bandeja continua como era; o painel de notificações usa um ícone genérico em vez do ícone de cada programa.
 
+### Correções depois de instalar no notebook (fork.5)
+- **Lentidão:** cada palavra e cada caixa arredondada abria o motor de desenho do zero. Agora ficam guardadas como imagem (`draw_text` e `round_box` em `common/src/text.rs`), para todos os programas. Medido no PC de mesa, por quadro: trilho do Explorador de 43 para 2 ms, Gerenciador de 80 para 10 ms, Configurações de 35 para 9 ms.
+- **Gerenciador:** a leitura dos processos saiu da thread da janela (`gather.rs`). Como administrador, agora liga o privilégio que abre processos de serviço; sem a tarefa agendada, pede permissão ao Windows ao abrir.
+- **Explorador:** a animação do trilho move tudo num quadro só; arquivos mostram o ícone do programa que os abre (PDF, Office).
+- **Medidor do Claude:** terceiro anel com o limite semanal do Fable.
+- **Busca:** a instalação encerra o programa antigo e espera o arquivo ser liberado (`copy_over` em `common/src/proc.rs`). A causa veio da leitura do código; o erro não foi reproduzido.
+- **Falta ver no notebook:** tudo acima. O ponteiro que pisca parado não teve causa encontrada no código do WinRust.
+
 ### Correções da revisão de segurança (fork.3 e fork.4)
 - **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). As Configurações também conferem que a janela é a da barra instalada antes de falar com ela (`window` em `plugins/rust-settings/src/barra.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
 - **Limite:** um programa já rodando na conta do usuário que consiga entrar no processo das Configurações ainda alcança essas opções.

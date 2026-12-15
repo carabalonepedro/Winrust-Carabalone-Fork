@@ -1,12 +1,8 @@
 //! Данные системы: процессы, службы, автозагрузка, история, правила, показатели производительности.
 //! Не знает ничего об интерфейсе.
-use crate::{gpu, hw, perf, net, res::ResCache, startup, store, suspect, sys};
-use std::{
-    collections::{HashMap, VecDeque},
-    time::Instant,
-};
+use crate::{gather::{Gatherer, Reading}, gpu, hw, perf, net, res::ResCache, startup, store, suspect, sys};
+use std::collections::{HashMap, VecDeque};
 use store::{Rule, RuleAct};
-use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const CAP: usize = 60; // точек на графиках (≈ минута)
 const EMA: f32 = 2.0 / 31.0; // сглаживание ≈ среднее за 30 замеров
@@ -107,8 +103,8 @@ struct HistAcc {
 }
 
 pub struct Data {
-    pub sys: System,
-    nets: Networks,
+    pub gather: Gatherer,
+    pub sys: Reading, // the last one
     pub procs: Vec<Proc>,
     ema: HashMap<u32, f32>,
     pub svcs: Vec<sys::Svc>,
@@ -121,10 +117,8 @@ pub struct Data {
     acc: HistAcc,
     pub cfg: store::Settings,
     sig: suspect::SigCache,
-    susp_info: HashMap<u32, (u8, u32)>,
     pub net: HashMap<u32, f64>,
     pub etw: Option<net::Session>,
-    pub perf: Option<perf::Perf>,
     pub sample: perf::Sample,
     pub sysinfo: perf::SysInfo,
     pub meminfo: perf::MemInfo,
@@ -132,7 +126,6 @@ pub struct Data {
     pub cpu_total: f32,
     pub mem_pct: f32,
     pub ticks: u32,
-    prev: Instant,
     pub is_admin: bool,
     pub efficiency: std::collections::HashSet<u32>, // процессы, которым мы включили режим эффективности
     pub suspended: std::collections::HashSet<u32>,  // процессы, которые мы приостановили
@@ -143,7 +136,6 @@ pub struct Data {
     pub nics: Vec<NicState>,
     nvml: Option<hw::Nvml>,
     nvml_tried: bool,
-    user_cache: HashMap<u32, String>,
     /// Температуру GPU читаем, пока открыта страница GPU (или всегда, если включено в параметрах):
     /// опрос драйвера может будить дискретную видеокарту ноутбука.
     pub want_gpu_temp: bool,
@@ -177,8 +169,8 @@ impl Data {
 
     fn new_inner(cfg: store::Settings, is_admin: bool) -> Data {
         Data {
-            sys: System::new().expect("sysinfo"),
-            nets: Networks::new_with_refreshed_list().expect("сетевые интерфейсы"),
+            gather: Gatherer::new(),
+            sys: Reading::default(),
             procs: vec![],
             ema: HashMap::new(),
             svcs: vec![],
@@ -192,9 +184,7 @@ impl Data {
             etw: if is_admin && cfg.etw { net::start() } else { None },
             cfg,
             sig: suspect::SigCache::new(),
-            susp_info: HashMap::new(),
             net: HashMap::new(),
-            perf: perf::Perf::new(),
             sample: perf::Sample::default(),
             sysinfo: perf::static_info(),
             meminfo: perf::MemInfo::default(),
@@ -202,7 +192,6 @@ impl Data {
             cpu_total: 0.0,
             mem_pct: 0.0,
             ticks: 0,
-            prev: Instant::now(),
             is_admin,
             efficiency: Default::default(),
             suspended: Default::default(),
@@ -213,7 +202,6 @@ impl Data {
             nics: vec![],
             nvml: None,
             nvml_tried: false,
-            user_cache: HashMap::new(),
             want_gpu_temp: false,
             cpu_times: None,
             dpc_pct: 0.0,
@@ -230,30 +218,29 @@ impl Data {
         self.hist = store::read_history(3000);
     }
 
-    /// Один такт обновления. Возвращает сообщения от правил (их показывает интерфейс).
+    /// Один такт обновления с ожиданием: замер и его разбор.
+    #[cfg(test)]
     pub fn refresh(&mut self) -> Vec<String> {
-        let dt = self.prev.elapsed().as_secs_f64().clamp(0.3, 5.0);
-        self.prev = Instant::now();
+        match self.gather.now() {
+            Some(r) => self.apply(r),
+            None => vec![],
+        }
+    }
+
+    /// Разбирает готовый замер. Возвращает сообщения от правил (их показывает интерфейс).
+    pub fn apply(&mut self, mut got: Reading) -> Vec<String> {
+        let dt = got.dt;
         // seconds this tick stands for: 1 while the window is shown, ~5 in the tray (rules and history count seconds, not ticks)
         let step = dt.round().max(1.0) as u32;
         self.ticks += 1;
         let first = self.ticks == 1; // первый замер у sysinfo неточный — не рисуем его
-        self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory();
-        let kind = ProcessRefreshKind::nothing()
-            .with_cpu()
-            .with_memory()
-            .with_disk_usage()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::OnlyIfNotSet);
-        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-        self.nets.refresh(true);
+        let (sample, hung, titles, svcs) = (std::mem::take(&mut got.sample), std::mem::take(&mut got.hung), got.titles.take(), got.svcs.take());
+        self.sys = got;
 
-        self.cpu_total = if first { 0.0 } else { self.sys.global_cpu_usage() };
-        let (used, total) = (self.sys.used_memory(), self.sys.total_memory().max(1));
+        self.cpu_total = if first { 0.0 } else { self.sys.cpu };
+        let (used, total) = (self.sys.used, self.sys.total.max(1));
         self.mem_pct = (100.0 * used as f64 / total as f64) as f32;
-        let cores = self.sys.cpus().len().max(1) as f32;
-        let cur: HashMap<u32, f32> = self.sys.processes().values().map(|p| (p.pid().as_u32(), p.cpu_usage() / cores)).collect();
+        let cur: HashMap<u32, f32> = self.sys.procs.iter().map(|(pid, p)| (*pid, p.cpu)).collect();
         self.ema.retain(|k, _| cur.contains_key(k));
         for (k, v) in &cur {
             let e = self.ema.entry(*k).or_insert(*v);
@@ -262,14 +249,14 @@ impl Data {
         if self.etw.is_some() {
             self.net = net::drain().into_iter().map(|(pid, (rx, tx))| (pid, (rx + tx) as f64 / dt)).collect();
         }
-        self.sample = self.perf.as_mut().map(|p| p.sample()).unwrap_or_default();
-        self.meminfo = perf::mem_info();
-        let now = sys::cpu_times();
+        self.sample = sample;
+        self.meminfo = self.sys.meminfo;
+        let now = self.sys.cpu_times;
         if let (Some(a), Some(b)) = (self.cpu_times, now) {
             (self.dpc_pct, self.intr_pct) = sys::dpc_share(a, b);
         }
         self.cpu_times = now;
-        self.hung = sys::hung_windows();
+        self.hung = hung;
         if self.want_gpu_temp || self.cfg.gpu_temp_always {
             for g in self.gpus.iter_mut() {
                 g.temp = gpu::temperature(g.adapter.luid).or_else(|| {
@@ -290,70 +277,55 @@ impl Data {
                 g.temp = None;
             }
         }
-        if self.ticks % 30 == 1 {
-            self.disk_total = disk_capacity();
+        if let Some(n) = self.sys.disk_total {
+            self.disk_total = n;
         }
-        if self.ticks % 5 == 1 {
-            self.svcs = sys::services();
+        if let Some(svcs) = svcs {
+            self.svcs = svcs;
             self.svc_pids.clear();
             for s in self.svcs.iter().filter(|s| s.pid != 0) {
                 self.svc_pids.entry(s.pid).or_default().push(s.name.clone());
             }
         }
-        let titles = if self.ticks % 2 == 1 { Some(sys::window_titles()) } else { None };
 
         // ---- подозрительность ----
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
         let windir_lc = windir.to_lowercase();
         let mut reasons: HashMap<u32, Vec<suspect::Reason>> = HashMap::new();
-        for p in self.sys.processes().values() {
-            let pid = p.pid().as_u32();
-            let exe = p.exe().map(|e| e.display().to_string()).filter(|e| !e.is_empty());
-            let parent = p.parent().and_then(|pp| self.sys.process(pp)).map(|x| x.name().to_string_lossy().into_owned());
-            let entry = self.susp_info.entry(pid).or_insert((0, 0));
-            if self.ticks >= entry.1 {
-                // «файла нет» подтверждаем двумя проверками подряд (через 3 такта), иначе проверяем раз в минуту
-                let missing = exe.as_deref().is_some_and(suspect::file_missing);
-                entry.0 = if missing { entry.0.saturating_add(1) } else { 0 };
-                entry.1 = self.ticks + if entry.0 == 1 { 3 } else { 60 };
-            }
-            let exists = entry.0 < 2;
-            let sig = match exe.as_deref() {
+        for (&pid, p) in &self.sys.procs {
+            let exe = p.exe.as_deref();
+            let parent = p.ppid.and_then(|pp| self.sys.procs.get(&pp)).map(|x| x.name.as_str());
+            let sig = match exe {
                 Some(e) if !e.to_lowercase().starts_with(&windir_lc) => self.sig.get(e),
                 _ => suspect::Sig::Unknown,
             };
-            let name = p.name().to_string_lossy().into_owned();
-            let r = suspect::assess(&suspect::Facts { name: &name, exe: exe.as_deref(), parent: parent.as_deref(), exists, sig, windir: &windir });
+            let r = suspect::assess(&suspect::Facts { name: &p.name, exe, parent, exists: p.exists, sig, windir: &windir });
             if !r.is_empty() {
                 reasons.insert(pid, r);
             }
         }
-        self.susp_info.retain(|k, _| cur.contains_key(k));
 
         // ---- список процессов ----
         let old_titles: HashMap<u32, String> = self.procs.iter().filter_map(|p| p.title.clone().map(|t| (p.pid, t))).collect();
-        let user_cache = &mut self.user_cache;
         let procs: Vec<Proc> = self
             .sys
-            .processes()
-            .values()
-            .map(|p| {
-                let pid = p.pid().as_u32();
-                let d = p.disk_usage();
+            .procs
+            .iter()
+            .map(|(&pid, p)| {
                 Proc {
                     pid,
-                    ppid: p.parent().map_or(0, |x| x.as_u32()),
-                    name: p.name().to_string_lossy().into_owned(),
-                    exe: p.exe().map(|e| e.display().to_string()).filter(|e| !e.is_empty()),
-                    cpu: cur.get(&pid).copied().unwrap_or(0.0),
+                    ppid: p.ppid.unwrap_or(0),
+                    name: p.name.clone(),
+                    exe: p.exe.clone(),
+                    cpu: p.cpu,
                     avg: self.ema.get(&pid).copied().unwrap_or(0.0),
-                    mem: p.memory(),
-                    commit: p.virtual_memory(), // sysinfo reads PrivateUsage there on Windows
-                    disk: if first { 0.0 } else { (d.read_bytes + d.written_bytes) as f64 / dt },
+                    mem: p.mem,
+                    commit: p.commit,
+                    disk: if first { 0.0 } else { p.disk as f64 / dt },
                     net: self.net.get(&pid).copied().unwrap_or(0.0),
                     gpu: self.sample.gpu_by_pid.get(&pid).copied().unwrap_or(0.0),
                     reasons: reasons.get(&pid).cloned().unwrap_or_default(),
-                    user: user_cache.entry(pid).or_insert_with(|| sys::process_user(pid).unwrap_or_else(|| t!("СИСТЕМА", "SYSTEM", ja: "SYSTEM", pt: "SYSTEM", zh: "SYSTEM").into())).clone(),
+                    user: p.user.clone(),
                     title: match &titles {
                         Some(t) => t.get(&pid).cloned(),
                         None => old_titles.get(&pid).cloned(),
@@ -362,19 +334,15 @@ impl Data {
             })
             .collect();
         self.procs = procs;
-        self.user_cache.retain(|k, _| cur.contains_key(k));
         self.efficiency.retain(|p| cur.contains_key(p));
         self.suspended.retain(|p| cur.contains_key(p));
 
         // ---- ряды для графиков ----
         let (rx, tx) = self.sample.net.as_ref().map_or_else(
-            || {
-                let r = self.nets.iter().fold((0u64, 0u64), |a, (_, n)| (a.0 + n.received(), a.1 + n.transmitted()));
-                (r.0 as f64 / dt, r.1 as f64 / dt)
-            },
+            || (self.sys.rx as f64 / dt, self.sys.tx as f64 / dt),
             |n| (n.rx, n.tx),
         );
-        let per_core: Vec<f32> = self.sys.cpus().iter().map(|c| c.usage()).collect();
+        let per_core: Vec<f32> = self.sys.cores.clone();
         if !first {
             let s = &mut self.series;
             push(&mut s.cpu, self.cpu_total);
@@ -570,7 +538,7 @@ impl Data {
         if self.sample.disk_ms > 50.0 && self.sample.disk_active > 50.0 {
             out.push(tf!("Диск отвечает медленно: {:.0} мс на запрос при загрузке {:.0}% (у SSD норма — единицы мс). Если это HDD, программы и игры с него будут грузиться долго; если SSD — проверьте его здоровье и свободное место.", "The disk responds slowly: {:.0} ms per request at {:.0}% busy (an SSD normally takes a few ms). On an HDD apps and games load slowly; on an SSD check its health and free space.", ja: "ディスクの応答が遅い: 使用率 {:.0}% で 1 要求あたり {:.0} ms (SSD は通常数 ms)。HDD ではアプリやゲームの読み込みが遅くなります。SSD では健康状態と空き容量を確認してください。", pt: "O disco responde devagar: {:.0} ms por solicitação com {:.0}% de uso (um SSD normalmente leva poucos ms). Em um HDD, apps e jogos carregam devagar; em um SSD, verifique a saúde e o espaço livre.", zh: "磁盘响应缓慢：忙碌 {:.0}% 时每次请求 {:.0} ms（SSD 通常只需几毫秒）。在 HDD 上应用和游戏加载会变慢；在 SSD 上请检查其健康状态和可用空间。", es: "El disco responde lento: {:.0} ms por solicitud con un {:.0}% de ocupación (un SSD suele tardar unos pocos ms). En un HDD las apps y los juegos cargan lento; en un SSD revisa su estado y el espacio libre.", de: "Der Datenträger reagiert langsam: {:.0} ms pro Anforderung bei {:.0} % Auslastung (eine SSD braucht normalerweise wenige ms). Auf einer HDD laden Apps und Spiele langsam; bei einer SSD prüfen Sie deren Zustand und freien Speicher.", fr: "Le disque répond lentement : { :.0} ms par requête avec { :.0} % d’activité (un SSD met normalement quelques ms). Sur un HDD, les applications et les jeux se chargent lentement ; sur un SSD, vérifiez son état et l’espace libre.", tr: "Disk her isteğe {:.0} ms'de yanıt veriyor ve %{:.0} meşgul (SSD normalde birkaç ms sürer). HDD'de uygulamalar/oyunlar yavaş açılır; SSD'de sağlık ve boş alanı kontrol et.", tw: "磁碟回應緩慢：忙碌度 {:.0}% 時平均每次要求耗時 {:.0} ms（SSD 正常僅需數毫秒）。若為 HDD，應用程式與遊戲載入會較慢；若為 SSD，請檢查其健康狀況與可用空間。", self.sample.disk_ms, self.sample.disk_active));
         }
-        let total = self.sys.total_memory();
+        let total = self.sys.total;
         if total > 0 && self.sample.mem_free < total / 20 && self.sample.mem_standby > 1 << 30 {
             out.push(tf!("Свободной памяти почти нет ({}), а кэш (standby) занимает {}. В играх это даёт рывки: включите «Очистить кэш памяти» на странице «Ускорение».", "Almost no free memory ({}) while the standby cache holds {}. In games this shows as stutter: use 'Clear memory cache' on the 'Speed' page.", ja: "空きメモリがほとんどありません ({})。スタンバイ キャッシュが {} を占めています。ゲームではカクつきとして現れます。「速度」ページの「メモリ キャッシュをクリア」を使ってください。", pt: "Quase sem memória livre ({}) enquanto o cache em espera ocupa {}. Em jogos isso aparece como engasgos: use 'Limpar o cache de memória' na página 'Velocidade'.", zh: "几乎没有可用内存（{}），而备用缓存占用了 {}。游戏中表现为卡顿：请到「速度」页面使用「清理内存缓存」。", es: "Casi no queda memoria libre ({}) mientras la caché en espera ocupa {}. En los juegos se nota en forma de tirones: usa «Vaciar la caché de memoria» en la página «Velocidad».", de: "Fast kein freier Speicher ({}), während der Standby-Cache {} belegt. In Spielen zeigt sich das als Ruckeln: Verwenden Sie „Arbeitsspeicher-Cache leeren“ auf der Seite „Beschleunigung“.", fr: "La mémoire libre est presque épuisée ({}) alors que le cache en attente contient {}. Dans les jeux, cela provoque des saccades : utilisez « Vider le cache mémoire » dans la page « Vitesse ».", tr: "Boş bellek neredeyse yok ({}), standby önbelleği ise {}. Oyunlarda takılma yapabilir: 'Hız' sayfasındaki 'Bellek önbelleğini temizle' seçeneğini kullan.", tw: "可用記憶體所剩無幾（{}），而待命快取佔用了 {}。這在遊戲中會表現為卡頓：請至「速度」頁面使用「清除記憶體快取」。", crate::ui::fmt_mem(self.sample.mem_free), crate::ui::fmt_mem(self.sample.mem_standby)));
         }
@@ -616,16 +584,8 @@ mod boot_tests {
     }
 }
 
-/// Размер системного диска, байт.
-fn disk_capacity() -> u64 {
-    use sysinfo::Disks;
-    Disks::new_with_refreshed_list()
-        .map(|d| (&d).into_iter().find(|x| x.mount_point().to_string_lossy().to_uppercase().starts_with("C:")).map_or(0, |x| x.total_space()))
-        .unwrap_or(0)
-}
-
 pub fn process_cmd(d: &Data, pid: u32) -> String {
-    d.sys.process(Pid::from_u32(pid)).map(|p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+    d.sys.procs.get(&pid).map(|p| p.cmd.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]

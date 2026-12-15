@@ -54,6 +54,18 @@ fn claim_named(name: &str) -> bool {
     }
 }
 
+/// Диспетчер уже запущен в этом сеансе (мьютекс есть, пусть даже нам его и не открыть).
+pub fn running() -> bool {
+    unsafe {
+        let h = winapi::um::synchapi::OpenMutexW(winapi::um::winnt::SYNCHRONIZE, FALSE, wide(MUTEX).as_ptr());
+        if h.is_null() {
+            return GetLastError() == winapi::shared::winerror::ERROR_ACCESS_DENIED;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
 /// true — мы единственный экземпляр; false — диспетчер задач уже запущен (в этом же сеансе).
 pub fn claim() -> bool {
     claim_named(MUTEX)

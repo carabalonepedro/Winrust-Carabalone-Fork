@@ -111,6 +111,11 @@ fn with_proc<T>(pid: u32, access: u32, f: impl FnOnce(HANDLE) -> T) -> Option<T>
     }
 }
 
+/// Завершает процесс.
+pub fn end(pid: u32) -> bool {
+    with_proc(pid, 1 /*PROCESS_TERMINATE*/, |h| unsafe { winapi::um::processthreadsapi::TerminateProcess(h, 1) != 0 }).unwrap_or(false)
+}
+
 pub static PRIORITIES: std::sync::LazyLock<[(&'static str, u32); 5]> = std::sync::LazyLock::new(|| [
     (t!("Низкий", "Low", ja: "低", pt: "Baixa", zh: "低", es: "Baja", de: "Niedrig", fr: "Faible", tr: "Düşük", tw: "低"), IDLE_PRIORITY_CLASS),
     (t!("Ниже среднего", "Below normal", ja: "通常以下", pt: "Abaixo do normal", zh: "低于正常", es: "Por debajo de lo normal", de: "Niedriger als normal", fr: "Inférieure à la normale", tr: "Normalin altında", tw: "低於標準"), BELOW_NORMAL_PRIORITY_CLASS),
@@ -259,9 +264,11 @@ pub fn set_dark_titlebar(h: winapi::shared::windef::HWND, dark: bool) {
 }
 
 /// Заголовки видимых окон верхнего уровня по PID (без окон-владельцев и без пустых заголовков).
+/// `InternalGetWindowText` everywhere here: the plain one sends the window a message, and one of our own windows may be waiting
+/// for this very reading.
 pub fn window_titles() -> HashMap<u32, String> {
     use winapi::shared::{minwindef::{BOOL, LPARAM}, windef::HWND};
-    use winapi::um::winuser::{EnumWindows, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER};
+    use winapi::um::winuser::{EnumWindows, GetWindow, InternalGetWindowText, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER};
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         unsafe {
             let map = &mut *(l as *mut HashMap<u32, String>);
@@ -269,7 +276,7 @@ pub fn window_titles() -> HashMap<u32, String> {
                 return 1;
             }
             let mut buf = [0u16; 256];
-            let n = GetWindowTextW(h, buf.as_mut_ptr(), 256);
+            let n = InternalGetWindowText(h, buf.as_mut_ptr(), 256);
             if n > 0 {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(h, &mut pid);
@@ -426,13 +433,13 @@ pub fn dpc_share(a: CpuTimes, b: CpuTimes) -> (f32, f32) {
 /// Видимые окна верхнего уровня, которые Windows считает зависшими (не обрабатывают сообщения 5 с).
 pub fn hung_windows() -> Vec<(u32, String)> {
     use winapi::shared::{minwindef::{BOOL, LPARAM}, windef::HWND};
-    use winapi::um::winuser::{EnumWindows, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, GW_OWNER};
+    use winapi::um::winuser::{EnumWindows, GetWindow, InternalGetWindowText, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, GW_OWNER};
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         unsafe {
             let v = &mut *(l as *mut Vec<(u32, String)>);
             if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && IsHungAppWindow(h) != 0 {
                 let mut buf = [0u16; 256];
-                let n = GetWindowTextW(h, buf.as_mut_ptr(), 256).max(0) as usize;
+                let n = InternalGetWindowText(h, buf.as_mut_ptr(), 256).max(0) as usize;
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(h, &mut pid);
                 if n > 0 && !v.iter().any(|x| x.0 == pid) {

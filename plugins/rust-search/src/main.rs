@@ -614,7 +614,9 @@ fn install() -> Result<(), String> {
     let me = env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e} (run as admin)", dir.display()))?;
     if me.canonicalize().ok() != dst.canonicalize().ok() {
-        std::fs::copy(&me, &dst).map_err(|e| format!("copy to {}: {e}", dst.display()))?;
+        // stopping the task only asks for the end of its process, which holds the file until it is gone
+        winrust_common::proc::kill_exe(&dst);
+        winrust_common::proc::copy_over(&me, &dst).map_err(|e| format!("copy to {}: {e}", dst.display()))?;
     }
     let list = drives.iter().map(|d| format!("'{d}'")).collect::<Vec<_>>().join(",");
     ps(&format!(

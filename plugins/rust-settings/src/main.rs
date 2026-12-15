@@ -977,6 +977,9 @@ unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
             DeleteObject(b as _);
             return;
         }
+        if winrust_common::text::round_box(dc, r.left, r.top, r.right, r.bottom, d.min(r.right - r.left).min(r.bottom - r.top), color) {
+            return;
+        }
         let mut g = null_mut();
         if GdipCreateFromHDC(dc, &mut g) != Ok {
             return;

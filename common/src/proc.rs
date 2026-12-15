@@ -105,6 +105,35 @@ pub fn kill_exe(path: &std::path::Path) -> usize {
     hits.len()
 }
 
+/// Copies `src` over an exe that was running a moment ago. Its process ends some time after it was told to, and an antivirus
+/// may be reading the file: the copy is tried for a few seconds, then the old file is renamed out of the way (Windows allows
+/// that even while it runs) and goes at the next start of Windows.
+pub fn copy_over(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    let aside = dst.with_extension(format!("exe.old{}", std::process::id()));
+    let mut moved = false;
+    for n in 0..40 {
+        match std::fs::copy(src, dst) {
+            Ok(_) => {
+                if moved && std::fs::remove_file(&aside).is_err() {
+                    let w: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(aside.as_os_str()).chain([0]).collect();
+                    unsafe { MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+                }
+                return Ok(());
+            }
+            // 32: in use, 5: refused (an exe that runs)
+            Err(e) if !matches!(e.raw_os_error(), Some(32 | 5)) || n == 39 => {
+                if moved { let _ = std::fs::rename(&aside, dst); }
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if n >= 10 && !moved { moved = std::fs::rename(dst, &aside).is_ok(); }
+    }
+    unreachable!()
+}
+
 /// Pids of the processes with this exe name (case-insensitive, e.g. `explorer.exe`).
 pub fn pids(name: &str) -> Vec<u32> {
     list().into_iter().filter(|(_, n)| n.eq_ignore_ascii_case(name)).map(|p| p.0).collect()
@@ -235,6 +264,23 @@ mod tests {
         let name = super::exe_name(me).unwrap();
         assert!(name.to_lowercase().ends_with(".exe") && !name.contains('\\'), "{name}");
         assert!(super::list().iter().any(|(p, n)| *p == me && n.eq_ignore_ascii_case(&name)));
+    }
+
+    #[test]
+    fn an_exe_that_still_runs_is_replaced() {
+        let d = std::env::temp_dir().join(format!("wr-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (new, exe) = (d.join("new.exe"), d.join("rs.exe"));
+        std::fs::write(&new, b"new").unwrap();
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &exe).unwrap();
+        let mut child = std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(std::fs::copy(&new, &exe).is_err(), "Windows let a running exe be overwritten");
+        let r = super::copy_over(&new, &exe);
+        let got = std::fs::read(&exe);
+        let _ = (child.kill(), child.wait());
+        let _ = std::fs::remove_dir_all(&d);
+        r.unwrap();
+        assert_eq!(got.unwrap(), b"new");
     }
 
     #[test]

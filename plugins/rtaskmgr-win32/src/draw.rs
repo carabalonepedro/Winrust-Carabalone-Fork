@@ -62,12 +62,14 @@ impl App {
             let ink = if sel { th.on_accent } else { th.text };
             g.glyph(R::new(r.l, r.t, r.l + g.px(NAV_W - 20.0), r.b), icon, ink, false);
             if names > 0.05 {
-                g.text(R::new(r.l + g.px(46.0), r.t, r.r - g.px(8.0), r.b), label, Font::Ui, if sel { th.accent } else { under }.lerp(ink, names));
+                // всегда на ширину открытой панели: край окна панели открывает подпись, а не пересчитывает её
+                g.text_fade(R::new(r.l + g.px(46.0), r.t, g.px(NAV_W_OPEN - 18.0), r.b), label, Font::Ui, ink, names);
             }
         };
         let cur = lay.nav_items[NAV.iter().position(|n| n.0 == ui.page).unwrap_or(0)];
         let y = ui.mark.to(cur.t as f32, winrust_common::motion::MEDIUM).round() as i32;
         g.round(R::new(cur.l, y, cur.r, y + cur.h()), g.px(6.0), Some(th.accent), None);
+        g.clip(lay.nav);
         button(&lay.nav_toggle, '\u{E90C}', t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire"), hv(1, ui.hit == Hit::NavToggle), false);
         for (i, r) in lay.nav_items.iter().enumerate() {
             let (page, icon, label) = NAV[i];
@@ -75,6 +77,7 @@ impl App {
             let sel = page == ui.page && (y - r.t).abs() < r.h() / 2;
             button(r, icon, label, hv(10 + i as i32, ui.hit == Hit::Nav(i) && page != ui.page), sel);
         }
+        g.unclip();
     }
 
     // ---------------- шапка страницы ----------------
@@ -612,9 +615,9 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
     let last = |q: &VecDeque<f32>| q.back().copied().unwrap_or(0.0);
     let si = &d.sysinfo;
     let speed = si.base_mhz as f32 * d.sample.cpu_perf.max(1.0) / 100.0 / 1000.0;
-    let total = d.sys.total_memory();
-    let used = d.sys.used_memory();
-    let cpu_brand = d.sys.cpus().first().map_or(String::new(), |c| c.brand().to_string());
+    let total = d.sys.total;
+    let used = d.sys.used;
+    let cpu_brand = d.sys.brand.clone();
     let m = &d.meminfo;
     let ms = |x: f64| tf!("{} МБ/с", "{} MB/s", ja: "{} MB/秒", pt: "{} MB/s", zh: "{} MB/s", fr: "{} Mo/s", tr: "{} MB/sn", dec(x / 1_048_576.0, 1));
     let gspec = |label: &str, right: &str, q, color, ymax| GraphSpec { label: label.into(), right: right.into(), series: vec![(q, color)], ymax };
@@ -659,7 +662,7 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
                     (t!("Базовая скорость:", "Base speed:", ja: "基本速度:", pt: "Velocidade base:", zh: "基准速度：", es: "Velocidad base:", de: "Basisgeschwindigkeit:", fr: "Vitesse de base :", tr: "Temel hız:", tw: "基本速度：").into(), tf!("{} ГГц", "{} GHz", ja: "{} GHz", pt: "{} GHz", zh: "{} GHz", dec(si.base_mhz as f64 / 1000.0, 2))),
                     (t!("Сокетов:", "Sockets:", ja: "ソケット:", pt: "Soquetes:", zh: "插槽：", de: "Sockel:", fr: "Sockets :", tr: "Yuva sayısı:", tw: "通訊端：").into(), si.sockets.to_string()),
                     (t!("Ядер:", "Cores:", ja: "コア:", pt: "Núcleos:", zh: "核心数：", es: "Núcleos:", de: "Kerne:", fr: "Cœurs :", tr: "Çekirdek sayısı:", tw: "核心：").into(), sysinfo::System::physical_core_count().unwrap_or(0).to_string()),
-                    (t!("Логических процессоров:", "Logical processors:", ja: "論理プロセッサ:", pt: "Processadores lógicos:", zh: "逻辑处理器：", es: "Procesadores lógicos:", de: "Logische Prozessoren:", fr: "Processeurs logiques :", tr: "Mantıksal işlemciler:", tw: "邏輯處理器：").into(), d.sys.cpus().len().to_string()),
+                    (t!("Логических процессоров:", "Logical processors:", ja: "論理プロセッサ:", pt: "Processadores lógicos:", zh: "逻辑处理器：", es: "Procesadores lógicos:", de: "Logische Prozessoren:", fr: "Processeurs logiques :", tr: "Mantıksal işlemciler:", tw: "邏輯處理器：").into(), d.sys.cores.len().to_string()),
                     (t!("Виртуализация:", "Virtualization:", ja: "仮想化:", pt: "Virtualização:", zh: "虚拟化：", es: "Virtualización:", de: "Virtualisierung:", fr: "Virtualisation :", tr: "Sanallaştırma:", tw: "虛擬化：").into(), if si.virt { t!("Включено", "Enabled", ja: "有効", pt: "Ativada", zh: "已启用", es: "Habilitada", de: "Aktiviert", fr: "Activé", tr: "Etkin", tw: "已啟用") } else { t!("Отключено", "Disabled", ja: "無効", pt: "Desativada", zh: "已禁用", es: "Deshabilitada", de: "Deaktiviert", fr: "Désactivé", tr: "Devre dışı", tw: "已停用") }.into()),
                     (t!("Кэш L1:", "L1 cache:", ja: "L1 キャッシュ:", pt: "Cache L1:", zh: "L1 缓存：", es: "Caché L1:", de: "L1-Cache:", fr: "Cache L1 :", tr: "L1 önbellek:", tw: "L1 快取：").into(), mb_cache(si.l1)),
                     (t!("Кэш L2:", "L2 cache:", ja: "L2 キャッシュ:", pt: "Cache L2:", zh: "L2 缓存：", es: "Caché L2:", de: "L2-Cache:", fr: "Cache L2 :", tr: "L2 önbellek:", tw: "L2 快取：").into(), mb_cache(si.l2)),

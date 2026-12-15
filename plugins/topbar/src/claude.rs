@@ -25,12 +25,20 @@ pub(crate) struct Usage {
     pub weekly: Option<f64>,
     pub five_reset: Option<i64>, // when each starts again, seconds since 1970
     pub weekly_reset: Option<i64>,
+    pub model: Option<Model>, // the week's own limit of one model, on the plans that have one
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub(crate) struct Model {
+    pub name: String, // "Fable"
+    pub used: f64,
+    pub reset: Option<i64>,
 }
 
 impl Usage {
     /// The limit that is closer to its end: the one number the bar shows.
     pub fn most(&self) -> Option<f64> {
-        [self.five_hour, self.weekly].into_iter().flatten().reduce(f64::max)
+        [self.five_hour, self.weekly, self.model.as_ref().map(|m| m.used)].into_iter().flatten().reduce(f64::max)
     }
 }
 
@@ -43,6 +51,7 @@ pub(crate) fn usage() -> Option<Usage> {
 fn renewed(mut u: Usage, now: i64) -> Usage {
     if u.five_reset.is_some_and(|r| r <= now) { (u.five_hour, u.five_reset) = (None, None); }
     if u.weekly_reset.is_some_and(|r| r <= now) { (u.weekly, u.weekly_reset) = (Some(0.0), None); }
+    if let Some(m) = u.model.as_mut().filter(|m| m.reset.is_some_and(|r| r <= now)) { (m.used, m.reset) = (0.0, None); }
     u
 }
 
@@ -75,10 +84,11 @@ pub(crate) fn tick(now_ms: u64) {
     });
 }
 
-/// "Claude 5h 12% · 7d 49%" for the tooltip; a limit with no number is left out.
+/// "Claude 5h 12% · 7d 49% · Fable 3%" for the tooltip; a limit with no number is left out.
 pub(crate) fn label(u: &Usage) -> String {
     let part = |name: &str, v: Option<f64>| v.map(|p| format!("{name} {}%", p.round() as i64));
-    let parts: Vec<String> = [part("5h", u.five_hour), part("7d", u.weekly)].into_iter().flatten().collect();
+    let model = u.model.as_ref().and_then(|m| part(&m.name, Some(m.used)));
+    let parts: Vec<String> = [part("5h", u.five_hour), part("7d", u.weekly), model].into_iter().flatten().collect();
     if parts.is_empty() { "Claude —".into() } else { format!("Claude {}", parts.join(" · ")) }
 }
 
@@ -120,7 +130,8 @@ fn fetch() -> Option<Usage> {
     parse(&r.Content().ok()?.ReadAsStringAsync().ok()?.join().ok()?.to_string())
 }
 
-/// The two limits out of the answer: `five_hour` and `seven_day`, each null or `{ "utilization": 49.0, ... }`.
+/// The limits out of the answer: `five_hour` and `seven_day`, each null or `{ "utilization": 49.0, ... }`, and the week of
+/// one model out of the list `limits`: `{ "kind": "weekly_scoped", "percent": 3, "scope": { "model": { "display_name": "Fable" } } }`.
 pub(crate) fn parse(json: &str) -> Option<Usage> {
     use windows::Data::Json::{JsonObject, JsonValueType};
     let o = JsonObject::Parse(&json.into()).ok()?;
@@ -134,7 +145,16 @@ pub(crate) fn parse(json: &str) -> Option<Usage> {
         Some((v.GetNamedNumber(&"utilization".into()).ok()?, reset))
     };
     let (five, week) = (part("five_hour"), part("seven_day"));
-    Some(Usage { five_hour: five.map(|f| f.0), weekly: week.map(|w| w.0), five_reset: five.and_then(|f| f.1), weekly_reset: week.and_then(|w| w.1) })
+    let model = o.GetNamedArray(&"limits".into()).ok().and_then(|a| {
+        (0..a.Size().unwrap_or(0)).find_map(|i| {
+            let v = a.GetObjectAt(i).ok()?;
+            if v.GetNamedString(&"kind".into()).ok()?.to_string() != "weekly_scoped" { return None; }
+            let name = v.GetNamedObject(&"scope".into()).ok()?.GetNamedObject(&"model".into()).ok()?.GetNamedString(&"display_name".into()).ok()?.to_string();
+            let reset = v.GetNamedString(&"resets_at".into()).ok().and_then(|s| moment(&s.to_string()));
+            Some(Model { name, used: v.GetNamedNumber(&"percent".into()).ok()?, reset })
+        })
+    });
+    Some(Usage { model, five_hour: five.map(|f| f.0), weekly: week.map(|w| w.0), five_reset: five.and_then(|f| f.1), weekly_reset: week.and_then(|w| w.1) })
 }
 
 #[cfg(test)]
@@ -157,6 +177,12 @@ mod tests {
         assert_eq!(u.most(), Some(49.0));
         assert_eq!(label(&Usage::default()), "Claude —");
         assert!(parse("not json").is_none());
+        let u = parse(r#"{"five_hour":null,"seven_day":{"utilization":62},"limits":[{"kind":"weekly_all","percent":62,"scope":null},
+            {"kind":"weekly_scoped","percent":71,"resets_at":"2026-12-21T07:00:00+00:00","scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}}]}"#).unwrap();
+        assert_eq!(u.model, Some(Model { name: "Fable".into(), used: 71.0, reset: moment("2026-12-21T07:00:00Z") }));
+        assert_eq!(label(&u), "Claude 7d 62% · Fable 71%");
+        assert_eq!(u.most(), Some(71.0));
+        assert_eq!(renewed(u, 20_809 * 86_400).model.unwrap().used, 0.0);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::{Mutex, atomic::{AtomicBool, AtomicIsize, 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Hit {
     Tab(u8),  // 0 memory, 1 processor, 2 Claude
-    Part(u8), // a slice and its row: 0..3 programs, 4 the others; on Claude's tab 0 the 5 hours, 1 the week
+    Part(u8), // a slice and its row: 0..3 programs, 4 the others; on Claude's tab 0 the 5 hours, 1 the week, 2 one model's week
     Open,     // the task manager
 }
 
@@ -316,7 +316,12 @@ fn tabs() -> Vec<(&'static str, i32, i32)> {
 }
 
 fn parts() -> usize {
-    if TAB.get() == 2 { 2 } else { shares().len() }
+    if TAB.get() == 2 { claude_rings().len() } else { shares().len() }
+}
+
+/// Claude's rings from the outside in: radius and width. Three when a model has a limit of its own.
+fn claude_rings() -> &'static [(f32, f32)] {
+    if crate::claude::usage().is_some_and(|u| u.model.is_some()) { &[(107.0, 14.0), (87.0, 14.0), (67.0, 14.0)] } else { &[(104.0, 18.0), (76.0, 18.0)] }
 }
 
 fn button() -> RECT {
@@ -349,7 +354,9 @@ pub(crate) fn ring_at(x: i32, y: i32) -> Option<Hit> {
     let (dx, dy) = (x as f32 / s - CENTER.0 as f32, y as f32 / s - CENTER.1 as f32);
     let d = dx.hypot(dy);
     if TAB.get() == 2 {
-        return if (90.0..118.0).contains(&d) { Some(Hit::Part(0)) } else if (60.0..90.0).contains(&d) { Some(Hit::Part(1)) } else { None };
+        let half = claude_rings();
+        let gap = (half[0].0 - half[1].0) / 2.0;
+        return half.iter().position(|(rad, _)| (d - rad).abs() < gap).map(|i| Hit::Part(i as u8));
     }
     if !(74.0..122.0).contains(&d) { return None; }
     let turn = (dx.atan2(-dy) / std::f32::consts::TAU).rem_euclid(1.0) as f64; // 0 at the top, clockwise
@@ -610,14 +617,17 @@ unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f
     const WEEK: i64 = 7 * 86_400;
     let u = crate::claude::usage();
     let now = utc_now();
-    let wins = [
-        (104.0f32, u.as_ref().and_then(|u| u.five_hour), u.as_ref().and_then(|u| u.five_reset), HOURS),
-        (76.0, u.as_ref().and_then(|u| u.weekly), u.as_ref().and_then(|u| u.weekly_reset), WEEK),
+    let model = u.as_ref().and_then(|u| u.model.clone());
+    let rings = claude_rings();
+    let mut wins = vec![
+        (u.as_ref().and_then(|u| u.five_hour), u.as_ref().and_then(|u| u.five_reset), HOURS),
+        (u.as_ref().and_then(|u| u.weekly), u.as_ref().and_then(|u| u.weekly_reset), WEEK),
     ];
+    if let Some(m) = &model { wins.push((Some(m.used), m.reset, WEEK)); }
     let passed = |reset: Option<i64>, len: i64| reset.map(|r| (1.0 - (r - now) as f64 / len as f64).clamp(0.0, 1.0));
-    for (i, (rad, used, reset, len)) in wins.iter().enumerate() {
+    for (i, ((used, reset, len), (rad, thick))) in wins.iter().zip(rings).enumerate() {
         let l = motion::level(700_000 + i as i32, hot == Some(i as u8));
-        let width = (18.0 + 4.0 * l) * s;
+        let width = (thick + 4.0 * l) * s;
         arc(g, c, rad * s, width, 0.0, 1.0, t.track);
         let v = ENDS.with_borrow_mut(|e| e[i].to(used.unwrap_or(0.0) as f32 / 100.0, motion::LONG)) * grow;
         arc(g, c, rad * s, width, 0.0, v.min(1.0), mix(t.chart[i], p.bg, 0.55 * quiet * (1.0 - l)));
@@ -627,38 +637,43 @@ unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f
             let (dx, dy) = (a.sin(), -a.cos());
             let mut pen: *mut GpPen = null_mut();
             GdipCreatePen1(argb(p.text), 2.5 * s, UnitPixel, &mut pen);
-            let (r0, r1) = ((rad - 11.0) * s, (rad + 11.0) * s);
+            let (r0, r1) = ((rad - thick / 2.0 - 2.0) * s, (rad + thick / 2.0 + 2.0) * s);
             GdipDrawLine(g, pen, c.0 + dx * r0, c.1 + dy * r0, c.0 + dx * r1, c.1 + dy * r1);
             GdipDeletePen(pen);
         }
     }
     let five = t!("Окно 5 часов", "5-hour window", pt: "Janela de 5 horas", es: "Ventana de 5 horas", de: "5-Stunden-Fenster", fr: "Fenêtre de 5 heures");
     let week = t!("Неделя", "Week", pt: "Semana", es: "Semana", de: "Woche", fr: "Semaine");
+    let name = model.map_or(String::new(), |m| m.name);
+    let only = tf!("Неделя, {name}", "Week, {name} only", pt: "Semana, só {name}", es: "Semana, solo {name}", de: "Woche, nur {name}", fr: "Semaine, {name} seul");
     let z = zone();
     let pct = |v: Option<f64>| v.map_or("—".to_string(), |v| format!("{}%", v.round()));
-    for (i, (_, used, reset, _)) in wins.iter().enumerate() {
+    for (i, (used, reset, _)) in wins.iter().enumerate() {
         let when = reset.map(|r| local(r, z)).map_or(String::new(), |(d, h)| if i == 0 {
             tf!("обновится в {h}", "renews at {h}", pt: "renova às {h}", es: "se renueva a las {h}", de: "neu um {h}", fr: "renouvelé à {h}")
         } else {
             let d = fly::weekday_initials()[d];
             tf!("обновится {d}, {h}", "renews {d}, {h}", pt: "renova {d}, {h}", es: "se renueva {d}, {h}", de: "neu {d}, {h}", fr: "renouvelé {d}, {h}")
         });
-        row(dc, i, hot == Some(i as u8), t.chart[i], [five, week][i], &when, &pct(*used));
+        row(dc, i, hot == Some(i as u8), t.chart[i], [five, week, &only][i], &when, &pct(*used));
     }
-    let i = hot.unwrap_or(if wins[0].1.is_some() { 0 } else { 1 }).min(1) as usize;
-    let of = [t!("за 5 часов", "of the 5 hours", pt: "nas 5 horas", es: "en las 5 horas", de: "in 5 Stunden", fr: "sur 5 heures"), t!("за неделю", "of the week", pt: "na semana", es: "en la semana", de: "in der Woche", fr: "sur la semaine")][i];
-    middle(dc, hot, &pct(wins[i].1), of);
+    let i = hot.unwrap_or(if wins[0].0.is_some() { 0 } else { 1 }).min(wins.len() as u8 - 1) as usize;
+    let of = [t!("за 5 часов", "of the 5 hours", pt: "nas 5 horas", es: "en las 5 horas", de: "in 5 Stunden", fr: "sur 5 heures"), t!("за неделю", "of the week", pt: "na semana", es: "en la semana", de: "in der Woche", fr: "sur la semaine"), &name][i];
+    middle(dc, hot, &pct(wins[i].0), of);
     if u.is_none() {
         para(dc, t!("Данных пока нет. Они появятся, когда Claude Code войдёт в аккаунт.", "No numbers yet. They come once Claude Code is signed in.", pt: "Ainda sem números. Eles aparecem quando o Claude Code está conectado à sua conta.", es: "Aún sin datos. Aparecen cuando Claude Code ha iniciado sesión.", de: "Noch keine Zahlen. Sie kommen, sobald Claude Code angemeldet ist.", fr: "Pas encore de chiffres. Ils arrivent quand Claude Code est connecté."), r(20, 404, 420, 464), p.dim);
         return;
     }
+    // room for two: of three, the one furthest from its limit is left to its row
+    let spare = if wins.len() > 2 { (0..wins.len()).rev().min_by(|a, b| wins[*a].0.unwrap_or(-1.0).total_cmp(&wins[*b].0.unwrap_or(-1.0))) } else { None };
+    let top = if wins.len() > 2 { 460 } else { 434 };
     SelectObject(dc, fnt(14, 400, false));
-    text(dc, t!("Черта показывает, сколько времени прошло.", "The tick shows how much of the time has gone.", pt: "O risco mostra quanto do tempo já passou.", es: "La raya muestra cuánto tiempo ha pasado.", de: "Der Strich zeigt die vergangene Zeit.", fr: "Le trait montre le temps écoulé."), r(20, 402, 420, 426), p.dim, DT_LEFT);
+    text(dc, t!("Черта показывает, сколько времени прошло.", "The tick shows how much of the time has gone.", pt: "O risco mostra quanto do tempo já passou.", es: "La raya muestra cuánto tiempo ha pasado.", de: "Der Strich zeigt die vergangene Zeit.", fr: "Le trait montre le temps écoulé."), r(20, top - 32, 420, top - 8), p.dim, DT_LEFT);
     let card = card();
-    for (i, (_, used, reset, len)) in wins.iter().enumerate() {
-        let y = 434 + 70 * i as i32;
+    for (k, (i, (used, reset, len))) in wins.iter().enumerate().filter(|(i, _)| Some(*i) != spare).enumerate() {
+        let y = top + 70 * k as i32;
         fill(dc, r(20, y, 420, y + 62), card, sc(12));
-        let name = [t!("5 часов", "5 hours", pt: "5 horas", es: "5 horas", de: "5 Stunden", fr: "5 heures"), week][i];
+        let name = [t!("5 часов", "5 hours", pt: "5 horas", es: "5 horas", de: "5 Stunden", fr: "5 heures"), week, &name][i];
         let (ok, head, sub) = match (used, passed(*reset, *len)) {
             (Some(u), Some(q)) => {
                 let v = verdict(u / 100.0, q, *len, reset.unwrap_or(0));

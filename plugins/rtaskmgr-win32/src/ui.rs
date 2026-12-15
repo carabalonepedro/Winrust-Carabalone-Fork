@@ -215,6 +215,11 @@ impl<'a> G<'a> {
 
     /// Текст в прямоугольнике. `flags` — DT_*; по умолчанию слева, по центру по вертикали, с многоточием.
     pub fn text_in(&self, r: R, s: &str, f: Font, c: Rgb, flags: u32) {
+        self.text_at(r, s, f, c, flags, 255)
+    }
+
+    /// То же, но проявленный на `alpha` / 255.
+    pub fn text_at(&self, r: R, s: &str, f: Font, c: Rgb, flags: u32, alpha: u8) {
         if s.is_empty() {
             return;
         }
@@ -223,14 +228,20 @@ impl<'a> G<'a> {
             let old = SelectObject(self.dc, self.fonts.get(f) as HGDIOBJ);
             SetBkMode(self.dc, TRANSPARENT as i32);
             SetTextColor(self.dc, c.c());
-            let mut rc = r.rc();
-            winrust_common::text::draw_text(self.dc as _, w.as_ptr(), w.len() as i32, &mut rc as *mut _ as _, flags | DT_NOPREFIX);
+            // kept: the whole window is drawn again at every frame of an animation
+            let rc = windows_sys::Win32::Foundation::RECT { left: r.l, top: r.t, right: r.r, bottom: r.b };
+            winrust_common::text::draw_text_faded(self.dc as _, &w, &rc, flags | DT_NOPREFIX, alpha);
             SelectObject(self.dc, old);
         }
     }
 
     pub fn text(&self, r: R, s: &str, f: Font, c: Rgb) {
         self.text_in(r, s, f, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+    }
+
+    /// Текст, который проявляется: `k` от 0 до 1.
+    pub fn text_fade(&self, r: R, s: &str, f: Font, c: Rgb, k: f32) {
+        self.text_at(r, s, f, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, (k.clamp(0.0, 1.0) * 255.0) as u8)
     }
 
     pub fn text_right(&self, r: R, s: &str, f: Font, c: Rgb) {

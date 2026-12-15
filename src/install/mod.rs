@@ -14,7 +14,15 @@ pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tool
 pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)
     let owned: Vec<String> = if prog == "reg" { i18n::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
-    let o = Command::new(prog).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
+    let start = || Command::new(prog).args(&owned).creation_flags(0x0800_0000).output();
+    let mut r = start();
+    // an exe unpacked a moment ago may still be in the antivirus's hands
+    for _ in 0..50 {
+        if !matches!(&r, Err(e) if e.raw_os_error() == Some(32)) { break; }
+        thread::sleep(std::time::Duration::from_millis(200));
+        r = start();
+    }
+    let o = r.map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
@@ -57,17 +65,9 @@ pub(crate) fn log(s: &str) {
     }
 }
 
-/// Copies over an exe that was just killed: taskkill returns before Windows (or an antivirus scan) releases the file, so retry ~6 s.
+/// Copies over an exe that was just killed (see `copy_over`).
 pub(crate) fn put(src: &Path, dst: &Path) -> Result<(), String> {
-    let mut r = fs::copy(src, dst).map(|_| ());
-    for _ in 0..30 {
-        if !matches!(&r, Err(e) if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(5)) {
-            break;
-        }
-        thread::sleep(std::time::Duration::from_millis(200));
-        r = fs::copy(src, dst).map(|_| ());
-    }
-    r.map_err(|e| format!("{}: {e}", dst.display()))
+    winrust_common::proc::copy_over(src, dst).map_err(|e| format!("{}: {e}", dst.display()))
 }
 
 pub(crate) fn reg_dword(key: &str, name: &str) -> Option<u32> {

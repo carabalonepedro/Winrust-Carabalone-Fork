@@ -1222,7 +1222,7 @@ static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, PathBuf)>> = s
 
 thread_local! {
     static OWN_ICONS: RefCell<std::collections::HashMap<PathBuf, i32>> = RefCell::default();
-    static TYPE_ICONS: RefCell<std::collections::HashMap<(bool, String), i32>> = RefCell::default(); // by extension; emptied with every listing
+    static TYPE_ICONS: RefCell<std::collections::HashMap<(bool, String), i32>> = RefCell::default(); // by extension; emptied with a listing, at most once a minute
 }
 
 /// Reads the icons files carry themselves away from the window: a shortcut takes some 10-100 ms (its target is looked up,
@@ -1249,6 +1249,14 @@ fn icon_now(p: &PathBuf, dir: bool) -> i32 {
         if let Some(tx) = ICON_TX.get() { let _ = tx.send((GEN.load(Relaxed), p.clone())); } else { return icon_of(p, dir); }
         if let Some(i) = OWN_ICONS.with_borrow(|m| m.get(p).copied()) { return i; }
     }
+    type_icon_kept(p, dir)
+}
+
+/// The blank page Windows shows for a type no program opens.
+pub(crate) fn no_program_icon() -> i32 { type_icon_kept(Path::new("a.winrust-no-such-type"), false) }
+
+/// The icon of the file's type, asked once and kept.
+pub(crate) fn type_icon_kept(p: &Path, dir: bool) -> i32 {
     let ext = if dir { String::new() } else { p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() };
     TYPE_ICONS.with_borrow_mut(|m| *m.entry((dir, ext)).or_insert_with(|| type_icon(p, dir)))
 }
@@ -1353,7 +1361,7 @@ fn folder_times() {
         SelectObject(dc, ui::font(14, 400, "Segoe UI") as _);
         for round in 0..3 {
             let t = Instant::now();
-            for i in 0..30 { for c in 0..4 { ui::row_text(dc, &format!("um nome de arquivo {i} {c}"), RECT { left: c * 400, top: i * 36, right: c * 400 + 390, bottom: i * 36 + 36 }, 0xFFFFFF, DT_LEFT); } }
+            for i in 0..30 { for c in 0..4 { ui::text(dc, &format!("um nome de arquivo {i} {c}"), RECT { left: c * 400, top: i * 36, right: c * 400 + 390, bottom: i * 36 + 36 }, 0xFFFFFF, DT_LEFT); } }
             let a = t.elapsed();
             let t = Instant::now();
             for i in 0..30 { ui::fill(dc, RECT { left: 6, top: i * 36, right: 1500, bottom: i * 36 + 34 }, 0x303030, 10); }
@@ -1490,7 +1498,6 @@ fn load(h: HWND, dir: PathBuf) {
     ui::set_search(None); // a folder again: the pill shows its path
     if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
-    ui::nav_dirty(); // the pane highlights where we are
     if !desk() {
         home::show(is_home(&dir));
         if !same { ui::entered(list, way); }
@@ -1508,7 +1515,11 @@ fn load(h: HWND, dir: PathBuf) {
     if !this_pc(&dir) {
         folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
     }
-    if !desk() { git::ask(h, &cur_dir()); }
+    if !desk() {
+        if !same { unsafe { ui::arrived(list) }; }
+        git::ask(h, &cur_dir());
+    }
+    ui::nav_dirty(); // the pane highlights where we are
 }
 
 fn list_view(list: HWND, drives: bool) {
@@ -1607,7 +1618,13 @@ fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
 
 /// Drops all thumbnails and invalidates in-flight ones; call whenever the rows are replaced.
 fn reset_thumbs() {
-    TYPE_ICONS.with_borrow_mut(|m| m.clear());
+    // asking Windows again costs milliseconds a type while the list is drawn, and a type's program hardly ever changes
+    thread_local! { static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    let now = winrust_common::motion::now();
+    if now.saturating_sub(ASKED.get()) > 60_000 {
+        ASKED.set(now);
+        TYPE_ICONS.with_borrow_mut(|m| m.clear());
+    }
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // a row drawn before this line asked in the old era: it has to ask again
     let himl = ST.with_borrow_mut(|st| { st.rows.iter_mut().for_each(|r| r.icon = -1); st.himl });
@@ -3528,6 +3545,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
+            // minimized: laid out at 0 px the rail would close, and open again before the eyes of whoever brings it back
+            WM_SIZE if wp == SIZE_MINIMIZED as usize => 0,
             WM_SIZE => {
                 let list = ST.with_borrow(|st| st.list);
                 let (cw, ch) = ((lp & 0xFFFF) as i32, ((lp >> 16) & 0xFFFF) as i32);
@@ -3662,7 +3681,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
                                 if r.thumb == -2 {
                                     r.thumb = -1;
-                                    if let Some(t) = icons::of(&r.name, r.dir, r.size) {
+                                    if let Some(t) = icons::of(&r.name, r.dir, r.size).filter(|_| !winrust_common::style::style().own()) {
                                         let b = icons::bitmap(t, THUMB, THUMB / 6);
                                         r.thumb = ImageList_Add(*himl as _, b, ptr::null_mut());
                                         windows_sys::Win32::Graphics::Gdi::DeleteObject(b);

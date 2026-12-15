@@ -953,12 +953,34 @@ impl App {
         }
     }
 
+    /// Asks for new numbers; the window goes on and `show_numbers` gets them when they have been read.
     pub fn tick(&self) {
+        let hwnd = self.win.handle.hwnd().map_or(0, |h| h as isize);
+        self.data.borrow_mut().gather.ask(hwnd);
+    }
+
+    /// The first numbers, waited for: without them there is nothing to show.
+    pub fn first_numbers(&self) {
+        let got = self.data.borrow_mut().gather.now();
+        if let Some(r) = got {
+            self.show_numbers(r);
+        }
+    }
+
+    /// A reading is ready.
+    pub fn numbers_ready(&self) {
+        let got = self.data.borrow_mut().gather.take();
+        if let Some(r) = got {
+            self.show_numbers(r);
+        }
+    }
+
+    fn show_numbers(&self, r: crate::gather::Reading) {
         {
             let ui = self.ui.borrow();
             self.data.borrow_mut().want_gpu_temp = ui.page == Page::Performance && matches!(ui.perf_sel, PerfKind::Gpu(_));
         }
-        let mut notes = self.data.borrow_mut().refresh();
+        let mut notes = self.data.borrow_mut().apply(r);
         notes.extend(crate::boost::take_done()); // фоновые действия страницы «Ускорение»
         if !notes.is_empty() {
             let msg = notes.join("; ");
@@ -1256,7 +1278,7 @@ impl App {
         if matches!(act, Act::EndTask | Act::EndTree | Act::Suspend(true)) {
             let d = self.data.borrow();
             let total = pids.len();
-            pids.retain(|&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_none_or(|x| !CRITICAL.contains(&x.name().to_string_lossy().to_lowercase().as_str())));
+            pids.retain(|&p| d.sys.procs.get(&p).is_none_or(|x| !CRITICAL.contains(&x.name.to_lowercase().as_str())));
             if pids.len() < total {
                 drop(d);
                 self.toast(t!("Критичные системные процессы (csrss, lsass, smss и т.п.) защищены и пропущены", "Critical system processes (csrss, lsass, smss, etc.) are protected and skipped", ja: "重要なシステム プロセス (csrss、lsass、smss など) は保護されているためスキップされます", pt: "Processos críticos do sistema (csrss, lsass, smss etc.) são protegidos e ignorados", zh: "关键系统进程（csrss、lsass、smss 等）受保护，将被跳过", es: "Los procesos críticos del sistema (csrss, lsass, smss, etc.) están protegidos y se omiten", de: "Kritische Systemprozesse (csrss, lsass, smss usw.) sind geschützt und werden übersprungen", fr: "Les processus système critiques (csrss, lsass, smss, etc.) sont protégés et ignorés", tr: "Kritik sistem işlemleri (csrss, lsass, smss vb.) korunur ve atlanır", tw: "關鍵系統處理程序（csrss、lsass、smss 等）受到保護，已予略過"));
@@ -1274,7 +1296,7 @@ impl App {
         match act {
             Act::EndTask => {
                 let d = self.data.borrow();
-                let ok = pids.iter().filter(|&&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_some_and(|x| x.kill())).count();
+                let ok = pids.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::end(p)).count();
                 drop(d);
                 report(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束"), ok);
             }
@@ -1282,7 +1304,7 @@ impl App {
                 let d = self.data.borrow();
                 let parents: HashMap<u32, u32> = d.procs.iter().map(|p| (p.pid, p.ppid)).collect();
                 let all = descendants(&parents, &pids);
-                let ok = all.iter().filter(|&&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_some_and(|x| x.kill())).count();
+                let ok = all.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::end(p)).count();
                 drop(d);
                 self.toast(&tf!("Завершено {ok} из {} (с потомками)", "Ended {ok} of {} (with children)", ja: "{} 件中 {ok} 件を終了しました (子プロセス含む)", pt: "Finalizados {ok} de {} (com os filhos)", zh: "已结束 {ok} 个，共 {} 个（含子进程）", es: "Finalizados {ok} de {} (con sus hijos)", de: "{ok} von {} beendet (mit untergeordneten Prozessen)", fr: "{ok} sur {} terminés (avec les enfants)", tr: "{ok} / {} işlem sonlandırıldı (alt işlemleriyle)", tw: "已結束 {ok}/{} 個（含子處理程序）", all.len()));
             }

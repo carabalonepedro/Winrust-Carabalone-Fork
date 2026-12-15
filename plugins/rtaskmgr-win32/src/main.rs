@@ -5,6 +5,7 @@ mod app;
 mod boost;
 mod data;
 mod draw;
+mod gather;
 mod gpu;
 mod hw;
 mod model;
@@ -125,7 +126,17 @@ fn main() {
         if sys::run_elevated_task() {
             return;
         }
+        // без задачи (антивирус не дал установщику её создать) права спрашиваем у Windows, как её собственный диспетчер;
+        // «Нет» — работаем без них. При входе в систему молчим: окно UAC там никто не ждёт.
+        if !args.iter().any(|a| a == "--tray") && !single::running() && sys::relaunch_as_admin("") {
+            return;
+        }
         let _ = std::fs::remove_file(&tray_flag);
+    }
+    // Права есть, но это ещё не всё: без этой привилегии (у администратора она выключена) процессы служб и системы не
+    // открываются, и ни завершить их, ни узнать их владельца нельзя.
+    if sys::is_admin() {
+        winrust_common::mem::enable_privilege("SeDebugPrivilege");
     }
     // Только один экземпляр: второй запуск (Ctrl+Shift+Esc, ярлык, «Параметры» → автозагрузка) поднимает уже
     // открытое окно. Из автозагрузки — молча выходим, чтобы вход в систему не открывал окно сам.
@@ -269,7 +280,7 @@ fn main() {
             _ => {}
         }
     }
-    app.tick();
+    app.first_numbers();
 
     // горячая клавиша Ctrl+Alt+T
     let hwnd = app.win.handle.hwnd().unwrap();
@@ -338,6 +349,10 @@ fn main() {
             WM_KEYDOWN => {
                 a.on_key(hwnd, w as u32);
                 None
+            }
+            WM_TIMER if w == gather::READY => {
+                a.numbers_ready();
+                Some(0)
             }
             WM_TIMER if w == 78 => {
                 a.invalidate();

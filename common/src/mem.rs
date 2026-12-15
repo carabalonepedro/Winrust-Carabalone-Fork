@@ -42,7 +42,8 @@ pub struct Lists {
     pub standby: u64,
 }
 
-fn enable_privilege(name: &str) -> bool {
+/// Switches on a privilege this process has been given: administrators have most of them, but off.
+pub fn enable_privilege(name: &str) -> bool {
     unsafe {
         let mut tok: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut tok) == 0 {

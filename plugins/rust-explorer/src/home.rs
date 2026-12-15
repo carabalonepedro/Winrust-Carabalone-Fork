@@ -1,6 +1,6 @@
 //! The window's first page: the pinned folders as four plates and the files opened last, as Windows remembers them.
 #![allow(unsafe_op_in_unsafe_fn)]
-use super::{*, ui::{font, fill, pal, sc, text, ui_face}};
+use super::{*, ui::{faded, font, fill, pal, sc, text, ui_face}};
 use std::cell::Cell;
 use windows_sys::Win32::{Graphics::Gdi::*, UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent}};
 use winrust_common::motion;
@@ -109,7 +109,7 @@ struct Places { cards: Vec<RECT>, heads: [RECT; 2], rows: Vec<RECT>, height: i32
 fn places(cw: i32) -> Places {
     let (l, r) = (sc(ui::PAD).min(cw / 20), cw - sc(ui::PAD).min(cw / 20));
     let (nc, nr) = (CARDS.with_borrow(|c| c.len()) as i32, LAST.with_borrow(|c| c.len()) as i32);
-    let cols = if cw >= sc(660) { 4 } else { 2 };
+    let cols = if ui::settled(cw) >= sc(660) { 4 } else { 2 };
     let mut y = -SCROLL.get();
     let gap = sc(12);
     let cwid = (r - l - gap * (cols - 1)) / cols;
@@ -166,23 +166,22 @@ unsafe fn paint(h: HWND) {
     let (f_head, f_name, f_note, f_glyph, f_small) = (font(20, 600, ui_face()) as HFONT, font(15, 600, ui_face()) as HFONT, font(14, 400, ui_face()) as HFONT, font(24, 400, winrust_common::style::icon_face()) as HFONT, font(17, 400, winrust_common::style::icon_face()) as HFONT);
     let of = SelectObject(dc, f_head);
     let mv = |r: RECT| RECT { left: r.left + dx, right: r.right + dx, ..r };
-    let ink = |under: u32, c: u32| mix(under, c, k);
     let (bg, txt, dim) = (pal().bg, pal().text, pal().dim);
-    text(dc, t!("Закреплённые", "Pinned", pt: "Fixados", es: "Anclados", de: "Angeheftet", fr: "Épinglés"), mv(p.heads[0]), ink(bg, txt), DT_LEFT);
+    faded(dc, t!("Закреплённые", "Pinned", pt: "Fixados", es: "Anclados", de: "Angeheftet", fr: "Épinglés"), mv(p.heads[0]), txt, DT_LEFT, k);
     CARDS.with_borrow(|cards| for (i, (c, r)) in cards.iter().zip(&p.cards).enumerate() {
         let r = mv(*r);
         let under = mix(bg, mix(pal().hover, pal().active, fade(i as i32)), k);
         fill(dc, r, under, sc(8));
         SelectObject(dc, f_glyph);
-        text(dc, c.glyph, RECT { left: r.left + sc(14), top: r.top + sc(12), right: r.right, bottom: r.top + sc(42) }, ink(under, txt), DT_LEFT);
+        faded(dc, c.glyph, RECT { left: r.left + sc(14), top: r.top + sc(12), right: r.right, bottom: r.top + sc(42) }, txt, DT_LEFT, k);
         SelectObject(dc, f_name);
-        text(dc, &c.name, RECT { left: r.left + sc(14), top: r.top + sc(48), right: r.right - sc(10), bottom: r.top + sc(70) }, ink(under, txt), DT_LEFT);
+        faded(dc, &c.name, RECT { left: r.left + sc(14), top: r.top + sc(48), right: r.right - sc(10), bottom: r.top + sc(70) }, txt, DT_LEFT, k);
         SelectObject(dc, f_note);
-        text(dc, &c.note, RECT { left: r.left + sc(14), top: r.top + sc(70), right: r.right - sc(10), bottom: r.top + sc(90) }, ink(under, dim), DT_LEFT);
+        faded(dc, &c.note, RECT { left: r.left + sc(14), top: r.top + sc(70), right: r.right - sc(10), bottom: r.top + sc(90) }, dim, DT_LEFT, k);
     });
     LAST.with_borrow(|last| {
         SelectObject(dc, f_head);
-        text(dc, t!("Недавние", "Recent", pt: "Recentes", es: "Recientes", de: "Zuletzt verwendet", fr: "Récents"), mv(p.heads[1]), ink(bg, txt), DT_LEFT);
+        faded(dc, t!("Недавние", "Recent", pt: "Recentes", es: "Recientes", de: "Zuletzt verwendet", fr: "Récents"), mv(p.heads[1]), txt, DT_LEFT, k);
         if last.is_empty() {
             SelectObject(dc, f_note);
             let why = if recents::allowed() {
@@ -191,11 +190,12 @@ unsafe fn paint(h: HWND) {
                 t!("Windows не запоминает открытые файлы. Включить: Параметры, Персонализация, Пуск.", "Windows is not keeping the files you open. Turn it on in Settings, Personalization, Start.", pt: "O Windows não está guardando os arquivos abertos. Dá para ligar em Configurações, Personalização, Iniciar.", es: "Windows no guarda los archivos abiertos. Actívalo en Configuración, Personalización, Inicio.", de: "Windows merkt sich geöffnete Dateien nicht. Einschalten: Einstellungen, Personalisierung, Start.", fr: "Windows ne garde pas les fichiers ouverts. À activer dans Paramètres, Personnalisation, Démarrer.")
             };
             let r = mv(p.heads[1]);
-            text(dc, why, RECT { top: r.bottom, bottom: r.bottom + sc(28), ..r }, ink(bg, dim), DT_LEFT);
+            faded(dc, why, RECT { top: r.bottom, bottom: r.bottom + sc(28), ..r }, dim, DT_LEFT, k);
             return;
         }
         fill(dc, RECT { left: p.rows[0].left, top: p.rows[0].top - 1, right: p.rows[0].right, bottom: p.rows[0].top }, pal().line, 0);
-        let wide = cr.right >= sc(640);
+        let images = SendMessageW(ST.with(|s| s.try_borrow().map_or(ptr::null_mut(), |s| s.list)), LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+        let wide = ui::settled(cr.right) >= sc(640);
         for (i, (f, r)) in last.iter().zip(&p.rows).enumerate() {
             let under = mix(bg, pal().active, fade(100 + i as i32));
             if under != bg { fill(dc, *r, under, 0); }
@@ -204,12 +204,19 @@ unsafe fn paint(h: HWND) {
             let w = r.right - r.left;
             let (c1, c2) = (if wide { r.left + w * 48 / 100 } else { r.right - sc(120) }, r.right - sc(120));
             SelectObject(dc, f_small);
-            text(dc, ui::file_glyph(&f.name).unwrap_or("\u{E7C3}"), RECT { left: r.left + sc(8), right: r.left + sc(34), ..r }, ink(under, dim), DT_CENTER);
+            let (icon, side) = (crate::type_icon_kept(&f.path, false), RECT { left: r.left + sc(8), right: r.left + sc(34), ..r });
+            if icon >= 0 && icon != crate::no_program_icon() {
+                let (mut iw, mut ih) = (0, 0);
+                ImageList_GetIconSize(images as _, &mut iw, &mut ih);
+                ImageList_Draw(images as _, icon, dc, (side.left + side.right - iw) / 2, (side.top + side.bottom - ih) / 2, ILD_TRANSPARENT);
+            } else {
+                faded(dc, ui::file_glyph(&f.name).unwrap_or("\u{E7C3}"), side, dim, DT_CENTER, k);
+            }
             SelectObject(dc, f_name);
-            text(dc, &f.name, RECT { left: r.left + sc(44), right: c1 - sc(12), ..r }, ink(under, txt), DT_LEFT);
+            faded(dc, &f.name, RECT { left: r.left + sc(44), right: c1 - sc(12), ..r }, txt, DT_LEFT, k);
             SelectObject(dc, f_note);
-            if wide { text(dc, &f.place, RECT { left: c1, right: c2 - sc(12), ..r }, ink(under, dim), DT_LEFT); }
-            text(dc, &f.when, RECT { left: c2, right: r.right - sc(8), ..r }, ink(under, dim), DT_LEFT);
+            if wide { faded(dc, &f.place, RECT { left: c1, right: c2 - sc(12), ..r }, dim, DT_LEFT, k); }
+            faded(dc, &f.when, RECT { left: c2, right: r.right - sc(8), ..r }, dim, DT_LEFT, k);
         }
     });
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);

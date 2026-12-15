@@ -5107,7 +5107,16 @@ fn main() {
                         fly_toggle();
                         FHOT.set(1);
                     }
-                    "mem" | "cpu" | "claude" => fly::usage(match p.as_str() { "mem" => 0, "cpu" => 1, _ => 2 }, GetSystemMetrics(SM_CXSCREEN) / 2),
+                    "mem" | "cpu" | "claude" => {
+                        if p == "claude" {
+                            claude::tick(now_ms()); // the widget may be off here
+                            for _ in 0..50 {
+                                if claude::usage().is_some() { break; }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                        }
+                        fly::usage(match p.as_str() { "mem" => 0, "cpu" => 1, _ => 2 }, GetSystemMetrics(SM_CXSCREEN) / 2)
+                    }
                     "volume" => {
                         volume::show(GetSystemMetrics(SM_CXSCREEN) / 2, None);
                     }

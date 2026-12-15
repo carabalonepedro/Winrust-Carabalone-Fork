@@ -353,7 +353,6 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             fill(dc, rc(pill.left, r.bottom - 1, pill.right, r.bottom), pal().line, 0);
             // a folder just entered: what it holds comes in from the side it lies on
             let (dx, fade) = enter_shift(list);
-            let ink = |c: u32| if fade < 1.0 { mix(bg, c, fade) } else { c };
             let r = RECT { left: r.left + dx, ..r };
             // columns from the header widths (left of the row = minus the horizontal scroll)
             let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
@@ -362,10 +361,10 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
             let left = x[0] + sc(PAD + 12);
-            if let Some(g) = line_icon(&name, is_dir).filter(|_| !drives) {
+            if let Some(g) = line_icon(&name, is_dir, icon).filter(|_| !drives) {
                 let of = SelectObject(dc, glyph_font() as HFONT);
                 SetBkMode(dc, TRANSPARENT as i32);
-                text(dc, g, rc(left - sc(4), r.top, left + iw + sc(4), r.bottom), ink(if is_dir { pal().text } else { pal().dim }), DT_CENTER);
+                faded(dc, g, rc(left - sc(4), r.top, left + iw + sc(4), r.bottom), if is_dir { pal().text } else { pal().dim }, DT_CENTER, fade);
                 SelectObject(dc, of);
             } else if let Some(t) = crate::icons::of(&name, is_dir, size).filter(|_| !drives) {
                 crate::icons::draw(dc, left, (r.top + r.bottom - ih) / 2, iw, t);
@@ -377,17 +376,17 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
             let shown = if drives { drive_text(&name, 0) } else if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
             let git = if drives || hit_of_search { None } else { crate::git::mark(&name) };
-            row_text(dc, &shown, rc(left + iw + sc(14), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom), ink(git.map_or(pal().text, |m| m.color())), DT_LEFT);
-            if let Some(m) = git { row_text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER); }
+            faded(dc, &shown, rc(left + iw + sc(14), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom), git.map_or(pal().text, |m| m.color()), DT_LEFT, fade);
+            if let Some(m) = git { text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER); }
             SelectObject(dc, f_det as HFONT);
-            let dim = ink(if sel { pal().text } else { pal().dim });
+            let dim = if sel { pal().text } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
-            row_text(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
+            faded(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT, fade);
             let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
-            row_text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
+            faded(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS, fade);
             if drives || !is_dir {
                 let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
-                row_text(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(PAD + 12), r.bottom), dim, DT_RIGHT);
+                faded(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(PAD + 12), r.bottom), dim, DT_RIGHT, fade);
             }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
@@ -425,6 +424,14 @@ pub fn entered(list: HWND, way: i32) {
     motion::frame(list, 5);
 }
 
+/// The new rows are in. Their first picture is the dear one (every text is new): drawn at once, before the movement's clock
+/// starts, or the beginning of the movement is lost to it.
+pub unsafe fn arrived(list: HWND) {
+    if ENTERED.get().1 == 0 { return; }
+    UpdateWindow(list);
+    ENTERED.set((ENTERED.get().0, now()));
+}
+
 unsafe fn enter_shift(list: HWND) -> (i32, f32) {
     let (way, t0) = ENTERED.get();
     let t = motion::progress(t0, 0.0, motion::QUICK);
@@ -439,10 +446,12 @@ fn glyph_font() -> isize {
     GLYPHS.get()
 }
 
-/// The fork's own looks show files by plain line drawings; programs keep their own icon. None: the icon.
-fn line_icon(name: &str, dir: bool) -> Option<&'static str> {
+/// The fork's own looks draw folders as plain lines; a file wears the icon of the program that opens it (`icon`), and a
+/// drawing only when no program does. None: the icon.
+fn line_icon(name: &str, dir: bool, icon: i32) -> Option<&'static str> {
     if !winrust_common::style::style().own() { return None; }
-    Some(if dir { "\u{E8B7}" } else { file_glyph(name)? })
+    if dir { return Some("\u{E8B7}"); }
+    if icon >= 0 && icon != crate::no_program_icon() { None } else { file_glyph(name) }
 }
 
 pub fn file_glyph(name: &str) -> Option<&'static str> {
@@ -459,12 +468,16 @@ pub fn file_glyph(name: &str) -> Option<&'static str> {
     })
 }
 
+/// `w`, the width of something beside the rail, as it will be once the rail has stopped: what a width switches on or off
+/// is decided by that, or buttons and columns would come and go half way.
+pub(crate) fn settled(w: i32) -> i32 { w - LAID.get().1 }
+
 /// Name column takes what the other three leave, so the list never needs a horizontal scrollbar.
 pub unsafe fn fit_columns(list: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     // a narrow window does without the kind of file
-    let (narrow, kind) = (cr.right < sc(640), SendMessageW(list, LVM_GETCOLUMNWIDTH, 2, 0) as i32);
+    let (narrow, kind) = (settled(cr.right) < sc(640), SendMessageW(list, LVM_GETCOLUMNWIDTH, 2, 0) as i32);
     if narrow != (kind == 0) { SendMessageW(list, LVM_SETCOLUMNWIDTH, 2, if narrow { 0 } else { sc(140) } as isize); }
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
     SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(sc(200)) as isize);
@@ -618,7 +631,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     let (left, right) = (m, cw - m);
     let none = rc(0, 0, 0, 0);
     if home {
-        let disk = if cw >= sc(660) { rc(right - sc(210), y0, right, y1) } else { none };
+        let disk = if settled(cw) >= sc(660) { rc(right - sc(210), y0, right, y1) } else { none };
         let pill = rc(left, y0, if disk.right > 0 { disk.left - sc(24) } else { right }, y1);
         return Layout { tabs, close, plus, back: none, fwd: none, up: none, pill, search: none, acts: vec![], disk, home };
     }
@@ -626,7 +639,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     let mut kinds = if drives { vec![] } else { vec![NEW, SORT, VIEW, GRID] };
     kinds.push(MORE);
     // the file buttons only while the path keeps a usable width
-    if cw >= sc(1060) && !drives { kinds.splice(0..0, (0..5).map(|i| CMD + i)); }
+    if settled(cw) >= sc(1060) && !drives { kinds.splice(0..0, (0..5).map(|i| CMD + i)); }
     let n = kinds.len() as i32;
     let acts: Vec<(i32, RECT)> = kinds.into_iter().enumerate().map(|(i, k)| { let x = right - (n - i as i32) * step + (step - bs); (k, rc(x, b0, x + bs, b1)) }).collect();
     let pill = rc(btn(2).right + sc(12), y0, acts[0].1.left - sc(12), y1);
@@ -718,16 +731,15 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
-pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
-    SetTextColor(dc, c);
-    winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+pub(crate) unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
+    faded(dc, s, r, c, flags, 1.0)
 }
 
-/// `text` for the list's rows, which are drawn again at every step of a scroll.
-pub(crate) unsafe fn row_text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
+/// `text` fading in: `k` 0..1 of the colour.
+pub(crate) unsafe fn faded(dc: HDC, s: &str, r: RECT, c: u32, flags: u32, k: f32) {
     SetTextColor(dc, c);
     let t: Vec<u16> = s.encode_utf16().collect();
-    winrust_common::text::draw_text_kept(dc, &t, &r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    winrust_common::text::draw_text_faded(dc, &t, &r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS, (k.clamp(0.0, 1.0) * 255.0) as u8);
 }
 
 /// A rounded highlight that eases in on hover and flashes in the accent colour on click; `base` is what it sits on.
@@ -917,7 +929,7 @@ pub unsafe fn paint_status(h: HWND) {
     let dc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    let strip = rc(nav_width(cr.right), cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
+    let strip = rc(LAID.get().0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
     let bg = CreateSolidBrush(pal().bg);
     FillRect(dc, &strip, bg);
     DeleteObject(bg);
@@ -1093,6 +1105,8 @@ fn nav_h(it: &NavItem) -> i32 {
 }
 
 thread_local! {
+    static LAID: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the rail's width as laid out last, and how much it still has to grow
+    static NARROW_OPEN: Cell<bool> = const { Cell::new(false) }; // opened by hand in a window too narrow to keep it open
     static NAV: RefCell<Vec<NavItem>> = const { RefCell::new(Vec::new()) };
     static NAVWND: Cell<isize> = const { Cell::new(0) };
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
@@ -1117,9 +1131,14 @@ fn rail_at() -> f32 {
     from + (to - from) * ease(motion::progress(t0, 0.0, motion::MEDIUM))
 }
 
-/// The rail's width in px now, in a window `cw` px wide: narrow windows keep it closed.
-pub fn nav_width(cw: i32) -> i32 {
-    let want = sc(if cw >= sc(860) && rail_open() { NAV_W } else { NAV_SLIM }) as f32;
+/// The rail shows the names, or is on its way there.
+fn rail_wide() -> bool { WIDTH.get().1 > sc(NAV_SLIM) as f32 }
+
+/// The rail's width in px now, in a window `cw` px wide: narrow windows keep it closed until asked.
+fn nav_width(cw: i32) -> i32 {
+    if cw >= sc(860) { NARROW_OPEN.set(false); }
+    let open = if cw >= sc(860) { rail_open() } else { NARROW_OPEN.get() };
+    let want = sc(if open { NAV_W } else { NAV_SLIM }) as f32;
     let to = WIDTH.get().1;
     if to == 0.0 { WIDTH.set((want, want, 0)); } else if to != want { WIDTH.set((rail_at(), want, if motion::enabled() { now() } else { 0 })); }
     rail_at().round() as i32
@@ -1127,19 +1146,30 @@ pub fn nav_width(cw: i32) -> i32 {
 
 /// Ctrl+B and the rail's first button.
 pub unsafe fn toggle_rail(h: HWND) {
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut r);
+    if r.right < sc(860) {
+        NARROW_OPEN.set(!NARROW_OPEN.get());
+        return rail_step(h);
+    }
     let open = !rail_open();
     OPEN.set(Some(open));
     if open { let _ = fs::remove_file(slim_marker()); } else { let _ = fs::create_dir_all(slim_marker().parent().unwrap()).and_then(|_| fs::write(slim_marker(), "")); }
     rail_step(h);
 }
 
-/// One frame of the rail opening or closing; layout_children asks for the next.
+/// One frame of the rail opening or closing; layout_children asks for the next. Everything moves first and is painted
+/// after, once, before the screen takes the picture: the list alone drew itself at each of its own changes (the move, the
+/// column), and the parts arrived one by one.
 unsafe fn rail_step(h: HWND) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(h, &mut r);
+    let list = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.list));
+    let quiet = !list.is_null() && GetWindowLongPtrW(list, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+    if quiet { SendMessageW(list, WM_SETREDRAW, 0, 0); }
     layout_children(r.right, r.bottom);
-    InvalidateRect(h, &rc(0, r.bottom - sc(STATUS_H), r.right, r.bottom), 0);
-    nav_dirty();
+    if quiet { SendMessageW(list, WM_SETREDRAW, 1, 0); }
+    RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 const FIRST_PIN: usize = 2; // after the Quick access heading and Home
@@ -1358,6 +1388,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let nav = NAVWND.get() as HWND;
     let (top, status) = (sc(CHROME_H), sc(STATUS_H));
     let nw = nav_width(cw);
+    LAID.set((nw, WIDTH.get().1 as i32 - nw));
     let h = (ch - top - status).max(0);
     let pw = crate::pane::width(cw - nw);
     let mut d = BeginDeferWindowPos(4);
@@ -1367,7 +1398,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     if !d.is_null() { EndDeferWindowPos(d); }
     crate::pane::place(cw - pw, top, pw, h);
     fit_columns(list);
-    if nw as f32 != WIDTH.get().1 { motion::frame(nav, 6); } // still opening or closing
+    if rail_at() != WIDTH.get().1 { motion::frame(nav, 6); } // still opening or closing
 }
 
 /// The pane's scroll offset after moving by `by` px: never past the first or the last item.
@@ -1397,7 +1428,7 @@ fn rail_hit(y: i32) -> i32 {
 /// The name of what the pointer is on, shown beside the rail while it is closed.
 fn rail_name(k: i32) -> String {
     match k {
-        RAIL if rail_open() => t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire").into(),
+        RAIL if rail_wide() => t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire").into(),
         RAIL => t!("Развернуть", "Expand", pt: "Expandir", es: "Expandir", de: "Ausklappen", fr: "Développer").into(),
         GEAR => t!("Параметры", "Settings", pt: "Configurações", es: "Configuración", de: "Einstellungen", fr: "Paramètres").into(),
         k => NAV.with_borrow(|n| n.get(k as usize).map_or(String::new(), |i| i.title.clone())),
@@ -1445,12 +1476,13 @@ unsafe fn paint_nav(hwnd: HWND) {
         let (th, p) = (hv(5000 + k, hot == k), press_t(5000 + k));
         let under = mix(mix(pal.bg, pal.hover, th), pal.active, p);
         if marked < 0.5 && under != pal.bg { fill(dc, r, under, sc(12)); }
-        let ink = mix(pal.text, on_mark, marked);
+        let ink = mix(pal.text, on_mark, (marked * 8.0).round() / 8.0); // in steps: each colour is a picture of its own
         SelectObject(dc, f_glyph);
         text(dc, glyph, rc(sc(10), r.top, sc(54), r.top + sc(40)), ink, DT_CENTER);
         if named > 0.05 {
+            // as wide as in the open rail at any width: the opening edge uncovers the name
             SelectObject(dc, f_txt);
-            text(dc, title, rc(sc(56), r.top, cr.right - sc(16), r.top + sc(40)), mix(if marked > 0.5 { pal.accent } else { under }, ink, named), DT_LEFT);
+            faded(dc, title, rc(sc(56), r.top, sc(NAV_W - 16), r.top + sc(40)), ink, DT_LEFT, named);
         }
     };
     let (top, end) = (sc(NAV_TOP), cr.bottom - sc(NAV_END));
@@ -1491,14 +1523,14 @@ unsafe fn paint_nav(hwnd: HWND) {
                 fill(dc, rc(bar.left, bar.top, bar.left + (((bar.right - bar.left) as f32 * used) as i32).max(sc(4)), bar.bottom), ink, sc(4));
                 if letter {
                     SelectObject(dc, f_small);
-                    text(dc, it.path.to_string_lossy().trim_end_matches('\\'), rc(sc(10), y, sc(54), y + sc(42)), mix(pal.text, on_mark, marked), DT_CENTER);
+                    text(dc, it.path.to_string_lossy().trim_end_matches('\\'), rc(sc(10), y, sc(54), y + sc(42)), mix(pal.text, on_mark, (marked * 8.0).round() / 8.0), DT_CENTER);
                 }
             }
             y += hgt;
         }
     });
     SelectClipRgn(dc, ptr::null_mut());
-    button(RAIL, rc(sc(10), sc(12), cr.right - sc(10), sc(52)), "\u{E90C}", t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire"), 0.0);
+    button(RAIL, rc(sc(10), sc(12), cr.right - sc(10), sc(52)), "\u{E90C}", &rail_name(RAIL), 0.0);
     button(GEAR, rc(sc(10), end + sc(4), cr.right - sc(10), end + sc(44)), "\u{E713}", &rail_name(GEAR), 0.0);
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -1527,7 +1559,7 @@ unsafe fn tip(h: HWND, k: i32) {
         SendMessageW(t, TTM_ADDTOOLW, 0, &ti as *const _ as isize);
         TIP.set(t as isize);
     }
-    let mut s = w(&if k < 0 || WIDTH.get().1 > sc(NAV_SLIM) as f32 { String::new() } else { rail_name(k) });
+    let mut s = w(&if k < 0 || rail_wide() { String::new() } else { rail_name(k) });
     ti.lpszText = s.as_mut_ptr();
     SendMessageW(TIP.get() as HWND, TTM_POP, 0, 0);
     SendMessageW(TIP.get() as HWND, TTM_UPDATETIPTEXTW, 0, &ti as *const _ as isize);
