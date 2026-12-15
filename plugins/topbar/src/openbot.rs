@@ -106,7 +106,9 @@ unsafe fn find_window() -> isize {
             }
             let mut r = std::mem::zeroed();
             GetWindowRect(h, &mut r);
-            if r.top != 0 || r.right - r.left >= GetSystemMetrics(SM_CXSCREEN) || r.bottom - r.top > 400 {
+            // it has one on every screen; the primary one starts at 0, 0
+            let (mid, width) = ((r.left + r.right) / 2, GetSystemMetrics(SM_CXSCREEN));
+            if r.top != 0 || mid < 0 || mid >= width || r.right - r.left >= width || r.bottom - r.top > 400 {
                 return 1;
             }
             let mut class = [0u16; 32];

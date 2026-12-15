@@ -1,9 +1,10 @@
 //! Git in the explorer: the branch and what changed in the status line, a mark on each changed file, and the everyday
 //! actions in the menus. The work is done by the git the user has installed; without one nothing of this shows.
 //!
-//! Looking at a folder must never run anything that came with it, and a repository's own config can name programs that
-//! `git status` would start (core.fsmonitor, clean filters) or places on the network it would read. `look` switches those
-//! off or gives up. What the user picks in a menu runs as it would in a terminal.
+//! Git runs only in repositories the user switched it on for: the files of one can make a plain `git status` start
+//! programs or visit other computers, in more ways than anybody can list. Until then all this does is see that there is a
+//! `.git`. In the ones that are on `look` still switches off what it knows of (core.fsmonitor, filters) or gives up, as
+//! things get downloaded into them too. What the user picks in a menu runs as it would in a terminal.
 use super::{menu, ui};
 use std::{
     cell::{Cell, RefCell},
@@ -29,6 +30,9 @@ const FETCH: i32 = 53;
 const HISTORY: i32 = 54;
 const SITE: i32 = 55;
 const STAGE_ALL: i32 = 56;
+const TRUST: i32 = 57;
+const TRUST_ALL: i32 = 58;
+const FORGET: i32 = 59;
 const BRANCH: i32 = 100;
 const MAX_BRANCHES: usize = 20;
 // and in the shell's menu of a file
@@ -64,6 +68,7 @@ impl Mark {
 #[derive(Clone, PartialEq, Debug, Default)]
 struct Info {
     root: PathBuf,
+    off: bool, // not switched on by the user: nothing else here is known
     branch: String,
     ahead: u32,
     behind: u32,
@@ -109,13 +114,25 @@ fn linux(dir: &Path) -> bool { winrust_common::wsl::split(dir).is_some() }
 fn root_of(dir: &Path) -> Option<PathBuf> {
     if !dir.is_absolute() || (remote(&dir.to_string_lossy()) && !linux(dir)) { return None; }
     if dir.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")) { return None; } // inside .git itself
-    dir.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+    dir.ancestors().find(|d| d.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf)
+}
+
+/// The way from `root` to `p` goes through a link, which may lead to the network. From the top down: to look at what lies
+/// below a link is to follow it. What is above `root` is how the user got here.
+fn linked(p: &Path, root: &Path) -> bool {
+    let way: Vec<_> = p.ancestors().take_while(|a| !root.starts_with(a)).collect();
+    way.iter().rev().any(|a| a.symlink_metadata().is_ok_and(|m| m.is_symlink()))
+}
+
+/// Nothing directly in this folder is a link; `deep`: nor further down.
+fn no_links(dir: &Path, deep: bool) -> bool {
+    fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_type().is_ok_and(|t| !t.is_symlink() && (!deep || !t.is_dir() || no_links(&e.path(), true))))
 }
 
 /// The folder's `.git` (a folder, or a worktree's or submodule's file that names one) is whole and leads to nowhere on
-/// the network: Windows would send that computer the user's login. Read as git reads it, and the text of its config
-/// files comes back; None: stay away, also from what git would not take for a repository (it would look further up).
-fn config_text(at: &Path) -> Option<Vec<u8>> {
+/// the network: Windows would send that computer the user's login. Read as git reads it; where it is and the text of each
+/// of its config files come back. None: stay away, also from what git would not take for a repository (it would look further up).
+fn config_text(at: &Path) -> Option<(PathBuf, Vec<Vec<u8>>)> {
     let read = |p: PathBuf| match fs::read(p) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(vec![]),
@@ -123,23 +140,34 @@ fn config_text(at: &Path) -> Option<Vec<u8>> {
     };
     let pointer = |b: &[u8]| {
         let p = std::str::from_utf8(b).ok()?.trim_end_matches(['\r', '\n']).to_string();
-        (!remote(&p) && p.trim() == p && !p.contains(['\0', '\r', '\n'])).then_some(p)
+        let odd = p.contains(['\0', '\r', '\n']) || p.trim() != p
+            || p.get(1..2) == Some(":") && !p[2..].starts_with(['/', '\\']) // the current folder of a drive, which is not the same for git
+            || linux(at) && (p.contains(['\\', ':']) || p.split('/').any(|c| !matches!(c, "." | "..") && c.ends_with(['.', ' ']))); // names Windows reads in its own way
+        (!remote(&p) && !odd).then_some(p)
     };
     let dot = at.join(".git");
+    let windows = !linux(at); // Linux follows its links itself, and sends no login
+    let sound = |d: &Path| !windows || (!linked(d, at) && no_links(d, false));
+    if windows && linked(&dot, at) { return None; }
     let dir = if dot.is_file() { at.join(pointer(fs::read(&dot).ok()?.strip_prefix(b"gitdir: ")?).filter(|p| !p.is_empty())?) } else { dot };
+    if !sound(&dir) { return None; }
     let head = String::from_utf8(fs::read(dir.join("HEAD")).ok()?).ok()?;
-    if !head.strip_prefix("ref:").is_some_and(|r| r.trim_start().starts_with("refs/")) && !(head.trim().len() >= 40 && head.trim().bytes().all(|b| b.is_ascii_hexdigit())) { return None; }
+    // to the letter: where git sees no repository it goes on to the folder above
+    let hash = head.trim_end_matches(['\r', '\n', ' ', '\t']);
+    if !head.strip_prefix("ref:").is_some_and(|r| r.trim_start_matches([' ', '\t']).starts_with("refs/")) && !(matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())) { return None; }
     let common = pointer(&read(dir.join("commondir"))?)?;
     let common = if common.is_empty() { dir.clone() } else { dir.join(common) };
+    if !sound(&common) || (windows && !(["objects", r"objects\info", r"objects\pack", "info"].iter().all(|d| no_links(&common.join(d), false)) && no_links(&common.join("refs"), true))) { return None; }
     if !common.join("objects").is_dir() || !common.join("refs").is_dir() { return None; }
     // objects kept in other repositories: each of those may name more, in ways of writing only git knows
     if String::from_utf8_lossy(&read(common.join(r"objects\info\alternates"))?).lines().any(|l| !l.trim().is_empty() && !l.starts_with('#')) { return None; }
     let mut all = vec![];
     for (i, d) in [&dir, &common].into_iter().enumerate() {
         if i == 1 && dir == common { break; }
-        for f in ["config", "config.worktree"] { all.extend(read(d.join(f))?); all.push(b'\n'); }
+        for f in ["config", "config.worktree"] { all.push(read(d.join(f))?); }
     }
-    Some(all)
+    all.retain(|t| !t.is_empty());
+    Some((dir, all))
 }
 
 /// Runs it with this text as its input.
@@ -156,12 +184,22 @@ fn feed(mut c: Command, text: Vec<u8>) -> Option<std::process::Output> {
 /// What `tamed` says of the repository's config. Read by git itself, but as plain text and away from the repository: in
 /// there it would act on some of it (core.worktree, extensions) before anything could be checked.
 fn vetted(root: &Path) -> Option<(Vec<String>, Option<String>)> {
-    let text = config_text(root)?;
-    let mut c = git(root, &[])?;
-    if !linux(root) { c.current_dir(exe()?.parent()?); }
-    c.args(["config", "--file", "-", "--no-includes", "--list", "-z"]);
-    let out = feed(c, text).filter(|o| o.status.success())?;
-    tamed(std::str::from_utf8(&out.stdout).ok()?)
+    let (dir, files) = config_text(root)?;
+    let mut all = String::new();
+    for text in files { // one at a time: the end of one could hide the beginning of the next
+        let mut c = git(root, &[])?;
+        if !linux(root) { c.current_dir(exe()?.parent()?); }
+        c.args(["config", "--file", "-", "--no-includes", "--list", "-z"]);
+        let out = feed(c, text).filter(|o| o.status.success())?;
+        all += std::str::from_utf8(&out.stdout).ok()?;
+    }
+    let found = tamed(&all)?;
+    // a submodule says where its files are: here, or git would look at a folder nobody has checked
+    for to in all.split('\0').filter_map(|kv| kv.strip_prefix("core.worktree\n")).filter(|_| !linux(root)) {
+        let to = dir.join(to);
+        if linked(&to, root) || to.canonicalize().ok()? != root.canonicalize().ok()? { return None; }
+    }
+    Some(found)
 }
 
 /// git in the repository, Windows' or the distribution's own, with these variables. In WSL they go through `env`: the
@@ -193,6 +231,7 @@ fn passive(root: &Path, opts: &[String]) -> Option<Command> {
         Some((_, p)) => p.rsplit_once('/').map(|(up, _)| up.to_string()),
         None => root.parent().map(|p| p.to_string_lossy().into_owned()),
     };
+    if up.as_ref().is_some_and(|u| u.contains(if linux(root) { ':' } else { ';' })) { return None; } // the list's separator
     let mut c = git(root, &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_ALLOW_PROTOCOL", "none"), ("GIT_CEILING_DIRECTORIES", &up.unwrap_or_default())])?;
     for o in opts { c.args(["-c", o]); }
     if !linux(root) { c.args(["-c", "core.ignorecase=true"]); } // `nested` and `git status` have to agree on names
@@ -204,20 +243,23 @@ const MAX_FOLDERS: usize = 20_000;
 /// `git status` also opens the repositories inside this one, and one of those may lead to the network: each is looked at
 /// first, wherever git would come by. Some(false): too many new folders for that, new files are then not asked for.
 fn nested(root: &Path, opts: &[String], rel: &str) -> Option<bool> {
-    let fine = |at: &Path| config_text(at).is_some();
+    let fine = |at: &Path| vetted(at).is_some();
     let mut c = passive(root, opts)?;
     c.args(["ls-files", "--stage", "-z"]);
     if !rel.is_empty() { c.args(["--", rel.trim_end_matches('/')]); }
     let out = c.output().ok().filter(|o| o.status.success())?;
-    let mut known: HashSet<String> = HashSet::from([rel.trim_end_matches('/').to_lowercase()]);
-    for e in String::from_utf8_lossy(&out.stdout).split('\0') {
+    let mut known: HashSet<String> = HashSet::from([rel.trim_end_matches('/').to_ascii_lowercase()]); // ASCII only, as git compares names
+    for e in std::str::from_utf8(&out.stdout).ok()?.split('\0') {
         let Some((about, path)) = e.split_once('\t') else { continue };
-        if about.starts_with("160000") && root.join(path).join(".git").symlink_metadata().is_ok() && !fine(&root.join(path)) { return None; }
-        for (i, _) in path.match_indices('/').rev() { if i < rel.len() || !known.insert(path[..i].to_lowercase()) { break; } }
+        // the index is only a file too: a path in it may be anything
+        if path.contains(['\\', ':']) || !path.split('/').all(|c| !matches!(c, "" | "." | "..") && !c.eq_ignore_ascii_case(".git")) { return None; }
+        if about.starts_with("160000") && !linked(&root.join(path), root) && root.join(path).join(".git").symlink_metadata().is_ok() && !fine(&root.join(path)) { return None; }
+        for (i, _) in path.match_indices('/').rev() { if i < rel.len() || !known.insert(path[..i].to_ascii_lowercase()) { break; } }
     }
     // the folders in a folder, and its own `.git` looked at
     let inside = |at: &str| -> Option<Vec<String>> {
         let mut v = vec![];
+        if linked(&root.join(at), root) { return Some(v); } // git takes a link for a file
         for e in fs::read_dir(root.join(at)).into_iter().flatten().flatten() {
             let n = e.file_name();
             if n.eq_ignore_ascii_case(".git") {
@@ -231,7 +273,7 @@ fn nested(root: &Path, opts: &[String], rel: &str) -> Option<bool> {
     let mut new = vec![];
     for d in &known {
         for sub in inside(d)? {
-            if known.contains(&sub.to_lowercase()) { continue; }
+            if known.contains(&sub.to_ascii_lowercase()) { continue; }
             if root.join(&sub).join(".git").symlink_metadata().is_ok() && !fine(&root.join(&sub)) { return None; }
             new.push(sub);
         }
@@ -255,11 +297,12 @@ fn nested(root: &Path, opts: &[String], rel: &str) -> Option<bool> {
 /// The `-c` options that keep the repository's own config from starting programs, and its web address; None: stay away from it.
 /// `list`: `git config --list -z`, key LF value NUL.
 fn tamed(list: &str) -> Option<(Vec<String>, Option<String>)> {
-    let mut opts = vec!["core.fsmonitor=false".to_string(), "safe.bareRepository=explicit".to_string()];
+    let mut opts = vec!["core.fsmonitor=false".to_string(), "safe.bareRepository=explicit".to_string(), "core.untrackedCache=false".to_string()]; // the cache names folders nobody checked
     let mut site = None;
     for kv in list.split_terminator('\0') {
         let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
-        if key.starts_with("include") { return None; }
+        // git-lfs, which the user's own config starts, would run these
+        if key.starts_with("include") || key.starts_with("lfs.extension.") || key == "lfs.storage" { return None; }
         // only the extensions known here: one may say where the repository keeps its things
         if let Some(e) = key.strip_prefix("extensions.") {
             let known = match e {
@@ -270,7 +313,7 @@ fn tamed(list: &str) -> Option<(Vec<String>, Option<String>)> {
             if !known { return None; }
         }
         // anything may be a path, but for what holds addresses; `:(optional)` and `%(prefix)` may stand before one
-        let address = ["remote.", "url.", "branch.", "submodule.", "http.", "lfs."].iter().any(|p| key.starts_with(p));
+        let address = ["remote.", "url.", "branch.", "submodule.", "http."].iter().any(|p| key.starts_with(p));
         if !address && (remote(value) || value.starts_with(":(") || value.starts_with("%(")) { return None; }
         if key == "remote.origin.url" { site = web(value); }
         if let Some(name) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')).map(|(n, _)| n) {
@@ -298,7 +341,56 @@ fn web(url: &str) -> Option<String> {
     fine.then(|| format!("https://{rest}"))
 }
 
+// ---------- switched on ----------
+
+fn trust_file() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\git-folders.txt") }
+
+/// One a line: `=` and a repository, or `+` and a folder with everything in it.
+fn trusted_in(list: &str, root: &str) -> Option<bool> {
+    let root = root.to_lowercase();
+    let mut found = None;
+    for l in list.lines() {
+        if let Some(p) = l.strip_prefix('=') { if p.to_lowercase() == root { return Some(true); } }
+        else if let Some(p) = l.strip_prefix('+') { if root.strip_prefix(&p.to_lowercase()).is_some_and(|r| r.is_empty() || r.starts_with('\\')) { found = Some(false); } }
+    }
+    found
+}
+
+/// The user switched git on for this repository: itself, or a folder above, which does not count for one that was downloaded.
+fn trusted(root: &Path) -> bool {
+    match trusted_in(&fs::read_to_string(trust_file()).unwrap_or_default(), &root.to_string_lossy()) {
+        Some(itself) => itself || linux(root) || { let c = root.join(".git").join("config"); !linked(&c, root) && !super::zone::untrusted(&c) },
+        None => false,
+    }
+}
+
+fn set_trust(root: &Path, how: i32) -> std::io::Result<()> {
+    let f = trust_file();
+    let text = fs::read_to_string(&f).unwrap_or_default();
+    let me = root.to_string_lossy();
+    // off: every line that had it on goes
+    let mut v: Vec<String> = text.lines().filter(|l| trusted_in(l, &me).is_none()).map(String::from).collect();
+    match how {
+        TRUST => { v = text.lines().map(String::from).collect(); v.push(format!("={me}")); }
+        TRUST_ALL => if let Some(up) = above(root) { v = text.lines().map(String::from).collect(); v.push(format!("+{}", up.display())); },
+        _ => {}
+    }
+    if let Some(d) = f.parent() { fs::create_dir_all(d)?; }
+    fs::write(f, v.iter().map(|l| format!("{l}\n")).collect::<String>())
+}
+
+/// The folder the repository is in, to be switched on as a whole; not a drive, nor the user's own folder.
+fn above(root: &Path) -> Option<&Path> {
+    root.parent().filter(|p| p.parent().is_some() && env::var_os("USERPROFILE").is_none_or(|h| !super::pins::same_path(p, Path::new(&h))))
+}
+
 // ---------- looking ----------
+
+/// What the window shows of a folder.
+fn seen(dir: &Path) -> Option<Info> {
+    let root = root_of(dir)?;
+    if trusted(&root) { look(dir) } else { Some(Info { root, off: true, ..Info::default() }) }
+}
 
 fn look(dir: &Path) -> Option<Info> {
     let root = root_of(dir)?;
@@ -389,7 +481,7 @@ fn send(h: HWND, dir: &Path) {
                 while let Ok(mut q) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() { q = newer; }
                     let t0 = Instant::now();
-                    let info = look(&q.1);
+                    let info = seen(&q.1);
                     let a = Box::into_raw(Box::new(Answer { dir: q.1, info, took: t0.elapsed() }));
                     if unsafe { PostMessageW(q.0 as HWND, WM_GIT, a as usize, 0) } == 0 { drop(unsafe { Box::from_raw(a) }); }
                 }
@@ -425,6 +517,7 @@ pub fn status_text() -> Option<String> {
     INFO.with_borrow(|i| i.as_ref().map(line))
 }
 fn line(i: &Info) -> String {
+    if i.off { return t!("Git выключен", "Git is off here", pt: "Git desligado aqui", es: "Git desactivado aquí").into(); }
     let mut s = i.branch.clone();
     if i.ahead > 0 { s += &format!(" \u{2191}{}", i.ahead); }
     if i.behind > 0 { s += &format!(" \u{2193}{}", i.behind); }
@@ -442,6 +535,14 @@ fn branches(root: &Path) -> Vec<String> {
 /// The Git submenu; the branches it lists, for `picked`.
 pub unsafe fn submenu() -> Option<(HMENU, Vec<String>)> {
     let i = INFO.with_borrow(|i| i.clone())?;
+    if i.off {
+        unsafe {
+            let m = CreatePopupMenu();
+            menu::item(m, TRUST as usize, "\u{E8FB}", t!("Включить для этого репозитория", "Turn on for this repository", pt: "Ligar neste repositório", es: "Activar en este repositorio"), false);
+            if let Some(up) = above(&i.root) { menu::item(m, TRUST_ALL as usize, "\u{E8B7}", &tf!("Включить для всего в {}", "Turn on for everything in {}", pt: "Ligar em tudo dentro de {}", es: "Activar en todo lo de {}", up.display()), false); }
+            return Some((m, vec![]));
+        }
+    }
     let list = branches(&i.root);
     unsafe {
         let m = CreatePopupMenu();
@@ -459,6 +560,8 @@ pub unsafe fn submenu() -> Option<(HMENU, Vec<String>)> {
             for (k, b) in list.iter().enumerate() { menu::item(sub, BRANCH as usize + k, "\u{E8AB}", b, *b == i.branch); }
             menu::submenu(m, "\u{E8AB}", t!("Сменить ветку", "Switch branch", pt: "Trocar de ramo", es: "Cambiar de rama"), sub);
         }
+        menu::sep(m);
+        menu::item(m, FORGET as usize, "\u{E711}", t!("Выключить Git здесь", "Turn Git off here", pt: "Desligar o Git aqui", es: "Desactivar Git aquí"), false);
         Some((m, list))
     }
 }
@@ -472,9 +575,14 @@ pub unsafe fn popup(h: HWND) {
 
 /// An id of `submenu` was picked; false: not one of them.
 pub fn picked(h: HWND, id: i32, list: &[String]) -> bool {
-    if !(COMMIT..=STAGE_ALL).contains(&id) && id < BRANCH { return false; }
+    if !(COMMIT..=FORGET).contains(&id) && id < BRANCH { return false; }
     let Some(i) = INFO.with_borrow(|i| i.clone()) else { return true };
     match id {
+        TRUST | TRUST_ALL | FORGET => {
+            if let Err(e) = set_trust(&i.root, id) { super::warn(h, &e.to_string()); }
+            ask(h, &super::cur_dir());
+        }
+        _ if i.off => {}
         // the Windows tools do not open Linux repositories: a terminal there
         COMMIT if linux(&i.root) => terminal(&i.root, &["commit"]),
         HISTORY if linux(&i.root) => terminal(&i.root, &["log", "--graph", "--oneline", "--decorate", "--all"]),
@@ -493,7 +601,7 @@ pub fn picked(h: HWND, id: i32, list: &[String]) -> bool {
 
 /// What a file's menu offers.
 pub fn file_items(paths: &[PathBuf]) -> Vec<(u32, &'static str)> {
-    let Some(root) = INFO.with_borrow(|i| i.as_ref().map(|i| i.root.clone())) else { return vec![] };
+    let Some(root) = INFO.with_borrow(|i| i.as_ref().filter(|i| !i.off).map(|i| i.root.clone())) else { return vec![] };
     if paths.is_empty() || !paths.iter().all(|p| p.starts_with(&root) && *p != root) { return vec![]; }
     let marks: Vec<_> = paths.iter().map(|p| p.file_name().and_then(|n| mark(&n.to_string_lossy()))).collect();
     let mut v = vec![];
@@ -507,7 +615,7 @@ pub fn file_items(paths: &[PathBuf]) -> Vec<(u32, &'static str)> {
 }
 
 pub fn file_picked(h: HWND, id: u32, paths: &[PathBuf]) {
-    let Some(root) = INFO.with_borrow(|i| i.as_ref().map(|i| i.root.clone())) else { return };
+    let Some(root) = INFO.with_borrow(|i| i.as_ref().filter(|i| !i.off).map(|i| i.root.clone())) else { return };
     let rel: Vec<String> = paths.iter().filter_map(|p| p.strip_prefix(&root).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).collect();
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).chain(rel.iter().cloned()).collect::<Vec<_>>();
     match id {
@@ -595,7 +703,7 @@ mod tests {
     fn config_is_tamed() {
         let (o, _) = tamed("filter.a.b.clean\nevil\0core.bare\nfalse\0core.worktree\n../../x\0remote.o.url\n//h/x\0extensions.refstorage\nreftable\0").unwrap();
         assert!(o.contains(&"filter.a.b.clean=".into()) && o.contains(&"filter.a.b.process=".into()));
-        for bad in ["core.worktree\n//h/s", "core.excludesfile\n:(optional)//h/s", "core.attributesfile\n%(prefix)//h/s", "diff.orderfile\n/\\h/s", "extensions.refstorage\nreftable://h/s", "extensions.new\n1", "include.path\nx", "includeif.gitdir:/.path\nx", "filter.x=y.clean\nevil"] {
+        for bad in ["core.worktree\n//h/s", "core.excludesfile\n:(optional)//h/s", "core.attributesfile\n%(prefix)//h/s", "diff.orderfile\n/\\h/s", "extensions.refstorage\nreftable://h/s", "extensions.new\n1", "include.path\nx", "lfs.extension.x.clean\nevil", "lfs.storage\n//h/s", "includeif.gitdir:/.path\nx", "filter.x=y.clean\nevil"] {
             assert!(tamed(&format!("{bad}\0")).is_none(), "{bad}");
         }
     }
@@ -647,6 +755,15 @@ mod tests {
     }
 
     #[test]
+    fn only_where_it_was_switched_on() {
+        let l = "=D:\\Dev\\One\n+D:\\Work\n";
+        let t = |p: &str| trusted_in(l, p);
+        assert_eq!((t(r"d:\dev\one"), t(r"D:\Dev\One\sub"), t(r"D:\Dev"), t(r"D:\Dev\Onemore")), (Some(true), None, None, None));
+        assert_eq!((t(r"D:\work\a\b"), t(r"D:\Work"), t(r"D:\Workshop")), (Some(false), Some(false), None));
+        assert_eq!(trusted_in("", r"D:\x"), None);
+    }
+
+    #[test]
     fn network_addresses_in_any_spelling() {
         for p in [r"\\h\s", "//h/s", r"\/h/s", r"/\h\s", r"\??\UNC\h\s", r"\\?\UNC\h\s"] { assert!(remote(p), "{p}"); }
         for p in ["", "/", r"C:\a", "/home/x", "../a", "a//b"] { assert!(!remote(p), "{p}"); }
@@ -688,6 +805,41 @@ mod tests {
         fs::write(root.join("good/.git/commondir"), "//nowhere.invalid/s\n").unwrap();
         assert!(look(&root).is_none());
         fs::remove_file(root.join("good/.git/commondir")).unwrap();
+        // the rules for the repository itself hold for one inside it, and neither's folder may be elsewhere
+        let c = root.join("good/.git/config");
+        let was = fs::read_to_string(&c).unwrap();
+        fs::write(&c, format!("{was}[extensions]\n\trefStorage = reftable://nowhere.invalid/s\n")).unwrap();
+        assert!(look(&root).is_none());
+        fs::write(&c, format!("{was}[core]\n\tworktree = ../../src\n")).unwrap();
+        assert!(look(&root).is_none());
+        fs::write(&c, format!("{was}[core]\n\tworktree = ../../good\n")).unwrap();
+        assert!(look(&root).is_some());
+        // a file that ends in a backslash does not swallow the start of the next
+        let dot = root.join(".git");
+        let main = fs::read_to_string(dot.join("config")).unwrap();
+        fs::write(dot.join("config"), format!("{main}[x]\n\ty = 1\\")).unwrap();
+        fs::write(dot.join("config.worktree"), "[include] path = //nowhere.invalid/x\n").unwrap();
+        assert!(look(&root).is_none());
+        fs::write(dot.join("config"), main).unwrap();
+        fs::remove_file(dot.join("config.worktree")).unwrap();
+        assert!(look(&root).is_some());
+        // a junction in place of a folder: not gone through
+        let j = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(dot.join("info").join("away")).arg(root.join("src")).creation_flags(NO_WINDOW).output().unwrap();
+        assert!(j.status.success());
+        assert!(look(&root).is_none());
+        fs::remove_dir(dot.join("info/away")).unwrap();
+        assert!(look(&root).is_some());
+        // a path in the index that is an address (git itself refuses to write one: put in by hand, the sum left out)
+        let index = fs::read(dot.join("index")).unwrap();
+        let at = index.windows(14).position(|w| w == b"src/deep/a.txt").unwrap();
+        let mut bad = index.clone();
+        bad[at..at + 14].copy_from_slice(b"//no.invalid/x");
+        let n = bad.len();
+        bad[n - 20..].fill(0); // git takes zeros for "no sum"
+        fs::write(dot.join("index"), bad).unwrap();
+        assert!(look(&root).is_none());
+        fs::write(dot.join("index"), index).unwrap();
+        assert!(look(&root).is_some());
         // a submodule, as the index has it
         g(&root, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,mod"]);
         fs::create_dir_all(root.join("mod")).unwrap();

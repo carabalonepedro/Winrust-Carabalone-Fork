@@ -198,7 +198,8 @@ fn landlock(roots: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
         .scope(Scope::from_all(ABI::V6))?
         .create()?;
     for r in roots {
-        set = set.add_rule(PathBeneath::new(PathFd::new(r)?, AccessFs::ReadFile | AccessFs::ReadDir))?;
+        let Ok(fd) = PathFd::new(r) else { continue }; // deleted or renamed since: nothing to allow, and no reason to end
+        set = set.add_rule(PathBeneath::new(fd, AccessFs::ReadFile | AccessFs::ReadDir))?;
     }
     if set.restrict_self()?.ruleset == RulesetStatus::NotEnforced {
         return Err("this kernel does not enforce it".into());

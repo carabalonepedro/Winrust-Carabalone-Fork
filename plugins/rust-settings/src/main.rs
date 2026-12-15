@@ -489,6 +489,7 @@ const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
 const MENU_PAGE: usize = 8;
+const NOTIFY_PAGE: usize = 10;
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -792,6 +793,7 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
         APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
+        NOTIFY_PAGE => Some(notify_rows()),
         _ => None,
     }
 }
@@ -1888,7 +1890,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0x02E0 => {
                 // WM_DPICHANGED: moved to a monitor with another scale; the fonts and the layout follow it
                 let dpi = winrust_common::dpi_changed(hwnd, wp, lp) as i32;
-                APP.with_borrow_mut(|a| a.dpi = dpi);
+                APP.with_borrow_mut(|a| {
+                    a.dpi = dpi;
+                    for f in std::mem::take(&mut a.fonts).into_iter().filter(|&f| f != 0) { DeleteObject(f as _); } // made anew at this size
+                });
                 refresh_fonts();
                 InvalidateRect(hwnd, null(), 0);
                 return 0;

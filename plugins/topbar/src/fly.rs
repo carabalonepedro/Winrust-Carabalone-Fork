@@ -234,6 +234,10 @@ fn all_apps() -> bool {
 fn pin_count() -> usize {
     PINNED.lock().unwrap().len()
 }
+/// The page shown: the last one when the one it was on is gone (its apps were unpinned).
+fn pin_page() -> usize {
+    PIN_PAGE.get().min(pin_count().div_ceil(PIN_COLS * PIN_ROWS).saturating_sub(1))
+}
 /// Rows of Recommended (two files each) that fit above the power buttons.
 fn rec_rows() -> usize {
     ((start_h() - START_FOOT - REC_Y) / REC_H).clamp(0, 3) as usize
@@ -1545,7 +1549,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 let (p, per) = (pin_count(), PIN_COLS * PIN_ROWS);
                 let x0 = (w - PIN_COLS as i32 * PIN_W) / 2;
                 for j in 0..per {
-                    let i = PIN_PAGE.get() * per + j;
+                    let i = pin_page() * per + j;
                     if i >= p {
                         break;
                     }
@@ -2326,7 +2330,11 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::Recent(i) => {
             let Some(f) = RECENT.lock().unwrap().get(i).cloned() else { return };
             close();
-            open(&f.path); // as the apps: never with the bar's elevated token
+            // aside: a file on a computer that is off holds up whoever asks for it
+            std::thread::spawn(move || unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                open(&f.path); // as the apps: never with the bar's elevated token
+            });
         }
         Act::Power(p) => {
             if p >= 2 && CONFIRM.get() != p as i32 {
@@ -3066,7 +3074,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     let pages = pin_count().div_ceil(PIN_COLS * PIN_ROWS) as i32;
                     let x0 = w / 2 - pages * 7;
                     for pg in 0..pages {
-                        let c = if pg as usize == PIN_PAGE.get() { pal().accent } else { mix(pal().bg, pal().dim, 0.6) };
+                        let c = if pg as usize == pin_page() { pal().accent } else { mix(pal().bg, pal().dim, 0.6) };
                         fill(dc, r(x0 + pg * 14 + 3, PIN_Y + PIN_ROWS as i32 * PIN_H + 2, x0 + pg * 14 + 9, PIN_Y + PIN_ROWS as i32 * PIN_H + 8), c, sc(3));
                     }
                 }
@@ -3364,7 +3372,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 // the hub's wheel turns the pages of pinned apps
                 let up = (wp >> 16) as i16 > 0;
                 let pages = pin_count().div_ceil(PIN_COLS * PIN_ROWS).max(1);
-                PIN_PAGE.set(if up { PIN_PAGE.get().saturating_sub(1) } else { (PIN_PAGE.get() + 1).min(pages - 1) });
+                PIN_PAGE.set(if up { pin_page().saturating_sub(1) } else { (pin_page() + 1).min(pages - 1) });
                 InvalidateRect(hw, null(), 0);
             } else if k == Kind::Start {
                 let up = (wp >> 16) as i16 > 0;

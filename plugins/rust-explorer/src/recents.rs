@@ -23,11 +23,18 @@ fn put_first(v: &mut Vec<PathBuf>, dir: &Path) {
     v.truncate(KEPT);
 }
 
+/// A network folder, also as a drive letter: not looked for, as a computer that is off would hold up the window, and a
+/// Linux one would be started.
+fn far(p: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let s = p.to_string_lossy();
+    s.starts_with(r"\\") || s.get(..2).is_some_and(|d| unsafe { GetDriveTypeW(super::w(&format!("{d}\\")).as_ptr()) } == 4) // DRIVE_REMOTE
+}
+
 /// At most `n` folders, the newest first, without those `skip` says are shown already.
 pub fn list(n: usize, skip: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     if !allowed() { return vec![]; }
-    // a network folder is not looked for: a computer that is off would hold up the window, and a Linux one would be started
-    read(&file()).into_iter().filter(|p| !skip(p) && (p.to_string_lossy().starts_with(r"\\") || p.is_dir())).take(n).collect()
+    read(&file()).into_iter().filter(|p| !skip(p) && (far(p) || p.is_dir())).take(n).collect()
 }
 
 /// Called every second or so with the folder shown; true: the list changed.

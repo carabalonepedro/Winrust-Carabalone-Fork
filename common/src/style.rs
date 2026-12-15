@@ -203,7 +203,7 @@ impl Flag {
     }
     fn get(&self, default: impl FnOnce() -> bool) -> bool {
         if self.val.load(Relaxed) == u8::MAX || now_ms().saturating_sub(self.at.load(Relaxed)) > 1000 {
-            let on = self.path().and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(default, |s| s.trim() == "1");
+            let on = self.path().and_then(|f| std::fs::read_to_string(f).ok()).filter(|s| !s.trim().is_empty()).map_or_else(default, |s| s.trim() == "1");
             self.val.store(on as u8, Relaxed);
             self.at.store(now_ms(), Relaxed);
         }
@@ -217,11 +217,11 @@ impl Flag {
             let _ = std::fs::write(f, if on { "1" } else { "0" });
         }
     }
-    /// Back to the default: the file goes, the next `get` asks the default again.
+    /// Back to the default: the file is emptied (were it gone, `shared_file` would bring an older version's back), the next `get` asks the default again.
     fn clear(&self) {
         self.val.store(u8::MAX, Relaxed);
-        if let Some(f) = self.path() {
-            let _ = std::fs::remove_file(f);
+        if let Some(f) = self.path().filter(|f| f.exists()) {
+            let _ = std::fs::write(f, "");
         }
     }
 }
@@ -485,7 +485,7 @@ fn save_colors(c: [u32; 7]) {
     let text = colors_text(&c, "\n");
     if let Some(f) = colors_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = if text.is_empty() { std::fs::remove_file(f) } else { std::fs::write(f, text) };
+        let _ = std::fs::write(f, text); // empty, not gone: `shared_file` would bring back the older version's
     }
     *COLORS.lock().unwrap() = c;
     COLORS_AT.store(now_ms(), Relaxed);

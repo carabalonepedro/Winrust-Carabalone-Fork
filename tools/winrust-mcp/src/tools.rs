@@ -221,6 +221,10 @@ fn search_text(p: &Policy, a: &Value) -> Result<Value, String> {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) {
             s.spawn(|| {
                 while let Some(path) = files.get(next.fetch_add(1, Relaxed)) {
+                    if t.elapsed() > MAX_TIME {
+                        full.store(true, Relaxed);
+                        break;
+                    }
                     let found = p.open_resolved(path).and_then(|(f, _)| content(f, MAX_GREP_FILE));
                     let Ok(text) = found else {
                         skipped.fetch_add(1, Relaxed);
@@ -229,7 +233,7 @@ fn search_text(p: &Policy, a: &Value) -> Result<Value, String> {
                     let lines: Vec<_> = text.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&want)).take(MAX_ITEMS).map(|(i, l)| (path, i + 1, l.trim().chars().take(300).collect::<String>())).collect();
                     let mut h = hits.lock().unwrap();
                     h.extend(lines);
-                    if h.len() >= MAX_ITEMS || t.elapsed() > MAX_TIME {
+                    if h.len() >= MAX_ITEMS {
                         full.store(true, Relaxed);
                         next.store(files.len(), Relaxed); // everybody stops
                     }

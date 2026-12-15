@@ -28,7 +28,7 @@
   <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
 </p>
 
-<p align="center"><a href="README.md">English</a> | <a href="README.ru.md">Русский</a> | <a href="README.ja.md">日本語</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh.md">简体中文</a> | <b>한국어</b></p>
+<p align="center"><a href="README.upstream.md">English</a> | <a href="README.ru.md">Русский</a> | <a href="README.ja.md">日本語</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh.md">简体中文</a> | <b>한국어</b></p>
 
 ![Ruby 테마의 WinRust 작업 표시줄과 설정 메뉴](docs/screenshots/taskbar.webp)
 

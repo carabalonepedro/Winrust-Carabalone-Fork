@@ -17,7 +17,7 @@ e os créditos originais continuam aqui. Este fork não é do autor original nem
 | OneDrive no explorador | Uma conta; pastas contavam 0 bytes | Todas as contas; tamanho certo; "só na nuvem" na coluna Tipo |
 | OneDrive em debloat, "atualizador único" e perfil Jogo | Atualização desligada, sincronização fechada | Não é mais tocado |
 | Prévia no explorador | Imagem perto do ponteiro | Também um painel à direita (Alt+P) com imagem, vídeo, PDF, Office e texto, pelos visualizadores do Windows |
-| Git no explorador | Nada | Ramo, estado de cada arquivo e ações no menu, no Windows e no WSL |
+| Git no explorador | Nada | Ramo, estado de cada arquivo e ações no menu, no Windows e no WSL. Desligado até você ligar na pasta |
 | Ícones de código | Os do Windows | Os do Material Icon Theme (licença MIT): linguagens, ferramentas e Git |
 | Pastas recentes | Nada | Seção na barra lateral |
 | Marca "veio da internet" | Perdida ao extrair ZIP/7z | Repassada aos arquivos extraídos |

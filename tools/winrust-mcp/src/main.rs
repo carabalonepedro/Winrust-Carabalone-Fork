@@ -72,7 +72,8 @@ fn serve(r: &mut impl BufRead, w: &mut impl Write, mut f: impl FnMut(Value) -> i
             continue;
         }
         let reply = match serde_json::from_slice::<Value>(&line) {
-            Ok(m) => f(m)?,
+            Ok(m) if m.is_object() => f(m)?,
+            Ok(_) => Some(error(Value::Null, -32600, "one request at a time: batches are not supported")),
             Err(_) => Some(error(Value::Null, -32700, "parse error")),
         };
         if let Some(v) = reply {

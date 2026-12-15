@@ -2038,14 +2038,15 @@ unsafe fn win_meta(w: HWND) -> (String, HICON) {
 }
 
 thread_local! {
-    static FAMILY: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new()); // pid -> package family, "" if none
+    // pid -> package family, "" if none; asked again after a while, as Windows gives the number to another program
+    static FAMILY: RefCell<HashMap<u32, (std::time::Instant, String)>> = RefCell::new(HashMap::new());
 }
 
 /// The package family of a window's process (a Store app such as WhatsApp), lower-case; "" for an unpackaged one.
 unsafe fn pkg_family(w: HWND) -> String {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
-    if let Some(f) = FAMILY.with_borrow(|m| m.get(&pid).cloned()) {
+    if let Some(f) = FAMILY.with_borrow(|m| m.get(&pid).filter(|(t, _)| t.elapsed() < std::time::Duration::from_secs(4)).map(|(_, f)| f.clone())) {
         return f;
     }
     let p = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
@@ -2061,7 +2062,7 @@ unsafe fn pkg_family(w: HWND) -> String {
         if m.len() > 512 {
             m.clear();
         }
-        m.insert(pid, f.clone());
+        m.insert(pid, (std::time::Instant::now(), f.clone()));
     });
     f
 }

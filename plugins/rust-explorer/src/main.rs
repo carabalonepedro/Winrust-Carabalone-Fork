@@ -526,7 +526,10 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
             // next to the archive, in a new folder named after it; no progress yet (shortcut: fire and forget)
             let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
             let out = jobs::free_name(parent, &stem.to_string_lossy(), true);
-            std::thread::spawn(move || _ = zipx::extract_some(&arc, &names, &out));
+            std::thread::spawn(move || {
+                let _ = zipx::extract_some(&arc, &names, &out);
+                if out.exists() { let _ = zone::carry(&arc, &out); } // also what came out before an error
+            });
         }
         _ => {}
     }

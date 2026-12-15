@@ -44,7 +44,7 @@ pub fn well_formed(p: &str) -> Result<(), String> {
 pub fn canonical(p: &Path) -> Option<PathBuf> {
     // resolving a link that points at \\server\share makes Windows connect there and offer the user's NTLM hash: nothing is
     // followed until the path and every link on the way are known to stay on local drives
-    let lexical = plain(p).filter(|l| local_drive(l))?;
+    let lexical = resolve(Path::new(""), p).and_then(|p| plain(&p)).filter(|l| local_drive(l))?;
     local_links(&lexical, 0).then_some(())?;
     fs::canonicalize(&lexical).ok().and_then(|c| plain(&c)).filter(|c| local_drive(c))
 }
@@ -58,7 +58,7 @@ fn local_links(p: &Path, depth: u32) -> bool {
 /// cannot be read, or links go 16 deep. A relative target is resolved against where its link really is, so after a link
 /// the walk carries on from the link's target, never from the path as written.
 fn real(p: &Path, depth: u32) -> Option<PathBuf> {
-    use std::path::Component::{CurDir, ParentDir};
+    use std::path::Component::{CurDir, ParentDir, Prefix, RootDir};
     if depth > 16 {
         return None; // a loop, or too deep to be worth it
     }
@@ -67,6 +67,11 @@ fn real(p: &Path, depth: u32) -> Option<PathBuf> {
     for (i, c) in parts.iter().enumerate() {
         match c {
             CurDir => continue,
+            // not looked at: to Windows a bare `C:` is the current folder on that drive, which may well be a link
+            Prefix(_) | RootDir => {
+                at.push(c);
+                continue;
+            }
             ParentDir => {
                 at = resolve(&at, Path::new(".."))?;
                 continue;
@@ -262,6 +267,24 @@ mod tests {
         assert_eq!(r(r"C:\a", r"..\..\x"), None, "above the root");
         // a `..` never turns a local path into a share
         assert_eq!(r("", r"\\srv\share\..\..\x"), None);
+    }
+
+    /// Started from inside a junction, `C:` alone is that junction: it must not lead the walk elsewhere.
+    #[test]
+    fn the_drive_itself_is_never_a_link() {
+        let d = std::env::temp_dir().join(format!("wrmcp-cwd-{}", std::process::id()));
+        fs::create_dir_all(d.join("real")).unwrap();
+        fs::write(d.join(r"real\f.txt"), "x").unwrap();
+        let j = d.join("j");
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&j).arg(d.join("real")).output().unwrap().status.success());
+        let was = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&j).unwrap();
+        let got = real(&j.join("f.txt"), 0);
+        std::env::set_current_dir(was).unwrap();
+        assert_eq!(got, Some(d.join(r"real\f.txt")));
+        assert_eq!(canonical(&d.join(r"real\..\real\f.txt")), canonical(&d.join(r"real\f.txt")));
+        let _ = fs::remove_dir(&j);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

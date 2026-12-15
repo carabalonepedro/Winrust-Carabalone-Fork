@@ -4,13 +4,20 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Correções da revisão de código (15/12/2026)
+- **Feito:** "Extrair aqui" de dentro de um ZIP repassa a marca da internet; cores e ícones da bandeja voltam mesmo ao padrão; pasta recente em unidade de rede desligada não trava a janela; interruptores por app em Notificações; letras das Configurações ao mudar de monitor com outra escala; entalhe só segue o OpenBot da tela principal; abrir um Recomendado não trava a barra; grade de fixados vazia depois de desafixar; selo no app errado; sobras da versão oficial (`purge.exe`, `*.exe.old`) saem na instalação; cinco ajustes na ponte `winrust-mcp`.
+- **Falta ver na tela:** os interruptores de Notificações, a troca de monitor com escalas diferentes e os Recomendados.
+
 ### Git no explorador (rust-explorer)
 - **Feito:** usa o git que já está instalado (no Windows ou dentro da distribuição do WSL). Código: `plugins/rust-explorer/src/git.rs`.
   - Barra de status: ramo, commits a enviar/receber e quantos arquivos mudaram. Clicar ali abre o menu do Git.
   - Lista: cor e letra por arquivo (verde pronto para o commit, amarelo alterado, azul novo, vermelho conflito). Só na visão de detalhes.
   - Menu da pasta > Git: commit, preparar tudo, pull, push, fetch, histórico, página do repositório, trocar de ramo. Menu do arquivo: alterações, histórico, preparar ou tirar do commit.
   - No WSL, commit e histórico abrem num terminal, porque as janelas do Git do Windows não abrem repositórios do Linux.
-- **Segurança:** só olhar uma pasta não roda nada que veio com ela (`core.fsmonitor`, filtros) nem segue configuração que aponte para outro computador. Repositório com `[include]` na própria configuração fica sem Git no explorador. Pastas de rede também. E os que usam objetos de outro repositório (`git clone --shared` ou `--reference`). Nada do que o explorador lê sozinho pode baixar dados. A configuração é conferida fora do repositório antes de o Git entrar nele, e repositórios aninhados e submódulos são conferidos antes do `git status`. Com mais de 20 mil pastas novas, os arquivos novos deixam de ser marcados.
+- **Segurança:** o Git vem **desligado** e só roda onde você ligar: clique em "Git desligado aqui" na barra de status, ou menu da pasta > Git. Dá para ligar num repositório só ou em tudo dentro de uma pasta (a de cima, por exemplo `D:\Dev`). Sem isso o explorador só vê que existe um `.git`, sem chamar o Git. Motivo: os arquivos de um repositório conseguem fazer até um `git status` rodar programa, de mais jeitos do que dá para listar.
+  - Ligar uma pasta inteira não vale para repositório com a marca de baixado da internet: esse precisa ser ligado um a um.
+  - Nos ligados ainda valem as checagens de antes: configuração conferida fora do repositório, repositórios aninhados e submódulos conferidos, nada é baixado sozinho. Ficam sem Git os que têm `[include]` na própria configuração, os feitos com `git clone --shared` ou `--reference` e os de pastas de rede. Com mais de 20 mil pastas novas, os arquivos novos deixam de ser marcados.
+  - A lista fica em `%APPDATA%\rust-explorer\git-folders.txt`.
 - **Testado:** repositório com armadilhas e repositório de verdade no Ubuntu. **Falta ver na tela:** cores, menus, commit, pull, push e troca de ramo.
 
 ### Ícones de código e pastas recentes no explorador
@@ -95,14 +102,12 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - Na barra, cada monitor tem a sua barra, mas a escala é uma só para todas.
 - **Rótulos da área de trabalho:** usam GDI+ suavizado numa camada transparente. Passar para DirectWrite exige tratar o canal de transparência; fica para a revisão de design.
 
-### Instalador
-- **Pedido:** mexer no instalador. **A definir com o usuário** o que mudar.
-
 ### Atualização automática da versão oficial
 - **Conferido:** já está desligada. O fork não tem atualizador, e ao instalar apaga a tarefa `WinRust-update` do original, que rodava como SYSTEM. No PC ela não existe.
 
 ### Revisão de design (depois de implementar tudo)
 - **Tela inicial (Home) do explorador:** pedida para o redesign, com pastas recentes, fixados e o que mais couber. A lista de recentes já existe (`src/recents.rs`, guarda 30).
+- **Instalador:** as mudanças nele entram nesta mesma etapa. A definir com o usuário o que mudar.
 - **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.
 - **Widgets:** CPU, memória, Limites do Claude e os dos mods.
 - **Prévia da janela (peek):** funciona, mas o efeito do Windows (as outras janelas como vidro) ficou feio. Rever a transição, as miniaturas e talvez trocar pelo próprio desenho da barra (camada escurecida com `DwmRegisterThumbnail`).
