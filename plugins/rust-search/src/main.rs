@@ -684,8 +684,8 @@ fn task_xml(drive: char, exe: &str, sid: &str) -> String {
     )
 }
 
-/// Registers the boot task of one drive. First by the scheduler's own interface, after removing an older task of
-/// the same name; when that refuses, by PowerShell's cmdlet, which one PC answered with "The parameter is incorrect" while
+/// Registers the boot task of one drive. First by the scheduler's own interface, over an older task of the same
+/// name; when that refuses, the older one is removed and it is tried by PowerShell's cmdlet, which one PC answered with "The parameter is incorrect" while
 /// it worked on others. Both answers are reported. `flags`: 6 = create or update, 1 = only check the definition.
 fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
     let q = |s: &str| s.replace('\'', "''");
@@ -694,11 +694,11 @@ fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
         "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $n = '{TASK}-{drive}'; \
          try {{ \
            $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); $f = $svc.GetFolder('\\'); \
-           if (-not ${check}) {{ try {{ $f.DeleteTask($n, 0) }} catch {{ }} }}; \
            [void]$f.RegisterTask($n, '{xml}', {flags}, $null, $null, 5) \
          }} catch {{ \
            $first = $_.Exception.Message; \
            if (${check}) {{ [Console]::Error.Write($first); exit 1 }}; \
+           try {{ $f.DeleteTask($n, 0) }} catch {{ }}; \
            try {{ \
              $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
              $a = New-ScheduledTaskAction -Execute '{exe}' -Argument '-d {drive} --serve --allow {sid}'; \
@@ -708,6 +708,76 @@ fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
         xml = q(&task_xml(drive, exe, sid)),
         exe = q(exe),
     )
+}
+
+/// Stops every boot task of the search, the one of older versions too, and with `remove` deletes those not for a drive in
+/// `keep`. By the scheduler's own interface: one PC refuses PowerShell's cmdlets. Fails when one of them stays.
+fn old_tasks(remove: bool, keep: &[char]) -> String {
+    let keep: Vec<String> = keep.iter().map(|d| format!("'{TASK}-{d}'")).collect();
+    format!(
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         try {{ \
+           $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); $f = $svc.GetFolder('\\'); $keep = @({keep}); \
+           $mine = {{ @($f.GetTasks(1) | Where-Object {{ $_.Name -match '^{TASK}(-[A-Z])?$' -and $keep -notcontains $_.Name }} | ForEach-Object {{ $_.Name }}) }}; \
+           foreach ($n in (& $mine)) {{ \
+             try {{ $f.GetTask($n).Stop(0) }} catch {{ }}; \
+             if (${remove}) {{ try {{ $f.DeleteTask($n, 0) }} catch {{ }} }} \
+           }}; \
+           if (${remove}) {{ $left = @(& $mine); if ($left.Count) {{ throw ($left -join ', ') }} }} \
+         }} catch {{ [Console]::Error.Write('older tasks: ' + $_.Exception.Message); exit 1 }}; exit 0",
+        keep = keep.join(","),
+    )
+}
+
+/// Ends every search server that runs from `dir`, also one whose file an update renamed to rs.exe.old. They run as SYSTEM,
+/// which an administrator may only end with the debug privilege. A server left behind keeps its file and its pipe, and the
+/// new one gives up. Returns what to tell when one stays.
+fn end_servers(dir: &std::path::Path) -> String {
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+            TerminateProcess, WaitForSingleObject,
+        },
+    };
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    winrust_common::mem::enable_privilege("SeDebugPrivilege");
+    let dir = format!("{}\\", dir.to_string_lossy().to_lowercase());
+    let in_dir = |path: &str| path.to_lowercase().starts_with(&dir);
+    let mut left = String::new();
+    for pid in winrust_common::proc::pids("rs.exe").into_iter().filter(|&p| p != std::process::id()) {
+        unsafe {
+            // one handle for the look and the end: the number may go to another process in between
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+            if h.is_null() {
+                let e = GetLastError();
+                if winrust_common::proc::exe_path(pid).is_some_and(|p| in_dir(&p)) {
+                    left += &format!("; an older search (process {pid}) could not be ended (error {e})");
+                }
+                continue;
+            }
+            let (mut b, mut n) = ([0u16; 1024], 1024u32);
+            if QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut n) != 0
+                && in_dir(&String::from_utf16_lossy(&b[..n as usize]))
+            {
+                TerminateProcess(h, 0); // refused when it is already ending: only the wait tells
+                let e = GetLastError();
+                if WaitForSingleObject(h, 5000) != WAIT_OBJECT_0 {
+                    left += &format!("; an older search (process {pid}) did not end (error {e})");
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+    left
+}
+
+/// Does a search server answer for this drive? Only looks at the pipe, does not connect.
+fn serving(drive: char) -> bool {
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();
+    // an instance that is busy with a client exists too: that wait ends with a timeout instead of "not found"
+    unsafe { WaitNamedPipeW(name.as_ptr(), 1) != 0 || GetLastError() != ERROR_FILE_NOT_FOUND }
 }
 
 /// Starts a task now, three ways: the scheduler's own interface, PowerShell's cmdlet, schtasks. One PC answered the cmdlet
@@ -750,17 +820,36 @@ fn system_local() -> PathBuf {
         .join(r"System32\config\systemprofile\AppData\Local")
 }
 
-/// Starts the search of one drive now. When the scheduler refuses, the program runs until the next boot with the
-/// installer's administrator rights; the refusal is returned as a warning.
+/// Starts the search of one drive now and waits until it answers; a first look at a big slow disk may take longer than that
+/// and goes on. When the scheduler refuses, the program runs until the next boot with the installer's administrator rights.
+/// Returns a warning when it did not go as it should.
 fn start(drive: char, exe: &std::path::Path, sid: &str) -> Result<Option<String>, String> {
-    let Err(why) = ps(&start_script(&format!("{TASK}-{drive}"))) else { return Ok(None) };
+    let wait = |child: &mut Option<std::process::Child>| {
+        for _ in 0..100 {
+            if serving(drive) {
+                return Ok(true);
+            }
+            if let Some(Ok(Some(code))) = child.as_mut().map(|c| c.try_wait()) {
+                return Err(code);
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        Ok(false)
+    };
+    let last = || {
+        // the server's last line says why it gave up
+        let log = std::fs::read(install_dir().join(format!("serve-{drive}.log"))).unwrap_or_default();
+        String::from_utf8_lossy(&log).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no log").to_string()
+    };
+    let Err(why) = ps(&start_script(&format!("{TASK}-{drive}"))) else {
+        let up = wait(&mut None).unwrap_or(false);
+        return Ok((!up).then(|| format!("{drive}: started but does not answer yet: {}", last())));
+    };
     let args = ["-d", &drive.to_string(), "--serve", "--allow", sid];
-    let mut child =
-        detached(exe, &args, &[("LOCALAPPDATA", system_local())]).map_err(|e| format!("{why}; direct: {e}"))?;
-    thread::sleep(Duration::from_secs(1));
-    match child.try_wait() {
-        Ok(Some(code)) => Err(format!("{why}; direct: {code}, see serve-{drive}.log in {}", install_dir().display())),
-        _ => Ok(Some(why)),
+    let child = detached(exe, &args, &[("LOCALAPPDATA", system_local())]).map_err(|e| format!("{why}; direct: {e}"))?;
+    match wait(&mut Some(child)) {
+        Err(code) => Err(format!("{why}; direct: {code}, {}", last())),
+        Ok(_) => Ok(Some(why)),
     }
 }
 
@@ -782,26 +871,36 @@ fn install() -> Result<(), String> {
     if drives.is_empty() {
         return Err("no fixed NTFS drives found".into());
     }
-    let _ = ps(&format!(
-        "Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | Stop-ScheduledTask; Start-Sleep 1"
-    ));
+    // the tasks themselves stay until the new ones are in: a failure on the way must not leave the PC without a search
+    let mut notes = vec![];
+    notes.extend(ps(&old_tasks(false, &[])).err());
+    let left = end_servers(&install_dir());
     let dir = install_dir();
     let dst = dir.join("rs.exe");
     let me = env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e} (run as admin)", dir.display()))?;
     if me.canonicalize().ok() != dst.canonicalize().ok() {
-        // stopping the task only asks for the end of its process, which holds the file until it is gone
-        winrust_common::proc::kill_exe(&dst);
         winrust_common::proc::copy_over(&me, &dst).map_err(|e| format!("copy to {}: {e}", dst.display()))?;
     }
-    ps(&format!("Unregister-ScheduledTask -TaskName {TASK} -Confirm:$false -ErrorAction SilentlyContinue; exit 0"))?;
     for d in &drives {
         ps(&register_script(*d, &dst.to_string_lossy(), &sid, 6))?;
     }
+    notes.extend(ps(&old_tasks(true, &drives)).err());
+    let mut failed = vec![];
     for d in &drives {
-        if let Some(why) = start(*d, &dst, &sid)? {
-            println!("warning: {why}"); // the installer puts these lines in its log
+        match start(*d, &dst, &sid) {
+            Ok(why) => notes.extend(why),
+            Err(e) => failed.push(e),
         }
+    }
+    if failed.len() == drives.len() {
+        return Err(format!("{}{left}", failed.join(" | ")));
+    }
+    // the installer puts these lines in its log
+    notes.extend(failed);
+    notes.extend((!left.is_empty()).then(|| left.trim_start_matches("; ").to_string()));
+    for n in notes {
+        println!("warning: {}", n.split_whitespace().collect::<Vec<_>>().join(" "));
     }
     let names: Vec<String> = drives.iter().map(|d| format!("{d}:")).collect();
     println!(
@@ -813,11 +912,11 @@ fn install() -> Result<(), String> {
 }
 
 fn uninstall() -> Result<(), String> {
-    ps(&format!(
-        "Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-ScheduledTask -InputObject $_; Unregister-ScheduledTask -InputObject $_ -Confirm:$false }}; Start-Sleep 1"
-    ))?;
-    winrust_common::proc::kill_exe(&install_dir().join("rs.exe")); // one started without the task
-    thread::sleep(Duration::from_millis(500));
+    ps(&old_tasks(true, &[]))?;
+    let left = end_servers(&install_dir());
+    if !left.is_empty() {
+        return Err(left.trim_start_matches("; ").to_string());
+    }
     let _ = std::fs::remove_dir_all(install_dir());
     // the service's saved indexes live in SYSTEM's profile
     let _ = std::fs::remove_dir_all(system_local().join("rs-search"));
@@ -932,6 +1031,32 @@ mod tests {
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         assert!(t.elapsed() < Duration::from_secs(5), "waited {:?}", t.elapsed());
+    }
+
+    /// An update renames the file of a server that still runs; that one must be found and ended too, and no other.
+    #[test]
+    fn ends_the_servers_of_one_folder_only() {
+        let base = env::temp_dir().join(format!("rs-end-{}", std::process::id()));
+        let run = |sub: &str| {
+            let d = base.join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            let exe = d.join("rs.exe");
+            std::fs::copy(system_local().join(r"..\..\..\..\ping.exe"), &exe).unwrap();
+            (detached(&exe, &["-n", "30", "127.0.0.1"], &[]).unwrap(), exe)
+        };
+        let ((mut mine, exe), (mut other, _)) = (run("rs-search"), run("rs-search2"));
+        std::fs::rename(&exe, exe.with_extension("exe.old1")).unwrap();
+        let left = end_servers(&base.join("rs-search"));
+        let (ended, alive) = (mine.try_wait().unwrap().is_some(), other.try_wait().unwrap().is_none());
+        let _ = (mine.kill(), mine.wait(), other.kill(), other.wait());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(left.is_empty(), "{left}");
+        assert!(ended && alive, "ended {ended}, other alive {alive}");
+    }
+
+    #[test]
+    fn a_drive_without_a_server_does_not_answer() {
+        assert!(!serving('?'));
     }
 
     #[test]
