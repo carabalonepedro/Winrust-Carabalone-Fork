@@ -40,7 +40,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Mostrar a janela ao passar o mouse na miniatura (peek)
 - **Feito:** com o mouse parado meio segundo numa miniatura, a janela aparece na tela e as outras ficam transparentes. Passar para outra troca na hora; sair ou clicar desfaz. Usa a mesma chamada do DWM que o Explorer (exportação 113 do dwmapi.dll, tipo 3).
-- **Visto na tela:** não aparece. Um teste fora da barra mostrou que o DWM aceita a chamada e a tela muda, então o problema está na barra. Cada vez que a prévia liga ou desliga, e o motivo, vão para `%LOCALAPPDATA%\WinRust\peek.log`.
+- **Visto na tela:** funciona (a espera de meio segundo recomeçava a cada 150 ms; corrigido). O visual ficou ruim e entra na revisão de design.
 
 ### Fundo do pedido de confirmação (UAC)
 - **Pedido:** quando o UAC pede confirmação, o fundo fica todo preto. No Windows, a tela atrás fica escurecida e translúcida.
@@ -62,6 +62,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 ### Revisão de design (depois de implementar tudo)
 - **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.
 - **Widgets:** CPU, memória, Limites do Claude e os dos mods.
+- **Prévia da janela (peek):** funciona, mas o efeito do Windows (as outras janelas como vidro) ficou feio. Rever a transição, as miniaturas e talvez trocar pelo próprio desenho da barra (camada escurecida com `DwmRegisterThumbnail`).
 - **Selos dos apps:** hoje usam a cor de destaque, com pouco contraste. Rever cor, tamanho e borda junto com o resto (referência: o selo vermelho do Windows 11).
 
 ## Resíduos no PC do usuário (não precisam de código)

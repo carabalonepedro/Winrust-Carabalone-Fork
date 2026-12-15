@@ -281,7 +281,7 @@ mod peek {
             if !SHOWN.get().is_null() {
                 log(&format!("pointer off the cards (card {k:?}, window {:?}, minimized {})", w.map(|w| w as usize), w.is_some_and(|w| IsIconic(w) != 0)));
             }
-            end();
+            stop(); // the time resting on a card keeps counting: only a new card starts it again
         } else if want != SHOWN.get() {
             match live() {
                 Some(f) => {
@@ -294,8 +294,19 @@ mod peek {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn resting() -> (usize, u64) {
+        RESTING.get()
+    }
+
+    /// The previews closed or a card was clicked: the peek ends and the next rest starts from zero.
     pub(super) unsafe fn end() {
         RESTING.set((usize::MAX, 0));
+        stop();
+    }
+
+    /// Ends the peek, if one is on.
+    unsafe fn stop() {
         if !SHOWN.replace(null_mut()).is_null() {
             if let Some(f) = live() {
                 let hr = f(0, null_mut(), null_mut(), 3, 0);
@@ -430,6 +441,22 @@ mod tests {
 
 #[cfg(test)]
 mod peek_live {
+    #[test]
+    fn resting_keeps_counting_until_the_peek_starts() {
+        unsafe {
+            let pv = std::ptr::null_mut();
+            let w = super::GetDesktopWindow(); // a window that is never minimized; with no DWM export loaded nothing shows
+            super::peek::end();
+            super::peek::track(pv, Some(0), Some(w));
+            let first = super::peek::resting();
+            assert_eq!(first.0, 0, "the card the pointer rests on was forgotten");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            super::peek::track(pv, Some(0), Some(w)); // the next tick, still before the delay
+            assert_eq!(super::peek::resting(), first, "the rest started over");
+            super::peek::end();
+        }
+    }
+
     use super::*;
 
     #[test]
