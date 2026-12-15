@@ -111,3 +111,6 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Ponte de IA e links para a rede:** um atalho ou junção apontando para `\\servidor\pasta` fazia o Windows se conectar ao servidor e enviar o hash NTLM do usuário só de resolver o caminho. Agora nenhum caminho é resolvido sem antes conferir, sem segui-los, que todos os links do caminho ficam em discos locais.
 - **Ilha junto com a do OpenBot:** com o modo entalhe, o entalhe emoldura a ilha flutuante do OpenBot (lida pela acessibilidade do Windows, sem enviar nada a ele), segue o tamanho dela e abre por cima quando o usuário interage com o WinRust.
 - **Ponte de IA, `..` em links:** o `..` de um alvo de link é resolvido pelo nome, como o Windows faz, e um link que não pode ser lido é recusado.
+- **Notificações sem piscar:** a página própria Notificações no rust-settings substitui a do Windows, que exigia emprestar o Explorer como shell.
+- **Blocos das configurações rápidas:** um nome longo ("Economia de energia") usa um tamanho menor ou duas linhas, medido com a mesma fonte do desenho.
+- **Janelas maximizadas:** ao reajustar uma após mudança da área de trabalho, a barra força o recálculo da moldura; as mudanças vão para `%LOCALAPPDATA%\WinRust\work-area.log`.

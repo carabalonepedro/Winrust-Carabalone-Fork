@@ -11,12 +11,16 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - se a hora cabe na asa em 125 % e 150 %;
   - o comportamento com a barra no topo (lá a moldura não é usada, porque o entalhe fica abaixo da barra).
 
-## A fazer
+### Página própria de notificações
+- **Feito:** "Configurações de notificação" (menu do relógio) e qualquer `ms-settings:notifications` abrem a página Notificações do rust-settings. Ela tem o liga/desliga geral, tela de bloqueio, som e um interruptor por app, sem trocar de shell.
+- **Falta ver na tela:** se as mudanças valem na hora para todos os apps (são os mesmos valores que o app Configurações grava) e se os nomes dos apps aparecem certos.
 
-### Piscadas ao abrir "Configurações de notificações"
-- **Causa:** as Configurações do Windows só abrem com o Explorer como shell. O WinRust encerra o próprio painel da área de trabalho, sobe o Explorer, espera o shell e depois devolve. Isso vem do projeto original (`common/src/settings.rs`, `run()`).
-- **O que o fork piorou:** encerrar e religar o `ShellAppRuntime` (correção da tela preta) alonga a troca e soma piscadas.
-- **Correção completa:** uma página própria de notificações no rust-settings, que liga e desliga as notificações por app pelo registro (`HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings`). Ela não precisa do shell do Explorer. O item do menu passa a abri-la.
+### Faixa branca embaixo do WhatsApp maximizado
+- **Hipótese:** o Explorer, por baixo, devolve a área de trabalho para a tela inteira; o Windows estica as janelas maximizadas e a barra encolhe de volta. O WhatsApp (WinUI/WebView2) não refaz o layout.
+- **Feito:** ao reajustar uma janela maximizada, a barra também pede o recálculo da moldura (`SWP_FRAMECHANGED`), e cada mudança de área de trabalho vai para `%LOCALAPPDATA%\WinRust\work-area.log`.
+- **Falta:** quando a faixa aparecer, conferir o log para confirmar a hipótese.
+
+## A fazer
 
 ### Selos de notificação na barra (como o do WhatsApp)
 - **Pedido:** o número ou ponto de não lidas sobre o ícone, como na barra do Windows.

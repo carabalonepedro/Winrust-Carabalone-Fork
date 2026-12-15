@@ -1163,10 +1163,26 @@ unsafe fn set_work_area(mut want: RECT) {
     let cur = mi.rcWork;
     if (cur.left, cur.top, cur.right, cur.bottom) != (want.left, want.top, want.right, want.bottom) {
         // SPIF_SENDCHANGE waits for every top-level window (took ~3 s, #94): set quietly and post the notice instead
+        work_log(&format!("área de trabalho {:?} -> {:?}", (cur.left, cur.top, cur.right, cur.bottom), (want.left, want.top, want.right, want.bottom)));
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut want as *mut _ as *mut _, 0);
         PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0);
         EnumWindows(Some(fit_maximized), &want as *const RECT as isize);
     }
+}
+
+/// The work-area changes and the windows refit, with the time, in %LOCALAPPDATA%\WinRust\work-area.log (the last 200
+/// lines): what happened when a maximized window shows a blank band.
+fn work_log(line: &str) {
+    let Some(f) = std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("WinRust").join("work-area.log")) else { return };
+    let _ = std::fs::create_dir_all(f.parent().unwrap());
+    let old = std::fs::read_to_string(&f).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    let keep = lines.len().saturating_sub(199);
+    lines.drain(..keep);
+    let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+    let stamp = format!("{:02}/{:02} {:02}:{:02}:{:02}", st.wDay, st.wMonth, st.wHour, st.wMinute, st.wSecond);
+    let _ = std::fs::write(&f, lines.iter().map(|l| format!("{l}\n")).collect::<String>() + &format!("{stamp} {line}\n"));
 }
 
 /// Explorer and display changes can reset the work area after the bar has already claimed its edge.
@@ -1203,7 +1219,10 @@ unsafe extern "system" fn fit_maximized(h: HWND, lp: isize) -> i32 {
     let f =GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER); // a maximized window overhangs by its border
     let n = RECT { left: r.left.max(want.left - f), top: r.top.max(want.top - f), right: r.right.min(want.right + f), bottom: r.bottom.min(want.bottom + f) };
     if (n.left, n.top, n.right, n.bottom) != (r.left, r.top, r.right, r.bottom) && n.right > n.left && n.bottom > n.top {
-        SetWindowPos(h, null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        // FRAMECHANGED: WinUI and WebView2 apps (WhatsApp) can keep laying out for the old size after a resize from outside,
+        // leaving a blank band until they are restored and maximized again; a frame change makes them measure again
+        SetWindowPos(h, null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        work_log(&format!("ajustada a janela maximizada {h:?}: {:?} -> {:?}", (r.left, r.top, r.right, r.bottom), (n.left, n.top, n.right, n.bottom)));
     }
     fit_normal(h);
     1

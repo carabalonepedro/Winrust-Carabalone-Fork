@@ -329,6 +329,8 @@ fn own_page(uri: &str) -> Option<&'static str> {
         "ms-settings:appsfeatures" => Some("apps"),
         "ms-settings:windowsupdate" => Some("update"),
         "ms-settings:about" => Some("about"),
+        // the page of our own: Windows' needs Explorer lent as the shell, which flickers and takes seconds
+        "ms-settings:notifications" => Some("notifications"),
         _ => None,
     }
 }
@@ -387,6 +389,7 @@ mod tests {
         assert_eq!(own_page("ms-settings:personalization-background"), None);
         assert_eq!(own_page("ms-settings:network-wifi"), Some("network"));
         assert_eq!(own_page("ms-settings:bluetooth"), Some("bluetooth"));
+        assert_eq!(own_page("ms-settings:notifications"), Some("notifications"));
         assert_eq!(own_page("ms-settings:network-mobilehotspot"), Some("network"));
         assert_eq!(own_page("ms-settings:windowsupdate"), Some("update"));
         assert_eq!(own_page("ms-settings:easeofaccess"), None);

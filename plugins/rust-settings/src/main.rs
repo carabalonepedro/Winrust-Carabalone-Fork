@@ -22,6 +22,7 @@ mod ext;
 mod hotspot;
 mod menu;
 mod net;
+mod notify;
 mod power;
 mod sys;
 mod wifi;
@@ -71,6 +72,8 @@ enum Row {
     Wifi(wifi::Net, String),
     /// A right-click menu extension: its switch blocks or unblocks the CLSID.
     Menu(menu::Entry),
+    /// An app's notifications: its switch turns them on or off.
+    Notify(notify::Entry),
     /// An optional Windows update (id, title, picked): its switch picks it for "Install selected".
     Optional(String, String, bool),
 }
@@ -222,7 +225,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 10] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"]];
+const PAGE_KEYS: [&[&str]; 11] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"], &["notification"]];
 
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 fn page_for(arg: &str) -> usize {
@@ -756,6 +759,18 @@ fn wu_rows() -> Vec<Row> {
     rows
 }
 
+fn notify_rows() -> Vec<Row> {
+    let mut rows = vec![
+        Row::Header(t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", fr: "Notifications", tr: "Bildirimler", tw: "通知").into()),
+        toggle_row(t!("Уведомления от приложений", "Notifications from apps", ja: "アプリからの通知", pt: "Notificações de apps", zh: "来自应用的通知", es: "Notificaciones de aplicaciones", de: "Benachrichtigungen von Apps", fr: "Notifications des applications", tr: "Uygulama bildirimleri", tw: "來自應用程式的通知"), notify::PUSH, "ToastEnabled", 1, 1),
+        toggle_row(t!("Показывать на экране блокировки", "Show on the lock screen", ja: "ロック画面に表示する", pt: "Mostrar na tela de bloqueio", zh: "在锁屏界面上显示", es: "Mostrar en la pantalla de bloqueo", de: "Auf dem Sperrbildschirm anzeigen", fr: "Afficher sur l’écran de verrouillage", tr: "Kilit ekranında göster", tw: "在鎖定畫面上顯示"), notify::SETTINGS, "NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK", 1, 1),
+        toggle_row(t!("Звук уведомлений", "Play a sound", ja: "通知音を鳴らす", pt: "Tocar um som", zh: "播放声音", es: "Reproducir un sonido", de: "Ton wiedergeben", fr: "Émettre un son", tr: "Ses çal", tw: "播放音效"), notify::SETTINGS, "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 1, 1),
+        Row::Header(t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用", es: "Aplicaciones", de: "Apps", fr: "Applications", tr: "Uygulamalar", tw: "應用程式").into()),
+    ];
+    rows.extend(notify::entries().into_iter().map(Row::Notify));
+    rows
+}
+
 fn menu_rows() -> Vec<Row> {
     let list = menu::entries();
     let mut rows = vec![
@@ -824,6 +839,7 @@ fn pages() -> Vec<Page> {
                 Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
             ],
         },
+        Page { title: t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", fr: "Notifications", tr: "Bildirimler", tw: "通知").into(), rows: notify_rows() },
     ]
 }
 
@@ -1142,6 +1158,10 @@ unsafe fn paint(hwnd: HWND) {
                         text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(inner, r, Some(e.on));
                     }
+                    Row::Notify(e) => {
+                        text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
+                        switch(inner, r, Some(e.on));
+                    }
                     Row::Optional(_, title, on) => {
                         text(mem, body, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(inner, r, Some(*on));
@@ -1352,6 +1372,7 @@ unsafe fn paint(hwnd: HWND) {
 
 enum Act {
     Menu(String, bool),
+    Notify(String, bool),
     Page(usize),
     Flip(&'static str, &'static str, u32),
     Do(Op),
@@ -1395,6 +1416,7 @@ fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             }
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
             Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
+            Row::Notify(e) => Some(Act::Notify(e.id.clone(), !e.on)),
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
@@ -2131,6 +2153,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             }
                         }
                     }
+                    Some(Act::Notify(id, on)) => {
+                        notify::set(&id, on);
+                        refresh_page(hwnd);
+                    }
                     Some(Act::Menu(clsid, on)) => {
                         menu::set(&clsid, on);
                         refresh_page(hwnd);
@@ -2300,6 +2326,7 @@ mod tests {
         assert_eq!(gb(16 << 30), "16.0 GB");
         assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (9, 0, 0, 0));
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
+        assert_eq!(page_for("notifications"), 10);
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
     }

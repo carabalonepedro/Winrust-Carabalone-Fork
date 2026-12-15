@@ -1205,6 +1205,17 @@ fn parse_order(s: &str) -> [u8; TILES as usize] {
 // One quick-settings tile: 104 x 84, and the 8 px gap between tiles.
 const TILE_W: i32 = 104;
 const TILE_H: i32 = 84;
+const TILE_LABEL_W: i32 = TILE_W - 12 - 4; // a tile's name: from its left padding to just short of its edge
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LabelFit {
+    One(i32), // one line at this size (13 or 12 px)
+    Two,      // two lines at 12 px
+}
+
+fn label_fit(w13: i32, w12: i32, room: i32) -> LabelFit {
+    if w13 <= room { LabelFit::One(13) } else if w12 <= room { LabelFit::One(12) } else { LabelFit::Two }
+}
 const TILE_DX: i32 = TILE_W + 8;
 const TILE_DY: i32 = TILE_H + 8;
 
@@ -2384,11 +2395,32 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     SelectObject(dc, f_gs);
                     text(dc, "\u{E76C}", mr, if over == Some(m) { pal().text } else { mix(pal().text, base, 0.45) }, DT_CENTER);
                 }
-                SelectObject(dc, f_semi);
-                text(dc, label.as_str(), r(tl + 12, tt + 47, tl + 100, tt + 63), pal().text, DT_LEFT);
-                if !sub.is_empty() {
-                    SelectObject(dc, f_tiny);
-                    text(dc, sub, r(tl + 12, tt + 62, tl + 100, tt + 76), pal().dim, DT_LEFT);
+                // a long name ("Economia de energia") first takes a size smaller, then two lines; with two lines the state
+                // line goes, the tile's colour already says on or off
+                let fits = |f| {
+                    // measured as drawn: the same font and DirectWrite, so no other measure can disagree
+                    SelectObject(dc, f);
+                    let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    let w = wide(label);
+                    winrust_common::text::draw_text(dc, w.as_ptr(), -1, &mut cr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                    cr.right - cr.left
+                };
+                match label_fit(fits(f_semi), fits(f_label), sc(TILE_LABEL_W)) {
+                    LabelFit::One(px) => {
+                        SelectObject(dc, if px == 13 { f_semi } else { f_label });
+                        text(dc, label.as_str(), r(tl + 12, tt + 47, tl + 12 + TILE_LABEL_W, tt + 63), pal().text, DT_LEFT);
+                        if !sub.is_empty() {
+                            SelectObject(dc, f_tiny);
+                            text(dc, sub, r(tl + 12, tt + 62, tl + 12 + TILE_LABEL_W, tt + 76), pal().dim, DT_LEFT);
+                        }
+                    }
+                    LabelFit::Two => {
+                        SelectObject(dc, f_label);
+                        SetTextColor(dc, pal().text);
+                        let mut lr = r(tl + 12, tt + 46, tl + 12 + TILE_LABEL_W, tt + TILE_H - 4);
+                        let w = wide(label);
+                        winrust_common::text::draw_text(dc, w.as_ptr(), -1, &mut lr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    }
                 }
             }
             // sliders sit together on one card
@@ -3427,5 +3459,17 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+}
+
+#[cfg(test)]
+mod tile_label_tests {
+    use super::*;
+
+    #[test]
+    fn long_names_get_smaller_then_two_lines() {
+        assert_eq!(label_fit(70, 65, TILE_LABEL_W), LabelFit::One(13));
+        assert_eq!(label_fit(90, 82, TILE_LABEL_W), LabelFit::One(12));
+        assert_eq!(label_fit(130, 120, TILE_LABEL_W), LabelFit::Two);
     }
 }
