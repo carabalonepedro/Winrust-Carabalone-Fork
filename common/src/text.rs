@@ -189,9 +189,23 @@ unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32) -> 
     if w <= 0.0 || h <= 0.0 {
         return Some(height);
     }
+    let opaque = unsafe { GetBkMode(dc) } == OPAQUE.0 as i32;
+    // one line taller than its box (a 14 px row for 11 px text: DirectWrite's line keeps room for descenders and accents,
+    // GDI's is only the font's cell): the box grows to the line, the text kept centred, at the top or at the bottom as
+    // asked, or the bottom of a "g" and the top of an "É" were cut off. GDI let them spill past the box as well. An
+    // opaque background keeps its box: it is painted.
+    let mut bound = *r;
+    if flags & DT_SINGLELINE != 0 && !opaque && m.height > h {
+        let line = m.height.ceil() as i32;
+        let extra = line - (r.bottom - r.top);
+        let up = if flags & DT_VCENTER != 0 { extra / 2 } else if flags & DT_BOTTOM != 0 { extra } else { 0 };
+        bound.top -= up;
+        bound.bottom = bound.top + line;
+        unsafe { layout.SetMaxHeight(line as f32) }.ok()?;
+    }
+    let r = &bound;
     let c = unsafe { GetTextColor(dc) }.0;
     let rgb = |c: u32| D2D1_COLOR_F { r: (c & 0xFF) as f32 / 255.0, g: ((c >> 8) & 0xFF) as f32 / 255.0, b: ((c >> 16) & 0xFF) as f32 / 255.0, a: 1.0 };
-    let opaque = unsafe { GetBkMode(dc) } == OPAQUE.0 as i32;
     let bk = unsafe { GetBkColor(dc) }.0;
     unsafe {
         let keep = KeepAlpha::new(dc, r);
@@ -370,5 +384,36 @@ mod tests {
         assert_eq!(shown(&w("&Arquivo && mais"), 0), w("Arquivo & mais"));
         assert_eq!(shown(&w("a&"), 0), w("a"));
         assert_eq!(shown(&w("&Arquivo"), DT_NOPREFIX), w("&Arquivo"));
+    }
+
+    #[test]
+    fn a_short_box_does_not_cut_the_descenders() {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        // the same text in a 14 px row and in a 28 px one around the same centre: it must come out the same, not cut
+        let draw = |top: i32, bottom: i32, text: &str| unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let (w, h) = (160, 48);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            SelectObject(dc, bmp);
+            let face: Vec<u16> = "Segoe UI".encode_utf16().chain([0]).collect();
+            let font = CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            SelectObject(dc, font);
+            SetTextColor(dc, 0x00FF_FFFF);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let t: Vec<u16> = text.encode_utf16().collect();
+            let mut r = windows_sys::Win32::Foundation::RECT { left: 4, top, right: 156, bottom };
+            draw_text(dc, t.as_ptr(), t.len() as i32, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            let out = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>();
+            DeleteObject(font);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            out
+        };
+        for text in ["Desligado", "ÉÇgjpqy"] {
+            assert!(draw(17, 31, text) == draw(10, 38, text), "{text}: the 14 px row cut it");
+        }
     }
 }

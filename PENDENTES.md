@@ -20,6 +20,12 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Feito:** ao reajustar uma janela maximizada, a barra também pede o recálculo da moldura (`SWP_FRAMECHANGED`), e cada mudança de área de trabalho vai para `%LOCALAPPDATA%\WinRust\work-area.log`.
 - **Falta:** quando a faixa aparecer, conferir o log para confirmar a hipótese.
 
+### Outros usos de IFEO (mesma técnica que o antivírus marcou)
+- A pesquisa: o instalador bloqueia `SearchHost.exe` com `cmd.exe /c exit`.
+- O botão opcional da página Velocidade do rtaskmgr, que bloqueia processos do shell com `systray.exe`. Vem desligado.
+- O wintools, que substitui programas do Windows.
+- Por enquanto nenhum deles foi marcado, mas qualquer um pode ser. Decidir se ficam.
+
 ## A fazer
 
 ### Selos de notificação na barra (como o do WhatsApp)

@@ -114,3 +114,5 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Notificações sem piscar:** a página própria Notificações no rust-settings substitui a do Windows, que exigia emprestar o Explorer como shell.
 - **Blocos das configurações rápidas:** um nome longo ("Economia de energia") usa um tamanho menor ou duas linhas, medido com a mesma fonte do desenho.
 - **Janelas maximizadas:** ao reajustar uma após mudança da área de trabalho, a barra força o recálculo da moldura; as mudanças vão para `%LOCALAPPDATA%\WinRust\work-area.log`.
+- **rtaskmgr não substitui mais o Gerenciador de Tarefas:** o redirecionamento por IFEO `Debugger` foi removido porque antivírus o detectam como trojan (Kaspersky: `HEUR:Trojan.Multi.Ifeodeb.a`). O rtaskmgr fica no menu Iniciar, e o Ctrl+Shift+Esc abre o Gerenciador do Windows. Atualizar ou desinstalar apaga o redirecionamento de versões anteriores.
+- **Texto sem cortes embaixo:** numa linha mais baixa que a fonte (11 px numa faixa de 14 px), a caixa cresce até a altura da linha do DirectWrite. Antes, a perna do "g" e o acento do "É" eram cortados.

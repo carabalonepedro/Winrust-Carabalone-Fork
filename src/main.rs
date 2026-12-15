@@ -90,8 +90,8 @@ const PLUGINS: &[Plugin] = &[
     },
     Plugin {
         name: "rtaskmgr-win32",
-        desc: Tr("Диспетчер задач на Rust. Заменяет стандартный: Ctrl+Shift+Esc и запуск taskmgr.exe открывают его.", "A task manager in Rust. Replaces the stock one: Ctrl+Shift+Esc and launching taskmgr.exe open it.", "Rust 製のタスク マネージャー。標準のものを置き換えます: Ctrl+Shift+Esc や taskmgr.exe の起動でこちらが開きます。", "Um gerenciador de tarefas em Rust. Substitui o padrão: Ctrl+Shift+Esc e a execução do taskmgr.exe abrem este.", "用 Rust 写的任务管理器。取代系统自带的：Ctrl+Shift+Esc 和启动 taskmgr.exe 都会打开它。"),
-        warn: Tr("Стандартный диспетчер задач будет ЗАМЕНЁН: любой запуск taskmgr.exe откроет rtaskmgr-win32.", "The stock Task Manager will be REPLACED: any launch of taskmgr.exe opens rtaskmgr-win32.", "標準のタスク マネージャーが置き換えられます: taskmgr.exe を起動すると rtaskmgr-win32 が開きます。", "O Gerenciador de Tarefas padrão será SUBSTITUÍDO: qualquer execução do taskmgr.exe abre o rtaskmgr-win32.", "系统自带的任务管理器将被替换：任何启动 taskmgr.exe 的操作都会打开 rtaskmgr-win32。"),
+        desc: Tr("Диспетчер задач на Rust, в меню Пуск. Стандартный диспетчер Windows остаётся как есть.", "A task manager in Rust, in the Start menu. Windows' own Task Manager stays as it is.", "Rust 製のタスク マネージャー (スタート メニュー)。Windows のタスク マネージャーはそのまま残ります。", "Um gerenciador de tarefas em Rust, no menu Iniciar. O Gerenciador de Tarefas do Windows continua como está.", "用 Rust 写的任务管理器，在开始菜单中。Windows 自带的任务管理器保持不变。"),
+        warn: Tr("Ставится в Program Files\\rtaskmgr и в меню Пуск. Ctrl+Shift+Esc по-прежнему открывает диспетчер Windows.", "Goes to Program Files\\rtaskmgr and the Start menu. Ctrl+Shift+Esc still opens Windows' Task Manager.", "Program Files\\rtaskmgr とスタート メニューに入ります。Ctrl+Shift+Esc は引き続き Windows のタスク マネージャーを開きます。", "Vai para Program Files\\rtaskmgr e para o menu Iniciar. Ctrl+Shift+Esc continua abrindo o Gerenciador de Tarefas do Windows.", "安装到 Program Files\\rtaskmgr 和开始菜单。Ctrl+Shift+Esc 仍然打开 Windows 任务管理器。"),
         installed: tm_installed,
         actions: Some((tm_install, tm_uninstall)),
         settings: false,
