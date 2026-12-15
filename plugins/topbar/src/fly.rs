@@ -2326,7 +2326,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::Recent(i) => {
             let Some(f) = RECENT.lock().unwrap().get(i).cloned() else { return };
             close();
-            ShellExecuteW(null_mut(), wide("open").as_ptr(), f.path.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            open(&f.path); // as the apps: never with the bar's elevated token
         }
         Act::Power(p) => {
             if p >= 2 && CONFIRM.get() != p as i32 {

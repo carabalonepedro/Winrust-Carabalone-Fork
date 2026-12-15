@@ -3802,9 +3802,9 @@ unsafe fn open(path: &[u16]) {
     // cannot receive files dragged in from normal windows (UIPI), and PrtSc / Win+Shift+S (ms-screenclip:) do not work
     // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
     // host and does not become a shell or raise a taskbar.
-    if Command::new("explorer.exe").arg(&p).spawn().is_err() {
-        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
-    }
+    // No fallback to ShellExecuteW: it would open the file with this bar's admin token (a recent file's shortcut can
+    // point at any program). If explorer.exe cannot start, nothing opens.
+    let _ = Command::new("explorer.exe").arg(&p).spawn();
 }
 
 /// Starts the disk cleaner (rs-du, installed next to the task manager) elevated: it reads the raw volume.
