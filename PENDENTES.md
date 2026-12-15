@@ -20,11 +20,14 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Feito:** ao reajustar uma janela maximizada, a barra também pede o recálculo da moldura (`SWP_FRAMECHANGED`), e cada mudança de área de trabalho vai para `%LOCALAPPDATA%\WinRust\work-area.log`.
 - **Falta:** quando a faixa aparecer, conferir o log para confirmar a hipótese.
 
-### Outros usos de IFEO (mesma técnica que o antivírus marcou)
-- A pesquisa: o instalador bloqueia `SearchHost.exe` com `cmd.exe /c exit`.
-- O botão opcional da página Velocidade do rtaskmgr, que bloqueia processos do shell com `systray.exe`. Vem desligado.
-- O wintools, que substitui programas do Windows.
-- Por enquanto nenhum deles foi marcado, mas qualquer um pode ser. Decidir se ficam.
+### Outros usos de IFEO: removidos
+- **Feito:** o WinRust não grava mais nenhum "Debugger" de IFEO. O instalador apaga os que ele mesmo tinha gravado.
+  - **Busca:** o bloqueio do SearchHost por IFEO nem funcionava (o Windows inicia esse app por outro caminho). Quem fecha a busca do Windows continua sendo o rs-launcher, agora guiado por `HKLM\SOFTWARE\WinRust\search`.
+  - **Bloqueio do shell no rtaskmgr** (opcional, vem desligado): o botão só grava `HKLM\SOFTWARE\WinRust\rtaskmgr\ShellBlock`, e a barra fecha esses processos quando aparecem (a cada 3 s).
+  - **wintools:** não substitui mais os programas do Windows. Digitar notepad, calc, regedit, eventvwr, devmgmt.msc ou diskmgmt.msc no Executar ou na busca abre a versão do WinRust. Os atalhos no Iniciar e o "Abrir com" continuam.
+  - **Ctrl+Shift+Esc:** com o rtaskmgr instalado, a barra abre o gerenciador do WinRust (pelo teclado, sem IFEO).
+- **O que muda:** um programa que chame `notepad.exe` direto (por exemplo, "Editar" num menu) abre o Bloco de Notas do Windows.
+- **Falta ver na tela.**
 
 ### Widget "Limites do Claude"
 - **Visto na tela:** funciona. O visual dos widgets entra na revisão de design.
@@ -50,6 +53,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - No PC, o papel de parede está registrado, mas o tipo de fundo é **apresentação de slides** (`BackgroundType = 2`) e a cor de fundo é preta (`0 0 0`). O WinRust não mexe nisso.
 - **Teste para confirmar (o usuário faz):** em Configurações > Personalização > Plano de fundo, trocar para "Imagem" e abrir algo como administrador. Se o fundo do UAC aparecer, a causa é a apresentação. Aí a correção é escolher um fundo fixo ou ajustar a cor de fundo.
 - **Não é solução:** desligar `PromptOnSecureDesktop` tira a proteção da área segura.
+- **Papel de parede do dia:** o Destaque do Windows parou em 30/08 (quem roda ele é o Explorer). A barra agora tem "Uma imagem nova todo dia" em Configurações da barra > Widgets > Papel de parede. Ela usa a imagem do dia do Bing, guarda as últimas 7 em `%LOCALAPPDATA%\WinRust\daily` e troca o papel de parede sozinha. Ligar isso também tira a apresentação de slides, e o fundo do UAC deve voltar.
 
 ### Menu Iniciar como hub
 - **Feito:** sem nada digitado, o Iniciar mostra **Fixados** em grade (6 × 2, a rolagem troca a página) e **Recomendados** (os 6 arquivos abertos por último, da pasta Recentes, com "há 5 min"). O botão **Todos os apps ›** leva à lista de todos os apps em ordem, com a loja de mods e "‹ Voltar". Ao digitar, a busca funciona como antes. Se "Mostrar itens abertos recentemente" estiver desligado no Windows, os Recomendados não aparecem.

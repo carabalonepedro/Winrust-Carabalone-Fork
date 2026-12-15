@@ -36,6 +36,8 @@ mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod rem; // reminders of the calendar
 mod badges;
+mod daily; // a new wallpaper every day (Bing's image of the day)
+mod guard; // closes the shell processes the task manager was asked to block
 mod openbot; // OpenBot's floating island, which the notch frames
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod thumbs;
@@ -181,6 +183,7 @@ const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space wi
 const LANG_TIMER: usize = 10; // 9 is the charging animation
 const LANG_READY: u32 = WM_APP + 21; // a lang worker has a new label
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
+pub(crate) const TASK_MANAGER: u32 = WM_APP + 22; // posted by the keyboard hook: Ctrl+Shift+Esc, with WinRust's task manager installed
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
@@ -235,8 +238,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, ClaudeWidget }
-pub(crate) const OPTS: [(Opt, &str); 25] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, ClaudeWidget, DailyWallpaper }
+pub(crate) const OPTS: [(Opt, &str); 26] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -262,6 +265,7 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::IslandNotch, "topbar-island-notch.txt"), // 1: hangs from the top edge like a notch instead of floating
     (Opt::IslandSlim, "topbar-island-slim.txt"), // 1: folds into a thin line when nothing is going on
     (Opt::ClaudeWidget, "topbar-widget-claude.txt"), // 1: Claude's usage limits, with Claude Code's login
+    (Opt::DailyWallpaper, "topbar-daily-wallpaper.txt"), // 1: Bing's image of the day as the wallpaper
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -2124,6 +2128,12 @@ fn refresh_status() {
     let n = TICK.get();
     TICK.set(n + 1);
     rem::check(); // a reminder that fell due pops up
+    if opt(Opt::DailyWallpaper) != 0 {
+        daily::tick(unsafe { now_ms() });
+    }
+    if n % 3 == 0 {
+        guard::poll();
+    }
     unsafe {
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
@@ -4759,6 +4769,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
+        TASK_MANAGER => {
+            if let Some(exe) = run::task_manager() {
+                open(&wide(&exe));
+            }
+        }
         ALT_UP if wp == 2 => alt_close(SW.with_borrow(|(_, i)| *i)),
         ALT_UP => alt_done(wp == 1),
         TOAST => {

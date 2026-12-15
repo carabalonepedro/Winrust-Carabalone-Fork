@@ -121,3 +121,5 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Widget Limites do Claude:** mostra o uso dos limites de 5 horas e semanal com o login do Claude Code, sem novo login.
 - **Iniciar como hub:** Fixados em grade, Recomendados (arquivos recentes) e Todos os apps, como no Windows 11.
 - **Escala por monitor:** Configurações, Fotos e WizTree ficam nítidos ao mudar para um monitor com outra escala.
+- **Sem IFEO:** busca, wintools e o bloqueio do shell do rtaskmgr não usam mais "Debugger" de IFEO (o antivírus marca). Ctrl+Shift+Esc abre o gerenciador do WinRust pela barra.
+- **Papel de parede do dia:** a imagem do dia do Bing vira o papel de parede todo dia, no lugar do Destaque do Windows (que precisa do Explorer).

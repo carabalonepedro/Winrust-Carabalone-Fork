@@ -366,6 +366,12 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     crate::widgets::poll();
                 }))
                 .hint(t!("с входом Claude Code", "with Claude Code's sign-in", pt: "com o login do Claude Code", es: "con el inicio de sesión de Claude Code")),
+                head(t!("Обои", "Wallpaper", pt: "Papel de parede", es: "Fondo de pantalla")),
+                toggle(t!("Новая картинка каждый день", "A new picture every day", pt: "Uma imagem nova todo dia", es: "Una imagen nueva cada día"), crate::opt(Opt::DailyWallpaper) != 0, tb(|| {
+                    flip(Opt::DailyWallpaper);
+                    crate::daily::now();
+                }))
+                .hint(t!("картинка дня Bing, как «Windows: интересное»", "Bing's image of the day, like Windows Spotlight", pt: "a imagem do dia do Bing, como o Destaque do Windows", es: "la imagen del día de Bing, como Windows destacado")),
             ]
         }
         4 => vec![

@@ -35,6 +35,12 @@ pub(crate) unsafe fn run_box() {
     PostMessageW(h, WM_HOTKEY, 2, 0); // id 2: Run mode (1 is its Alt+Space)
 }
 
+/// WinRust's task manager (the rtaskmgr plugin), when installed.
+pub(crate) fn task_manager() -> Option<String> {
+    let p = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rtaskmgr\rtaskmgr-win32.exe");
+    p.is_file().then(|| p.to_string_lossy().into_owned())
+}
+
 /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
 pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n >= 0 {
@@ -78,6 +84,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+            // Ctrl+Shift+Esc opens WinRust's task manager, when it is installed (Windows' own otherwise)
+            if k.vkCode == VK_ESCAPE as u32 && held(VK_CONTROL) && held(VK_SHIFT) && !held(VK_MENU) && task_manager().is_some() {
+                if down0 {
+                    PostMessageW(BAR.load(Relaxed) as HWND, crate::TASK_MANAGER, 0, 0);
+                }
+                return 1;
+            }
             // Ctrl+Alt+T runs the same tiling action as the bar settings window, once per key press.
             if k.vkCode == b'T' as u32 {
                 if !down0 {

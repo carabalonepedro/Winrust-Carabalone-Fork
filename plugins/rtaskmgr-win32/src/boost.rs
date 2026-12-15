@@ -11,7 +11,7 @@ use std::{
     sync::Mutex,
 };
 use winapi::shared::minwindef::HKEY;
-use winapi::um::{winnt::{KEY_READ, REG_SZ}, winreg::*};
+use winapi::um::{winnt::{KEY_READ, REG_DWORD, REG_SZ}, winreg::*};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Id {
@@ -361,11 +361,6 @@ fn profile_off(donors: &[u32]) -> Result<String, String> {
 const SHELL_EXES: [&str; 4] = ["StartMenuExperienceHost.exe", "Widgets.exe", "WidgetService.exe", "PhoneExperienceHost.exe"];
 const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 
-/// Вместо процесса Windows запускает systray.exe: он ничего не показывает и сразу завершается.
-fn noop_debugger() -> String {
-    format!(r"{}\System32\systray.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
-}
-
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -387,33 +382,41 @@ fn ours(v: &str) -> bool {
     v.to_lowercase().ends_with(r"\system32\systray.exe")
 }
 
+/// Сам запрет: значение в реестре, по которому панель WinRust (topbar) закрывает эти процессы, как только они появляются.
+/// Раньше вместо них запускался systray.exe через IFEO "Debugger", но антивирусы считают это перехватом программ.
+const BLOCK_KEY: &str = r"SOFTWARE\WinRust\rtaskmgr";
+
 fn shell_blocked() -> bool {
-    SHELL_EXES.iter().all(|e| debugger(e).is_some_and(|d| ours(&d)))
+    let mut v = 0u32;
+    let mut len = 4u32;
+    let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w(BLOCK_KEY).as_ptr(), w("ShellBlock").as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut _, &mut len) };
+    rc == 0 && v == 1
 }
 
 fn shell_set(on: bool) -> Result<String, String> {
-    let mut n = 0;
+    // our old IFEO values go in both directions; someone else's Debugger stays
     for exe in SHELL_EXES {
-        let key = w(&format!(r"{IFEO}\{exe}"));
-        let cur = debugger(exe);
-        let rc = if on {
-            if cur.as_deref().is_some_and(|d| !ours(d)) {
-                continue; // чужой Debugger (отладчик, другая программа): не наш
-            }
-            let v = w(&noop_debugger());
-            let rc = unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), w("Debugger").as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32) };
-            processes().iter().filter(|p| p.1.eq_ignore_ascii_case(exe)).for_each(|p| { sys::kill(p.0); });
-            rc
-        } else if cur.as_deref().is_some_and(ours) {
-            unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), w("Debugger").as_ptr()) }
-        } else {
-            continue;
-        };
-        if rc != 0 {
-            return Err(tf!("{exe}: ошибка реестра {rc}", "{exe}: registry error {rc}", ja: "{exe}: レジストリ エラー {rc}", pt: "{exe}: erro de registro {rc}", zh: "{exe}：注册表错误 {rc}", es: "{exe}: error del registro {rc}", de: "{exe}: Registrierungsfehler {rc}", fr: "{exe} : erreur de registre {rc}", tr: "{exe}: kayıt defteri hatası {rc}", tw: "{exe}：登錄檔錯誤 {rc}"));
+        if debugger(exe).as_deref().is_some_and(ours) {
+            unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, w(&format!(r"{IFEO}\{exe}")).as_ptr(), w("Debugger").as_ptr()) };
         }
-        n += 1;
     }
+    let rc = if on {
+        let one = 1u32;
+        unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, w(BLOCK_KEY).as_ptr(), w("ShellBlock").as_ptr(), REG_DWORD, &one as *const u32 as *const _, 4) }
+    } else {
+        match unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, w(BLOCK_KEY).as_ptr(), w("ShellBlock").as_ptr()) } {
+            2 => 0, // already off
+            rc => rc,
+        }
+    };
+    if rc != 0 {
+        return Err(tf!("ошибка реестра {rc}", "registry error {rc}", ja: "レジストリ エラー {rc}", pt: "erro de registro {rc}", zh: "注册表错误 {rc}", es: "error del registro {rc}", de: "Registrierungsfehler {rc}", fr: "erreur de registre {rc}", tr: "kayıt defteri hatası {rc}", tw: "登錄檔錯誤 {rc}"));
+    }
+    if on {
+        // the ones running now close here; the bar closes them when they start again
+        processes().iter().filter(|p| SHELL_EXES.iter().any(|e| p.1.eq_ignore_ascii_case(e))).for_each(|p| { sys::kill(p.0); });
+    }
+    let n = SHELL_EXES.len();
     Ok(if on { tf!("заблокировано процессов: {n}", "{n} processes blocked", ja: "{n} 個のプロセスをブロックしました", pt: "{n} processos bloqueados", zh: "已阻止 {n} 个进程", es: "{n} procesos bloqueados", de: "{n} Prozesse blockiert", fr: "{n} processus bloqués", tr: "{n} işlem engellendi", tw: "已封鎖 {n} 個處理程序") } else { tf!("разблокировано процессов: {n}", "{n} processes unblocked", ja: "{n} 個のプロセスのブロックを解除しました", pt: "{n} processos desbloqueados", zh: "已解除阻止 {n} 个进程", es: "{n} procesos desbloqueados", de: "{n} Prozesse freigegeben", fr: "{n} processus débloqués", tr: "{n} işlemin engeli kaldırıldı", tw: "已解除封鎖 {n} 個處理程序") })
 }
 

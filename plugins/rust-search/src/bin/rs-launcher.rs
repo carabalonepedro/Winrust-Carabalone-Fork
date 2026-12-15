@@ -406,6 +406,7 @@ unsafe fn start_cmd(line: &str, admin: bool) -> bool {
         return true;
     }
     let (file, args) = run::control_applet(file, args);
+    let (file, args) = run::wintools(&file, &args, run::wintools_exe().as_deref()).unwrap_or((file, args));
     let file = run::past_alias(&file);
     if !admin && let Some(rx) = winrust_common::replacement_file_manager() {
         use winrust_common::files::{Target, windows_explorer};
@@ -2125,9 +2126,10 @@ fn main() {
         }
         load_mods(main);
         run_startups(&st(|s| s.mods.clone()));
-        // SearchHost is started by svchost as a packaged app, which ignores the IFEO block the installer sets: end it whenever it appears.
-        // Only when the installer's block is present (an uninstalled / unblocked setup must get its search back).
-        let blocked = winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));
+        // Windows' search UI (SearchHost) is ended whenever it appears, when the installer asked for it (an uninstalled
+        // setup gets its search back). Older installs marked that with an IFEO Debugger, which antivirus flags.
+        let blocked = winrust_common::reg::get_dword(r"HKLM\SOFTWARE\WinRust\search", "BlockSearchHost") == Some(1)
+            || winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));
         if blocked {
             std::thread::spawn(|| search_host_guard());
         }

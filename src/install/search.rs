@@ -6,6 +6,8 @@ pub(crate) const STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-search";
 pub(crate) const SB_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search";
 
 pub(crate) const SH_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe";
+/// Asks the launcher (rs-launcher) to end Windows' search UI whenever it appears.
+pub(crate) const BLOCK_KEY: &str = r"HKLM\SOFTWARE\WinRust\search";
 
 pub(crate) fn prog_dir() -> PathBuf {
     program_files().join("rs-search")
@@ -56,8 +58,13 @@ pub(crate) fn install() -> Result<(), String> {
         } else {
             WARN.lock().unwrap().push(t!("службы Windows Search (WSearch) нет в этой системе: шаг пропущен", "the Windows Search service (WSearch) does not exist on this system: step skipped", ja: "Windows Search サービス (WSearch) がこのシステムに存在しません: 手順をスキップしました", pt: "o serviço Pesquisa do Windows (WSearch) não existe neste sistema: etapa ignorada", zh: "此系统上不存在 Windows Search 服务（WSearch）：已跳过该步骤", es: "el servicio Búsqueda de Windows (WSearch) no existe en este sistema: paso omitido", de: "Der Windows-Suchdienst (WSearch) existiert auf diesem System nicht: Schritt übersprungen", fr: "le service Windows Search (WSearch) n’existe pas sur ce système : étape ignorée", tr: "Bu sistemde Windows Arama hizmeti (WSearch) mevcut değil: adım atlandı", tw: "此系統上不存在 Windows Search 服務（WSearch）：已略過此步驟").into());
         }
-        // SearchHost.exe (the Start/Win+S search UI) is not a service, so it gets the same IFEO trick as taskmgr: Windows runs `cmd /c exit` instead.
-        j.set_reg(SH_KEY, "Debugger", "REG_SZ", "cmd.exe /c exit")?;
+        // SearchHost.exe (the Start/Win+S search UI) is not a service: the launcher ends it whenever it appears. Older
+        // installs also set an IFEO "Debugger" for it, which antivirus flags as a hijack (and a packaged app skips it):
+        // ours goes away, someone else's stays.
+        if reg_str(SH_KEY, "Debugger").is_some_and(|d| d.eq_ignore_ascii_case("cmd.exe /c exit")) {
+            let _ = run("reg", &["delete", SH_KEY, "/v", "Debugger", "/f"]);
+        }
+        j.set_reg(BLOCK_KEY, "BlockSearchHost", "REG_DWORD", "1")?;
         let _ = run("taskkill", &["/f", "/im", "SearchHost.exe"]);
         // cosmetic, and UCPD may deny it (#299)
         soft("SearchboxTaskbarMode", j.set_reg(SB_KEY, "SearchboxTaskbarMode", "REG_DWORD", "0"));

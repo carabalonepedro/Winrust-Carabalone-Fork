@@ -141,8 +141,32 @@ pub const KNOWN: &[(&str, &str, &str, &str, &str, &str)] = &[
 ];
 const POPULAR: usize = 8;
 
-/// A bare "notepad" resolves to the Store app's execution alias, which skips the IFEO redirect (wintools);
-/// the System32 path does not.
+/// Windows' programs that WinRust's wintools stands in for, by the name typed in Run: (names, wintools tool).
+const WINTOOLS: [(&[&str], &str); 7] = [
+    (&["notepad", "notepad.exe"], "notepad"),
+    (&["calc", "calc.exe"], "calc"),
+    (&["regedit", "regedit.exe"], "regedit"),
+    (&["eventvwr", "eventvwr.exe", "eventvwr.msc"], "events"),
+    (&["devmgmt.msc"], "devices"),
+    (&["diskmgmt.msc"], "disks"),
+    (&["wmplayer", "wmplayer.exe"], "player"),
+];
+
+/// Typing "notepad", "calc", "devmgmt.msc"... in Run opens WinRust's tool when wintools is installed (it no longer takes
+/// over Windows' own programs through the registry: antivirus flags that). `exe` is wintools.exe, when it exists.
+pub fn wintools(file: &str, args: &str, exe: Option<&str>) -> Option<(String, String)> {
+    let exe = exe?;
+    let tool = WINTOOLS.iter().find(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(file.trim())))?.1;
+    Some((exe.to_string(), if args.is_empty() { tool.to_string() } else { format!("{tool} {args}") }))
+}
+
+/// wintools.exe, when installed.
+pub fn wintools_exe() -> Option<String> {
+    let p = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"wintools\wintools.exe");
+    p.exists().then(|| p.to_string_lossy().into_owned())
+}
+
+/// A bare "notepad" resolves to the Store app's execution alias; the System32 path opens the classic one.
 pub fn past_alias(file: &str) -> String {
     if file.eq_ignore_ascii_case("notepad") || file.eq_ignore_ascii_case("notepad.exe") {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -351,5 +375,18 @@ mod tests {
         let typed = format!("{}\\b", base.display());
         assert_eq!(suggest(&typed, &[]), [typed.clone(), format!("{}\\Beta\\", base.display()), format!("{}\\bravo.txt", base.display())]);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wintools_tests {
+    #[test]
+    fn windows_tools_typed_in_run_open_ours() {
+        let exe = Some(r"C:\wt\wintools.exe");
+        assert_eq!(super::wintools("Notepad", "", exe), Some((exe.unwrap().into(), "notepad".into())));
+        assert_eq!(super::wintools("notepad.exe", "\"a.txt\"", exe), Some((exe.unwrap().into(), "notepad \"a.txt\"".into())));
+        assert_eq!(super::wintools("devmgmt.msc", "", exe), Some((exe.unwrap().into(), "devices".into())));
+        assert_eq!(super::wintools("cmd", "", exe), None);
+        assert_eq!(super::wintools("notepad", "", None), None); // wintools not installed
     }
 }

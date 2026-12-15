@@ -112,7 +112,7 @@ const WT_LINKS: [(&str, &str, &str); 8] = [
     ("Уведомления WinRust", "WinRust Notifications", "notify"),
 ];
 
-/// Windows' programs that wintools stands in for. mmc.exe: only eventvwr/devmgmt/diskmgmt.msc, the rest passes through.
+/// Windows' programs that older installs redirected to wintools (IFEO); undone on install and uninstall.
 const WT_REPLACES: [&str; 5] = ["notepad.exe", "calc.exe", "regedit.exe", "mmc.exe", "wmplayer.exe"];
 
 fn ifeo(exe: &str) -> String {
@@ -121,25 +121,6 @@ fn ifeo(exe: &str) -> String {
 
 fn wt_redirected(key: &str) -> bool {
     reg_str(key, "Debugger").is_some_and(|d| d.to_lowercase().contains("wintools.exe"))
-}
-
-/// IFEO Debugger, as for Task Manager: the system files stay untouched. Another program's Debugger is left alone.
-fn wt_redirect() -> Result<(), String> {
-    let exe = format!("\"{}\"", wt_dir().join("wintools.exe").display());
-    for name in WT_REPLACES {
-        let key = ifeo(name);
-        if reg_str(&key, "Debugger").is_some() && !wt_redirected(&key) {
-            soft(name, Err(tf!("уже заменён другой программой, не трогаю", "already replaced by another program, left alone")));
-            continue;
-        }
-        // Windows 11 filters notepad.exe to its Store app, which skips the Debugger above
-        if reg_dword(&key, "UseFilter") == Some(1) {
-            run("reg", &["add", &key, "/v", "WinRustUseFilter", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-            run("reg", &["add", &key, "/v", "UseFilter", "/t", "REG_DWORD", "/d", "0", "/f"])?;
-        }
-        run("reg", &["add", &key, "/v", "Debugger", "/t", "REG_SZ", "/d", &exe, "/f"])?;
-    }
-    Ok(())
 }
 
 fn wt_restore() -> Result<(), String> {
@@ -175,7 +156,9 @@ pub(crate) fn wt_install() -> Result<(), String> {
         soft(en, run("powershell", &["-NoProfile", "-Command", &script]).and_then(|_| fs::rename(&made, start_lnk(t!(ru, en))).map_err(|e| e.to_string())));
     }
     soft("Open with", wt_open_with());
-    wt_redirect()
+    // Windows' own programs are no longer redirected to these (an IFEO "Debugger", which antivirus flags as a
+    // hijack): an older install's redirect is undone. Run and the search open them by name instead (rust-search).
+    wt_restore()
 }
 
 /// (ProgID, name in "Open with", tool, what it is, extensions).
