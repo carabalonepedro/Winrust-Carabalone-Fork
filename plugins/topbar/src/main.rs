@@ -34,6 +34,7 @@ mod settings;
 mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod rem; // reminders of the calendar
+mod openbot; // OpenBot's floating island, which the notch frames
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod thumbs;
 mod preview_material;
@@ -640,8 +641,6 @@ mod tray_flyout_tests {
 
     #[test]
     fn overflow_stays_open_for_icon_clicks_and_the_apps_menu() {
-        use super::*;
-
         unsafe {
             let create = || CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
                 WS_POPUP | WS_VISIBLE, -28000, -26000, 96, 96, null_mut(), null_mut(), GetModuleHandleW(null()), null());

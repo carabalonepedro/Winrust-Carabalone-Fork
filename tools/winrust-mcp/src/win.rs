@@ -57,19 +57,42 @@ fn local_links(p: &Path, depth: u32) -> bool {
     let mut at = PathBuf::new();
     for c in p.components() {
         at.push(c);
-        let Ok(m) = fs::symlink_metadata(&at) else { return true }; // the rest does not exist: nothing more to follow
+        let m = match fs::symlink_metadata(&at) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true, // the rest does not exist: nothing more to follow
+            Err(_) => return false,                                       // cannot be looked at, so cannot be vouched for
+        };
         if !m.file_type().is_symlink() {
             continue;
         }
         let Ok(target) = fs::read_link(&at) else { return false };
         // a relative target stays where the link is; an absolute one must be a local drive path, and so must its own links
-        let next = if target.is_absolute() || target.has_root() { target } else { at.parent().map_or(target.clone(), |d| d.join(&target)) };
-        let Some(next) = plain(&next).filter(|n| local_drive(n)) else { return false };
+        // Windows resolves a relative target's `..` against the link's folder, by name: so is it resolved here
+        let next = if target.is_absolute() || target.has_root() { resolve(Path::new(""), &target) } else { at.parent().and_then(|d| resolve(d, &target)) };
+        let Some(next) = next.and_then(|n| plain(&n)).filter(|n| local_drive(n)) else { return false };
         if !local_links(&next, depth + 1) {
             return false;
         }
     }
     true
+}
+
+/// `base` joined with `rel`, with `.` and `..` applied by name; None when `..` climbs above the root.
+fn resolve(base: &Path, rel: &Path) -> Option<PathBuf> {
+    use std::path::Component::*;
+    let mut out = PathBuf::new();
+    for c in base.components().chain(rel.components()) {
+        match c {
+            Prefix(_) | RootDir => out.push(c),
+            CurDir => {}
+            ParentDir => {
+                if matches!(out.components().next_back(), None | Some(Prefix(_) | RootDir)) { return None; }
+                out.pop();
+            }
+            Normal(n) => out.push(n),
+        }
+    }
+    Some(out)
 }
 
 /// `canonical` already refuses network drives; another local drive is only reached through its own --root.
@@ -214,6 +237,16 @@ pub fn index(dir: &Path, words: &str) -> Option<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dot_dot_in_a_link_target_is_applied_by_name() {
+        let r = |b: &str, t: &str| resolve(Path::new(b), Path::new(t)).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(r(r"C:\a\b", r"..\c").as_deref(), Some(r"C:\a\c"));
+        assert_eq!(r(r"C:\a", r".\x\..\y").as_deref(), Some(r"C:\a\y"));
+        assert_eq!(r(r"C:\a", r"..\..\x"), None, "above the root");
+        // a `..` never turns a local path into a share
+        assert_eq!(r("", r"\\srv\share\..\..\x"), None);
+    }
+
     #[test]
     fn links_to_the_network_are_never_followed() {
         let d = std::env::temp_dir().join(format!("wrmcp-links-{}", std::process::id()));

@@ -28,6 +28,9 @@ const EXPANDED: (f32, f32) = (380.0, 124.0); // with a player: track row + contr
 const EXPANDED_IDLE: (f32, f32) = (300.0, 84.0); // nothing playing: the time and date
 const TOP_GAP: f32 = 8.0; // above a floating island
 const NOTCH_EXTRA: f32 = 4.0; // a notch is a little taller: its top half sits under the screen edge
+// around OpenBot's island (see openbot.rs): the notch frames it, the time in a wing at each side
+const WING: f32 = 64.0;
+const UNDER: f32 = 6.0; // the notch reaches this far below OpenBot's pill
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Size {
@@ -54,12 +57,14 @@ struct State {
     shown: bool,
     last_frame: u64, // the tick of the last animation step: the spring runs on real time
     last_poll: u64,
+    // framing OpenBot's pill: its window (the notch stays just under it) and the pill's centre on screen, px
+    merged: Option<(isize, i32)>,
 }
 
 thread_local! {
     static ST: RefCell<State> = const { RefCell::new(State {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, folded: false,
-        peek_until: 0, hot: -1, track: String::new(), phase: 0.0, shown: false, last_frame: 0, last_poll: 0,
+        peek_until: 0, hot: -1, track: String::new(), phase: 0.0, shown: false, last_frame: 0, last_poll: 0, merged: None,
     }) };
 }
 static POLLING: AtomicBool = AtomicBool::new(false);
@@ -116,6 +121,14 @@ fn dims(s: Size, playing: bool, has_media: bool) -> (f32, f32) {
         Size::Expanded => EXPANDED_IDLE,
     };
     (w, h + if notch() { NOTCH_EXTRA } else { 0.0 })
+}
+
+/// The notch around OpenBot's pill, in logical px: the pill's width plus a wing at each side, down to a little below it.
+/// `pill_w` and `pill_bottom` are screen px, `top` the notch's top in screen px, `scale` px per logical px. None when the
+/// pill is not in the notch's reach (above it, or under a bar at the top).
+pub(crate) fn around(pill_w: i32, pill_bottom: i32, top: i32, scale: f32) -> Option<(f32, f32)> {
+    let below = pill_bottom - top;
+    (pill_w > 0 && below > 0).then(|| (pill_w as f32 / scale + 2.0 * WING, below as f32 / scale + UNDER))
 }
 
 /// One step of a critically-damped-ish spring toward `to` (Apple's island overshoots a touch: so does this).
@@ -179,6 +192,9 @@ pub(crate) unsafe fn update() {
     poll_media();
     watch_media();
     let h = ST.with_borrow(|s| s.hwnd);
+    if notch() {
+        crate::openbot::start(h as isize); // OpenBot's island, if it runs: the notch makes room for it
+    }
     SetTimer(h, TIMER, FRAME_MS, None); // step() fades it in or out and slows the timer when it rests
 }
 
@@ -259,6 +275,10 @@ unsafe fn step() -> bool {
     let m = media();
     let playing = m.as_ref().is_some_and(|m| m.playing);
     let t = now();
+    let scale = sc(1000) as f32 / 1000.0;
+    let framed = if notch() { crate::openbot::peer() } else { None }
+        .and_then(|p| around(p.right - p.left, p.bottom, top_y(), scale).map(|d| (p, d)));
+    let mut restack = false;
     let (hwnd, moving) = ST.with_borrow_mut(|s| {
         // a new track peeks for 3 s
         let title = m.as_ref().map(|m| m.title.clone()).unwrap_or_default();
@@ -267,7 +287,15 @@ unsafe fn step() -> bool {
         }
         s.track = title;
         let size = target(s.hover, s.pinned, s.folded, t < s.peek_until, slim_allowed(), playing);
-        let (tw, th) = dims(size, playing, m.is_some());
+        // OpenBot's pill showing: the notch frames it, unless the island is opened (hovered, pinned, a new track): then it
+        // grows over the pill
+        let merged = framed.filter(|_| size != Size::Expanded).map(|(p, _)| (p.hwnd, (p.left + p.right) / 2));
+        restack = merged.map(|m| m.0) != s.merged.map(|m| m.0);
+        s.merged = merged;
+        let (tw, th) = match framed {
+            Some((_, d)) if merged.is_some() => d,
+            _ => dims(size, playing, m.is_some()),
+        };
         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
         s.last_frame = t;
@@ -289,6 +317,9 @@ unsafe fn step() -> bool {
         let animating = !settled || (playing && size == Size::Compact && s.alpha > 0.0);
         (s.hwnd, animating)
     });
+    if restack {
+        retop(hwnd);
+    }
     let alpha = ST.with_borrow(|s| s.alpha);
     if alpha <= 0.0 {
         if ST.with_borrow(|s| s.shown) {
@@ -303,9 +334,10 @@ unsafe fn step() -> bool {
 
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
 unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
-    let (lw, lh, alpha, phase, hot, expanded_ish) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.h > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0));
+    let (lw, lh, alpha, phase, hot, merged) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.merged));
+    let expanded_ish = merged.is_none() && lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0;
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
-    let sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    let sx = merged.map_or(GetSystemMetrics(SM_CXSCREEN) / 2, |m| m.1) - w / 2;
     let sy = top_y();
 
     let screen = GetDC(null_mut());
@@ -340,7 +372,16 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let (white, dim, accent) = (p.text, p.dim, p.accent);
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
     let (time, _) = clock_texts();
-    if h > sc(14) {
+    if h > sc(14) && merged.is_some() {
+        // framing OpenBot's pill: the time in the left wing, the equalizer in the right one while music plays; the middle
+        // is under the pill
+        let mid = top_pad + sc(17);
+        SelectObject(dc, fonts.semi);
+        text(dc, &time, RECT { left: 0, top: mid - sc(12), right: sc(WING as i32), bottom: mid + sc(12) }, white, DT_CENTER);
+        if m.is_some_and(|m| m.playing) {
+            equalizer(dc, w - sc(WING as i32 / 2) - sc(8), mid, phase, accent);
+        }
+    } else if h > sc(14) {
         if expanded_ish {
             let y = |v: i32| top_pad + sc(v);
             let (pct, ac) = BAT.get();
@@ -557,7 +598,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     match msg {
         WM_TIMER if wp == TIMER => {
             // the hover follows the pointer itself: WM_MOUSELEAVE misses a pointer that leaves while the window shrinks
-            let over = pointer_in(h);
+            // the pointer on OpenBot's pill is OpenBot's: it does not open the island
+            let over = pointer_in(h).filter(|_| {
+                let pill = ST.with_borrow(|s| s.merged.is_some()).then(crate::openbot::peer).flatten();
+                let mut p: POINT = zeroed();
+                GetCursorPos(&mut p);
+                !pill.is_some_and(|q| q.contains(p.x, p.y, sc(4)))
+            });
             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
             let hot = over.filter(|_| has_controls(hh)).and_then(|(x, y)| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).map_or(-1, |i| i as i32);
             let changed = ST.with_borrow_mut(|s| {
@@ -594,6 +641,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             } else {
                 SetTimer(h, TIMER, ms, None);
             }
+            0
+        }
+        crate::openbot::WM_PEER => {
+            SetTimer(h, TIMER, FRAME_MS, None); // OpenBot's pill moved or changed: follow it now
             0
         }
         WM_MEDIA => {
@@ -647,9 +698,11 @@ pub(crate) unsafe fn wake() {
 }
 
 /// Another app may have put itself in the top band: take the top again (no move, no size, no activation).
+/// Framing OpenBot's pill, the notch goes just under OpenBot's window instead, so the pill shows inside it.
 unsafe fn retop(h: HWND) {
     if ST.with_borrow(|s| s.shown) {
-        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        let above = ST.with_borrow(|s| s.merged).map_or(HWND_TOPMOST, |m| m.0 as HWND);
+        SetWindowPos(h, above, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 
@@ -673,6 +726,17 @@ mod tests {
         // music keeps it compact even with slim on
         assert_eq!(target(false, false, false, false, true, true), Size::Compact);
         assert_eq!(target(false, false, false, false, false, false), Size::Compact);
+    }
+
+    #[test]
+    fn the_notch_frames_openbots_pill() {
+        // OpenBot's idle pill: 212 x 32 px at y 6, at 100 %; the notch from the screen top
+        let (w, h) = around(212, 38, 0, 1.0).unwrap();
+        assert_eq!((w, h), (212.0 + 2.0 * WING, 38.0 + UNDER));
+        // at 150 % the same pill is 318 px: the logical size stays
+        assert_eq!(around(318, 57, 0, 1.5).unwrap().0, 212.0 + 2.0 * WING);
+        // a pill above the notch (a bar at the top pushes the notch down) is left alone
+        assert_eq!(around(212, 38, 48, 1.0), None);
     }
 
     #[test]
