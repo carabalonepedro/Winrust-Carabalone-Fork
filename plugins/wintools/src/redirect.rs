@@ -1,7 +1,10 @@
 //! Standing in for Windows' programs (IFEO Debugger): which tool opens, and passing everything else to the real one.
 use crate::gui::*;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::System::{Diagnostics::Debug::DebugActiveProcessStop, Diagnostics::Debug::DebugSetProcessKillOnExit, Environment::GetCommandLineW, Threading::*};
+use windows_sys::Win32::System::{
+    Diagnostics::Debug::DebugActiveProcessStop, Diagnostics::Debug::DebugSetProcessKillOnExit,
+    Environment::GetCommandLineW, Threading::*,
+};
 
 #[derive(PartialEq, Debug)]
 pub enum To {
@@ -13,10 +16,14 @@ pub fn route(program: &str, args: &[String]) -> To {
     let name = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     match name(program).as_str() {
         // Notepad takes an unquoted path with spaces; its switches (/p prints) stay Windows'
-        "notepad.exe" if !args.iter().any(|a| a.starts_with('/')) => To::Tool("notepad", (!args.is_empty()).then(|| args.join(" "))),
+        "notepad.exe" if !args.iter().any(|a| a.starts_with('/')) => {
+            To::Tool("notepad", (!args.is_empty()).then(|| args.join(" ")))
+        }
         "calc.exe" => To::Tool("calc", None),
         // silent imports and exports (/s, /e, file.reg) must keep working
-        "regedit.exe" if args.iter().all(|a| a.eq_ignore_ascii_case("-m") || a.eq_ignore_ascii_case("/m")) => To::Tool("regedit", None),
+        "regedit.exe" if args.iter().all(|a| a.eq_ignore_ascii_case("-m") || a.eq_ignore_ascii_case("/m")) => {
+            To::Tool("regedit", None)
+        }
         "mmc.exe" if !args.iter().any(|a| a.to_lowercase().starts_with("/computer")) => {
             match args.iter().map(|a| name(a)).find(|a| a.ends_with(".msc")).as_deref() {
                 Some("eventvwr.msc") => To::Tool("events", None),
@@ -53,7 +60,19 @@ pub fn pass_through(program: &str) {
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-        if CreateProcessW(w(program).as_ptr(), cmd.as_mut_ptr(), null(), null(), 0, DEBUG_ONLY_THIS_PROCESS, null(), null(), &si, &mut pi) != 0 {
+        if CreateProcessW(
+            w(program).as_ptr(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            DEBUG_ONLY_THIS_PROCESS,
+            null(),
+            null(),
+            &si,
+            &mut pi,
+        ) != 0
+        {
             DebugSetProcessKillOnExit(0);
             DebugActiveProcessStop(pi.dwProcessId);
             CloseHandle(pi.hThread);
@@ -61,7 +80,14 @@ pub fn pass_through(program: &str) {
         } else if GetLastError() == ERROR_ELEVATION_REQUIRED {
             // ask UAC for ourselves with the same arguments; elevated, the start above succeeds
             if let Ok(me) = std::env::current_exe() {
-                windows_sys::Win32::UI::Shell::ShellExecuteW(null_mut(), w("runas").as_ptr(), w(&me.display().to_string()).as_ptr(), cmd.as_ptr(), null(), SW_SHOW);
+                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    null_mut(),
+                    w("runas").as_ptr(),
+                    w(&me.display().to_string()).as_ptr(),
+                    cmd.as_ptr(),
+                    null(),
+                    SW_SHOW,
+                );
             }
         } else {
             os_error(null_mut(), program, GetLastError());
@@ -77,7 +103,10 @@ mod tests {
     fn only_what_we_replace_is_taken_over() {
         let r = |p: &str, a: &[&str]| route(p, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let sys = r"C:\Windows\System32\";
-        assert_eq!(r(&format!("{sys}NOTEPAD.EXE"), &["C:\\my", "file.txt"]), To::Tool("notepad", Some("C:\\my file.txt".into())));
+        assert_eq!(
+            r(&format!("{sys}NOTEPAD.EXE"), &["C:\\my", "file.txt"]),
+            To::Tool("notepad", Some("C:\\my file.txt".into()))
+        );
         assert_eq!(r("notepad.exe", &["/p", "a.txt"]), To::Windows);
         assert_eq!(r("regedit.exe", &[]), To::Tool("regedit", None));
         assert_eq!(r("regedit.exe", &["/s", "x.reg"]), To::Windows);

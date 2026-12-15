@@ -31,7 +31,10 @@ fn line(l: &str) -> Option<Rem> {
 }
 
 fn save(v: &[Rem]) {
-    let s: String = v.iter().map(|r| format!("{:04}-{:02}-{:02} {:02}:{:02}|{}\n", r.at.0, r.at.1, r.at.2, r.at.3, r.at.4, r.text)).collect();
+    let s: String = v
+        .iter()
+        .map(|r| format!("{:04}-{:02}-{:02} {:02}:{:02}|{}\n", r.at.0, r.at.1, r.at.2, r.at.3, r.at.4, r.text))
+        .collect();
     let _ = std::fs::write(file(), s);
 }
 
@@ -43,7 +46,10 @@ pub fn parse(input: &str, day: (i32, i32, i32), now: (i32, i32, i32, i32, i32)) 
         return None;
     }
     let (first, rest) = s.split_once(' ').unwrap_or((s, ""));
-    let timed = first.split_once(':').and_then(|(h, m)| Some((h.parse::<i32>().ok()?, m.parse::<i32>().ok()?))).filter(|&(h, m)| (0..24).contains(&h) && (0..60).contains(&m));
+    let timed = first
+        .split_once(':')
+        .and_then(|(h, m)| Some((h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)))
+        .filter(|&(h, m)| (0..24).contains(&h) && (0..60).contains(&m));
     let ((h, m), text) = match timed {
         Some(hm) => (hm, if rest.trim().is_empty() { "Reminder" } else { rest.trim() }),
         None => {
@@ -95,10 +101,20 @@ pub fn check() {
         due
     };
     std::thread::spawn(move || {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+        };
         let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let body: String = due.iter().map(|r| format!("{:02}:{:02}  {}", r.at.3, r.at.4, r.text)).collect::<Vec<_>>().join("\n");
-        unsafe { MessageBoxW(std::ptr::null_mut(), wide(&body).as_ptr(), wide("Reminder").as_ptr(), MB_TOPMOST | MB_SETFOREGROUND | MB_ICONINFORMATION) };
+        let body: String =
+            due.iter().map(|r| format!("{:02}:{:02}  {}", r.at.3, r.at.4, r.text)).collect::<Vec<_>>().join("\n");
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide(&body).as_ptr(),
+                wide("Reminder").as_ptr(),
+                MB_TOPMOST | MB_SETFOREGROUND | MB_ICONINFORMATION,
+            )
+        };
     });
 }
 

@@ -5,7 +5,9 @@
 use std::{ffi::c_void, path::PathBuf, thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LUID},
-    Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
+    Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    },
     System::{
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{GetCurrentProcess, OpenProcessToken},
@@ -53,9 +55,16 @@ pub fn enable_privilege(name: &str) -> bool {
         let mut luid = LUID { LowPart: 0, HighPart: 0 };
         let mut ok = LookupPrivilegeValueW(std::ptr::null(), w.as_ptr(), &mut luid) != 0;
         if ok {
-            let tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [windows_sys::Win32::Security::LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [windows_sys::Win32::Security::LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
             // succeeds without the privilege too; GetLastError would say ERROR_NOT_ALL_ASSIGNED
-            ok = AdjustTokenPrivileges(tok, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0 && windows_sys::Win32::Foundation::GetLastError() == 0;
+            ok = AdjustTokenPrivileges(tok, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0
+                && windows_sys::Win32::Foundation::GetLastError() == 0;
         }
         CloseHandle(tok);
         ok
@@ -68,8 +77,18 @@ pub fn lists() -> Option<Lists> {
         return None;
     }
     let mut m = MemoryLists::default();
-    let st = unsafe { NtQuerySystemInformation(SYSTEM_MEMORY_LIST_INFORMATION, &mut m as *mut _ as *mut c_void, size_of::<MemoryLists>() as u32, std::ptr::null_mut()) };
-    (st >= 0).then(|| Lists { free: (m.zero + m.free) as u64 * PAGE, standby: m.standby_by_priority.iter().sum::<usize>() as u64 * PAGE })
+    let st = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            &mut m as *mut _ as *mut c_void,
+            size_of::<MemoryLists>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (st >= 0).then(|| Lists {
+        free: (m.zero + m.free) as u64 * PAGE,
+        standby: m.standby_by_priority.iter().sum::<usize>() as u64 * PAGE,
+    })
 }
 
 /// Drops the standby list (cached file data nobody holds). Err(NTSTATUS) without administrator rights.

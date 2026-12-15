@@ -4,8 +4,8 @@
 mod anim;
 mod calc;
 mod devices;
-mod draw;
 mod disks;
+mod draw;
 mod events;
 mod gui;
 mod notepad;
@@ -42,7 +42,11 @@ fn main() {
     if let Some(i) = TOOLS.iter().position(|&t| t == tool) {
         gui::ICON.store(i + 1, std::sync::atomic::Ordering::Relaxed);
         // separate taskbar buttons, each with its own icon
-        unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(gui::w(&format!("WinRust.{tool}")).as_ptr()) };
+        unsafe {
+            windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                gui::w(&format!("WinRust.{tool}")).as_ptr(),
+            )
+        };
     }
     match tool.as_str() {
         "notepad" => notepad::run(file),
@@ -53,6 +57,9 @@ fn main() {
         "disks" => disks::run(),
         "player" => player::run(file),
         "notify" => notify::run(&rest.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()),
-        _ => gui::info(std::ptr::null_mut(), "wintools notepad | calc | regedit | events | devices | disks | player | notify <title> <text>"),
+        _ => gui::info(
+            std::ptr::null_mut(),
+            "wintools notepad | calc | regedit | events | devices | disks | player | notify <title> <text>",
+        ),
     }
 }

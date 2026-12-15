@@ -8,17 +8,44 @@ use std::{
 
 /// Folder names that are never entered, at any depth. Every name starting with a dot is refused as well (.ssh, .aws, .git, .claude ...).
 const DIRS: &[&str] = &[
-    "windows", "windows.old", "program files", "program files (x86)", "programdata", "appdata", "application data", "local settings",
-    "$recycle.bin", "system volume information", "recovery", "$windows.~bt", "$windows.~ws", "perflogs", "config.msi",
-    "personal vault", "cofre pessoal", "lost+found",
+    "windows",
+    "windows.old",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "application data",
+    "local settings",
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "$windows.~bt",
+    "$windows.~ws",
+    "perflogs",
+    "config.msi",
+    "personal vault",
+    "cofre pessoal",
+    "lost+found",
 ];
 const EXTS: &[&str] = &[
-    "pem", "key", "pfx", "p12", "p8", "ppk", "jks", "keystore", "kdbx", "kdb", "ovpn", "rdp", "gpg", "asc", "pst", "ost", "wallet", "tfstate",
+    "pem", "key", "pfx", "p12", "p8", "ppk", "jks", "keystore", "kdbx", "kdb", "ovpn", "rdp", "gpg", "asc", "pst",
+    "ost", "wallet", "tfstate",
 ];
 /// Parts of a name that mark secrets.
 const WORDS: &[&str] = &[
-    "credential", "credencia", "secret", "password", "passwd", "senha", "id_rsa", "id_ed25519", "id_ecdsa", "ntuser", "usrclass",
-    "service-account", "service_account",
+    "credential",
+    "credencia",
+    "secret",
+    "password",
+    "passwd",
+    "senha",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "ntuser",
+    "usrclass",
+    "service-account",
+    "service_account",
 ];
 
 pub fn secret_component(name: &str) -> bool {
@@ -56,7 +83,10 @@ impl Policy {
         if !c.is_dir() {
             return Err(fail("not a folder"));
         }
-        let names: Vec<String> = c.components().filter_map(|x| if let Component::Normal(n) = x { Some(n.to_string_lossy().into_owned()) } else { None }).collect();
+        let names: Vec<String> = c
+            .components()
+            .filter_map(|x| if let Component::Normal(n) = x { Some(n.to_string_lossy().into_owned()) } else { None })
+            .collect();
         if names.is_empty() || os::too_wide(&names) {
             return Err(fail("too wide, or a system folder: name the project folders instead"));
         }
@@ -77,7 +107,13 @@ impl Policy {
 
     /// The rule itself, on a resolved path.
     fn allows(&self, resolved: &Path) -> bool {
-        self.roots.iter().any(|r| inside(resolved, r) && resolved.components().skip(r.components().count()).all(|c| !secret_component(&c.as_os_str().to_string_lossy())))
+        self.roots.iter().any(|r| {
+            inside(resolved, r)
+                && resolved
+                    .components()
+                    .skip(r.components().count())
+                    .all(|c| !secret_component(&c.as_os_str().to_string_lossy()))
+        })
     }
 
     /// The real path of `p`, if the assistant may see it. One answer for "outside", "protected" and "missing": no hint about what exists.
@@ -97,7 +133,11 @@ impl Policy {
             return Err(NO.into());
         }
         let c = os::canonical(&lex).ok_or(NO)?;
-        if self.allows(&c) && self.roots.iter().any(|r| inside(&c, r) && os::same_volume(&c, r)) { Ok(c) } else { Err(NO.into()) }
+        if self.allows(&c) && self.roots.iter().any(|r| inside(&c, r) && os::same_volume(&c, r)) {
+            Ok(c)
+        } else {
+            Err(NO.into())
+        }
     }
 
     /// Opens a file for reading and checks the opened handle, so nothing can be swapped between the check and the read.
@@ -156,7 +196,23 @@ mod tests {
 
     #[test]
     fn protected_names() {
-        for n in [".ssh", ".env", ".env.local", ".git", ".claude", "AppData", "WINDOWS", "Program Files", "server.PEM", "my-credentials.json", "id_rsa", "Senhas.xlsx", "NTUSER.DAT", "a.kdbx", "Cofre Pessoal"] {
+        for n in [
+            ".ssh",
+            ".env",
+            ".env.local",
+            ".git",
+            ".claude",
+            "AppData",
+            "WINDOWS",
+            "Program Files",
+            "server.PEM",
+            "my-credentials.json",
+            "id_rsa",
+            "Senhas.xlsx",
+            "NTUSER.DAT",
+            "a.kdbx",
+            "Cofre Pessoal",
+        ] {
             assert!(secret_component(n), "{n}");
         }
         for n in ["src", "main.rs", "keyboard.rs", "relatorio.docx", "environment.md"] {
@@ -175,8 +231,12 @@ mod tests {
         assert!(p.open(&s(w.join("ok.txt"))).is_ok());
         assert_eq!(p.open(&s(w.join("OK.TXT"))).is_ok(), cfg!(windows));
         for bad in [
-            w.join("..").join("outside.txt"), d.0.join("outside.txt"), d.0.join("work2").join("a.txt"), w.join(".env"),
-            w.join("x").join("..").join("..").join("outside.txt"), w.join("missing.txt"),
+            w.join("..").join("outside.txt"),
+            d.0.join("outside.txt"),
+            d.0.join("work2").join("a.txt"),
+            w.join(".env"),
+            w.join("x").join("..").join("..").join("outside.txt"),
+            w.join("missing.txt"),
         ] {
             assert!(p.open(&s(bad.clone())).is_err(), "{}", bad.display());
         }
@@ -187,7 +247,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn roots_cannot_be_wide_or_protected() {
-        refused(&[r"C:\", r"C:\Users", r"C:\Windows", r"C:\Windows\System32", r"C:\Program Files", r"C:\ProgramData", r"\\localhost\c$", r"\\wsl.localhost\Ubuntu\home", "relative"]);
+        refused(&[
+            r"C:\",
+            r"C:\Users",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files",
+            r"C:\ProgramData",
+            r"\\localhost\c$",
+            r"\\wsl.localhost\Ubuntu\home",
+            "relative",
+        ]);
         refused(&[&std::env::var("USERPROFILE").unwrap(), &std::env::var("APPDATA").unwrap()]);
     }
 
@@ -199,7 +269,14 @@ mod tests {
         fs::create_dir_all(d.0.join("private")).unwrap();
         fs::write(d.0.join(r"private\a.txt"), "x").unwrap();
         // a junction needs no administrator rights, so this is the link anyone could plant
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(w.join("j")).arg(d.0.join("private")).output().unwrap().status.success();
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(w.join("j"))
+            .arg(d.0.join("private"))
+            .output()
+            .unwrap()
+            .status
+            .success();
         assert!(ok && w.join(r"j\a.txt").is_file(), "the junction works");
         assert!(p.open(&s(w.join(r"j\a.txt"))).is_err() && p.resolve(&s(w.join("j"))).is_err());
         fs::hard_link(d.0.join(r"private\a.txt"), w.join("h.txt")).unwrap();
@@ -221,7 +298,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn roots_cannot_be_wide_or_protected() {
-        refused(&["/", "/home", "/root", "/etc", "/proc/self", "/sys", "/dev", "/run", "/var/lib", "/usr/lib", "/boot", "/mnt/c", "/mnt/c/Users", "/tmp", "relative", "//server/x"]);
+        refused(&[
+            "/",
+            "/home",
+            "/root",
+            "/etc",
+            "/proc/self",
+            "/sys",
+            "/dev",
+            "/run",
+            "/var/lib",
+            "/usr/lib",
+            "/boot",
+            "/mnt/c",
+            "/mnt/c/Users",
+            "/tmp",
+            "relative",
+            "//server/x",
+        ]);
         refused(&[&std::env::var("HOME").unwrap()]);
     }
 

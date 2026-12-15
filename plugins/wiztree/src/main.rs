@@ -3,17 +3,25 @@
 // Click a folder: go in. Right click / Backspace: up. Click a file: show it in Explorer. Tab: next drive. F5: rescan. Esc: quit.
 // Needs admin (raw volume); starts itself elevated (UAC) when it is not.
 // shortcuts: one level of the tree at a time, the 300 biggest items; a folder's own index size is not counted (see common/src/mft.rs).
-use winrust_common::{frame, motion, t, tf};
-use winrust_common::mft::*;
-use std::{cell::RefCell, collections::HashMap, ptr::{null, null_mut}};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Dwm::*,
     Graphics::Gdi::*,
     Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::*, Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::*},
+    UI::{
+        Input::KeyboardAndMouse::*,
+        Shell::{IsUserAnAdmin, ShellExecuteW},
+        WindowsAndMessaging::*,
+    },
 };
+use winrust_common::mft::*;
+use winrust_common::{frame, motion, t, tf};
 
 const WM_DONE: u32 = WM_APP + 1; // lparam = Box<Result<Tree, String>>
 const DRIVE_FIXED: u32 = 3;
@@ -51,19 +59,28 @@ fn build(recs: HashMap<u32, Rec>) -> Tree {
 
 fn sample() -> Tree {
     let mut recs = HashMap::new();
-    let mut add = |id, parent, name: &str, gb: f64| recs.insert(id, Rec { parent, name: name.into(), dir: gb == 0.0, alloc: (gb * 1e9) as u64, logical: 0 });
+    let mut add = |id, parent, name: &str, gb: f64| {
+        recs.insert(id, Rec { parent, name: name.into(), dir: gb == 0.0, alloc: (gb * 1e9) as u64, logical: 0 })
+    };
     add(ROOT, ROOT, ".", 0.0);
     for (i, (name, files)) in [
         ("Users", &[("video.mp4", 61.0), ("photos.zip", 22.0), ("mail.pst", 9.0)][..]),
         ("Windows", &[("system.dll", 24.0), ("fonts.ttf", 3.0)]),
         ("Program Files", &[("app.exe", 30.0), ("data.bin", 11.0)]),
         ("Games", &[("world.pak", 48.0), ("sound.pak", 12.0)]),
-    ].into_iter().enumerate() {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let dir = 100 * (i as u32 + 1);
         add(dir, ROOT, name, 0.0);
         files.iter().enumerate().for_each(|(k, (n, gb))| _ = add(dir + 1 + k as u32, dir, n, *gb));
     }
-    for (i, (n, gb)) in [("pagefile.sys", 16.0), ("hiberfil.sys", 12.0), ("backup.iso", 8.0), ("notes.txt", 2.5), ("log.csv", 1.5)].into_iter().enumerate() {
+    for (i, (n, gb)) in
+        [("pagefile.sys", 16.0), ("hiberfil.sys", 12.0), ("backup.iso", 8.0), ("notes.txt", 2.5), ("log.csv", 1.5)]
+            .into_iter()
+            .enumerate()
+    {
         add(50 + i as u32, ROOT, n, gb);
     }
     build(recs)
@@ -155,7 +172,12 @@ fn ink(c: u32) -> u32 {
 
 fn fixed_drives() -> Vec<char> {
     let mask = unsafe { GetLogicalDrives() };
-    ('A'..='Z').filter(|c| mask & (1 << (*c as u8 - b'A')) != 0 && unsafe { GetDriveTypeW(wide(&format!("{c}:\\")).as_ptr()) } == DRIVE_FIXED).collect()
+    ('A'..='Z')
+        .filter(|c| {
+            mask & (1 << (*c as u8 - b'A')) != 0
+                && unsafe { GetDriveTypeW(wide(&format!("{c}:\\")).as_ptr()) } == DRIVE_FIXED
+        })
+        .collect()
 }
 
 fn rescan(hwnd: HWND, drive: char) {
@@ -284,7 +306,8 @@ fn up(hwnd: HWND) {
 /// The writing at a screen's scale.
 unsafe fn fonts(dpi: i32) {
     let face = wide(winrust_common::style::sans_face());
-    let f = |weight| unsafe { CreateFontW(-(14 * dpi / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) } as isize;
+    let f = |weight| unsafe { CreateFontW(-(14 * dpi / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+        as isize;
     let new = (dpi, f(400), f(600));
     let old = APP.with_borrow_mut(|a| {
         let old = (a.font, a.bold);
@@ -354,7 +377,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     std::mem::replace(&mut a.hot, n) != n
                 });
                 if changed {
-                    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
                     TrackMouseEvent(&mut t);
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -416,7 +444,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 /// elevated one (WinRust starts the bar, the search and what they open with it), which still says 2 (full). From that one
 /// a UAC request quietly starts another copy without rights.
 fn elevation() -> i32 {
-    use windows_sys::Win32::{Security::{GetTokenInformation, TOKEN_QUERY, TokenElevationType}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenElevationType},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
     unsafe {
         let (mut tok, mut kind, mut n) = (null_mut(), 0i32, 0u32);
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
@@ -430,7 +461,9 @@ fn elevation() -> i32 {
 
 /// Explorer is the shell (not WinRust's file manager): it can start a program with its own token.
 fn explorer_is_shell() -> bool {
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(GetShellWindow(), &mut pid);
@@ -465,7 +498,12 @@ fn main() {
             args = take_note().unwrap_or_default();
         }
         let has = |f: &str| args.iter().any(|a| a == f);
-        let drive = args.iter().find(|a| a.len() == 2 && a.ends_with(':')).and_then(|a| a.chars().next()).filter(char::is_ascii_alphabetic).map_or('C', |c| c.to_ascii_uppercase());
+        let drive = args
+            .iter()
+            .find(|a| a.len() == 2 && a.ends_with(':'))
+            .and_then(|a| a.chars().next())
+            .filter(char::is_ascii_alphabetic)
+            .map_or('C', |c| c.to_ascii_uppercase());
         let preview = has("--preview"); // a made-up drive, for pictures of the window: nothing is read
         if !preview && IsUserAnAdmin() == 0 {
             // raw volume access needs admin. Asked for once at most: on a PC that elevates without a prompt, a copy that
@@ -477,21 +515,58 @@ fn main() {
                 MessageBoxW(null_mut(), wide(msg).as_ptr(), wide("WinRust Disk").as_ptr(), MB_ICONWARNING);
                 return;
             }
-            if elevation() != 3 && !has("--via-shell") && explorer_is_shell() && let Some(note) = note_path() {
+            if elevation() != 3
+                && !has("--via-shell")
+                && explorer_is_shell()
+                && let Some(note) = note_path()
+            {
                 // a token UAC cannot raise: Explorer starts a copy with its own, and that one asks
                 let _ = note.parent().map(std::fs::create_dir_all);
-                if std::fs::write(&note, format!("{mode} --via-shell")).is_ok() && std::process::Command::new("explorer.exe").arg(&exe).spawn().is_ok() {
+                if std::fs::write(&note, format!("{mode} --via-shell")).is_ok()
+                    && std::process::Command::new("explorer.exe").arg(&exe).spawn().is_ok()
+                {
                     return;
                 }
             }
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe).as_ptr(), wide(&format!("{mode} --elevated")).as_ptr(), null(), SW_SHOWNORMAL);
+            ShellExecuteW(
+                null_mut(),
+                wide("runas").as_ptr(),
+                wide(&exe).as_ptr(),
+                wide(&format!("{mode} --elevated")).as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            );
             return;
         }
         winrust_common::dpi_per_monitor();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustDisk"));
-        let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: LoadIconW(inst, 1 as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+        };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("WinRust Disk").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280,
+            800,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
         title_bar(hwnd);
         frame::init(hwnd);
         if preview {

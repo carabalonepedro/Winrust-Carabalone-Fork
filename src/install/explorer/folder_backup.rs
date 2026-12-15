@@ -21,11 +21,14 @@ pub(crate) fn retarget(data: &[u8], user: &str, verb: &str) -> Result<Vec<u8>, S
     for line in lines {
         if let Some(section) = line.trim_start().strip_prefix('[') {
             let section = section.trim_end().strip_suffix(']').ok_or("invalid registry key section")?;
-            let suffix = [&root, &old_root].iter().find_map(|prefix| {
-                let head = section.get(..prefix.len())?;
-                let tail = &section[prefix.len()..];
-                (head.eq_ignore_ascii_case(prefix) && (tail.is_empty() || tail.starts_with('\\'))).then_some(tail)
-            }).ok_or("registry export targets a different account or folder verb")?;
+            let suffix = [&root, &old_root]
+                .iter()
+                .find_map(|prefix| {
+                    let head = section.get(..prefix.len())?;
+                    let tail = &section[prefix.len()..];
+                    (head.eq_ignore_ascii_case(prefix) && (tail.is_empty() || tail.starts_with('\\'))).then_some(tail)
+                })
+                .ok_or("registry export targets a different account or folder verb")?;
             found_root |= suffix.is_empty();
             output.push_str(&format!("[{root}{suffix}]"));
         } else {
@@ -92,7 +95,8 @@ mod tests {
     const VERB: &str = r"Software\Classes\Directory\shell\open";
 
     fn export(sections: &str) -> Vec<u8> {
-        [0xff, 0xfe].into_iter()
+        [0xff, 0xfe]
+            .into_iter()
             .chain(format!("{HEADER}\r\n\r\n{sections}\r\n").encode_utf16().flat_map(u16::to_le_bytes))
             .collect()
     }
@@ -118,19 +122,22 @@ mod tests {
 
     #[test]
     fn redirects_a_legacy_hkcu_backup_to_the_signed_in_user() {
-        let source = export(&format!("[HKEY_CURRENT_USER\\{VERB}]\r\n\r\n[HKEY_CURRENT_USER\\{VERB}\\command]\r\n@=\"custom\""));
-        let expected = export(&format!("[HKEY_USERS\\{SID}\\{VERB}]\r\n\r\n[HKEY_USERS\\{SID}\\{VERB}\\command]\r\n@=\"custom\""));
+        let source =
+            export(&format!("[HKEY_CURRENT_USER\\{VERB}]\r\n\r\n[HKEY_CURRENT_USER\\{VERB}\\command]\r\n@=\"custom\""));
+        let expected =
+            export(&format!("[HKEY_USERS\\{SID}\\{VERB}]\r\n\r\n[HKEY_USERS\\{SID}\\{VERB}\\command]\r\n@=\"custom\""));
         assert_eq!(retarget(&source, SID, VERB).unwrap(), expected);
         assert_eq!(retarget(&expected, SID, VERB).unwrap(), expected);
     }
 
     #[test]
     fn rejects_exports_outside_the_requested_verb() {
-        for key in [format!(r"HKEY_USERS\S-1-5-21-456\{VERB}"),
+        for key in [
+            format!(r"HKEY_USERS\S-1-5-21-456\{VERB}"),
             format!(r"HKEY_CURRENT_USER\{VERB}Extra"),
             format!(r"-HKEY_CURRENT_USER\{VERB}"),
-            format!(r"HKEY_CURRENT_USER\{VERB}\command")]
-        {
+            format!(r"HKEY_CURRENT_USER\{VERB}\command"),
+        ] {
             let source = export(&format!("[{key}]"));
             assert!(retarget(&source, SID, VERB).is_err(), "{key}");
         }
@@ -139,27 +146,61 @@ mod tests {
     #[test]
     fn a_corrupt_or_unwritable_backup_leaves_the_current_key_in_place() {
         assert!(retarget(&[], SID, VERB).is_err());
-        let result = restore_export::<()>(&[0xff, 0xfe, 1], SID, VERB,
-            |_| panic!("staged invalid backup"), || panic!("cleared key"), |_| panic!("imported backup"));
+        let result = restore_export::<()>(
+            &[0xff, 0xfe, 1],
+            SID,
+            VERB,
+            |_| panic!("staged invalid backup"),
+            || panic!("cleared key"),
+            |_| panic!("imported backup"),
+        );
         assert!(result.is_err());
         let source = export(&format!("[HKEY_CURRENT_USER\\{VERB}]"));
-        let result = restore_export::<()>(&source, SID, VERB,
-            |_| Err("disk full".into()), || panic!("cleared key"), |_| panic!("imported backup"));
+        let result = restore_export::<()>(
+            &source,
+            SID,
+            VERB,
+            |_| Err("disk full".into()),
+            || panic!("cleared key"),
+            |_| panic!("imported backup"),
+        );
         assert_eq!(result, Err("disk full".into()));
     }
 
     #[test]
     fn failed_delete_skips_import_and_failed_import_can_be_retried() {
         let source = export(&format!("[HKEY_CURRENT_USER\\{VERB}]"));
-        let error = restore_export(&source, SID, VERB, Ok,
-            || Err("cannot remove current key".into()), |_| panic!("imported backup"));
+        let error = restore_export(
+            &source,
+            SID,
+            VERB,
+            Ok,
+            || Err("cannot remove current key".into()),
+            |_| panic!("imported backup"),
+        );
         assert_eq!(error, Err("cannot remove current key".into()));
         let actions = RefCell::new(Vec::new());
         for result in [Err("cannot import backup".into()), Ok(())] {
-            assert_eq!(restore_export(&source, SID, VERB,
-                |data| { actions.borrow_mut().push("stage"); Ok(data) },
-                || { actions.borrow_mut().push("clear"); Ok(()) },
-                |_| { actions.borrow_mut().push("import"); result.clone() }), result);
+            assert_eq!(
+                restore_export(
+                    &source,
+                    SID,
+                    VERB,
+                    |data| {
+                        actions.borrow_mut().push("stage");
+                        Ok(data)
+                    },
+                    || {
+                        actions.borrow_mut().push("clear");
+                        Ok(())
+                    },
+                    |_| {
+                        actions.borrow_mut().push("import");
+                        result.clone()
+                    }
+                ),
+                result
+            );
         }
         assert_eq!(actions.into_inner(), ["stage", "clear", "import", "stage", "clear", "import"]);
     }

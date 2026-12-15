@@ -3,7 +3,10 @@
 //! `frame(hwnd, id)` asks for ONE `WM_TIMER` with that id at the next screen refresh, like requestAnimationFrame: a handler
 //! that is still moving asks again, one that has arrived simply does not. Nothing runs while nothing moves.
 use std::{
-    sync::{Condvar, LazyLock, Mutex, Once, atomic::{AtomicU8, AtomicU64, Ordering::Relaxed}},
+    sync::{
+        Condvar, LazyLock, Mutex, Once,
+        atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -24,8 +27,12 @@ pub const OUT_LONG: f32 = 220.0;
 
 /// A cubic-bezier easing: y at time `t` (both 0..1), the same numbers as CSS.
 pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
-    if t <= 0.0 { return 0.0; }
-    if t >= 1.0 { return 1.0; }
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
     let at = |a: f32, b: f32, u: f32| ((1.0 - 3.0 * b + 3.0 * a) * u + (3.0 * b - 6.0 * a)) * u * u + 3.0 * a * u;
     // x(u) only ever grows, so halving always lands; 20 halvings are exact to a millionth
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
@@ -53,13 +60,17 @@ pub fn leave(t: f32) -> f32 {
 
 /// Progress 0..1 of an animation that started at `t0` (`now()` ms), `delay` ms late, over `len` ms.
 pub fn progress(t0: u64, delay: f32, len: f32) -> f32 {
-    if !enabled() { return 1.0; }
+    if !enabled() {
+        return 1.0;
+    }
     ((now().saturating_sub(t0) as f32 - delay) / len).clamp(0.0, 1.0)
 }
 
 /// One step of a 0..1 level gliding to `target`: `dt` ms passed, the whole way takes `up` ms up and `down` ms down.
 pub fn step(v: f32, target: f32, dt: f32, up: f32, down: f32) -> f32 {
-    if !enabled() { return target; }
+    if !enabled() {
+        return target;
+    }
     if v < target { (v + dt / up).min(target) } else { (v - dt / down).max(target) }
 }
 
@@ -93,7 +104,12 @@ thread_local! {
 
 /// A number that glides to wherever it is sent (the mark of a rail, the rail's width). The first value is simply taken.
 #[derive(Clone, Copy, Default)]
-pub struct Slide { from: f32, to: f32, t0: u64, set: bool }
+pub struct Slide {
+    from: f32,
+    to: f32,
+    t0: u64,
+    set: bool,
+}
 impl Slide {
     pub const NEW: Slide = Slide { from: 0.0, to: 0.0, t0: 0, set: false };
     /// Did it move within the last moments?
@@ -103,10 +119,16 @@ impl Slide {
 
     pub fn to(&mut self, v: f32, len: f32) -> f32 {
         let at = |s: &Slide| s.from + (s.to - s.from) * blade(progress(s.t0, 0.0, len));
-        if !self.set { *self = Slide { from: v, to: v, t0: 0, set: true }; }
-        if self.to != v { *self = Slide { from: at(self), to: v, t0: now(), set: true }; }
+        if !self.set {
+            *self = Slide { from: v, to: v, t0: 0, set: true };
+        }
+        if self.to != v {
+            *self = Slide { from: at(self), to: v, t0: now(), set: true };
+        }
         let x = at(self);
-        if x != self.to { BUSY.set(true); }
+        if x != self.to {
+            BUSY.set(true);
+        }
         x
     }
 }
@@ -117,12 +139,19 @@ fn glide(key: i32, on: bool, up: f32, down: f32, first: f32, keep: bool) -> f32 
         let i = match v.iter().position(|e| e.0 == key) {
             Some(i) => i,
             None if first == to && !keep => return to,
-            None => { v.push((key, first, t)); v.len() - 1 }
+            None => {
+                v.push((key, first, t));
+                v.len() - 1
+            }
         };
         v[i].1 = step(v[i].1, to, t.saturating_sub(v[i].2).min(50) as f32, up, down);
         v[i].2 = t;
         let x = v[i].1;
-        if x != to { BUSY.set(true) } else if !on && !keep { v.swap_remove(i); }
+        if x != to {
+            BUSY.set(true)
+        } else if !on && !keep {
+            v.swap_remove(i);
+        }
         blade(x)
     })
 }
@@ -198,7 +227,9 @@ mod tests {
 
     #[test]
     fn step_takes_its_time_and_stops_on_target() {
-        if !enabled() { return; }
+        if !enabled() {
+            return;
+        }
         assert_eq!(step(0.0, 1.0, 45.0, 90.0, 160.0), 0.5);
         assert_eq!(step(0.9, 1.0, 45.0, 90.0, 160.0), 1.0);
         assert_eq!(step(1.0, 0.0, 80.0, 90.0, 160.0), 0.5);

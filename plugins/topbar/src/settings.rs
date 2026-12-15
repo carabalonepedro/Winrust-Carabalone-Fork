@@ -32,7 +32,7 @@ struct Row {
     hint: String,
     kind: Kind,
     swatch: Option<u32>,
-    confirm: bool, // a second click does it ("click again")
+    confirm: bool,          // a second click does it ("click again")
     act: Rc<dyn Fn(usize)>, // the chip's index for a Choice, 0 otherwise
 }
 
@@ -64,11 +64,15 @@ fn toggle(label: &str, on: bool, f: impl Fn() + 'static) -> Row {
 }
 fn choice<T: Copy + PartialEq + 'static>(label: &str, opts: &[(T, String)], cur: T, f: impl Fn(T) + 'static) -> Row {
     let vals: Vec<T> = opts.iter().map(|o| o.0).collect();
-    Row::new(label, Kind::Choice(opts.iter().map(|o| o.1.clone()).collect(), vals.iter().position(|&v| v == cur)), move |i| {
-        if let Some(&v) = vals.get(i) {
-            f(v)
-        }
-    })
+    Row::new(
+        label,
+        Kind::Choice(opts.iter().map(|o| o.1.clone()).collect(), vals.iter().position(|&v| v == cur)),
+        move |i| {
+            if let Some(&v) = vals.get(i) {
+                f(v)
+            }
+        },
+    )
 }
 fn flip(o: Opt) {
     crate::set_opt(o, (crate::opt(o) == 0) as u32);
@@ -93,14 +97,46 @@ fn title() -> &'static str {
 /// (glyph, name, what it holds) of each section, in order.
 fn sections() -> [(&'static str, &'static str, &'static str); 8] {
     [
-        ("\u{E790}", t!("Тема и цвета", "Theme and colors", ja: "テーマと色", pt: "Tema e cores", zh: "主题与颜色", es: "Tema y colores", de: "Design und Farben", fr: "Thème et couleurs", tr: "Tema ve renkler", tw: "佈景主題與色彩", ko: "테마 및 색상"), t!("Готовый вид панели и окон и ваши цвета поверх него", "A ready-made look for the bar and windows, and your colors on top", ja: "バーとウィンドウのできあいの外観と、その上に適用する色", pt: "Uma aparência pronta para a barra e as janelas, e suas cores por cima", zh: "任务栏和窗口的现成外观，以及在其上的自定义颜色", es: "Un aspecto listo para la barra y las ventanas, y tus colores encima", de: "Ein fertiges Aussehen für Leiste und Fenster, darüber Ihre Farben", fr: "Une apparence prête à l’emploi pour la barre et les fenêtres, personnalisée avec vos couleurs", tr: "Çubuk ve pencereler için hazır görünüm; üstüne kendi renklerini ekle", tw: "工作列與視窗的現成外觀，以及套用在其上的自訂色彩", ko: "작업 표시줄과 창의 기본 모양 및 사용자 지정 색상")),
-        ("\u{E8F1}", t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观", es: "Aspectos guardados", de: "Gespeicherte Designs", fr: "Apparences enregistrées", tr: "Kayıtlı görünümler", tw: "已儲存的外觀", ko: "저장된 모양"), t!("Свои наборы на любое настроение", "Your own looks for any mood", ja: "気分に合わせたオリジナルの外観", pt: "Suas próprias aparências para qualquer humor", zh: "随心保存自己的外观", es: "Tus propias apariencias para cada momento", de: "Eigene Designs für jede Stimmung", fr: "Vos apparences, selon vos envies", tr: "Her ruh hâline bir görünüm", tw: "依心情儲存自己的外觀", ko: "원하는 모양을 저장하고 다시 사용")),
-        ("\u{E740}", t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小", es: "Posición y tamaño", de: "Position und Größe", fr: "Position et taille", tr: "Konum ve boyut", tw: "位置與大小", ko: "위치 및 크기"), t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "位于屏幕哪一边，以及大小", es: "En qué borde de la pantalla y de qué tamaño", de: "An welchem Bildschirmrand und wie groß", fr: "Bord de l’écran et dimensions", tr: "Ekranın hangi kenarında, ne kadar büyük?", tw: "螢幕的哪一側，以及大小", ko: "작업 표시줄을 둘 화면 가장자리와 크기")),
-        ("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮", es: "Botones de la barra", de: "Schaltflächen in der Leiste", fr: "Boutons de la barre", tr: "Çubuktaki düğmeler", tw: "工作列按鈕", ko: "작업 표시줄 버튼"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些", es: "Dónde van y cuáles se muestran", de: "Wo sie stehen und welche angezeigt werden", fr: "Leur position et ceux qui sont affichés", tr: "Nerede duracaklar ve hangileri görünecek?", tw: "按鈕的位置與顯示項目", ko: "버튼 위치와 표시할 항목")),
-        ("\u{E7F4}", t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知", es: "Ventanas y notificaciones", de: "Fenster und Benachrichtigungen", fr: "Fenêtres et notifications", tr: "Pencereler ve bildirimler", tw: "視窗與通知", ko: "창 및 알림"), t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "窗口、显示器和通知的行为", es: "Cómo se comportan las ventanas, los monitores y las notificaciones", de: "Wie sich Fenster, Monitore und Benachrichtigungen verhalten", fr: "Comportement des fenêtres, des écrans et des notifications", tr: "Pencereler, ekranlar ve bildirimler nasıl davransın?", tw: "視窗、顯示器與通知的運作方式", ko: "창, 모니터 및 알림 동작 설정")),
-        ("\u{E7F8}", t!("Динамический остров", "Dynamic Island", ja: "ダイナミック アイランド", pt: "Ilha dinâmica", zh: "灵动岛"), t!("Капсула вверху экрана: часы, музыка, батарея", "A pill at the top of the screen: clock, music, battery", ja: "画面上部のピル: 時計、音楽、バッテリー", pt: "Uma cápsula no topo da tela: relógio, música, bateria", zh: "屏幕顶部的胶囊：时钟、音乐、电池")),
-        ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言", es: "El idioma de todos los programas de WinRust", de: "Die Sprache aller WinRust-Programme", fr: "Langue de tous les programmes WinRust", tr: "Tüm WinRust programlarının dili", tw: "所有 WinRust 程式的語言", ko: "모든 WinRust 프로그램의 언어")),
-        ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置", es: "Restablecer", de: "Zurücksetzen", fr: "Réinitialiser", tr: "Sıfırla", tw: "重設", ko: "초기화"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留", es: "Tema, colores, barra. Los aspectos guardados se conservan", de: "Design, Farben, Leiste. Gespeicherte Designs bleiben erhalten", fr: "Thème, couleurs et barre. Les apparences enregistrées sont conservées", tr: "Tema, renkler ve çubuk sıfırlanır. Kayıtlı görünümler kalır", tw: "佈景主題、色彩、工作列。已儲存的外觀會保留", ko: "테마, 색상, 작업 표시줄을 초기화합니다. 저장한 모양은 유지됩니다.")),
+        (
+            "\u{E790}",
+            t!("Тема и цвета", "Theme and colors", ja: "テーマと色", pt: "Tema e cores", zh: "主题与颜色", es: "Tema y colores", de: "Design und Farben", fr: "Thème et couleurs", tr: "Tema ve renkler", tw: "佈景主題與色彩", ko: "테마 및 색상"),
+            t!("Готовый вид панели и окон и ваши цвета поверх него", "A ready-made look for the bar and windows, and your colors on top", ja: "バーとウィンドウのできあいの外観と、その上に適用する色", pt: "Uma aparência pronta para a barra e as janelas, e suas cores por cima", zh: "任务栏和窗口的现成外观，以及在其上的自定义颜色", es: "Un aspecto listo para la barra y las ventanas, y tus colores encima", de: "Ein fertiges Aussehen für Leiste und Fenster, darüber Ihre Farben", fr: "Une apparence prête à l’emploi pour la barre et les fenêtres, personnalisée avec vos couleurs", tr: "Çubuk ve pencereler için hazır görünüm; üstüne kendi renklerini ekle", tw: "工作列與視窗的現成外觀，以及套用在其上的自訂色彩", ko: "작업 표시줄과 창의 기본 모양 및 사용자 지정 색상"),
+        ),
+        (
+            "\u{E8F1}",
+            t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观", es: "Aspectos guardados", de: "Gespeicherte Designs", fr: "Apparences enregistrées", tr: "Kayıtlı görünümler", tw: "已儲存的外觀", ko: "저장된 모양"),
+            t!("Свои наборы на любое настроение", "Your own looks for any mood", ja: "気分に合わせたオリジナルの外観", pt: "Suas próprias aparências para qualquer humor", zh: "随心保存自己的外观", es: "Tus propias apariencias para cada momento", de: "Eigene Designs für jede Stimmung", fr: "Vos apparences, selon vos envies", tr: "Her ruh hâline bir görünüm", tw: "依心情儲存自己的外觀", ko: "원하는 모양을 저장하고 다시 사용"),
+        ),
+        (
+            "\u{E740}",
+            t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小", es: "Posición y tamaño", de: "Position und Größe", fr: "Position et taille", tr: "Konum ve boyut", tw: "位置與大小", ko: "위치 및 크기"),
+            t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "位于屏幕哪一边，以及大小", es: "En qué borde de la pantalla y de qué tamaño", de: "An welchem Bildschirmrand und wie groß", fr: "Bord de l’écran et dimensions", tr: "Ekranın hangi kenarında, ne kadar büyük?", tw: "螢幕的哪一側，以及大小", ko: "작업 표시줄을 둘 화면 가장자리와 크기"),
+        ),
+        (
+            "\u{E8A9}",
+            t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮", es: "Botones de la barra", de: "Schaltflächen in der Leiste", fr: "Boutons de la barre", tr: "Çubuktaki düğmeler", tw: "工作列按鈕", ko: "작업 표시줄 버튼"),
+            t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些", es: "Dónde van y cuáles se muestran", de: "Wo sie stehen und welche angezeigt werden", fr: "Leur position et ceux qui sont affichés", tr: "Nerede duracaklar ve hangileri görünecek?", tw: "按鈕的位置與顯示項目", ko: "버튼 위치와 표시할 항목"),
+        ),
+        (
+            "\u{E7F4}",
+            t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知", es: "Ventanas y notificaciones", de: "Fenster und Benachrichtigungen", fr: "Fenêtres et notifications", tr: "Pencereler ve bildirimler", tw: "視窗與通知", ko: "창 및 알림"),
+            t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "窗口、显示器和通知的行为", es: "Cómo se comportan las ventanas, los monitores y las notificaciones", de: "Wie sich Fenster, Monitore und Benachrichtigungen verhalten", fr: "Comportement des fenêtres, des écrans et des notifications", tr: "Pencereler, ekranlar ve bildirimler nasıl davransın?", tw: "視窗、顯示器與通知的運作方式", ko: "창, 모니터 및 알림 동작 설정"),
+        ),
+        (
+            "\u{E7F8}",
+            t!("Динамический остров", "Dynamic Island", ja: "ダイナミック アイランド", pt: "Ilha dinâmica", zh: "灵动岛"),
+            t!("Капсула вверху экрана: часы, музыка, батарея", "A pill at the top of the screen: clock, music, battery", ja: "画面上部のピル: 時計、音楽、バッテリー", pt: "Uma cápsula no topo da tela: relógio, música, bateria", zh: "屏幕顶部的胶囊：时钟、音乐、电池"),
+        ),
+        (
+            "\u{E774}",
+            t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어"),
+            t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言", es: "El idioma de todos los programas de WinRust", de: "Die Sprache aller WinRust-Programme", fr: "Langue de tous les programmes WinRust", tr: "Tüm WinRust programlarının dili", tw: "所有 WinRust 程式的語言", ko: "모든 WinRust 프로그램의 언어"),
+        ),
+        (
+            "\u{E777}",
+            t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置", es: "Restablecer", de: "Zurücksetzen", fr: "Réinitialiser", tr: "Sıfırla", tw: "重設", ko: "초기화"),
+            t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留", es: "Tema, colores, barra. Los aspectos guardados se conservan", de: "Design, Farben, Leiste. Gespeicherte Designs bleiben erhalten", fr: "Thème, couleurs et barre. Les apparences enregistrées sont conservées", tr: "Tema, renkler ve çubuk sıfırlanır. Kayıtlı görünümler kalır", tw: "佈景主題、色彩、工作列。已儲存的外觀會保留", ko: "테마, 색상, 작업 표시줄을 초기화합니다. 저장한 모양은 유지됩니다."),
+        ),
     ]
 }
 
@@ -108,35 +144,63 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
     use i18n::style::Style::*;
     match s {
         Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "기본"),
-        Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", tw: "終端機", ko: "터미널"),
-        Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠", es: "Dock flotante", de: "Schwebendes Dock", fr: "Dock flottant", tr: "Yüzen dock", tw: "懸浮停靠列", ko: "플로팅 도크"),
-        Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺", es: "Mosaico", de: "Kacheln", fr: "Mosaïque", tr: "Döşeme", tw: "並排", ko: "창 타일링"),
-        Road => t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路", es: "Camino blanco", de: "Weiße Straße", fr: "Route blanche", tr: "Beyaz yol", tw: "白色道路", ko: "화이트 로드"),
-        Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石", es: "Rubí", de: "Rubin", fr: "Rubis", tr: "Yakut", tw: "紅寶石", ko: "루비"),
+        Terminal => {
+            t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", tw: "終端機", ko: "터미널")
+        }
+        Dock => {
+            t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠", es: "Dock flotante", de: "Schwebendes Dock", fr: "Dock flottant", tr: "Yüzen dock", tw: "懸浮停靠列", ko: "플로팅 도크")
+        }
+        Tiling => {
+            t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺", es: "Mosaico", de: "Kacheln", fr: "Mosaïque", tr: "Döşeme", tw: "並排", ko: "창 타일링")
+        }
+        Road => {
+            t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路", es: "Camino blanco", de: "Weiße Straße", fr: "Route blanche", tr: "Beyaz yol", tw: "白色道路", ko: "화이트 로드")
+        }
+        Ruby => {
+            t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石", es: "Rubí", de: "Rubin", fr: "Rubis", tr: "Yakut", tw: "紅寶石", ko: "루비")
+        }
         Win98 => "Windows 98",
         Win7 => "Windows 7",
-        Win11Light => t!("Windows 11 (светлая)", "Windows 11 Light", ja: "Windows 11 ライト", pt: "Windows 11 claro", zh: "Windows 11 浅色"),
-        Win11Dark => t!("Windows 11 (тёмная)", "Windows 11 Dark", ja: "Windows 11 ダーク", pt: "Windows 11 escuro", zh: "Windows 11 深色"),
+        Win11Light => {
+            t!("Windows 11 (светлая)", "Windows 11 Light", ja: "Windows 11 ライト", pt: "Windows 11 claro", zh: "Windows 11 浅色")
+        }
+        Win11Dark => {
+            t!("Windows 11 (тёмная)", "Windows 11 Dark", ja: "Windows 11 ダーク", pt: "Windows 11 escuro", zh: "Windows 11 深色")
+        }
         Zinco => t!("Цинк (светлая)", "Zinc (light)", pt: "Zinco (claro)"),
         Brasa => t!("Уголь (тёмная)", "Ember (dark)", pt: "Brasa (escuro)"),
-        Auto => t!("Цинк и уголь, как в Windows", "Zinc and Ember, following Windows", pt: "Zinco e Brasa, seguindo o Windows"),
+        Auto => {
+            t!("Цинк и уголь, как в Windows", "Zinc and Ember, following Windows", pt: "Zinco e Brasa, seguindo o Windows")
+        }
     }
 }
 
 pub(crate) fn side_name(s: i18n::style::Side) -> &'static str {
     use i18n::style::Side::*;
     match s {
-        Bottom => t!("Снизу", "Bottom", ja: "下", pt: "Embaixo", zh: "底部", es: "Abajo", de: "Unten", fr: "Bas", tr: "Alt", tw: "底部", ko: "아래"),
-        Top => t!("Сверху", "Top", ja: "上", pt: "Em cima", zh: "顶部", es: "Arriba", de: "Oben", fr: "Haut", tr: "Üst", tw: "頂端", ko: "위"),
-        Left => t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "左侧", es: "Izquierda", de: "Links", fr: "Gauche", tr: "Sol", tw: "左側", ko: "왼쪽"),
-        Right => t!("Справа", "Right", ja: "右", pt: "Direita", zh: "右侧", es: "Derecha", de: "Rechts", fr: "Droite", tr: "Sağ", tw: "右側", ko: "오른쪽"),
+        Bottom => {
+            t!("Снизу", "Bottom", ja: "下", pt: "Embaixo", zh: "底部", es: "Abajo", de: "Unten", fr: "Bas", tr: "Alt", tw: "底部", ko: "아래")
+        }
+        Top => {
+            t!("Сверху", "Top", ja: "上", pt: "Em cima", zh: "顶部", es: "Arriba", de: "Oben", fr: "Haut", tr: "Üst", tw: "頂端", ko: "위")
+        }
+        Left => {
+            t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "左侧", es: "Izquierda", de: "Links", fr: "Gauche", tr: "Sol", tw: "左側", ko: "왼쪽")
+        }
+        Right => {
+            t!("Справа", "Right", ja: "右", pt: "Direita", zh: "右侧", es: "Derecha", de: "Rechts", fr: "Droite", tr: "Sağ", tw: "右側", ko: "오른쪽")
+        }
     }
 }
 
 pub(crate) fn size_name(n: u8) -> &'static str {
     match n {
-        0 => t!("Маленькая", "Small", ja: "小", pt: "Pequena", zh: "小", es: "Pequeña", de: "Klein", fr: "Petit", tr: "Küçük", tw: "小", ko: "작게"),
-        2 => t!("Большая", "Large", ja: "大", pt: "Grande", zh: "大", es: "Grande", de: "Groß", fr: "Grand", tr: "Büyük", tw: "大", ko: "크게"),
+        0 => {
+            t!("Маленькая", "Small", ja: "小", pt: "Pequena", zh: "小", es: "Pequeña", de: "Klein", fr: "Petit", tr: "Küçük", tw: "小", ko: "작게")
+        }
+        2 => {
+            t!("Большая", "Large", ja: "大", pt: "Grande", zh: "大", es: "Grande", de: "Groß", fr: "Grand", tr: "Büyük", tw: "大", ko: "크게")
+        }
         _ => t!("Обычная", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "보통"),
     }
 }
@@ -509,7 +573,12 @@ thread_local! {
 fn order(wp: WPARAM, lp: LPARAM, key: u64) -> Option<(usize, usize, bool, i32)> {
     let (wp, lp) = (wp as u64, lp as u64);
     let got = wp & 0xFFFF_FFFF_0000_0000 | lp >> 32;
-    (key != 0 && got == key).then_some(((wp >> 16 & 0x7FFF) as usize, (wp & 0xFFFF) as usize, wp >> 31 & 1 == 1, lp as u32 as i32))
+    (key != 0 && got == key).then_some((
+        (wp >> 16 & 0x7FFF) as usize,
+        (wp & 0xFFFF) as usize,
+        wp >> 31 & 1 == 1,
+        lp as u32 as i32,
+    ))
 }
 
 /// Is `h` a window of the rust-settings installed beside this bar? (In a preview, started by hand, any window will do.)
@@ -531,9 +600,22 @@ fn new_key() -> u64 {
 /// The first line is what the picture of the bar shows.
 unsafe fn rows_text() -> String {
     use i18n::style as st;
-    let side = match st::side() { st::Side::Bottom => 0, st::Side::Top => 1, st::Side::Left => 2, st::Side::Right => 3 };
+    let side = match st::side() {
+        st::Side::Bottom => 0,
+        st::Side::Top => 1,
+        st::Side::Left => 2,
+        st::Side::Right => 3,
+    };
     let on = |o: Opt| crate::opt(o) != 0;
-    let mut out = format!("P\t{side}\t{}\t{}\t{}\t{}\t{}\t{}\n", st::bar_size(), st::align_left() as u8, st::start_left() as u8, on(Opt::CpuWidget) as u8, on(Opt::MemWidget) as u8, on(Opt::ClaudeWidget) as u8);
+    let mut out = format!(
+        "P\t{side}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        st::bar_size(),
+        st::align_left() as u8,
+        st::start_left() as u8,
+        on(Opt::CpuWidget) as u8,
+        on(Opt::MemWidget) as u8,
+        on(Opt::ClaudeWidget) as u8
+    );
     let clean = |s: &str| s.replace(['\t', '\n', '\x1f'], " ");
     for s in [0, 1, 2, 3, 4, 5, 7] {
         for (i, r) in rows(s).iter().enumerate() {
@@ -541,12 +623,19 @@ unsafe fn rows_text() -> String {
                 Kind::Head => ('h', -1, String::new()),
                 Kind::Radio(on) => ('r', *on as i32, String::new()),
                 Kind::Toggle(on) => ('t', *on as i32, String::new()),
-                Kind::Choice(o, c) => ('c', c.map_or(-1, |c| c as i32), o.iter().map(|o| clean(o)).collect::<Vec<_>>().join("\x1f")),
+                Kind::Choice(o, c) => {
+                    ('c', c.map_or(-1, |c| c as i32), o.iter().map(|o| clean(o)).collect::<Vec<_>>().join("\x1f"))
+                }
                 Kind::Action => ('a', -1, String::new()),
                 Kind::Danger => ('d', -1, String::new()),
             };
             let swatch = r.swatch.map_or(-1, |c| c as i64);
-            out += &format!("{s}\t{i}\t{kind}\t{now}\t{swatch}\t{}\t{}\t{}\t{opts}\n", r.confirm as u8, clean(&r.label), clean(&r.hint));
+            out += &format!(
+                "{s}\t{i}\t{kind}\t{now}\t{swatch}\t{}\t{}\t{}\t{opts}\n",
+                r.confirm as u8,
+                clean(&r.label),
+                clean(&r.hint)
+            );
         }
     }
     out
@@ -565,7 +654,15 @@ unsafe extern "system" fn bridge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let t = format!("K\t{}\n{}", KEY.get(), rows_text());
             let cd = crate::Cds { dw: ASK, cb: t.len() as u32, p: t.as_ptr() };
             let mut got = 0;
-            SendMessageTimeoutW(wp as HWND, crate::WM_COPYDATA, h as usize, &cd as *const _ as isize, SMTO_ABORTIFHUNG, 1000, &mut got);
+            SendMessageTimeoutW(
+                wp as HWND,
+                crate::WM_COPYDATA,
+                h as usize,
+                &cd as *const _ as isize,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut got,
+            );
             1
         }
         DO => {
@@ -589,7 +686,12 @@ unsafe extern "system" fn bridge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 /// Lets rust-settings show the bar's settings as pages of its own.
 pub(crate) unsafe fn bridge() {
     let (hi, class) = (GetModuleHandleW(null()), wide(BRIDGE));
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(bridge_proc), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(bridge_proc),
+        hInstance: hi,
+        lpszClassName: class.as_ptr(),
+        ..zeroed()
+    });
     let h = CreateWindowExW(0, class.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hi, null());
     for m in [crate::WM_COPYDATA, DO] {
         ChangeWindowMessageFilterEx(h, m, MSGFLT_ALLOW, null_mut()); // the bar may run with more rights than rust-settings
@@ -612,7 +714,14 @@ pub(crate) unsafe fn bar_settings() {
     }
     fly::close(); // a flyout still open (the clock's, a menu) fades out
     let (hi, class) = (GetModuleHandleW(null()), wide(CLASS));
-    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hIcon: LoadIconW(hi, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: hi,
+        hIcon: LoadIconW(hi, 1 as _),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: class.as_ptr(),
+        ..zeroed()
+    };
     RegisterClassW(&wc); // 0 the second time: the class is there already
     // in the middle of the monitor the bar is on
     let mut mi: MONITORINFO = zeroed();
@@ -621,7 +730,20 @@ pub(crate) unsafe fn bar_settings() {
     let a = mi.rcWork;
     let (ww, wh) = (sc(840).min(a.right - a.left), sc(600).min(a.bottom - a.top));
     (SEC.set(0), FOCUS.set(None), IN_SIDE.set(true), SCROLL.set(0), ARMED.set(false), HOVER.set(None));
-    let h = CreateWindowExW(0, class.as_ptr(), wide(title()).as_ptr(), WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX, a.left + (a.right - a.left - ww) / 2, a.top + (a.bottom - a.top - wh) / 2, ww, wh, null_mut(), null_mut(), hi, null());
+    let h = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        wide(title()).as_ptr(),
+        WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
+        a.left + (a.right - a.left - ww) / 2,
+        a.top + (a.bottom - a.top - wh) / 2,
+        ww,
+        wh,
+        null_mut(),
+        null_mut(),
+        hi,
+        null(),
+    );
     if h.is_null() {
         return;
     }
@@ -634,7 +756,8 @@ pub(crate) unsafe fn bar_settings() {
 /// Title bar and border in the style's colours (Windows 11; older Windows keeps its own), as in rust-settings.
 unsafe fn frame(h: HWND) {
     let p = pal();
-    let set = |attr: u32, v: u32| windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, attr, &v as *const u32 as _, 4);
+    let set =
+        |attr: u32, v: u32| windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, attr, &v as *const u32 as _, 4);
     set(20, !style().light() as u32); // dark caption buttons, except on the light styles
     set(35, mix(p.bg, p.text, 0.03)); // caption: one surface with the section list
     set(36, p.text);
@@ -685,7 +808,9 @@ unsafe fn key(h: HWND, vk: u16) {
             return;
         }
         VK_TAB => IN_SIDE.set(!IN_SIDE.get()),
-        VK_UP | VK_DOWN if IN_SIDE.get() => goto(h, if vk == VK_UP { SEC.get().saturating_sub(1) } else { (SEC.get() + 1).min(n - 1) }),
+        VK_UP | VK_DOWN if IN_SIDE.get() => {
+            goto(h, if vk == VK_UP { SEC.get().saturating_sub(1) } else { (SEC.get() + 1).min(n - 1) })
+        }
         VK_RIGHT | VK_RETURN if IN_SIDE.get() => IN_SIDE.set(false),
         VK_UP | VK_DOWN | VK_HOME | VK_END if !IN_SIDE.get() => {
             let to = match vk {
@@ -732,7 +857,11 @@ fn pick(v: &[(RECT, Hit)], x: i32, y: i32) -> Option<Hit> {
     let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     let mut under = v.iter().rev().filter(|(r, _)| inside(r)).map(|&(_, h)| h);
     let first = under.next()?;
-    Some(if matches!(first, Hit::Chip(..)) { first } else { under.find(|h| matches!(h, Hit::Chip(..))).unwrap_or(first) })
+    Some(if matches!(first, Hit::Chip(..)) {
+        first
+    } else {
+        under.find(|h| matches!(h, Hit::Chip(..))).unwrap_or(first)
+    })
 }
 
 unsafe fn paint(h: HWND) {
@@ -749,13 +878,19 @@ unsafe fn paint(h: HWND) {
     let hover_c = mix(card, p.text, 0.06);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_body, f_title, f_small, f_head, f_glyph) = (font(&face, 14, 400), font(&face, 24, 600), font(&face, 12, 400), font(&face, 13, 600), font(&gface, 15, 400));
+    let (f_body, f_title, f_small, f_head, f_glyph) =
+        (font(&face, 14, 400), font(&face, 24, 600), font(&face, 12, 400), font(&face, 13, 600), font(&gface, 15, 400));
     let of = SelectObject(dc, f_body);
     let hov = HOVER.get();
     let keys = KEYS.get();
     let ring = |r: RECT, rad: i32| {
         fill(dc, r, p.accent, rad);
-        fill(dc, RECT { left: r.left + sc(2), top: r.top + sc(2), right: r.right - sc(2), bottom: r.bottom - sc(2) }, card, rad - sc(4));
+        fill(
+            dc,
+            RECT { left: r.left + sc(2), top: r.top + sc(2), right: r.right - sc(2), bottom: r.bottom - sc(2) },
+            card,
+            rad - sc(4),
+        );
     };
     let mut hits = Vec::new();
     fill(dc, cr, p.bg, 0);
@@ -766,21 +901,43 @@ unsafe fn paint(h: HWND) {
     // the section list
     let secs = sections();
     for (i, (glyph, name, _)) in secs.iter().enumerate() {
-        let r = RECT { left: sc(10), top: sc(NAV_TOP + NAV_H * i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
+        let r = RECT {
+            left: sc(10),
+            top: sc(NAV_TOP + NAV_H * i as i32),
+            right: sc(SIDE_W - 10),
+            bottom: sc(NAV_TOP + NAV_H * (i as i32 + 1) - 2),
+        };
         let sel = i == SEC.get();
         if sel || hov == Some(Hit::Side(i)) {
             fill(dc, r, if sel { line } else { mix(side, p.text, 0.05) }, rr(16));
         }
         if sel {
-            fill(dc, RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) }, p.accent, sc(3));
+            fill(
+                dc,
+                RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) },
+                p.accent,
+                sc(3),
+            );
         }
         if sel && keys && IN_SIDE.get() {
             fill(dc, RECT { top: r.bottom - sc(2), ..r }, p.accent, 0);
         }
         SelectObject(dc, f_glyph);
-        text(dc, glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, if sel { p.accent } else { p.dim }, DT_CENTER);
+        text(
+            dc,
+            glyph,
+            RECT { left: r.left + sc(12), right: r.left + sc(36), ..r },
+            if sel { p.accent } else { p.dim },
+            DT_CENTER,
+        );
         SelectObject(dc, f_body);
-        text(dc, name, RECT { left: r.left + sc(46), ..r }, if sel { p.text } else { mix(p.dim, p.text, 0.5) }, DT_LEFT);
+        text(
+            dc,
+            name,
+            RECT { left: r.left + sc(46), ..r },
+            if sel { p.text } else { mix(p.dim, p.text, 0.5) },
+            DT_LEFT,
+        );
         hits.push((r, Hit::Side(i)));
     }
 
@@ -817,7 +974,13 @@ unsafe fn paint(h: HWND) {
         }
         if let Kind::Head = r.kind {
             SelectObject(dc, f_head);
-            text(dc, &r.label, RECT { left: cl + sc(4), top: rc.bottom - sc(30), right: crt, bottom: rc.bottom - sc(6) }, p.dim, DT_LEFT);
+            text(
+                dc,
+                &r.label,
+                RECT { left: cl + sc(4), top: rc.bottom - sc(30), right: crt, bottom: rc.bottom - sc(6) },
+                p.dim,
+                DT_LEFT,
+            );
             continue;
         }
         // Reverse hit testing gives the choice chips priority over their enclosing row.
@@ -826,12 +989,27 @@ unsafe fn paint(h: HWND) {
             fill(dc, RECT { left: cl + sc(16), top: rc.top, right: crt - sc(16), bottom: rc.top + 1 }, line, 0);
         }
         let focused = keys && !IN_SIDE.get() && FOCUS.get() == Some(i);
-        let inner = RECT { left: rc.left + sc(4), top: rc.top + sc(3), right: rc.right - sc(4), bottom: rc.bottom - sc(3) };
+        let inner =
+            RECT { left: rc.left + sc(4), top: rc.top + sc(3), right: rc.right - sc(4), bottom: rc.bottom - sc(3) };
         if focused {
             ring(inner, rr(12));
         }
         if hov == Some(Hit::Row(i)) && !matches!(r.kind, Kind::Choice(..)) {
-            fill(dc, if focused { RECT { left: inner.left + sc(2), top: inner.top + sc(2), right: inner.right - sc(2), bottom: inner.bottom - sc(2) } } else { inner }, hover_c, rr(10));
+            fill(
+                dc,
+                if focused {
+                    RECT {
+                        left: inner.left + sc(2),
+                        top: inner.top + sc(2),
+                        right: inner.right - sc(2),
+                        bottom: inner.bottom - sc(2),
+                    }
+                } else {
+                    inner
+                },
+                hover_c,
+                rr(10),
+            );
         }
         let (mut lx, mut rx) = (rc.left + sc(16), rc.right - sc(16));
         let cy = (rc.top + rc.bottom) / 2;
@@ -846,10 +1024,25 @@ unsafe fn paint(h: HWND) {
         match &r.kind {
             Kind::Radio(on) => {
                 let d = sc(9);
-                fill(dc, RECT { left: rx - 2 * d, top: cy - d, right: rx, bottom: cy + d }, if *on { p.accent } else { mix(card, p.text, 0.35) }, 2 * d);
-                fill(dc, RECT { left: rx - 2 * d + sc(2), top: cy - d + sc(2), right: rx - sc(2), bottom: cy + d - sc(2) }, card, 2 * d);
+                fill(
+                    dc,
+                    RECT { left: rx - 2 * d, top: cy - d, right: rx, bottom: cy + d },
+                    if *on { p.accent } else { mix(card, p.text, 0.35) },
+                    2 * d,
+                );
+                fill(
+                    dc,
+                    RECT { left: rx - 2 * d + sc(2), top: cy - d + sc(2), right: rx - sc(2), bottom: cy + d - sc(2) },
+                    card,
+                    2 * d,
+                );
                 if *on {
-                    fill(dc, RECT { left: rx - d - sc(4), top: cy - sc(4), right: rx - d + sc(4), bottom: cy + sc(4) }, p.accent, sc(8));
+                    fill(
+                        dc,
+                        RECT { left: rx - d - sc(4), top: cy - sc(4), right: rx - d + sc(4), bottom: cy + sc(4) },
+                        p.accent,
+                        sc(8),
+                    );
                     label_c = p.accent;
                 }
                 rx -= sc(30);
@@ -860,7 +1053,12 @@ unsafe fn paint(h: HWND) {
                 fill(dc, tr, if *on { p.accent } else { mix(card, p.text, 0.2) }, th);
                 let k = th - sc(6);
                 let kx = if *on { tr.right - k - sc(3) } else { tr.left + sc(3) };
-                fill(dc, RECT { left: kx, top: tr.top + sc(3), right: kx + k, bottom: tr.top + sc(3) + k }, if *on { on_accent() } else { p.text }, k);
+                fill(
+                    dc,
+                    RECT { left: kx, top: tr.top + sc(3), right: kx + k, bottom: tr.top + sc(3) + k },
+                    if *on { on_accent() } else { p.text },
+                    k,
+                );
                 rx -= w + sc(14);
             }
             Kind::Choice(opts, cur) => {
@@ -871,7 +1069,13 @@ unsafe fn paint(h: HWND) {
                 for (k, o) in opts.iter().enumerate() {
                     let pr = RECT { left: x, top: cy - pill / 2, right: x + ws[k], bottom: cy - pill / 2 + pill };
                     let on = *cur == Some(k);
-                    let bg = if on { p.accent } else if hov == Some(Hit::Chip(i, k)) { mix(card, p.text, 0.12) } else { mix(card, p.text, 0.06) };
+                    let bg = if on {
+                        p.accent
+                    } else if hov == Some(Hit::Chip(i, k)) {
+                        mix(card, p.text, 0.12)
+                    } else {
+                        mix(card, p.text, 0.06)
+                    };
                     fill(dc, pr, bg, rr(14));
                     text(dc, o, pr, if on { on_accent() } else { p.text }, DT_CENTER);
                     hits.push((pr, Hit::Chip(i, k)));
@@ -887,12 +1091,28 @@ unsafe fn paint(h: HWND) {
             Kind::Danger => label_c = i18n::style::bad(),
             Kind::Head => {}
         }
-        let hint = if r.confirm && ARMED.get() { t!("Нажмите ещё раз, чтобы подтвердить", "Click again to confirm", ja: "もう一度クリックして確定", pt: "Clique de novo para confirmar", zh: "再次点击以确认", es: "Haz clic otra vez para confirmar", de: "Zum Bestätigen erneut klicken", fr: "Cliquez à nouveau pour confirmer", tr: "Onaylamak için tekrar tıkla", tw: "再按一下以確認", ko: "한 번 더 눌러 확인") } else { r.hint.as_str() };
+        let hint = if r.confirm && ARMED.get() {
+            t!("Нажмите ещё раз, чтобы подтвердить", "Click again to confirm", ja: "もう一度クリックして確定", pt: "Clique de novo para confirmar", zh: "再次点击以确认", es: "Haz clic otra vez para confirmar", de: "Zum Bestätigen erneut klicken", fr: "Cliquez à nouveau pour confirmer", tr: "Onaylamak için tekrar tıkla", tw: "再按一下以確認", ko: "한 번 더 눌러 확인")
+        } else {
+            r.hint.as_str()
+        };
         let mut hint_w = 0;
         if !hint.is_empty() {
             SelectObject(dc, f_small);
             hint_w = text_size(dc, f_small, hint).0.min((rx - lx) / 2);
-            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::bad() } else { p.dim }, DT_RIGHT);
+            text(
+                dc,
+                hint,
+                RECT { left: rx - hint_w, right: rx, ..rc },
+                if hint == "BETA" {
+                    rgb(255, 59, 48)
+                } else if r.confirm {
+                    i18n::style::bad()
+                } else {
+                    p.dim
+                },
+                DT_RIGHT,
+            );
             hint_w += sc(12);
         }
         SelectObject(dc, f_body);
@@ -926,7 +1146,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             mm.ptMinTrackSize = POINT { x: sc(620), y: sc(420) };
         }
         WM_MOUSEMOVE => {
-            let mut te = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let mut te = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut te);
             let now = hit(x, y);
             if HOVER.replace(now) != now {
@@ -983,7 +1208,12 @@ mod tests {
     #[test]
     fn an_order_needs_the_key() {
         let key = 0x1234_5678_9ABC_DEF0u64;
-        let msg = |key: u64, sure: usize, chip: i32| ((key as usize & !0xFFFF_FFFF) | sure << 31 | 7 << 16 | 1, ((key & 0xFFFF_FFFF) << 32 | chip as u32 as u64) as isize);
+        let msg = |key: u64, sure: usize, chip: i32| {
+            (
+                (key as usize & !0xFFFF_FFFF) | sure << 31 | 7 << 16 | 1,
+                ((key & 0xFFFF_FFFF) << 32 | chip as u32 as u64) as isize,
+            )
+        };
         let (w, l) = msg(key, 1, -1);
         assert_eq!(super::order(w, l, key), Some((7, 1, true, -1)));
         let (w, l) = msg(key, 0, 3);
@@ -1020,7 +1250,13 @@ mod tests {
     fn a_click_on_a_chip_picks_the_chip_not_its_row() {
         let rc = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
         // the order paint() records them in: the side list, then each chip of a row, then the whole row on top
-        let v = [(rc(0, 0, 100, 400), Hit::Side(0)), (rc(300, 10, 350, 30), Hit::Chip(2, 0)), (rc(360, 10, 410, 30), Hit::Chip(2, 1)), (rc(120, 0, 420, 40), Hit::Row(2)), (rc(120, 40, 420, 80), Hit::Row(3))];
+        let v = [
+            (rc(0, 0, 100, 400), Hit::Side(0)),
+            (rc(300, 10, 350, 30), Hit::Chip(2, 0)),
+            (rc(360, 10, 410, 30), Hit::Chip(2, 1)),
+            (rc(120, 0, 420, 40), Hit::Row(2)),
+            (rc(120, 40, 420, 80), Hit::Row(3)),
+        ];
         assert!(pick(&v, 380, 20) == Some(Hit::Chip(2, 1)));
         assert!(pick(&v, 310, 20) == Some(Hit::Chip(2, 0)));
         assert!(pick(&v, 200, 20) == Some(Hit::Row(2)), "beside the chips: the row");

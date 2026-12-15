@@ -7,8 +7,13 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::CloseHandle,
-    Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
-    System::{Power::SetSuspendState, Threading::{GetCurrentProcess, OpenProcessToken}},
+    Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    },
+    System::{
+        Power::SetSuspendState,
+        Threading::{GetCurrentProcess, OpenProcessToken},
+    },
 };
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -35,7 +40,14 @@ impl Action {
     /// Does it. Sleep returns only after wake-up: call from a thread that may block.
     pub fn run(self) -> io::Result<()> {
         match self.shutdown_args() {
-            Some(args) => Command::new("shutdown.exe").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop),
+            Some(args) => Command::new("shutdown.exe")
+                .args(args)
+                .creation_flags(NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(drop),
             None => {
                 sleep_now();
                 Ok(())

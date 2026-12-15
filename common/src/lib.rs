@@ -16,12 +16,12 @@ pub mod desktop;
 pub mod eco;
 pub mod fg;
 pub mod files;
+pub mod frame;
 pub mod journal;
 pub mod launch;
 pub mod mem;
 pub mod mft;
 pub mod mods;
-pub mod frame;
 pub mod motion;
 pub mod power;
 pub mod proc;
@@ -29,10 +29,10 @@ pub mod reg;
 pub mod search;
 pub mod settings;
 pub mod style;
+pub mod svc;
 pub mod tables;
 #[cfg(feature = "text")]
 pub mod text;
-pub mod svc;
 pub mod wallpaper;
 pub mod wsl;
 
@@ -40,11 +40,14 @@ pub mod wsl;
 /// which is 936 on a Chinese Windows, so every non-ASCII line would come out as noise. Switch this window's output code
 /// page to UTF-8. A pipe or a file is left alone: another program reads those bytes as UTF-8 anyway (rtaskmgr reads rs-du).
 pub fn utf8_console() {
-    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, SetConsoleOutputCP, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleOutputCP};
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
         let mut mode = 0u32;
-        if !h.is_null() && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE && GetConsoleMode(h, &mut mode) != 0 {
+        if !h.is_null()
+            && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+            && GetConsoleMode(h, &mut mode) != 0
+        {
             SetConsoleOutputCP(65001);
         }
     }
@@ -64,7 +67,9 @@ pub fn wlan_api() -> bool {
 
 /// The installed rust-explorer.
 pub fn file_manager() -> Option<PathBuf> {
-    std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
+    std::env::var_os("ProgramFiles")
+        .map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe"))
+        .filter(|p| p.is_file())
 }
 
 /// Redirect Windows Explorer entry points only while the replacement is enabled.
@@ -85,12 +90,14 @@ pub const THIS_PC: &str = "shell:MyComputerFolder";
 
 pub fn is_this_pc_address(address: &str) -> bool {
     [THIS_PC, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"]
-        .iter().any(|known| address.eq_ignore_ascii_case(known))
+        .iter()
+        .any(|known| address.eq_ignore_ascii_case(known))
 }
 
 /// Open the supported This PC address in the active replacement; leave other addresses alone.
 pub fn open_this_pc(address: &str) -> bool {
-    is_this_pc_address(address) && replacement_file_manager().is_some_and(|exe| launch::executable_args(&exe, &[THIS_PC]))
+    is_this_pc_address(address)
+        && replacement_file_manager().is_some_and(|exe| launch::executable_args(&exe, &[THIS_PC]))
 }
 
 /// The UI languages. The Windows display language by default (English if untranslated); the choice lives in %LOCALAPPDATA%\WinRust\lang.txt.
@@ -254,7 +261,11 @@ fn now_ms() -> u64 {
 /// The Windows build number (19045 = Windows 10 22H2, 22000 and up = Windows 11), read once. 0 if the registry will not say.
 pub fn windows_build() -> u32 {
     static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BUILD.get_or_init(|| reg::get_text(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.trim().parse().ok()).unwrap_or(0))
+    *BUILD.get_or_init(|| {
+        reg::get_text(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// Windows 11 or later: the taskbar moved its buttons to the middle there.
@@ -288,7 +299,14 @@ pub fn set_lang(l: Lang) -> bool {
         None => false,
     };
     if ok {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, style::msg(), 0, 0) };
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST,
+                style::msg(),
+                0,
+                0,
+            )
+        };
     }
     ok
 }
@@ -313,7 +331,10 @@ macro_rules! en {
 #[macro_export]
 macro_rules! dot {
     () => {
-        matches!($crate::lang!(), $crate::Lang::En | $crate::Lang::Ja | $crate::Lang::Zh | $crate::Lang::ZhTw | $crate::Lang::Ko)
+        matches!(
+            $crate::lang!(),
+            $crate::Lang::En | $crate::Lang::Ja | $crate::Lang::Zh | $crate::Lang::ZhTw | $crate::Lang::Ko
+        )
     };
 }
 
@@ -363,16 +384,36 @@ macro_rules! tf {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __lang {
-    (ja) => { $crate::Lang::Ja };
-    (pt) => { $crate::Lang::Pt };
-    (zh) => { $crate::Lang::Zh };
-    (cs) => { $crate::Lang::Cs };
-    (tw) => { $crate::Lang::ZhTw };
-    (ko) => { $crate::Lang::Ko };
-    (tr) => { $crate::Lang::Tr };
-    (fr) => { $crate::Lang::Fr };
-    (de) => { $crate::Lang::De };
-    (es) => { $crate::Lang::Es };
+    (ja) => {
+        $crate::Lang::Ja
+    };
+    (pt) => {
+        $crate::Lang::Pt
+    };
+    (zh) => {
+        $crate::Lang::Zh
+    };
+    (cs) => {
+        $crate::Lang::Cs
+    };
+    (tw) => {
+        $crate::Lang::ZhTw
+    };
+    (ko) => {
+        $crate::Lang::Ko
+    };
+    (tr) => {
+        $crate::Lang::Tr
+    };
+    (fr) => {
+        $crate::Lang::Fr
+    };
+    (de) => {
+        $crate::Lang::De
+    };
+    (es) => {
+        $crate::Lang::Es
+    };
 }
 
 /// A setting every WinRust program reads (style, colours, sizes, language), in this user's %LOCALAPPDATA%\WinRust. The bar
@@ -398,10 +439,16 @@ pub fn shared_file(name: &str) -> Option<PathBuf> {
 /// # Safety
 /// `hwnd` is a window of this process.
 pub unsafe fn round_corners(hwnd: *mut std::ffi::c_void, w: i32, h: i32, radius: i32, small: bool) {
-    use windows_sys::Win32::Graphics::{Dwm::DwmSetWindowAttribute, Gdi::{CreateRoundRectRgn, SetWindowRgn}};
+    use windows_sys::Win32::Graphics::{
+        Dwm::DwmSetWindowAttribute,
+        Gdi::{CreateRoundRectRgn, SetWindowRgn},
+    };
     let pref: i32 = if small { 3 } else { 2 }; // DWMWCP_ROUNDSMALL / DWMWCP_ROUND
-    let dwm = unsafe { DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref as *const i32 as _, 4) } == 0;
-    let region = if dwm { std::ptr::null_mut() } else { unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius) } };
+    let dwm = unsafe {
+        DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref as *const i32 as _, 4)
+    } == 0;
+    let region =
+        if dwm { std::ptr::null_mut() } else { unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius) } };
     unsafe { SetWindowRgn(hwnd, region, 1) };
 }
 
@@ -464,10 +511,23 @@ pub fn window_dpi(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
 
 /// WM_DPICHANGED: the new DPI, after moving the window to the size and place Windows suggests for it.
 pub fn dpi_changed(hwnd: windows_sys::Win32::Foundation::HWND, wp: usize, lp: isize) -> u32 {
-    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos}};
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos},
+    };
     if lp != 0 {
         let r = unsafe { &*(lp as *const RECT) };
-        unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
     }
     match (wp & 0xFFFF) as u32 {
         0 => 96,

@@ -14,7 +14,8 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SW_RESTORE,
+            SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
         },
     },
 };

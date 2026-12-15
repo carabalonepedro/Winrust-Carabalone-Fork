@@ -3,12 +3,21 @@
 //! start Explorer for as long as Settings is open, then end it again, which keeps the RAM saving. Done on a background thread:
 //! it waits for processes, a hook or UI thread must not. Shared by Win+I (reshell) and the topbar's menus.
 use crate::proc;
-use std::{os::windows::process::CommandExt, process::{Command, Stdio}, thread::sleep, time::Duration};
+use std::{
+    os::windows::process::CommandExt,
+    process::{Command, Stdio},
+    thread::sleep,
+    time::Duration,
+};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
     UI::{
         Input::KeyboardAndMouse::keybd_event,
-        WindowsAndMessaging::{EnumChildWindows, EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetDesktopWindow, GetShellWindow, GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow},
+        WindowsAndMessaging::{
+            EnumChildWindows, EnumWindows, FindWindowExW, GA_ROOT, GetAncestor, GetClassNameW, GetDesktopWindow,
+            GetShellWindow, GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible,
+            SetForegroundWindow, ShowWindow,
+        },
     },
 };
 
@@ -115,13 +124,24 @@ fn hung(pid: u32) -> bool {
 fn seen(h: HWND) -> bool {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     let mut cloaked = 0u32;
-    unsafe { IsWindowVisible(h) != 0 && (IsIconic(h) != 0 || DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as _, 4) != 0 || cloaked == 0) }
+    unsafe {
+        IsWindowVisible(h) != 0
+            && (IsIconic(h) != 0
+                || DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as _, 4) != 0
+                || cloaked == 0)
+    }
 }
 
 /// Whether a Settings process shows a window. A child CoreWindow is judged by its frame only: the cloak is on the frame,
 /// and asking a child window for it fails, which `seen` would take as "not cloaked".
 fn showing(pid: u32) -> bool {
-    settings_window(pid).is_some_and(|(core, frame)| if frame == core { seen(core) } else { seen(frame) || (unsafe { GetAncestor(core, GA_ROOT) } == core && seen(core)) })
+    settings_window(pid).is_some_and(|(core, frame)| {
+        if frame == core {
+            seen(core)
+        } else {
+            seen(frame) || (unsafe { GetAncestor(core, GA_ROOT) } == core && seen(core))
+        }
+    })
 }
 
 /// A Settings process that is no use: hung (opened before the shell was ready), or closed but kept alive suspended with
@@ -163,7 +183,20 @@ pub fn mark_autostart_done() {
     for name in ["RunStuffHasBeenRun", "StartupHasBeenRun"] {
         let key = w(&format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{sid}\{name}"));
         let mut h: HKEY = std::ptr::null_mut();
-        if unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, std::ptr::null(), REG_OPTION_VOLATILE, KEY_WRITE, std::ptr::null(), &mut h, std::ptr::null_mut()) } == 0 {
+        if unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut h,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
             unsafe { RegCloseKey(h) };
         }
     }
@@ -206,7 +239,8 @@ pub fn ensure_explorer_shell() {
 /// Whether Windows starts Explorer as this user's shell (HKCU Winlogon\Shell overrides HKLM; rs-shell's user mode sets it).
 fn explorer_is_configured_shell() -> bool {
     const WL: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
-    let shell = crate::reg::get_text(&format!(r"HKCU\{WL}"), "Shell").or_else(|| crate::reg::get_text(&format!(r"HKLM\{WL}"), "Shell"));
+    let shell = crate::reg::get_text(&format!(r"HKCU\{WL}"), "Shell")
+        .or_else(|| crate::reg::get_text(&format!(r"HKLM\{WL}"), "Shell"));
     shell.is_none_or(|s| s.trim().is_empty() || s.to_ascii_lowercase().trim_matches('"').ends_with("explorer.exe"))
 }
 
@@ -217,7 +251,10 @@ fn explorer_is_configured_shell() -> bool {
 /// has appeared within 10 s (it is not coming) and after `max` in any case. True when Explorer is the shell.
 pub fn wait_for_explorer(max: Duration) -> bool {
     let up = || explorer_shell() && explorer_tray();
-    if up() || crate::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1) || !explorer_is_configured_shell() {
+    if up()
+        || crate::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)
+        || !explorer_is_configured_shell()
+    {
         return up();
     }
     let t = std::time::Instant::now();
@@ -241,8 +278,13 @@ const LENT: &str = "Local\\WinRust-ExplorerLent";
 /// leaves Settings cloaked, and Explorer stays forever waiting for a window that never shows). A named object, set before our
 /// desktop is ended, so there is no moment where the desktop is gone and Explorer not yet visible as the shell.
 pub fn explorer_lent() -> bool {
-    use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError}, System::Threading::OpenMutexW};
-    let h = unsafe { OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, w(LENT).as_ptr()) };
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError},
+        System::Threading::OpenMutexW,
+    };
+    let h = unsafe {
+        OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, w(LENT).as_ptr())
+    };
     if h.is_null() {
         return unsafe { GetLastError() } == ERROR_ACCESS_DENIED; // made by the elevated bar: exists, just not ours to open
     }
@@ -306,9 +348,15 @@ fn run(uri: &str) {
         }
         kill_stale();
         proc::kill_shell_explorers();
-        let rx = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rust-explorer\rust-explorer.exe");
+        let rx = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default())
+            .join(r"rust-explorer\rust-explorer.exe");
         if rx.is_file() && !proc::pids("rust-explorer.exe").into_iter().any(has_desktop) {
-            let _ = Command::new(rx).arg("--desktop").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            let _ = Command::new(rx)
+                .arg("--desktop")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
         }
     }
     if !lent.is_null() {
@@ -322,9 +370,17 @@ fn own_page(uri: &str) -> Option<&'static str> {
     match uri.trim().to_ascii_lowercase().as_str() {
         "ms-settings:" | "ms-settings:display" | "ms-settings:nightlight" => Some("display"),
         "ms-settings:sound" => Some("sound"),
-        "ms-settings:personalization" | "ms-settings:colors" | "ms-settings:personalization-colors" | "ms-settings:themes" => Some("personalization"),
+        "ms-settings:personalization"
+        | "ms-settings:colors"
+        | "ms-settings:personalization-colors"
+        | "ms-settings:themes" => Some("personalization"),
         "ms-settings:powersleep" | "ms-settings:storagesense" | "ms-settings:batterysaver" => Some("power"),
-        "ms-settings:network-status" | "ms-settings:network-wifi" | "ms-settings:network-wifisettings" | "ms-settings:network-vpn" | "ms-settings:network-proxy" | "ms-settings:network-mobilehotspot" => Some("network"),
+        "ms-settings:network-status"
+        | "ms-settings:network-wifi"
+        | "ms-settings:network-wifisettings"
+        | "ms-settings:network-vpn"
+        | "ms-settings:network-proxy"
+        | "ms-settings:network-mobilehotspot" => Some("network"),
         "ms-settings:bluetooth" | "ms-settings:network-airplanemode" => Some("bluetooth"),
         "ms-settings:appsfeatures" => Some("apps"),
         "ms-settings:windowsupdate" => Some("update"),
@@ -339,7 +395,8 @@ fn own_page(uri: &str) -> Option<&'static str> {
 /// rust-settings.exe where the installer puts it: Program Files is writable by administrators only (a user-writable
 /// folder would let any program swap the exe that Win+I starts).
 fn own_exe() -> Option<std::path::PathBuf> {
-    let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join("rust-settings").join("rust-settings.exe");
+    let exe =
+        std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join("rust-settings").join("rust-settings.exe");
     exe.is_file().then_some(exe)
 }
 

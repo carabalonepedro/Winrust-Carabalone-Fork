@@ -7,7 +7,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use std::{env, fs, path::PathBuf, process::exit};
 
 fn key_path() -> PathBuf {
-    env::var_os("WINRUST_SIGNING_KEY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default()).join(r".winrust\update-signing.key"))
+    env::var_os("WINRUST_SIGNING_KEY").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default()).join(r".winrust\update-signing.key")
+    })
 }
 
 fn hex(b: &[u8]) -> String {
@@ -22,7 +24,10 @@ fn fail(m: &str) -> ! {
 fn load() -> SigningKey {
     let p = key_path();
     let s = fs::read_to_string(&p).unwrap_or_else(|e| fail(&format!("{}: {e}", p.display())));
-    let b: Vec<u8> = (0..64).step_by(2).filter_map(|i| s.trim().get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+    let b: Vec<u8> = (0..64)
+        .step_by(2)
+        .filter_map(|i| s.trim().get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .collect();
     SigningKey::from_bytes(&b.try_into().unwrap_or_else(|_| fail("the key file is damaged")))
 }
 

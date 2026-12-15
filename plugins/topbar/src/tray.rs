@@ -34,13 +34,17 @@ pub(crate) unsafe fn announce() {
 
 pub(crate) fn hide_onedrive() -> bool {
     // topbar.cfg sits next to the exe (the launcher writes it); no file or no line = OneDrive shown
-    std::env::current_exe().ok().and_then(|e| std::fs::read_to_string(e.with_file_name("topbar.cfg")).ok()).is_some_and(|c| c.contains("hide_onedrive=1"))
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| std::fs::read_to_string(e.with_file_name("topbar.cfg")).ok())
+        .is_some_and(|c| c.contains("hide_onedrive=1"))
 }
 
 /// Explorer's volume, network and power icons ({7820AE73/74/75-23E3-4229-82C1-E41CB67D5B9C}): the bar draws those itself.
 /// Its other icons (printer queue, Safely Remove Hardware, microphone in use) stay (#127).
 fn own_icon(guid: &[u8; 16]) -> bool {
-    matches!(guid[0], 0x73..=0x75) && guid[1..] == [0xAE, 0x20, 0x78, 0xE3, 0x23, 0x29, 0x42, 0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C]
+    matches!(guid[0], 0x73..=0x75)
+        && guid[1..] == [0xAE, 0x20, 0x78, 0xE3, 0x23, 0x29, 0x42, 0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C]
 }
 
 /// WM_COPYDATA (dwData 1) from Shell_NotifyIcon: u32 magic, u32 NIM_*, then the platform-neutral NOTIFYICONDATA
@@ -71,10 +75,23 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     None => {
                         let exe = exe_of(h);
                         let n = exe.rsplit('\\').next().unwrap_or("");
-                        if (n == "explorer.exe" && own_icon(&guid)) || n == "topbar.exe" || (n == "onedrive.exe" && hide_onedrive()) {
+                        if (n == "explorer.exe" && own_icon(&guid))
+                            || n == "topbar.exe"
+                            || (n == "onedrive.exe" && hide_onedrive())
+                        {
                             return; // the system's own icons are drawn by the bar itself
                         }
-                        t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), cb: 0, ver: 0, hidden: false, tip: String::new(), key: n.to_string() });
+                        t.push(TIcon {
+                            hwnd: h,
+                            uid,
+                            guid,
+                            icon: null_mut(),
+                            cb: 0,
+                            ver: 0,
+                            hidden: false,
+                            tip: String::new(),
+                            key: n.to_string(),
+                        });
                         t.len() - 1
                     }
                 };
@@ -92,7 +109,11 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     }
                 }
                 if flags & 4 != 0 {
-                    let w: Vec<u16> = d[32..288].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+                    let w: Vec<u16> = d[32..288]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|&c| c != 0)
+                        .collect();
                     x.tip = String::from_utf16_lossy(&w);
                 }
                 if flags & 8 != 0 && u(292) & 1 != 0 {
@@ -138,8 +159,10 @@ unsafe fn screen_bounds(window: HWND, rect: RECT) -> Option<RECT> {
     let mut origin = POINT::default();
     let moved = ClientToScreen(window, &mut origin);
     (moved != 0).then_some(RECT {
-        left: rect.left + origin.x, top: rect.top + origin.y,
-        right: rect.right + origin.x, bottom: rect.bottom + origin.y,
+        left: rect.left + origin.x,
+        top: rect.top + origin.y,
+        right: rect.right + origin.x,
+        bottom: rect.bottom + origin.y,
     })
 }
 
@@ -155,30 +178,37 @@ unsafe fn drawn_icon_bounds(index: usize) -> Option<RECT> {
     let fly = TRAYFLY.get();
     let overflow = if slot.is_none() && IsWindowVisible(fly) != 0 {
         let icons = over_idx();
-        icons.iter().position(|&i| i == index)
+        icons
+            .iter()
+            .position(|&i| i == index)
             .and_then(|i| screen_bounds(fly, overflow_icon_bounds(i, icons.len().min(6))))
-    } else { None };
+    } else {
+        None
+    };
 
     let primary = if slot.is_some() { main } else { overflow };
-    let mut secondary = second::tray_icon_rects(index).into_iter()
-        .filter_map(|(window, rect)| screen_bounds(window, rect));
+    let mut secondary =
+        second::tray_icon_rects(index).into_iter().filter_map(|(window, rect)| screen_bounds(window, rect));
     let first = primary.or_else(|| secondary.next());
     // An icon can be pinned to several monitors. Under the pointer, prefer that copy.
     let (x, y) = cursor();
-    first.into_iter().chain(secondary).find(|r| {
-        x >= r.left && x < r.right && y >= r.top && y < r.bottom
-    }).or(first).or(main) // an icon in a collapsed overflow falls back to the chevron
+    first
+        .into_iter()
+        .chain(secondary)
+        .find(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        .or(first)
+        .or(main) // an icon in a collapsed overflow falls back to the chevron
 }
 
 /// Tauri and other trays use the drawn rectangle to anchor menus (#316).
 /// An unrecognized icon can still be resolved by the real Explorer taskbar.
 unsafe fn icon_rect(d: &[u8]) -> Option<LRESULT> {
     let (op, h, uid, guid) = icon_query(d)?;
-    let index = TAPPS.with_borrow(|t| t.iter().position(|x| !x.hidden && if guid != [0; 16] {
-        x.guid == guid
-    } else {
-        x.hwnd as isize == h && x.uid == uid
-    }))?;
+    let index = TAPPS.with_borrow(|t| {
+        t.iter().position(|x| {
+            !x.hidden && if guid != [0; 16] { x.guid == guid } else { x.hwnd as isize == h && x.uid == uid }
+        })
+    })?;
     let rect = drawn_icon_bounds(index)?;
     let (a, b) = match op {
         1 => (rect.left, rect.top),
@@ -252,7 +282,12 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     GetCursorPos(&mut pt);
     let post = |ev: u32| {
         if ver >= 4 {
-            PostMessageW(hwnd, cb, ((pt.x as u32 & 0xffff) | (pt.y as u32) << 16) as usize, (ev | (uid & 0xffff) << 16) as isize);
+            PostMessageW(
+                hwnd,
+                cb,
+                ((pt.x as u32 & 0xffff) | (pt.y as u32) << 16) as usize,
+                (ev | (uid & 0xffff) << 16) as isize,
+            );
         } else {
             PostMessageW(hwnd, cb, uid as usize, ev as isize);
         }
@@ -268,12 +303,18 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     match (left, ver >= 4) {
         (true, v4) => {
             [WM_LBUTTONDOWN, WM_LBUTTONUP].into_iter().for_each(post);
-            if v4 { post(0x400); } // NIN_SELECT
-            if double { post(WM_LBUTTONDBLCLK); }
+            if v4 {
+                post(0x400);
+            } // NIN_SELECT
+            if double {
+                post(WM_LBUTTONDBLCLK);
+            }
         }
         (false, v4) => {
             [WM_RBUTTONDOWN, WM_RBUTTONUP].into_iter().for_each(post);
-            if v4 { post(WM_CONTEXTMENU); }
+            if v4 {
+                post(WM_CONTEXTMENU);
+            }
         }
     }
 }
@@ -282,7 +323,13 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
 pub(crate) fn bar_idx() -> Vec<usize> {
     let shown = SHOWN.with_borrow(|s| s.clone());
     let all = i18n::style::tray_all();
-    TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && (all || shown.as_ref().is_some_and(|s| s.contains(&x.key)))).map(|(i, _)| i).collect())
+    TAPPS.with_borrow(|t| {
+        t.iter()
+            .enumerate()
+            .filter(|(_, x)| !x.hidden && (all || shown.as_ref().is_some_and(|s| s.contains(&x.key))))
+            .map(|(i, _)| i)
+            .collect()
+    })
 }
 
 /// Windows 11 keeps a "show on the taskbar" choice per icon (Settings, Personalization, Taskbar, other system tray icons):
@@ -329,7 +376,9 @@ pub(crate) fn reset_shown() {
 }
 
 pub(crate) fn toggle_shown(key: &str) {
-    let mut cur = SHOWN.with_borrow(|s| s.clone()).unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()));
+    let mut cur = SHOWN
+        .with_borrow(|s| s.clone())
+        .unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()));
     flip_shown(&mut cur, key);
     let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
     SHOWN.set(Some(cur));
@@ -353,7 +402,8 @@ mod tests {
     #[test]
     fn reads_an_icon_rect_query() {
         // captured from Windows 11 26300
-        let mut d = vec![0x23, 0x34, 0x75, 0x34, 2, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x02, 0x36, 0, 7, 0, 0, 0];
+        let mut d =
+            vec![0x23, 0x34, 0x75, 0x34, 2, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x02, 0x36, 0, 7, 0, 0, 0];
         assert!(icon_query(&d).is_none());
         d.resize(40, 0);
         assert_eq!(icon_query(&d), Some((2, 0x360210, 7, [0; 16])));
@@ -375,16 +425,37 @@ mod tests {
     fn icon_query_uses_the_drawn_slot_in_the_bar_or_overflow() {
         unsafe {
             let make_window = |x, y| {
-                CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
-                    WS_POPUP | WS_VISIBLE, x, y, 1000, 85, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    wide("STATIC").as_ptr(),
+                    null(),
+                    WS_POPUP | WS_VISIBLE,
+                    x,
+                    y,
+                    1000,
+                    85,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
             };
             let bar = make_window(-28000, -26000);
             let overflow = make_window(-28000, -25000);
             assert!(!bar.is_null() && !overflow.is_null());
             let prior_bar = BAR.swap(bar as isize, Relaxed);
             let prior_fly = TRAYFLY.replace(overflow);
-            TAPPS.set(vec![TIcon { hwnd: bar, uid: 7, guid: [0; 16], icon: null_mut(), cb: 0, ver: 0,
-                hidden: false, tip: String::new(), key: "fixture".into() }]);
+            TAPPS.set(vec![TIcon {
+                hwnd: bar,
+                uid: 7,
+                guid: [0; 16],
+                icon: null_mut(),
+                cb: 0,
+                ver: 0,
+                hidden: false,
+                tip: String::new(),
+                key: "fixture".into(),
+            }]);
             let query = |op: u32| {
                 let mut data = [0; 40];
                 data[4..8].copy_from_slice(&op.to_le_bytes());

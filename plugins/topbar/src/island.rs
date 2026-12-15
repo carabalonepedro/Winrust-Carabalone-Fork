@@ -48,12 +48,12 @@ struct State {
     vh: f32,
     alpha: f32, // fades in and out with the setting / fullscreen
     hover: bool,
-    pinned: bool,      // a click keeps it open
-    folded: bool,      // a right click folded it to the line until the next click / hover
-    peek_until: u64,   // a new track opens it until this tick
-    hot: i32,          // the media button under the pointer: 0 previous, 1 play / pause, 2 next, -1 none
-    track: String,     // the last title seen, to notice a new one
-    phase: f32,        // the equalizer's animation clock
+    pinned: bool,    // a click keeps it open
+    folded: bool,    // a right click folded it to the line until the next click / hover
+    peek_until: u64, // a new track opens it until this tick
+    hot: i32,        // the media button under the pointer: 0 previous, 1 play / pause, 2 next, -1 none
+    track: String,   // the last title seen, to notice a new one
+    phase: f32,      // the equalizer's animation clock
     shown: bool,
     last_frame: u64, // the tick of the last animation step: the spring runs on real time
     last_poll: u64,
@@ -175,8 +175,27 @@ pub(crate) unsafe fn update() {
         }
         let hi = GetModuleHandleW(null());
         let class = wide(CLASS);
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_HAND), lpszClassName: class.as_ptr(), ..zeroed() });
-        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null());
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: hi,
+            hCursor: LoadCursorW(null_mut(), IDC_HAND),
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        });
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            class.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        );
         if h.is_null() {
             return;
         }
@@ -218,9 +237,13 @@ fn watch_media() {
     }
     std::thread::spawn(|| {
         use windows::Foundation::TypedEventHandler;
-        use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager};
+        use windows::Media::Control::{
+            GlobalSystemMediaTransportControlsSession as Session,
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+        };
         unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let _ =
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
         let Ok(mgr) = Manager::RequestAsync().and_then(|a| a.join()) else {
             WATCHING.store(false, Relaxed);
@@ -309,7 +332,8 @@ unsafe fn step() -> bool {
         if playing {
             s.phase += dt;
         }
-        let settled = (s.w - tw).abs() < 0.3 && (s.h - th).abs() < 0.3 && s.vw.abs() < 1.0 && s.vh.abs() < 1.0 && s.alpha == ta;
+        let settled =
+            (s.w - tw).abs() < 0.3 && (s.h - th).abs() < 0.3 && s.vw.abs() < 1.0 && s.vh.abs() < 1.0 && s.alpha == ta;
         if settled {
             (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
         }
@@ -343,7 +367,15 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let screen = GetDC(null_mut());
     let dc = CreateCompatibleDC(screen);
     let mut bi: BITMAPINFO = zeroed();
-    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..zeroed() };
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB as u32,
+        ..zeroed()
+    };
     let mut bits: *mut std::ffi::c_void = null_mut();
     let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     if bmp.is_null() || bits.is_null() {
@@ -366,7 +398,16 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     px.fill(dib(p.line));
     let inset = sc(1).max(1) as f32;
     let (iy, ih) = if notch() { (0.0, h as f32 - inset) } else { (inset, h as f32 - 2.0 * inset) };
-    gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(p.bg));
+    gp_rounded(
+        dc,
+        inset,
+        iy,
+        w as f32 - 2.0 * inset,
+        ih,
+        (radius - 2.0 * inset).max(1.0),
+        notch(),
+        0xFF00_0000 | dib(p.bg),
+    );
     SetBkMode(dc, TRANSPARENT as i32);
     let fonts = island_fonts();
     let (white, dim, accent) = (p.text, p.dim, p.accent);
@@ -377,7 +418,13 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
         // is under the pill
         let mid = top_pad + sc(17);
         SelectObject(dc, fonts.semi);
-        text(dc, &time, RECT { left: 0, top: mid - sc(12), right: sc(WING as i32), bottom: mid + sc(12) }, white, DT_CENTER);
+        text(
+            dc,
+            &time,
+            RECT { left: 0, top: mid - sc(12), right: sc(WING as i32), bottom: mid + sc(12) },
+            white,
+            DT_CENTER,
+        );
         if m.is_some_and(|m| m.playing) {
             equalizer(dc, w - sc(WING as i32 / 2) - sc(8), mid, phase, accent);
         }
@@ -385,7 +432,13 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
         if expanded_ish {
             let y = |v: i32| top_pad + sc(v);
             let (pct, ac) = BAT.get();
-            let bat_c = if ac { rgb(48, 209, 88) } else if pct <= 15 { rgb(255, 69, 58) } else { dim };
+            let bat_c = if ac {
+                rgb(48, 209, 88)
+            } else if pct <= 15 {
+                rgb(255, 69, 58)
+            } else {
+                dim
+            };
             match m {
                 Some(m) => {
                     // top row: a tile in the accent's tint, title over artist, the equalizer while it plays
@@ -395,7 +448,11 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                     text(dc, "\u{EC4F}", art, accent, DT_CENTER); // music note
                     let right = w - sc(if m.playing { 52 } else { 22 });
                     SelectObject(dc, fonts.title);
-                    let title = if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名") } else { m.title.as_str() };
+                    let title = if m.title.is_empty() {
+                        t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名")
+                    } else {
+                        m.title.as_str()
+                    };
                     text(dc, title, RECT { left: sc(78), top: y(18), right, bottom: y(42) }, white, DT_LEFT);
                     SelectObject(dc, fonts.small);
                     text(dc, &m.artist, RECT { left: sc(78), top: y(42), right, bottom: y(62) }, dim, DT_LEFT);
@@ -404,7 +461,13 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                     }
                     // bottom row: time | previous, play / pause, next | battery
                     let cy = h - sc(38);
-                    text(dc, &time, RECT { left: sc(22), top: cy - sc(10), right: w / 2 - sc(70), bottom: cy + sc(10) }, dim, DT_LEFT);
+                    text(
+                        dc,
+                        &time,
+                        RECT { left: sc(22), top: cy - sc(10), right: w / 2 - sc(70), bottom: cy + sc(10) },
+                        dim,
+                        DT_LEFT,
+                    );
                     let btn = media_buttons(w, h);
                     if has_controls(h) {
                         SelectObject(dc, fonts.glyph);
@@ -429,12 +492,32 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 None => {
                     // nothing playing: a big clock and the date, the battery at the right
                     SelectObject(dc, fonts.big);
-                    text(dc, &time, RECT { left: sc(24), top: y(12), right: w - sc(90), bottom: y(48) }, white, DT_LEFT);
+                    text(
+                        dc,
+                        &time,
+                        RECT { left: sc(24), top: y(12), right: w - sc(90), bottom: y(48) },
+                        white,
+                        DT_LEFT,
+                    );
                     SelectObject(dc, fonts.small);
-                    text(dc, &long_date(), RECT { left: sc(25), top: y(48), right: w - sc(90), bottom: y(68) }, dim, DT_LEFT);
+                    text(
+                        dc,
+                        &long_date(),
+                        RECT { left: sc(25), top: y(48), right: w - sc(90), bottom: y(68) },
+                        dim,
+                        DT_LEFT,
+                    );
                     if pct >= 0 {
                         let cy = top_pad + (h - top_pad) / 2;
-                        battery(dc, RECT { left: w - sc(110), top: cy - sc(10), right: w - sc(24), bottom: cy + sc(10) }, pct, ac, bat_c, dim, &fonts);
+                        battery(
+                            dc,
+                            RECT { left: w - sc(110), top: cy - sc(10), right: w - sc(24), bottom: cy + sc(10) },
+                            pct,
+                            ac,
+                            bat_c,
+                            dim,
+                            &fonts,
+                        );
                     }
                 }
             }
@@ -459,7 +542,12 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
         *p = a << 24 | r << 16 | g << 8 | b;
     }
 
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
     let (dst, size, src) = (POINT { x: sx, y: sy }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
     UpdateLayeredWindow(hwnd, screen, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
     if !ST.with_borrow(|s| s.shown) {
@@ -478,7 +566,13 @@ unsafe fn battery(dc: HDC, r: RECT, pct: i32, ac: bool, glyph_c: u32, text_c: u3
     let pr = RECT { left: r.right - sc(40), ..r };
     text(dc, &format!("{pct}%"), pr, text_c, DT_RIGHT);
     SelectObject(dc, fonts.glyph);
-    text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, RECT { left: pr.left - sc(28), right: pr.left - sc(4), ..r }, glyph_c, DT_CENTER);
+    text(
+        dc,
+        if ac { "\u{E83E}" } else { "\u{E83F}" },
+        RECT { left: pr.left - sc(28), right: pr.left - sc(4), ..r },
+        glyph_c,
+        DT_CENTER,
+    );
 }
 
 /// "Sun, 13 Dec" in the user's language.
@@ -577,8 +671,19 @@ unsafe fn island_fonts() -> Fonts {
             }
             // always the system sans (Segoe UI Variable / Segoe UI): the island looks modern in every style, colours still follow it
             let (face, gface) = (wide(winrust_common::style::sans_face()), wide(winrust_common::style::icon_face()));
-            let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-            *f = Some((Fonts { big: font(&face, 30, 600), semi: font(&face, 14, 600), title: font(&face, 15, 600), small: font(&face, 13, 400), glyph: font(&gface, 16, 400), art: font(&gface, 22, 400) }, key));
+            let font =
+                |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
+            *f = Some((
+                Fonts {
+                    big: font(&face, 30, 600),
+                    semi: font(&face, 14, 600),
+                    title: font(&face, 15, 600),
+                    small: font(&face, 13, 400),
+                    glyph: font(&gface, 16, 400),
+                    art: font(&gface, 22, 400),
+                },
+                key,
+            ));
         }
         let (x, _) = f.as_ref().unwrap();
         Fonts { big: x.big, semi: x.semi, title: x.title, small: x.small, glyph: x.glyph, art: x.art }
@@ -606,7 +711,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 !pill.is_some_and(|q| q.contains(p.x, p.y, sc(4)))
             });
             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
-            let hot = over.filter(|_| has_controls(hh)).and_then(|(x, y)| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).map_or(-1, |i| i as i32);
+            let hot = over
+                .filter(|_| has_controls(hh))
+                .and_then(|(x, y)| media_buttons(w, hh).iter().position(|r| hit(r, x, y)))
+                .map_or(-1, |i| i as i32);
             let changed = ST.with_borrow_mut(|s| {
                 let hover = over.is_some() && s.alpha > 0.5;
                 let c = s.hover != hover || s.hot != hot;
@@ -619,7 +727,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let moving = step() || changed;
             // full frame rate only while the shape moves; the equalizer alone gets 20 fps; at rest once a second
             let (hover, alpha) = ST.with_borrow(|s| (s.hover, s.alpha));
-            let shape_moves = ST.with_borrow(|s| s.vw.abs() > 1.0 || s.vh.abs() > 1.0 || (s.alpha > 0.0 && s.alpha < 1.0));
+            let shape_moves =
+                ST.with_borrow(|s| s.vw.abs() > 1.0 || s.vh.abs() > 1.0 || (s.alpha > 0.0 && s.alpha < 1.0));
             let ms = if shape_moves || changed {
                 FRAME_MS
             } else if moving {
@@ -663,7 +772,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_LBUTTONDOWN => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
-            let button = (has_controls(hh) && media().is_some()).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
+            let button = (has_controls(hh) && media().is_some())
+                .then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y)))
+                .flatten();
             match button {
                 Some(i) => crate::quick::media(i as u8),
                 None => ST.with_borrow_mut(|s| {

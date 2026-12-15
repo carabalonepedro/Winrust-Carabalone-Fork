@@ -90,7 +90,13 @@ pub fn parse_smbios(data: &[u8]) -> MemHw {
             j += 1;
         }
         let strings: Vec<&[u8]> = if j > start { data[start..j].split(|&b| b == 0).collect() } else { vec![] };
-        let s = |n: u8| -> String { if n == 0 { String::new() } else { strings.get(n as usize - 1).map(|b| String::from_utf8_lossy(b).trim().to_string()).unwrap_or_default() } };
+        let s = |n: u8| -> String {
+            if n == 0 {
+                String::new()
+            } else {
+                strings.get(n as usize - 1).map(|b| String::from_utf8_lossy(b).trim().to_string()).unwrap_or_default()
+            }
+        };
         let u16_at = |o: usize| if l >= o + 2 { u16::from_le_bytes([f[o], f[o + 1]]) } else { 0 };
         match ty {
             16 => hw.slots += u16_at(0x0D) as u32,
@@ -98,7 +104,13 @@ pub fn parse_smbios(data: &[u8]) -> MemHw {
                 let raw = u16_at(0x0C);
                 let size_mb = match raw {
                     0 | 0xFFFF => 0, // слот пуст / неизвестно
-                    0x7FFF => if l >= 0x20 { u32::from_le_bytes([f[0x1C], f[0x1D], f[0x1E], f[0x1F]]) as u64 } else { 0 },
+                    0x7FFF => {
+                        if l >= 0x20 {
+                            u32::from_le_bytes([f[0x1C], f[0x1D], f[0x1E], f[0x1F]]) as u64
+                        } else {
+                            0
+                        }
+                    }
                     r if r & 0x8000 != 0 => (r & 0x7FFF) as u64 / 1024,
                     r => r as u64,
                 };
@@ -152,13 +164,34 @@ pub struct DiskInfo {
 }
 
 fn open_device(path: &str) -> Option<winapi::um::winnt::HANDLE> {
-    let h = unsafe { CreateFileW(wide(path).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null_mut(), OPEN_EXISTING, 0, null_mut()) };
+    let h = unsafe {
+        CreateFileW(
+            wide(path).as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null_mut(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
     (h != INVALID_HANDLE_VALUE).then_some(h)
 }
 
 fn ioctl(h: winapi::um::winnt::HANDLE, code: u32, input: &[u8], out: &mut [u8]) -> bool {
     let mut ret = 0u32;
-    unsafe { DeviceIoControl(h, code, input.as_ptr() as *mut _, input.len() as u32, out.as_mut_ptr() as *mut _, out.len() as u32, &mut ret, null_mut()) != 0 }
+    unsafe {
+        DeviceIoControl(
+            h,
+            code,
+            input.as_ptr() as *mut _,
+            input.len() as u32,
+            out.as_mut_ptr() as *mut _,
+            out.len() as u32,
+            &mut ret,
+            null_mut(),
+        ) != 0
+    }
 }
 
 fn cstr_at(buf: &[u8], off: u32) -> String {
@@ -176,7 +209,8 @@ pub fn volumes_total(letters: &str) -> u64 {
     let mut sum = 0u64;
     for l in letters.split_whitespace() {
         unsafe {
-            let (mut a, mut b, mut c): (ULARGE_INTEGER, ULARGE_INTEGER, ULARGE_INTEGER) = (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
+            let (mut a, mut b, mut c): (ULARGE_INTEGER, ULARGE_INTEGER, ULARGE_INTEGER) =
+                (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
             if GetDiskFreeSpaceExW(wide(&format!(r"{l}\")).as_ptr(), &mut a, &mut b, &mut c) != 0 {
                 sum += *b.QuadPart();
             }
@@ -184,7 +218,6 @@ pub fn volumes_total(letters: &str) -> u64 {
     }
     sum
 }
-
 
 /// Сведения о системном диске (на котором лежит C:).
 #[cfg(test)] // the app asks per disk number (disk_info_for); the hardware test checks C:
@@ -215,7 +248,11 @@ pub fn disk_info_for(number: u32) -> DiskInfo {
         if dev.len() >= 36 {
             let off = |o: usize| u32::from_le_bytes([dev[o], dev[o + 1], dev[o + 2], dev[o + 3]]);
             let (vendor, product) = (cstr_at(&dev, off(12)), cstr_at(&dev, off(16)));
-            d.model = if vendor.is_empty() || product.to_lowercase().starts_with(&vendor.to_lowercase()) { product } else { format!("{vendor} {product}") };
+            d.model = if vendor.is_empty() || product.to_lowercase().starts_with(&vendor.to_lowercase()) {
+                product
+            } else {
+                format!("{vendor} {product}")
+            };
             d.bus = match off(28) {
                 17 => "NVMe",
                 11 => "SATA",
@@ -234,14 +271,16 @@ pub fn disk_info_for(number: u32) -> DiskInfo {
         // DISK_GEOMETRY_EX: 24 байта геометрии, затем DiskSize (i64) — размер диска без повышенных прав
         let mut geo = [0u8; 128];
         if ioctl(h, 0x0007_00A0 /*IOCTL_DISK_GET_DRIVE_GEOMETRY_EX*/, &[], &mut geo) {
-            d.capacity = i64::from_le_bytes([geo[24], geo[25], geo[26], geo[27], geo[28], geo[29], geo[30], geo[31]]).max(0) as u64;
+            d.capacity = i64::from_le_bytes([geo[24], geo[25], geo[26], geo[27], geo[28], geo[29], geo[30], geo[31]])
+                .max(0) as u64;
         }
         unsafe { CloseHandle(h) };
     }
     let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
     unsafe {
         use winapi::shared::ntdef::ULARGE_INTEGER;
-        let (mut a, mut b, mut c): (ULARGE_INTEGER, ULARGE_INTEGER, ULARGE_INTEGER) = (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
+        let (mut a, mut b, mut c): (ULARGE_INTEGER, ULARGE_INTEGER, ULARGE_INTEGER) =
+            (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
         if GetDiskFreeSpaceExW(wide(r"C:\").as_ptr(), &mut a, &mut b, &mut c) != 0 {
             free = *a.QuadPart();
             total = *b.QuadPart();
@@ -262,13 +301,23 @@ pub struct GpuReg {
 }
 
 pub fn gpu_registry(name: &str) -> GpuReg {
-    use winapi::um::winreg::{RegGetValueW, HKEY_LOCAL_MACHINE};
+    use winapi::um::winreg::{HKEY_LOCAL_MACHINE, RegGetValueW};
     let class = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
     let get_str = |sub: &str, val: &str| -> Option<String> {
         let (s, v) = (wide(sub), wide(val));
         let mut buf = vec![0u16; 256];
         let mut size = (buf.len() * 2) as u32;
-        let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, s.as_ptr(), v.as_ptr(), 0x2, null_mut(), buf.as_mut_ptr() as *mut _, &mut size) };
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                s.as_ptr(),
+                v.as_ptr(),
+                0x2,
+                null_mut(),
+                buf.as_mut_ptr() as *mut _,
+                &mut size,
+            )
+        };
         (rc == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
     };
     for i in 0..8 {
@@ -276,8 +325,22 @@ pub fn gpu_registry(name: &str) -> GpuReg {
         if get_str(&sub, "DriverDesc").as_deref() == Some(name) {
             let (s, v) = (wide(&sub), wide("HardwareInformation.qwMemorySize"));
             let (mut q, mut size) = (0u64, 8u32);
-            let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, s.as_ptr(), v.as_ptr(), 0xFFFF /*RRF_RT_ANY: у NVIDIA значение хранится как бинарное, у других — как QWORD*/, null_mut(), &mut q as *mut u64 as *mut _, &mut size) };
-            return GpuReg { driver_version: get_str(&sub, "DriverVersion").unwrap_or_default(), driver_date: get_str(&sub, "DriverDate").unwrap_or_default(), vram: if rc == 0 { q } else { 0 } };
+            let rc = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    s.as_ptr(),
+                    v.as_ptr(),
+                    0xFFFF, /*RRF_RT_ANY: у NVIDIA значение хранится как бинарное, у других — как QWORD*/
+                    null_mut(),
+                    &mut q as *mut u64 as *mut _,
+                    &mut size,
+                )
+            };
+            return GpuReg {
+                driver_version: get_str(&sub, "DriverVersion").unwrap_or_default(),
+                driver_date: get_str(&sub, "DriverDate").unwrap_or_default(),
+                vram: if rc == 0 { q } else { 0 },
+            };
         }
     }
     GpuReg::default()
@@ -307,7 +370,8 @@ impl Nvml {
                 return None;
             }
             let sym = |n: &str| GetProcAddress(lib, format!("{n}\0").as_ptr() as *const i8);
-            let (init, by_index, temp) = (sym("nvmlInit_v2"), sym("nvmlDeviceGetHandleByIndex_v2"), sym("nvmlDeviceGetTemperature"));
+            let (init, by_index, temp) =
+                (sym("nvmlInit_v2"), sym("nvmlDeviceGetHandleByIndex_v2"), sym("nvmlDeviceGetTemperature"));
             if init.is_null() || by_index.is_null() || temp.is_null() {
                 return None;
             }
@@ -320,14 +384,23 @@ impl Nvml {
             if by_index(0, &mut device) != 0 {
                 return None;
             }
-            Some(Nvml { device, get_temp: std::mem::transmute::<winapi::shared::minwindef::FARPROC, unsafe extern "C" fn(usize, u32, *mut u32) -> i32>(temp) })
+            Some(Nvml {
+                device,
+                get_temp: std::mem::transmute::<
+                    winapi::shared::minwindef::FARPROC,
+                    unsafe extern "C" fn(usize, u32, *mut u32) -> i32,
+                >(temp),
+            })
         }
     }
 
     /// Температура ядра GPU, °C.
     pub fn temp(&self) -> Option<u32> {
         let mut t = 0u32;
-        (unsafe { (self.get_temp)(self.device, 0 /*NVML_TEMPERATURE_GPU*/, &mut t) } == 0).then_some(t)
+        (unsafe {
+            (self.get_temp)(self.device, 0 /*NVML_TEMPERATURE_GPU*/, &mut t)
+        } == 0)
+            .then_some(t)
     }
 }
 

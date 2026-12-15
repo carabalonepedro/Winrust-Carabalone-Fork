@@ -49,16 +49,23 @@ pub(crate) fn usage() -> Option<Usage> {
 }
 
 fn renewed(mut u: Usage, now: i64) -> Usage {
-    if u.five_reset.is_some_and(|r| r <= now) { (u.five_hour, u.five_reset) = (None, None); }
-    if u.weekly_reset.is_some_and(|r| r <= now) { (u.weekly, u.weekly_reset) = (Some(0.0), None); }
-    if let Some(m) = u.model.as_mut().filter(|m| m.reset.is_some_and(|r| r <= now)) { (m.used, m.reset) = (0.0, None); }
+    if u.five_reset.is_some_and(|r| r <= now) {
+        (u.five_hour, u.five_reset) = (None, None);
+    }
+    if u.weekly_reset.is_some_and(|r| r <= now) {
+        (u.weekly, u.weekly_reset) = (Some(0.0), None);
+    }
+    if let Some(m) = u.model.as_mut().filter(|m| m.reset.is_some_and(|r| r <= now)) {
+        (m.used, m.reset) = (0.0, None);
+    }
     u
 }
 
 /// "2026-12-21T06:59:59.123+00:00" in seconds since 1970.
 fn moment(s: &str) -> Option<i64> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let t = crate::usage::days(n(0, 4)?, n(5, 7)?, n(8, 10)?) * 86_400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)?;
+    let t =
+        crate::usage::days(n(0, 4)?, n(5, 7)?, n(8, 10)?) * 86_400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)?;
     let zone = s.get(19..)?;
     let Some(i) = zone.rfind(['+', '-']) else { return Some(t) }; // "Z"
     let z = |a: usize, b: usize| zone.get(i + a..i + b)?.parse::<i64>().ok();
@@ -115,12 +122,18 @@ fn token() -> Option<String> {
 }
 
 fn fetch() -> Option<Usage> {
-    use windows::{Foundation::Uri, Web::Http::{Headers::HttpCredentialsHeaderValue, HttpClient}};
-    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    use windows::{
+        Foundation::Uri,
+        Web::Http::{Headers::HttpCredentialsHeaderValue, HttpClient},
+    };
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
     let token = token()?;
     let client = HttpClient::new().ok()?;
     let h = client.DefaultRequestHeaders().ok()?;
-    h.SetAuthorization(&HttpCredentialsHeaderValue::CreateFromSchemeWithToken(&"Bearer".into(), &token.into()).ok()?).ok()?;
+    h.SetAuthorization(&HttpCredentialsHeaderValue::CreateFromSchemeWithToken(&"Bearer".into(), &token.into()).ok()?)
+        .ok()?;
     h.TryAppendWithoutValidation(&"anthropic-beta".into(), &"oauth-2025-04-20".into()).ok()?;
     h.TryAppendWithoutValidation(&"User-Agent".into(), &"winrust-topbar".into()).ok()?;
     let r = client.GetAsync(&Uri::CreateUri(&URL.into()).ok()?).ok()?.join().ok()?;
@@ -148,13 +161,28 @@ pub(crate) fn parse(json: &str) -> Option<Usage> {
     let model = o.GetNamedArray(&"limits".into()).ok().and_then(|a| {
         (0..a.Size().unwrap_or(0)).find_map(|i| {
             let v = a.GetObjectAt(i).ok()?;
-            if v.GetNamedString(&"kind".into()).ok()?.to_string() != "weekly_scoped" { return None; }
-            let name = v.GetNamedObject(&"scope".into()).ok()?.GetNamedObject(&"model".into()).ok()?.GetNamedString(&"display_name".into()).ok()?.to_string();
+            if v.GetNamedString(&"kind".into()).ok()?.to_string() != "weekly_scoped" {
+                return None;
+            }
+            let name = v
+                .GetNamedObject(&"scope".into())
+                .ok()?
+                .GetNamedObject(&"model".into())
+                .ok()?
+                .GetNamedString(&"display_name".into())
+                .ok()?
+                .to_string();
             let reset = v.GetNamedString(&"resets_at".into()).ok().and_then(|s| moment(&s.to_string()));
             Some(Model { name, used: v.GetNamedNumber(&"percent".into()).ok()?, reset })
         })
     });
-    Some(Usage { model, five_hour: five.map(|f| f.0), weekly: week.map(|w| w.0), five_reset: five.and_then(|f| f.1), weekly_reset: week.and_then(|w| w.1) })
+    Some(Usage {
+        model,
+        five_hour: five.map(|f| f.0),
+        weekly: week.map(|w| w.0),
+        five_reset: five.and_then(|f| f.1),
+        weekly_reset: week.and_then(|w| w.1),
+    })
 }
 
 #[cfg(test)]
@@ -164,7 +192,10 @@ mod tests {
     #[test]
     fn the_answer_becomes_the_widget() {
         let u = parse(r#"{"five_hour":null,"seven_day":{"utilization":48.5,"resets_at":"2026-12-21T06:59:59+00:00"},"limits":[]}"#).unwrap();
-        assert_eq!(u, Usage { weekly: Some(48.5), weekly_reset: Some(20_808 * 86_400 + 7 * 3600 - 1), ..Default::default() });
+        assert_eq!(
+            u,
+            Usage { weekly: Some(48.5), weekly_reset: Some(20_808 * 86_400 + 7 * 3600 - 1), ..Default::default() }
+        );
         assert_eq!(moment("2026-12-21T03:59:59.25-03:00"), u.weekly_reset);
         assert_eq!(moment("2026-12-21T06:59:59Z"), u.weekly_reset);
         assert_eq!(moment("soon"), None);

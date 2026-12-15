@@ -27,7 +27,12 @@ pub fn verified(text: &[u8], sig_hex: &str, key_hex: &str) -> Option<Vec<(String
     let t = std::str::from_utf8(text).ok()?;
     let mut lines = t.lines();
     (lines.next()?.trim() == "winrust-mods 1").then_some(())?;
-    Some(lines.filter_map(|l| l.split_once(' ').map(|(h, f)| (h.trim().to_ascii_lowercase(), f.trim().to_string()))).filter(|(h, f)| h.len() == 64 && !f.is_empty()).collect())
+    Some(
+        lines
+            .filter_map(|l| l.split_once(' ').map(|(h, f)| (h.trim().to_ascii_lowercase(), f.trim().to_string())))
+            .filter(|(h, f)| h.len() == 64 && !f.is_empty())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -53,7 +58,10 @@ mod tests {
         let other = hex(SigningKey::from_bytes(&[8; 32]).verifying_key().as_bytes());
         assert!(verified(body.as_bytes(), &sig, &other).is_none(), "another key fails");
         let manifest = "winrust-manifest 1\n";
-        assert!(verified(manifest.as_bytes(), &hex(&k.sign(manifest.as_bytes()).to_bytes()), &pubk).is_none(), "a release manifest is not a mod list");
+        assert!(
+            verified(manifest.as_bytes(), &hex(&k.sign(manifest.as_bytes()).to_bytes()), &pubk).is_none(),
+            "a release manifest is not a mod list"
+        );
         assert_eq!(KEY.trim().len(), 64);
     }
 }

@@ -45,14 +45,16 @@ pub fn set(id: &str, on: bool) -> bool {
 /// Windows' own plumbing that Settings does not list either.
 fn hidden(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
-    ["windows.systemtoast.", "windows.actioncenter.", "microsoft.windows.cortana"].iter().any(|p| id.starts_with(p)) || id.contains("backgroundtasks")
+    ["windows.systemtoast.", "windows.actioncenter.", "microsoft.windows.cortana"].iter().any(|p| id.starts_with(p))
+        || id.contains("backgroundtasks")
 }
 
 /// The name the Start menu shows for an app id, from the Applications folder.
 fn display_name(id: &str) -> Option<String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let item: IShellItem = SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, &HSTRING::from(id)).ok()?;
+        let item: IShellItem =
+            SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, &HSTRING::from(id)).ok()?;
         let p = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
         let name = p.to_string().ok();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));

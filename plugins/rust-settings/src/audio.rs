@@ -2,15 +2,17 @@
 //! default one, and the volume of every app that plays sound. Every call asks for the default device again, so a device change
 //! in Windows is followed. All calls come from the UI thread, which initializes COM in `init`.
 use std::ptr::null;
-pub use winrust_common::audio::{default_name, devices, set_default};
-use winrust_common::audio::default_device;
 use windows::{
     Win32::{
-        Media::Audio::{Endpoints::IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume},
+        Media::Audio::{
+            Endpoints::IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume,
+        },
         System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoInitializeEx},
     },
     core::Interface,
 };
+use winrust_common::audio::default_device;
+pub use winrust_common::audio::{default_name, devices, set_default};
 
 pub fn init() {
     unsafe {
@@ -35,9 +37,15 @@ fn endpoint(mic: bool) -> Option<IAudioEndpointVolume> {
 
 fn sessions() -> Vec<IAudioSessionControl2> {
     unsafe {
-        let Some(m) = default_device(false).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()) else { return vec![] };
+        let Some(m) = default_device(false).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok())
+        else {
+            return vec![];
+        };
         let Ok(list) = m.GetSessionEnumerator() else { return vec![] };
-        (0..list.GetCount().unwrap_or(0)).filter_map(|i| list.GetSession(i).ok()).filter_map(|s| s.cast::<IAudioSessionControl2>().ok()).collect()
+        (0..list.GetCount().unwrap_or(0))
+            .filter_map(|i| list.GetSession(i).ok())
+            .filter_map(|s| s.cast::<IAudioSessionControl2>().ok())
+            .collect()
     }
 }
 
@@ -68,7 +76,11 @@ pub fn apps() -> Vec<(u32, String)> {
         if out.iter().any(|o| o.0 == pid) {
             continue;
         }
-        let name = if pid == 0 { t!("Системные звуки", "System sounds", ja: "システム サウンド", pt: "Sons do sistema", zh: "系统声音", es: "Sonidos del sistema", de: "Systemklänge", fr: "Sons système", tr: "Sistem sesleri", tw: "系統音效").to_string() } else { proc_name(pid).unwrap_or_else(|| format!("PID {pid}")) };
+        let name = if pid == 0 {
+            t!("Системные звуки", "System sounds", ja: "システム サウンド", pt: "Sons do sistema", zh: "系统声音", es: "Sonidos del sistema", de: "Systemklänge", fr: "Sons système", tr: "Sistem sesleri", tw: "系統音效").to_string()
+        } else {
+            proc_name(pid).unwrap_or_else(|| format!("PID {pid}"))
+        };
         out.push((pid, name));
     }
     out.sort_by_key(|a| a.1.to_lowercase());

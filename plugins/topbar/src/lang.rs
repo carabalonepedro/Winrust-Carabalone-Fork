@@ -1,7 +1,10 @@
 //! topbar: lang (split out of main.rs; shares its items through `super::*`).
 use super::*;
 use std::sync::mpsc;
-use windows_sys::Win32::{System::{SystemServices::LANG_CHINESE, Threading::GetCurrentThreadId}, UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd}};
+use windows_sys::Win32::{
+    System::{SystemServices::LANG_CHINESE, Threading::GetCurrentThreadId},
+    UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd},
+};
 
 /// Next keyboard layout for the app window. Posted to its focused control (that is where Chrome, Office... look for it);
 /// timer 7 checks it took and otherwise presses Win+Space, the system switcher (games, terminals ignore the message).
@@ -53,7 +56,8 @@ fn klid_by_layout_id(layout_id: u16) -> Option<String> {
                 break None;
             }
             let sub = String::from_utf16_lossy(&name[..nl as usize]);
-            let lid = winrust_common::reg::get_text(&klid_path(&sub), "Layout Id").and_then(|s| u16::from_str_radix(s.trim(), 16).ok());
+            let lid = winrust_common::reg::get_text(&klid_path(&sub), "Layout Id")
+                .and_then(|s| u16::from_str_radix(s.trim(), 16).ok());
             if lid == Some(layout_id) {
                 break Some(sub.to_ascii_uppercase());
             }
@@ -133,10 +137,13 @@ pub(crate) unsafe fn layout_names(k: HKL) -> (String, String) {
 /// The input language picker above the language button.
 pub(crate) unsafe fn lang_menu(bar: HWND) {
     let (list, cur) = layouts();
-    let mut items: Vec<fly::MItem> = list.iter().map(|&k| {
-        let (name, short) = layout_names(k);
-        fly::MItem::new(name).on(k == cur).hint(short)
-    }).collect();
+    let mut items: Vec<fly::MItem> = list
+        .iter()
+        .map(|&k| {
+            let (name, short) = layout_names(k);
+            fly::MItem::new(name).on(k == cur).hint(short)
+        })
+        .collect();
     items.push(fly::MItem::new(t!("Параметры клавиатуры", "Keyboard settings", ja: "キーボード設定", pt: "Configurações do teclado", zh: "键盘设置", es: "Configuración del teclado", fr: "Paramètres du clavier")).sep());
     let head = (null_mut(), "\u{E775}", t!("Язык ввода", "Input language", ja: "入力言語", pt: "Idioma de entrada", zh: "输入语言", es: "Idioma de entrada", de: "Eingabesprache", fr: "Langue de saisie", tr: "Giriş dili", tw: "輸入語言").to_string(), t!("Win+Пробел — следующий", "Win+Space — next one", ja: "Win+Space — 次の言語", pt: "Win+Espaço — o próximo", zh: "Win+Space — 下一个", es: "Win+Espacio — el siguiente", de: "Win+Leertaste — nächste", fr: "Win+Espace — suivante", tr: "Win+Space - sonraki dil", tw: "Win+Space — 下一個").to_string());
     fly::menu(tip_cx(&bar_layout(bar), LANG), Some(head), items, move |i| match list.get(i) {
@@ -144,7 +151,11 @@ pub(crate) unsafe fn lang_menu(bar: HWND) {
         None if winrust_common::settings::explorer_shell() => open(&wide("ms-settings:keyboard-advanced")),
         // without Explorer the page needs the shell borrowed and could open a file window instead (#328): the classic
         // input languages dialog needs no shell
-        None => { let _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "input.dll,,{C07337D3-DB2C-4D0B-9A93-B722A6C106E2}"]).spawn(); }
+        None => {
+            let _ = Command::new("rundll32.exe")
+                .args(["shell32.dll,Control_RunDLL", "input.dll,,{C07337D3-DB2C-4D0B-9A93-B722A6C106E2}"])
+                .spawn();
+        }
     });
 }
 
@@ -164,7 +175,11 @@ pub(crate) unsafe fn next_lang(bar: HWND, back: bool) {
     }
     let i = l.iter().position(|&k| k == cur);
     let n = l.len();
-    let next = l[match (i, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }];
+    let next = l[match (i, back) {
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+        (None, _) => 0,
+    }];
     if own {
         ActivateKeyboardLayout(next, 0);
         refresh_lang();
@@ -184,7 +199,11 @@ unsafe fn lang_target() -> HWND {
     let mut pid = 0;
     let thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
     // The native Run dialog has its own thread; menus on the bar thread keep the app's input state.
-    let tid = if pid != std::process::id() || thread != GetCurrentThreadId() || fly::has_text_input() { 0 } else { GetWindowThreadProcessId(app, null_mut()) };
+    let tid = if pid != std::process::id() || thread != GetCurrentThreadId() || fly::has_text_input() {
+        0
+    } else {
+        GetWindowThreadProcessId(app, null_mut())
+    };
     focused_window(tid, app)
 }
 
@@ -234,12 +253,24 @@ fn chinese_mode(query: impl Fn(WPARAM) -> Option<usize>) -> Option<&'static str>
 }
 
 unsafe fn lang_name(target: HWND, layout: HKL) -> Option<String> {
-    if layout as usize & 0x3ff == LANG_CHINESE as usize { // PRIMARYLANGID
+    if layout as usize & 0x3ff == LANG_CHINESE as usize {
+        // PRIMARYLANGID
         let ime = ImmGetDefaultIMEWnd(target);
-        if !ime.is_null() && let Some(label) = chinese_mode(|command| {
-            let mut reply = 0;
-            (SendMessageTimeoutW(ime, WM_IME_CONTROL, command, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 50, &mut reply) != 0).then_some(reply)
-        }) {
+        if !ime.is_null()
+            && let Some(label) = chinese_mode(|command| {
+                let mut reply = 0;
+                (SendMessageTimeoutW(
+                    ime,
+                    WM_IME_CONTROL,
+                    command,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                    50,
+                    &mut reply,
+                ) != 0)
+                    .then_some(reply)
+            })
+        {
             return Some(label.into());
         }
         return None;
@@ -348,11 +379,13 @@ mod tests {
 
 #[test]
 fn chinese_ime_mode_follows_conversion() {
-    let label = |open, conversion| chinese_mode(|command| match command {
-        IMC_GETOPENSTATUS => Some(open),
-        IMC_GETCONVERSIONMODE => conversion,
-        _ => unreachable!(),
-    });
+    let label = |open, conversion| {
+        chinese_mode(|command| match command {
+            IMC_GETOPENSTATUS => Some(open),
+            IMC_GETCONVERSIONMODE => conversion,
+            _ => unreachable!(),
+        })
+    };
     assert_eq!(label(1, Some(0x401)), Some("中"));
     assert_eq!(label(1, Some(0x400)), Some("英"));
     assert_eq!(label(1, Some(0)), Some("英"));

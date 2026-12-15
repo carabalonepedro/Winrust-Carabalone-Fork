@@ -37,7 +37,10 @@ fn format(name: &str) -> u32 {
 
 /// WM_CLIPBOARDUPDATE: keeps the new text, unless the copying app asked clipboard history not to keep it.
 pub unsafe fn on_update(bar: HWND) {
-    let private = ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "Clipboard Viewer Ignore"].iter().any(|f| IsClipboardFormatAvailable(format(f)) != 0);
+    let private =
+        ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "Clipboard Viewer Ignore"]
+            .iter()
+            .any(|f| IsClipboardFormatAvailable(format(f)) != 0);
     if private || IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || OpenClipboard(bar) == 0 {
         return;
     }
@@ -90,7 +93,9 @@ pub unsafe fn show(bar: HWND, cx: i32) {
     let target = GetForegroundWindow();
     let v = HIST.with_borrow(|v| v.clone());
     if v.is_empty() {
-        let items = vec![crate::fly::MItem::new(winrust_common::t!("Буфер обмена пуст: скопируйте текст", "The clipboard history is empty: copy some text", ja: "クリップボードの履歴は空です。テキストをコピーしてください", pt: "O histórico da área de transferência está vazio: copie um texto", zh: "剪贴板历史为空：请复制一些文本", es: "El historial del portapapeles está vacío: copia algún texto", de: "Der Zwischenablageverlauf ist leer: Kopieren Sie etwas Text", fr: "L’historique du presse-papiers est vide : copiez du texte", tr: "Pano geçmişi boş: bir şeyler kopyala", tw: "剪貼簿歷程記錄是空的：請複製一些文字"))];
+        let items = vec![crate::fly::MItem::new(
+            winrust_common::t!("Буфер обмена пуст: скопируйте текст", "The clipboard history is empty: copy some text", ja: "クリップボードの履歴は空です。テキストをコピーしてください", pt: "O histórico da área de transferência está vazio: copie um texto", zh: "剪贴板历史为空：请复制一些文本", es: "El historial del portapapeles está vacío: copia algún texto", de: "Der Zwischenablageverlauf ist leer: Kopieren Sie etwas Text", fr: "L’historique du presse-papiers est vide : copiez du texte", tr: "Pano geçmişi boş: bir şeyler kopyala", tw: "剪貼簿歷程記錄是空的：請複製一些文字"),
+        )];
         return crate::fly::menu(cx, None, items, |_| {});
     }
     let mut items: Vec<crate::fly::MItem> = v.iter().map(|s| crate::fly::MItem::new(label(s))).collect();

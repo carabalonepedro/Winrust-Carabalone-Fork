@@ -1,6 +1,6 @@
 //! The window: drawing (GDI+ shapes, GDI text), layout, dialogs and the message loop handler.
-use crate::*;
 use crate::face::{label, landscape, logo, tick, what};
+use crate::*;
 use winrust_common::motion;
 
 // ---------- drawing ----------
@@ -79,7 +79,13 @@ impl Ui {
         let f = self.font(size, weight, winrust_common::style::sans_face());
         let of = SelectObject(self.dc, f);
         let mut r: RECT = zeroed();
-        winrust_common::text::draw_text(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        winrust_common::text::draw_text(
+            self.dc,
+            wide(s).as_ptr(),
+            -1,
+            &mut r,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
         SelectObject(self.dc, of);
         DeleteObject(f);
         r.right as f32 / self.s
@@ -89,7 +95,13 @@ impl Ui {
         let f = self.font(size, 400, winrust_common::style::sans_face());
         let of = SelectObject(self.dc, f);
         let mut r = RECT { left: 0, top: 0, right: self.px(w), bottom: 0 };
-        winrust_common::text::draw_text(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+        winrust_common::text::draw_text(
+            self.dc,
+            wide(s).as_ptr(),
+            -1,
+            &mut r,
+            DT_CALCRECT | DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+        );
         SelectObject(self.dc, of);
         DeleteObject(f);
         r.bottom as f32 / self.s
@@ -157,9 +169,15 @@ pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks i
 
 const FRAME: usize = 2; // the timer id of motion::frame
 
-pub(crate) fn light() -> bool { look().0.bg & 255 > 128 }
-fn rail() -> &'static winrust_common::style::Pal { winrust_common::style::look_of(light()).2 } // the step list's colours
-fn on_accent() -> u32 { look().1.on_accent } // text and ticks on the accent colour
+pub(crate) fn light() -> bool {
+    look().0.bg & 255 > 128
+}
+fn rail() -> &'static winrust_common::style::Pal {
+    winrust_common::style::look_of(light()).2
+} // the step list's colours
+fn on_accent() -> u32 {
+    look().1.on_accent
+} // text and ticks on the accent colour
 
 thread_local! {
     static PAGE: Cell<u8> = const { Cell::new(0) }; // 0 options, 1 components, 2 working, 3 done
@@ -287,7 +305,9 @@ unsafe fn button(ui: &Ui, id: usize, right: f32, y: f32, text: &str, kind: u8) -
     };
     ui.round(b, 8.0, fill, fill);
     ui.text(text, b, 14.0, 600, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    if kind != 3 { put_hit(id, b); }
+    if kind != 3 {
+        put_hit(id, b);
+    }
     b[0] - 8.0
 }
 
@@ -320,7 +340,15 @@ unsafe fn check(ui: &Ui, b: Box4, k: f32, back: u32) {
         ui.shape([b[0] + i, b[1] + i, b[2] - i, b[3] - i], (4.0 - i).max(0.5), argb(back, 255));
     }
     if k > 0.5 {
-        ui.text_in("\u{E73E}", b, 12.0, 700, on_accent(), DT_CENTER | DT_VCENTER | DT_SINGLELINE, winrust_common::style::icon_face());
+        ui.text_in(
+            "\u{E73E}",
+            b,
+            12.0,
+            700,
+            on_accent(),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            winrust_common::style::icon_face(),
+        );
     }
 }
 
@@ -334,21 +362,48 @@ unsafe fn radio(ui: &Ui, x: f32, y: f32, k: f32, back: u32) {
 /// The page's title and the line under it.
 unsafe fn title(ui: &Ui, y: f32, t: &str, sub: &str) {
     ui.text(t, [X0, y, X1, y + 28.0], 20.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    ui.text(sub, [X0, y + 30.0, X1, y + 52.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    ui.text(
+        sub,
+        [X0, y + 30.0, X1, y + 52.0],
+        14.0,
+        400,
+        dim_ink(),
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
 }
 
 /// The status line (the last job's message, a language switch) or `fallback`, wrapped over two lines above the footer.
 unsafe fn note(ui: &Ui, fallback: &str) {
     let (m, ok) = MSG.lock().unwrap().clone();
-    let (m, fg) = if m.is_empty() { (fallback.to_string(), dim_ink()) } else if ok { (m, good()) } else { (m, bad()) };
-    ui.text(&m, [X0, NOTE_Y, X1, FOOT_Y - 6.0], 14.0, 400, fg, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+    let (m, fg) = if m.is_empty() {
+        (fallback.to_string(), dim_ink())
+    } else if ok {
+        (m, good())
+    } else {
+        (m, bad())
+    };
+    ui.text(
+        &m,
+        [X0, NOTE_Y, X1, FOOT_Y - 6.0],
+        14.0,
+        400,
+        fg,
+        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+    );
 }
 
 /// A program's logo and name at the left of a row.
 unsafe fn who(ui: &Ui, i: usize, y: f32, h: f32) {
     let side = 28.0;
     logo(ui.g, PLUGINS[i].name, ui.px(X0), ui.px(y + (h - side) / 2.0), ui.px(side));
-    ui.text(label(PLUGINS[i].name), [X0 + 44.0, y, X0 + 230.0, y + h], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    ui.text(
+        label(PLUGINS[i].name),
+        [X0 + 44.0, y, X0 + 230.0, y + h],
+        15.0,
+        600,
+        ink(),
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
 }
 
 fn names(v: &[usize]) -> String {
@@ -470,8 +525,22 @@ unsafe fn steps(ui: &Ui, page: u8) {
         let c = [24.0, y + 10.0, 48.0, y + 34.0];
         let f = lerp(look().1.track, accent(), on);
         ui.round(c, 12.0, f, f);
-        ui.text(&(k + 1).to_string(), c, 14.0, 600, lerp(ink(), on_accent(), on), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        ui.text(text, [60.0, y, SIDE_W - 16.0, y + 44.0], 15.0, if cur { 600 } else { 400 }, if cur { r.text } else { r.dim }, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        ui.text(
+            &(k + 1).to_string(),
+            c,
+            14.0,
+            600,
+            lerp(ink(), on_accent(), on),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        ui.text(
+            text,
+            [60.0, y, SIDE_W - 16.0, y + 44.0],
+            15.0,
+            if cur { 600 } else { 400 },
+            if cur { r.text } else { r.dim },
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
     }
     let fg = if light() { ink() } else { rgb(255, 255, 255) };
     let ver = tf!("Версия {}", "Version {}", ja: "バージョン {}", pt: "Versão {}", zh: "版本 {}", es: "Versión {}", tr: "Sürüm {}", tw: "版本 {}", ko: "버전 {}", env!("CARGO_PKG_VERSION"));
@@ -479,9 +548,26 @@ unsafe fn steps(ui: &Ui, page: u8) {
     let k = lit(ID_LANG).max(if LANG_OPEN.get().is_some() { 1.0 } else { 0.0 });
     ui.shape(lb, 6.0, argb(fg, (34.0 * k) as u8));
     ui.text(&ver, [24.0, lb[1], 130.0, lb[3]], 14.0, 400, fg, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    ui.text(i18n::lang().name(), [120.0, lb[1], lb[2] - 28.0, lb[3]], 14.0, 400, fg, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    ui.text_in(if LANG_OPEN.get().is_some() { "\u{E70D}" } else { "\u{E70E}" }, [lb[2] - 24.0, lb[1], lb[2] - 12.0, lb[3]], 10.0, 400, fg, DT_CENTER | DT_SINGLELINE | DT_VCENTER, icons);
-    if !BUSY.load(Relaxed) { put_hit(ID_LANG, lb); }
+    ui.text(
+        i18n::lang().name(),
+        [120.0, lb[1], lb[2] - 28.0, lb[3]],
+        14.0,
+        400,
+        fg,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    ui.text_in(
+        if LANG_OPEN.get().is_some() { "\u{E70D}" } else { "\u{E70E}" },
+        [lb[2] - 24.0, lb[1], lb[2] - 12.0, lb[3]],
+        10.0,
+        400,
+        fg,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        icons,
+    );
+    if !BUSY.load(Relaxed) {
+        put_hit(ID_LANG, lb);
+    }
 }
 
 /// The page's buttons.
@@ -491,9 +577,19 @@ unsafe fn foot(ui: &Ui, page: u8) {
     match page {
         0 => {
             if n_inst == 0 {
-                link(ui, ID_TRY, t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos", zh: "免安装试用 15 分钟", es: "Probar 15 minutos sin instalar", de: "15 Minuten ohne Installation testen", fr: "Essayer pendant 15 minutes sans installer", tr: "Yüklemeden 15 dakika dene", tw: "免安裝試用 15 分鐘", ko: "설치 없이 15분 동안 사용해 보기"), ink());
+                link(
+                    ui,
+                    ID_TRY,
+                    t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos", zh: "免安装试用 15 分钟", es: "Probar 15 minutos sin instalar", de: "15 Minuten ohne Installation testen", fr: "Essayer pendant 15 minutes sans installer", tr: "Yüklemeden 15 dakika dene", tw: "免安裝試用 15 分鐘", ko: "설치 없이 15분 동안 사용해 보기"),
+                    ink(),
+                );
             } else {
-                link(ui, ID_ROLLBACK, t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover o WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거"), bad());
+                link(
+                    ui,
+                    ID_ROLLBACK,
+                    t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover o WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거"),
+                    bad(),
+                );
             }
             let mode = INSTALL_MODE.get();
             let update = if mode == ID_SAFE { safe_steps().1 } else { express_adds().is_empty() && n_inst > 0 };
@@ -517,15 +613,40 @@ unsafe fn foot(ui: &Ui, page: u8) {
                 (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}"), 0),
             };
             let x = button(ui, ID_MAIN, right, BTN_Y, &text, kind);
-            button(ui, ID_BACK, x, BTN_Y, t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "上一步", es: "Atrás", de: "Zurück", fr: "Retour", tr: "Geri", tw: "上一步", ko: "뒤로"), 1);
+            button(
+                ui,
+                ID_BACK,
+                x,
+                BTN_Y,
+                t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "上一步", es: "Atrás", de: "Zurück", fr: "Retour", tr: "Geri", tw: "上一步", ko: "뒤로"),
+                1,
+            );
         }
         2 => {
-            let text = if REMOVING_ALL.get() { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除") } else { t!("Установка", "Installing", ja: "インストール", pt: "Instalando", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중") };
+            let text = if REMOVING_ALL.get() {
+                t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除")
+            } else {
+                t!("Установка", "Installing", ja: "インストール", pt: "Instalando", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중")
+            };
             button(ui, ID_MAIN, right, BTN_Y, text, 3);
         }
         _ => {
-            let x = button(ui, ID_MAIN, right, BTN_Y, t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭", es: "Cerrar", de: "Schließen", fr: "Fermer", tr: "Kapat", tw: "關閉"), 0);
-            button(ui, ID_BACK, x, BTN_Y, t!("В начало", "Start over", ja: "最初に戻る", pt: "Voltar ao início", zh: "返回开始", es: "Volver al inicio", de: "Zum Anfang", fr: "Retour au début", tr: "Başa dön", tw: "回到開始"), 1);
+            let x = button(
+                ui,
+                ID_MAIN,
+                right,
+                BTN_Y,
+                t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭", es: "Cerrar", de: "Schließen", fr: "Fermer", tr: "Kapat", tw: "關閉"),
+                0,
+            );
+            button(
+                ui,
+                ID_BACK,
+                x,
+                BTN_Y,
+                t!("В начало", "Start over", ja: "最初に戻る", pt: "Voltar ao início", zh: "返回开始", es: "Volver al inicio", de: "Zum Anfang", fr: "Retour au début", tr: "Başa dön", tw: "回到開始"),
+                1,
+            );
         }
     }
 }
@@ -541,7 +662,12 @@ unsafe fn page_of(ui: &Ui, page: u8, hwnd: HWND) {
             } else {
                 tf!("Установлено компонентов: {}. Выберите, что сделать.", "{} components installed. Choose what to do.", ja: "インストール済みのコンポーネント: {} 個。操作を選んでください。", pt: "{} programas instalados. Escolha o que fazer.", zh: "已安装 {} 个组件。请选择要执行的操作。", es: "{} componentes instalados. Elige qué hacer.", de: "{} Komponenten installiert. Wählen Sie, was Sie tun möchten.", fr: "{} composants installés. Choisissez l’action à effectuer.", tr: "{} bileşen yüklü. Şimdi ne yapalım?", tw: "已安裝 {} 個元件。請選擇要執行的動作。", n_inst)
             };
-            title(ui, 50.0, t!("Параметры установки", "Installation options", ja: "インストール オプション", pt: "Como você quer instalar?", zh: "安装选项", es: "Opciones de instalación", de: "Installationsoptionen", fr: "Options d’installation", tr: "Kurulum seçenekleri", tw: "安裝選項", ko: "설치 옵션"), &sub);
+            title(
+                ui,
+                50.0,
+                t!("Параметры установки", "Installation options", ja: "インストール オプション", pt: "Como você quer instalar?", zh: "安装选项", es: "Opciones de instalación", de: "Installationsoptionen", fr: "Options d’installation", tr: "Kurulum seçenekleri", tw: "安裝選項", ko: "설치 옵션"),
+                &sub,
+            );
             let adds = express_adds();
             let express = if adds.is_empty() {
                 t!("Всё рекомендуемое уже стоит: установленные компоненты обновятся из этой версии, настройки сохранятся.", "Everything recommended is already there: the installed components are updated from this version, settings are kept.", ja: "推奨コンポーネントはすべてインストール済みです。インストール済みのものをこのバージョンで更新し、設定は保持されます。", pt: "Tudo o que é recomendado já está aqui. Os programas instalados são atualizados e as configurações ficam.", zh: "推荐的组件都已安装：将用此版本更新已安装的组件，设置会保留。", es: "Ya está todo lo recomendado: los componentes instalados se actualizan desde esta versión y la configuración se conserva.", de: "Alles Empfohlene ist bereits vorhanden: Die installierten Komponenten werden mit dieser Version aktualisiert, die Einstellungen bleiben erhalten.", fr: "Tout ce qui est recommandé est déjà installé : les composants seront mis à jour avec cette version, sans modifier vos réglages.", tr: "Önerilenlerin hepsi zaten yüklü: bileşenler bu sürümden güncellenecek, ayarların korunacak.", tw: "所有建議的元件均已安裝：將使用此版本更新已安裝的元件，並保留設定。").to_string()
@@ -573,26 +699,74 @@ unsafe fn page_of(ui: &Ui, page: u8, hwnd: HWND) {
                     ui.shape(b, 8.0, argb(fill, 255));
                 }
                 radio(ui, b[0] + 26.0, b[1] + 27.0, on, lerp(fill, bg(), on));
-                ui.text(head, [b[0] + 52.0, b[1] + 14.0, b[2] - 16.0, b[1] + 38.0], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                ui.text(text, [b[0] + 52.0, b[1] + 39.0, b[2] - 16.0, b[3] - 8.0], 14.0, 400, dim_ink(), DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+                ui.text(
+                    head,
+                    [b[0] + 52.0, b[1] + 14.0, b[2] - 16.0, b[1] + 38.0],
+                    15.0,
+                    600,
+                    ink(),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+                ui.text(
+                    text,
+                    [b[0] + 52.0, b[1] + 39.0, b[2] - 16.0, b[3] - 8.0],
+                    14.0,
+                    400,
+                    dim_ink(),
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                );
                 put_hit(id, b);
             }
             let admin = winrust_common::proc::elevated();
             let checks = [
-                (admin, if admin { t!("Права администратора есть", "Running as administrator", ja: "管理者として実行中", pt: "Aberto como administrador", zh: "正以管理员身份运行", es: "Ejecutándose como administrador", de: "Als Administrator ausgeführt", fr: "Exécution en tant qu’administrateur", tr: "Yönetici olarak çalışıyor", tw: "正以系統管理員身分執行", ko: "관리자 권한으로 실행 중") } else { t!("Нет прав администратора: запустите от имени администратора", "Not an administrator: run the installer as administrator", ja: "管理者ではありません: 管理者として実行してください", pt: "Sem permissão de administrador: abra o instalador como administrador", zh: "没有管理员权限：请以管理员身份运行", es: "Sin permisos de administrador: ejecuta el instalador como administrador", de: "Kein Administrator: Starten Sie das Setup als Administrator", fr: "Vous n’êtes pas administrateur : relancez l’installeur en tant qu’administrateur", tr: "Yönetici izni yok: kurucuyu yönetici olarak aç", tw: "沒有系統管理員權限：請以系統管理員身分執行安裝程式", ko: "관리자 권한이 없습니다. 설치 프로그램을 관리자 권한으로 실행하세요.") }),
-                (true, t!("Точка восстановления создаётся, если включена защита системы", "A restore point is made if System Protection is on", ja: "システムの保護が有効なら復元ポイントを作成します", pt: "O Windows cria um ponto de restauração antes, se a Proteção do Sistema estiver ligada", zh: "如果已开启系统保护，将创建还原点", es: "Se crea un punto de restauración si la Protección del sistema está activada", de: "Ein Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist", fr: "Un point de restauration sera créé si la protection du système est activée", tr: "Sistem Koruması açıksa geri yükleme noktası oluşturulur", tw: "如果已開啟系統保護，將會建立還原點", ko: "시스템 보호가 켜져 있으면 복원 지점을 만듭니다.")),
+                (
+                    admin,
+                    if admin {
+                        t!("Права администратора есть", "Running as administrator", ja: "管理者として実行中", pt: "Aberto como administrador", zh: "正以管理员身份运行", es: "Ejecutándose como administrador", de: "Als Administrator ausgeführt", fr: "Exécution en tant qu’administrateur", tr: "Yönetici olarak çalışıyor", tw: "正以系統管理員身分執行", ko: "관리자 권한으로 실행 중")
+                    } else {
+                        t!("Нет прав администратора: запустите от имени администратора", "Not an administrator: run the installer as administrator", ja: "管理者ではありません: 管理者として実行してください", pt: "Sem permissão de administrador: abra o instalador como administrador", zh: "没有管理员权限：请以管理员身份运行", es: "Sin permisos de administrador: ejecuta el instalador como administrador", de: "Kein Administrator: Starten Sie das Setup als Administrator", fr: "Vous n’êtes pas administrateur : relancez l’installeur en tant qu’administrateur", tr: "Yönetici izni yok: kurucuyu yönetici olarak aç", tw: "沒有系統管理員權限：請以系統管理員身分執行安裝程式", ko: "관리자 권한이 없습니다. 설치 프로그램을 관리자 권한으로 실행하세요.")
+                    },
+                ),
+                (
+                    true,
+                    t!("Точка восстановления создаётся, если включена защита системы", "A restore point is made if System Protection is on", ja: "システムの保護が有効なら復元ポイントを作成します", pt: "O Windows cria um ponto de restauração antes, se a Proteção do Sistema estiver ligada", zh: "如果已开启系统保护，将创建还原点", es: "Se crea un punto de restauración si la Protección del sistema está activada", de: "Ein Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist", fr: "Un point de restauration sera créé si la protection du système est activée", tr: "Sistem Koruması açıksa geri yükleme noktası oluşturulur", tw: "如果已開啟系統保護，將會建立還原點", ko: "시스템 보호가 켜져 있으면 복원 지점을 만듭니다."),
+                ),
             ];
             for (k, (ok, text)) in checks.iter().enumerate() {
                 let y = TOP + 320.0 + k as f32 * 26.0;
-                ui.text_in(if *ok { "\u{E73E}" } else { "\u{E711}" }, [X0, y, X0 + 16.0, y + 22.0], 13.0, 400, if *ok { good() } else { bad() }, DT_CENTER | DT_SINGLELINE | DT_VCENTER, icons);
-                ui.text(text, [X0 + 26.0, y, X1 + 16.0, y + 22.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                ui.text_in(
+                    if *ok { "\u{E73E}" } else { "\u{E711}" },
+                    [X0, y, X0 + 16.0, y + 22.0],
+                    13.0,
+                    400,
+                    if *ok { good() } else { bad() },
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                    icons,
+                );
+                ui.text(
+                    text,
+                    [X0 + 26.0, y, X1 + 16.0, y + 22.0],
+                    14.0,
+                    400,
+                    dim_ink(),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
             }
             note(ui, "");
         }
         1 => {
-            title(ui, 50.0, t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Quais programas?", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"), t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que você quer usar. Desmarcar um que já está instalado remove o programa.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."));
+            title(
+                ui,
+                50.0,
+                t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Quais programas?", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"),
+                t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que você quer usar. Desmarcar um que já está instalado remove o programa.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."),
+            );
             let all_on = chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY;
-            let text = if all_on { t!("Снять все", "Select none", ja: "すべて選択解除", pt: "Desmarcar todos", zh: "全不选", es: "No seleccionar ninguno", de: "Keine auswählen", fr: "Tout désélectionner", tr: "Seçimleri temizle", tw: "全不選", ko: "모두 선택 해제") } else { t!("Выбрать все", "Select all", ja: "すべて選択", pt: "Marcar todos", zh: "全选", es: "Seleccionar todo", de: "Alle auswählen", fr: "Tout sélectionner", tr: "Hepsini seç", tw: "全選", ko: "모두 선택") };
+            let text = if all_on {
+                t!("Снять все", "Select none", ja: "すべて選択解除", pt: "Desmarcar todos", zh: "全不选", es: "No seleccionar ninguno", de: "Keine auswählen", fr: "Tout désélectionner", tr: "Seçimleri temizle", tw: "全不選", ko: "모두 선택 해제")
+            } else {
+                t!("Выбрать все", "Select all", ja: "すべて選択", pt: "Marcar todos", zh: "全选", es: "Seleccionar todo", de: "Alle auswählen", fr: "Tout sélectionner", tr: "Hepsini seç", tw: "全選", ko: "모두 선택")
+            };
             let ab = [X1 - ui.width(text, 14.0, 600) - 12.0, 48.0, X1 + 12.0, 78.0];
             let f = lerp(bg(), panel(), lit(ID_ALL));
             ui.round(ab, 6.0, f, f);
@@ -609,10 +783,29 @@ unsafe fn page_of(ui: &Ui, page: u8, hwnd: HWND) {
                 ui.round(r, 6.0, back, back);
                 put_hit(ID_CHECK + i, r);
                 who(ui, i, r[1], ROW_H);
-                let (text, c) = if to_rm.contains(&i) { (t!("Будет удалён", "Will be removed", ja: "削除されます", pt: "Será removido", zh: "将被移除", es: "Se quitará", de: "Wird entfernt", fr: "Sera supprimé", tr: "Kaldırılacak", tw: "將會移除"), bad()) } else { (what(p.name), dim_ink()) };
-                ui.text(text, [X0 + 234.0, r[1], X1 - 32.0, r[3]], 14.0, 400, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                let (text, c) = if to_rm.contains(&i) {
+                    (
+                        t!("Будет удалён", "Will be removed", ja: "削除されます", pt: "Será removido", zh: "将被移除", es: "Se quitará", de: "Wird entfernt", fr: "Sera supprimé", tr: "Kaldırılacak", tw: "將會移除"),
+                        bad(),
+                    )
+                } else {
+                    (what(p.name), dim_ink())
+                };
+                ui.text(
+                    text,
+                    [X0 + 234.0, r[1], X1 - 32.0, r[3]],
+                    14.0,
+                    400,
+                    c,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
                 let y = r[1] + (ROW_H - 20.0) / 2.0;
-                check(ui, [X1 - 20.0, y, X1, y + 20.0], motion::level(1100 + i as i32, SELECTED[i].load(Relaxed)), back);
+                check(
+                    ui,
+                    [X1 - 20.0, y, X1, y + 20.0],
+                    motion::level(1100 + i as i32, SELECTED[i].load(Relaxed)),
+                    back,
+                );
                 if p.settings {
                     let gb = [X0 + 196.0, r[1] + 6.0, X0 + 224.0, r[3] - 6.0];
                     let f = lerp(back, look().0.active, lit(ID_GEAR));
@@ -623,7 +816,14 @@ unsafe fn page_of(ui: &Ui, page: u8, hwnd: HWND) {
             }
             // the hovered program's full description, else the status line
             match HOVER.get().filter(|&h| h >= ID_CHECK).map(|h| h - ID_CHECK) {
-                Some(i) => ui.text(PLUGINS[i].desc.get(), [X0, NOTE_Y, X1, FOOT_Y - 6.0], 14.0, 400, dim_ink(), DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS),
+                Some(i) => ui.text(
+                    PLUGINS[i].desc.get(),
+                    [X0, NOTE_Y, X1, FOOT_Y - 6.0],
+                    14.0,
+                    400,
+                    dim_ink(),
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                ),
                 None => note(ui, ""),
             }
         }
@@ -638,7 +838,11 @@ unsafe fn working(ui: &Ui) {
     title(
         ui,
         50.0,
-        if all { t!("Удаление WinRust", "Removing WinRust", ja: "WinRust を削除しています", pt: "Removendo o WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust") } else { t!("Установка WinRust", "Installing WinRust", ja: "WinRust をインストールしています", pt: "Instalando", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust") },
+        if all {
+            t!("Удаление WinRust", "Removing WinRust", ja: "WinRust を削除しています", pt: "Removendo o WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust")
+        } else {
+            t!("Установка WinRust", "Installing WinRust", ja: "WinRust をインストールしています", pt: "Instalando", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust")
+        },
         t!("Не закрывайте окно до конца. Экран может мигнуть, пока меняются части Windows.", "Keep the window open until it finishes. The screen may flicker while Windows parts are swapped.", ja: "完了するまでウィンドウを閉じないでください。Windows の部品を入れ替える間、画面がちらつくことがあります。", pt: "Deixe esta janela aberta. A tela pode piscar enquanto partes do Windows são trocadas.", zh: "完成之前请不要关闭窗口。替换 Windows 部件时屏幕可能会闪烁。", es: "Deja la ventana abierta hasta que termine. La pantalla puede parpadear mientras se cambian partes de Windows.", de: "Lassen Sie das Fenster geöffnet, bis der Vorgang abgeschlossen ist. Der Bildschirm kann flackern, während Windows-Teile ausgetauscht werden.", fr: "Gardez cette fenêtre ouverte jusqu’à la fin. L’écran peut clignoter pendant le remplacement des composants Windows.", tr: "İşlem bitene kadar pencereyi açık tut. Windows bileşenleri değişirken ekran titreyebilir.", tw: "完成前請勿關閉此視窗。替換 Windows 元件時，螢幕可能會閃爍。"),
     );
     let steps = STEPS.lock().unwrap().clone();
@@ -651,7 +855,12 @@ unsafe fn working(ui: &Ui) {
     match pos.filter(|_| !all) {
         // no steps to count: a segment sweeps along the track
         None => {
-            let t = if motion::enabled() { motion::BUSY.set(true); (motion::now() % 1400) as f32 / 1400.0 } else { 0.5 };
+            let t = if motion::enabled() {
+                motion::BUSY.set(true);
+                (motion::now() % 1400) as f32 / 1400.0
+            } else {
+                0.5
+            };
             let (a, b) = ((-0.3 + 1.3 * t).max(0.0), (1.3 * t).min(1.0));
             ui.round([bar[0] + w * a, bar[1], bar[0] + w * b, bar[3]], 3.0, accent(), accent());
             ui.text(if all { t!("Возвращаются стандартные части Windows…", "Bringing the stock Windows parts back…", ja: "Windows 標準の部品を戻しています…", pt: "Trazendo de volta as partes do Windows…", zh: "正在恢复系统自带的 Windows 部件…", es: "Devolviendo las partes originales de Windows…", de: "Die Standardteile von Windows werden wiederhergestellt …", fr: "Restauration des composants Windows d’origine…", tr: "Windows'un kendi bileşenleri geri getiriliyor…", tw: "正在還原 Windows 原廠元件…") } else { t!("Подготовка и точка восстановления…", "Preparing and making a restore point…", ja: "準備と復元ポイントの作成中…", pt: "Preparando e criando um ponto de restauração…", zh: "正在准备并创建还原点…", es: "Preparando y creando un punto de restauración…", de: "Vorbereitung und Erstellen eines Wiederherstellungspunkts …", fr: "Préparation et création d’un point de restauration…", tr: "Hazırlanıyor ve geri yükleme noktası oluşturuluyor…", tw: "正在準備並建立還原點…") }, line, 14.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -671,16 +880,41 @@ unsafe fn working(ui: &Ui) {
         who(ui, i, y, row);
         let past = motion::level(1200 + i as i32, pos.is_some_and(|q| k < q));
         let (word, c) = if past > 0.5 {
-            (if install { t!("Готово", "Done", ja: "完了", pt: "Pronto", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成") } else { t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除") }, dim_ink())
+            (
+                if install {
+                    t!("Готово", "Done", ja: "完了", pt: "Pronto", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成")
+                } else {
+                    t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除")
+                },
+                dim_ink(),
+            )
         } else if pos == Some(k) {
-            (if install { t!("Установка", "Installing", ja: "インストール", pt: "Instalando", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除") }, ink())
+            (
+                if install {
+                    t!("Установка", "Installing", ja: "インストール", pt: "Instalando", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중")
+                } else {
+                    t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除")
+                },
+                ink(),
+            )
         } else {
-            (t!("В очереди", "Queued", ja: "待機中", pt: "Na fila", zh: "已排队", es: "En cola", de: "In der Warteschlange", fr: "En attente", tr: "Sırada", tw: "已排入佇列"), dim_ink())
+            (
+                t!("В очереди", "Queued", ja: "待機中", pt: "Na fila", zh: "已排队", es: "En cola", de: "In der Warteschlange", fr: "En attente", tr: "Sırada", tw: "已排入佇列"),
+                dim_ink(),
+            )
         };
         ui.text(word, [X0 + 250.0, y, X1 - 30.0, y + row], 14.0, 400, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
         if past > 0.0 {
             let dy = 4.0 * (1.0 - past);
-            ui.text_in("\u{E73E}", [X1 - 18.0, y + dy, X1, y + row + dy], 13.0, 400, lerp(bg(), good(), past), DT_CENTER | DT_SINGLELINE | DT_VCENTER, icons);
+            ui.text_in(
+                "\u{E73E}",
+                [X1 - 18.0, y + dy, X1, y + row + dy],
+                13.0,
+                400,
+                lerp(bg(), good(), past),
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                icons,
+            );
         }
     }
 }
@@ -695,15 +929,23 @@ unsafe fn done(ui: &Ui, _hwnd: HWND) {
     ui.round(c, 8.0, col, col);
     if ok {
         let t = motion::progress(PAGE_AT.get().0, motion::QUICK, motion::LONG);
-        if t < 1.0 { motion::BUSY.set(true); }
+        if t < 1.0 {
+            motion::BUSY.set(true);
+        }
         tick(ui.g, c, ui.s, on_accent(), motion::enter(t));
     } else {
         ui.text_in("\u{E711}", c, 26.0, 400, look().1.on_bad, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
     }
     let head = match (ok, all) {
-        (true, true) => t!("WinRust удалён", "WinRust has been removed", ja: "WinRust を削除しました", pt: "O WinRust foi removido", zh: "WinRust 已移除", es: "WinRust se ha quitado", de: "WinRust wurde entfernt", fr: "WinRust a été désinstallé", tr: "WinRust kaldırıldı", tw: "WinRust 已移除"),
-        (true, false) => t!("Установка WinRust завершена", "WinRust setup has finished", ja: "WinRust のセットアップが完了しました", pt: "O WinRust está pronto", zh: "WinRust 安装已完成", es: "La instalación de WinRust ha terminado", de: "Das WinRust-Setup ist abgeschlossen", fr: "L’installation de WinRust est terminée", tr: "WinRust kurulumu tamamlandı", tw: "WinRust 安裝已完成"),
-        (false, _) => t!("Готово, но не всё получилось", "Finished, but not everything worked", ja: "完了しましたが、一部失敗しました", pt: "Terminou, mas nem tudo deu certo", zh: "已完成，但有部分失败", es: "Terminó, pero no todo funcionó", de: "Abgeschlossen, aber nicht alles hat funktioniert", fr: "Terminé, mais certaines opérations ont échoué", tr: "Bitti ama bazı şeyler yolunda gitmedi", tw: "已完成，但部分項目發生問題"),
+        (true, true) => {
+            t!("WinRust удалён", "WinRust has been removed", ja: "WinRust を削除しました", pt: "O WinRust foi removido", zh: "WinRust 已移除", es: "WinRust se ha quitado", de: "WinRust wurde entfernt", fr: "WinRust a été désinstallé", tr: "WinRust kaldırıldı", tw: "WinRust 已移除")
+        }
+        (true, false) => {
+            t!("Установка WinRust завершена", "WinRust setup has finished", ja: "WinRust のセットアップが完了しました", pt: "O WinRust está pronto", zh: "WinRust 安装已完成", es: "La instalación de WinRust ha terminado", de: "Das WinRust-Setup ist abgeschlossen", fr: "L’installation de WinRust est terminée", tr: "WinRust kurulumu tamamlandı", tw: "WinRust 安裝已完成")
+        }
+        (false, _) => {
+            t!("Готово, но не всё получилось", "Finished, but not everything worked", ja: "完了しましたが、一部失敗しました", pt: "Terminou, mas nem tudo deu certo", zh: "已完成，但有部分失败", es: "Terminó, pero no todo funcionó", de: "Abgeschlossen, aber nicht alles hat funktioniert", fr: "Terminé, mais certaines opérations ont échoué", tr: "Bitti ama bazı şeyler yolunda gitmedi", tw: "已完成，但部分項目發生問題")
+        }
     };
     let sub = if !ok {
         t!("Ошибка указана ниже. Остальное установлено; можно вернуться к параметрам и повторить.", "The error is shown below. The rest is installed; go back to the options to try again.", ja: "エラーは下に表示されています。それ以外はインストール済みです。オプションに戻って再試行できます。", pt: "O erro está abaixo. O resto foi instalado. Volte ao início para tentar de novo.", zh: "错误显示在下方。其余部分已安装；可以返回选项重试。", es: "El error se muestra abajo. El resto está instalado; vuelve a las opciones para intentarlo de nuevo.", de: "Der Fehler wird unten angezeigt. Der Rest ist installiert; gehen Sie zurück zu den Optionen, um es erneut zu versuchen.", fr: "L’erreur est indiquée ci-dessous. Le reste est installé ; revenez aux options pour réessayer.", tr: "Hata aşağıda. Diğerleri yüklendi; yeniden denemek için seçeneklere dön.", tw: "錯誤訊息顯示於下方。其餘項目已安裝；您可返回選項畫面重試。")
@@ -726,10 +968,31 @@ unsafe fn done(ui: &Ui, _hwnd: HWND) {
             let y = top + k as f32 * 74.0;
             ui.shape([X0, y, X1, y + 66.0], 8.0, argb(panel(), 255));
             logo(ui.g, n, ui.px(X0 + 16.0), ui.px(y + 15.0), ui.px(36.0));
-            ui.text(label(n), [X0 + 68.0, y + 11.0, X1 - 16.0, y + 33.0], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            ui.text(text, [X0 + 68.0, y + 33.0, X1 - 16.0, y + 55.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            ui.text(
+                label(n),
+                [X0 + 68.0, y + 11.0, X1 - 16.0, y + 33.0],
+                15.0,
+                600,
+                ink(),
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+            ui.text(
+                text,
+                [X0 + 68.0, y + 33.0, X1 - 16.0, y + 55.0],
+                14.0,
+                400,
+                dim_ink(),
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
         }
-        ui.text(&msg, [X0, top + tips.len() as f32 * 74.0 + 10.0, X1, FOOT_Y - 8.0], 14.0, 400, dim_ink(), DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+        ui.text(
+            &msg,
+            [X0, top + tips.len() as f32 * 74.0 + 10.0, X1, FOOT_Y - 8.0],
+            14.0,
+            400,
+            dim_ink(),
+            DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+        );
         return;
     }
     // what each step did, and under it what went wrong
@@ -739,13 +1002,29 @@ unsafe fn done(ui: &Ui, _hwnd: HWND) {
         let y = top + k as f32 * row;
         who(ui, *i, y, row);
         let (word, c) = match err {
-            Some(_) => (t!("Ошибка", "Failed", ja: "失敗", pt: "Falhou", zh: "失败", es: "Falló", de: "Fehlgeschlagen", fr: "Échec", tr: "Başarısız", tw: "失敗"), bad()),
-            None if *install => (t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝"), dim_ink()),
-            None => (t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除"), dim_ink()),
+            Some(_) => (
+                t!("Ошибка", "Failed", ja: "失敗", pt: "Falhou", zh: "失败", es: "Falló", de: "Fehlgeschlagen", fr: "Échec", tr: "Başarısız", tw: "失敗"),
+                bad(),
+            ),
+            None if *install => (
+                t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝"),
+                dim_ink(),
+            ),
+            None => (
+                t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除"),
+                dim_ink(),
+            ),
         };
         ui.text(word, [X0 + 250.0, y, X1, y + row], 14.0, 400, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
     }
-    ui.text(&msg, [X0, top + results.len() as f32 * row + 8.0, X1, FOOT_Y - 8.0], 14.0, 400, if ok { dim_ink() } else { bad() }, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+    ui.text(
+        &msg,
+        [X0, top + results.len() as f32 * row + 8.0, X1, FOOT_Y - 8.0],
+        14.0,
+        400,
+        if ok { dim_ink() } else { bad() },
+        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+    );
 }
 
 /// The confirmation, or the taskbar's settings, `dy` px below its place.
@@ -756,38 +1035,103 @@ unsafe fn over(ui: &Ui, dy: f32) {
         ui.round(d, 10.0, look().1.menu, border());
         d
     };
-    let head = |d: Box4, text: &str| ui.text(text, [d[0] + 24.0, d[1] + 20.0, d[2] - 24.0, d[1] + 48.0], 18.0, 600, ink(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let head = |d: Box4, text: &str| {
+        ui.text(
+            text,
+            [d[0] + 24.0, d[1] + 20.0, d[2] - 24.0, d[1] + 48.0],
+            18.0,
+            600,
+            ink(),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        )
+    };
     let Some(i) = SETTINGS.get() else {
-        let Some((title, text, ok, danger)) = DIALOG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.text.clone(), d.ok.clone(), d.danger))) else { return };
+        let Some((title, text, ok, danger)) =
+            DIALOG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.text.clone(), d.ok.clone(), d.danger)))
+        else {
+            return;
+        };
         let flags = DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL;
         let room = WIN_H - 32.0 - 58.0 - 80.0;
         // long warnings get smaller letters rather than a cut
-        let (size, h) = [14.0, 13.0, 12.0].into_iter().map(|z| (z, ui.height(&text, 512.0, z))).find(|&(_, h)| h <= room).unwrap_or((12.0, room));
+        let (size, h) = [14.0, 13.0, 12.0]
+            .into_iter()
+            .map(|z| (z, ui.height(&text, 512.0, z)))
+            .find(|&(_, h)| h <= room)
+            .unwrap_or((12.0, room));
         let d = frame(58.0 + h + 80.0);
         head(d, &title);
-        ui.text(&text, [d[0] + 24.0, d[1] + 58.0, d[2] - 24.0, d[1] + 60.0 + h], size, 400, dim_ink(), flags | DT_END_ELLIPSIS);
+        ui.text(
+            &text,
+            [d[0] + 24.0, d[1] + 58.0, d[2] - 24.0, d[1] + 60.0 + h],
+            size,
+            400,
+            dim_ink(),
+            flags | DT_END_ELLIPSIS,
+        );
         let y = d[3] - 24.0 - BTN_H;
         let x = button(ui, ID_OK, d[2] - 24.0, y, &ok, if danger { 2 } else { 0 });
-        button(ui, ID_CANCEL, x, y, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消"), 4);
+        button(
+            ui,
+            ID_CANCEL,
+            x,
+            y,
+            t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消"),
+            4,
+        );
         return;
     };
     let d = frame(58.0 + 136.0 + 80.0);
-    head(d, &tf!("{}: настройка", "{} settings", ja: "{} の設定", pt: "Configurações da {}", zh: "{} 设置", es: "Configuración de {}", de: "{}-Einstellungen", fr: "Paramètres : {}", tr: "{} ayarları", tw: "{} 設定", label(PLUGINS[i].name)));
+    head(
+        d,
+        &tf!("{}: настройка", "{} settings", ja: "{} の設定", pt: "Configurações da {}", zh: "{} 设置", es: "Configuración de {}", de: "{}-Einstellungen", fr: "Paramètres : {}", tr: "{} ayarları", tw: "{} 設定", label(PLUGINS[i].name)),
+    );
     let rows = [
-        (ID_SWITCH, t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作"), od_hidden()),
-        (ID_SHELL, t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Trocar o Explorador do Windows", zh: "替换资源管理器", es: "Reemplazar el Explorador", de: "Explorer ersetzen", fr: "Remplacer l’Explorateur", tr: "Explorer'ın yerini al", tw: "替換檔案總管"), t!("Папки и рабочий стол будут WinRust", "Folders and the desktop become WinRust's", pt: "As pastas e a área de trabalho passam a ser do WinRust", es: "Las carpetas y el escritorio pasan a ser de WinRust"), explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed))),
+        (
+            ID_SWITCH,
+            t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示"),
+            t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作"),
+            od_hidden(),
+        ),
+        (
+            ID_SHELL,
+            t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Trocar o Explorador do Windows", zh: "替换资源管理器", es: "Reemplazar el Explorador", de: "Explorer ersetzen", fr: "Remplacer l’Explorateur", tr: "Explorer'ın yerini al", tw: "替換檔案總管"),
+            t!("Папки и рабочий стол будут WinRust", "Folders and the desktop become WinRust's", pt: "As pastas e a área de trabalho passam a ser do WinRust", es: "Las carpetas y el escritorio pasan a ser de WinRust"),
+            explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed)),
+        ),
     ];
     for (k, (id, name, note, on)) in rows.into_iter().enumerate() {
         let t = d[1] + 60.0 + k as f32 * 68.0;
         let b = [d[0] + 12.0, t, d[2] - 12.0, t + 64.0];
         let f = lerp(look().1.menu, panel(), lit(id));
         ui.round(b, 6.0, f, f);
-        ui.text(name, [b[0] + 12.0, t + 10.0, b[2] - 70.0, t + 32.0], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        ui.text(note, [b[0] + 12.0, t + 32.0, b[2] - 70.0, t + 54.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        ui.text(
+            name,
+            [b[0] + 12.0, t + 10.0, b[2] - 70.0, t + 32.0],
+            15.0,
+            600,
+            ink(),
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        ui.text(
+            note,
+            [b[0] + 12.0, t + 32.0, b[2] - 70.0, t + 54.0],
+            14.0,
+            400,
+            dim_ink(),
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
         switch(ui, [b[2] - 52.0, t + 22.0, b[2] - 12.0, t + 42.0], 1300 + id as i32, on);
         put_hit(id, b);
     }
-    button(ui, ID_CANCEL, d[2] - 24.0, d[3] - 24.0 - BTN_H, t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成"), 0);
+    button(
+        ui,
+        ID_CANCEL,
+        d[2] - 24.0,
+        d[3] - 24.0 - BTN_H,
+        t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成"),
+        0,
+    );
 }
 
 // ---------- window ----------
@@ -837,7 +1181,10 @@ pub(crate) fn start(hwnd: HWND, which: usize, job: impl FnOnce() -> Result<Strin
     thread::spawn(move || {
         *MSG.lock().unwrap() = match job() {
             Ok(m) => (m, true),
-            Err(e) => (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}"), false),
+            Err(e) => (
+                tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}"),
+                false,
+            ),
         };
         refresh();
         BUSY.store(false, Relaxed);
@@ -849,11 +1196,19 @@ pub(crate) fn start(hwnd: HWND, which: usize, job: impl FnOnce() -> Result<Strin
 pub(crate) fn sample(page: u8) {
     let v: Vec<(usize, bool)> = ready().map(|i| (i, true)).collect();
     JOB.store(v[2].0, Relaxed);
-    if page == 2 { *STEPS.lock().unwrap() = v.clone(); }
+    if page == 2 {
+        *STEPS.lock().unwrap() = v.clone();
+    }
     *RESULTS.lock().unwrap() = v.iter().map(|&(i, on)| (i, on, (page == 4 && i == v[1].0).then(String::new))).collect();
-    if page == 4 { *MSG.lock().unwrap() = ("Busca: acesso negado.".into(), false); }
+    if page == 4 {
+        *MSG.lock().unwrap() = ("Busca: acesso negado.".into(), false);
+    }
     REMOVING_ALL.set(page == 5);
-    PAGE.set(match page { 4 => 3, 5 => 2, p => p.min(3) });
+    PAGE.set(match page {
+        4 => 3,
+        5 => 2,
+        p => p.min(3),
+    });
 }
 
 /// The job ended (WM_DONE): the done page.
@@ -887,7 +1242,11 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
         match r {
             Ok(_) => {
                 warned |= !WARN.lock().unwrap().is_empty(); // each step clears the list first
-                if install { added.push(label(PLUGINS[i].name)) } else { removed.push(label(PLUGINS[i].name)) }
+                if install {
+                    added.push(label(PLUGINS[i].name))
+                } else {
+                    removed.push(label(PLUGINS[i].name))
+                }
                 RESULTS.lock().unwrap().push((i, install, None));
             }
             Err(e) => {
@@ -907,9 +1266,17 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
     }
     let done = done.join(". ");
     if !failed.is_empty() {
-        return Err(format!("{}.{}", failed.join("; "), if done.is_empty() { String::new() } else { format!(" {done}.") }));
+        return Err(format!(
+            "{}.{}",
+            failed.join("; "),
+            if done.is_empty() { String::new() } else { format!(" {done}.") }
+        ));
     }
-    let note = if warned { t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " There are warnings (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告があります (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Há avisos (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 有警告（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Hay advertencias (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Es gibt Warnungen (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Il y a des avertissements (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar var (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 發生警告（請參閱 %ProgramData%\\plugin-launcher\\install.log）。") } else { "" };
+    let note = if warned {
+        t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " There are warnings (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告があります (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Há avisos (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 有警告（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Hay advertencias (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Es gibt Warnungen (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Il y a des avertissements (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar var (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 發生警告（請參閱 %ProgramData%\\plugin-launcher\\install.log）。")
+    } else {
+        ""
+    };
     Ok(format!("{done}.{note}"))
 }
 
@@ -940,7 +1307,10 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
     if SETTINGS.get().is_some() {
         if id == ID_SWITCH {
             if let Err(e) = set_od_hidden(!od_hidden()) {
-                *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}"), false);
+                *MSG.lock().unwrap() = (
+                    tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}"),
+                    false,
+                );
             }
         } else if id == ID_SHELL {
             if let Some(e) = explorer_idx() {
@@ -1087,7 +1457,20 @@ thread_local! { static LANG_PARENT: Cell<Option<HWND>> = const { Cell::new(None)
 thread_local! { static LANG_HOVER: Cell<usize> = const { Cell::new(usize::MAX) }; }
 thread_local! { static LANG_ANIM: Cell<Option<(u64, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
 pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
-const LANGS: [i18n::Lang; 12] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh, i18n::Lang::Cs, i18n::Lang::Es, i18n::Lang::De, i18n::Lang::Fr, i18n::Lang::Tr, i18n::Lang::ZhTw, i18n::Lang::Ko];
+const LANGS: [i18n::Lang; 12] = [
+    i18n::Lang::En,
+    i18n::Lang::Ru,
+    i18n::Lang::Ja,
+    i18n::Lang::Pt,
+    i18n::Lang::Zh,
+    i18n::Lang::Cs,
+    i18n::Lang::Es,
+    i18n::Lang::De,
+    i18n::Lang::Fr,
+    i18n::Lang::Tr,
+    i18n::Lang::ZhTw,
+    i18n::Lang::Ko,
+];
 
 unsafe fn lang_scale() -> f32 {
     let dc = GetDC(null_mut());
@@ -1115,16 +1498,40 @@ unsafe fn paint_lang_list(h: HWND) {
     DeleteObject(bg);
     let border = CreateSolidBrush(border());
     FillRect(dc, &RECT { right: rc.right, bottom: (s as i32).max(1), ..rc }, border);
-    FillRect(dc, &RECT { left: rc.left, top: rc.bottom - (s as i32).max(1), right: rc.right, bottom: rc.bottom }, border);
+    FillRect(
+        dc,
+        &RECT { left: rc.left, top: rc.bottom - (s as i32).max(1), right: rc.right, bottom: rc.bottom },
+        border,
+    );
     FillRect(dc, &RECT { left: rc.left, top: rc.top, right: (s as i32).max(1), bottom: rc.bottom }, border);
     FillRect(dc, &RECT { left: rc.right - (s as i32).max(1), top: rc.top, right: rc.right, bottom: rc.bottom }, border);
     DeleteObject(border);
     let pad = (4.0 * s) as i32;
     let ih = (LANG_ITEM_H * s) as i32;
     let hover = LANG_HOVER.get();
-    let font = CreateFontW(-(14.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
+    let font = CreateFontW(
+        -(14.0 * s) as i32,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide(winrust_common::style::sans_face()).as_ptr(),
+    );
     for (i, l) in LANGS.iter().enumerate() {
-        let r = RECT { left: (4.0 * s) as i32, top: pad + ih * i as i32, right: rc.right - (4.0 * s) as i32, bottom: pad + ih * (i as i32 + 1) };
+        let r = RECT {
+            left: (4.0 * s) as i32,
+            top: pad + ih * i as i32,
+            right: rc.right - (4.0 * s) as i32,
+            bottom: pad + ih * (i as i32 + 1),
+        };
         if i == hover {
             let b = CreateSolidBrush(look().0.hover);
             FillRect(dc, &r, b);
@@ -1135,12 +1542,39 @@ unsafe fn paint_lang_list(h: HWND) {
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, if cur { accent() } else { ink() });
         let mut tr = RECT { left: r.left + (10.0 * s) as i32, right: r.right - (10.0 * s) as i32, ..r };
-        winrust_common::text::draw_text(dc, wide(l.name()).as_ptr(), -1, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        winrust_common::text::draw_text(
+            dc,
+            wide(l.name()).as_ptr(),
+            -1,
+            &mut tr,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
         if cur {
-            let icon = CreateFontW(-(12.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::icon_face()).as_ptr());
+            let icon = CreateFontW(
+                -(12.0 * s) as i32,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide(winrust_common::style::icon_face()).as_ptr(),
+            );
             let fi = SelectObject(dc, icon);
             let mut tr = RECT { right: r.right - (10.0 * s) as i32, ..r };
-            winrust_common::text::draw_text(dc, wide("\u{E73E}").as_ptr(), -1, &mut tr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            winrust_common::text::draw_text(
+                dc,
+                wide("\u{E73E}").as_ptr(),
+                -1,
+                &mut tr,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
             SelectObject(dc, fi);
             DeleteObject(icon);
         }
@@ -1164,7 +1598,12 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 LANG_HOVER.set(i);
                 InvalidateRect(h, null(), 0);
             }
-            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut t);
             0
         }
@@ -1200,7 +1639,15 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let t = motion::progress(t0, 0.0, motion::MEDIUM);
                 let e = motion::enter(t);
                 SetLayeredWindowAttributes(h, 0, (255.0 * e) as u8, LWA_ALPHA);
-                SetWindowPos(h, null_mut(), x, y + (8.0 * lang_scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(
+                    h,
+                    null_mut(),
+                    x,
+                    y + (8.0 * lang_scale() * (1.0 - e)) as i32,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
                 if t >= 1.0 { LANG_ANIM.set(None) } else { motion::frame(h, 1) }
             }
             0
@@ -1225,14 +1672,33 @@ pub(crate) unsafe fn open_lang_list(hwnd: HWND) {
     let s = lang_scale();
     let hi = GetModuleHandleW(null());
     let cls = wide(LANG_LIST);
-    let wc = WNDCLASSW { lpfnWndProc: Some(lang_list_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: cls.as_ptr(), ..zeroed() };
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(lang_list_proc),
+        hInstance: hi,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: cls.as_ptr(),
+        ..zeroed()
+    };
     RegisterClassW(&wc);
     let b = lang_box();
     let w = ((b[2] - b[0]) * s) as i32;
     let h = ((LANG_ITEM_H * LANGS.len() as f32 + 8.0) * s) as i32;
     let mut pt = POINT { x: (b[0] * scale()) as i32, y: (b[1] * scale()) as i32 - h - 4 };
     ClientToScreen(hwnd, &mut pt);
-    let list = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, cls.as_ptr(), null(), WS_POPUP, pt.x, pt.y, w, h, null_mut(), null_mut(), hi, null());
+    let list = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+        cls.as_ptr(),
+        null(),
+        WS_POPUP,
+        pt.x,
+        pt.y,
+        w,
+        h,
+        null_mut(),
+        null_mut(),
+        hi,
+        null(),
+    );
     LANG_HOVER.set(usize::MAX);
     LANG_PARENT.set(Some(hwnd));
     LANG_OPEN.set(Some(list));
@@ -1289,7 +1755,12 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 HOVER.set(h);
                 InvalidateRect(hwnd, null(), 0);
             }
-            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut t);
         }
         WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
@@ -1333,4 +1804,3 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     }
     0
 }
-

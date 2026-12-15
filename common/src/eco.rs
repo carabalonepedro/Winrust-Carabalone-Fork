@@ -5,7 +5,9 @@ use std::{collections::HashMap, path::PathBuf, thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HANDLE},
     System::{
-        Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        },
         Threading::*,
     },
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
@@ -15,9 +17,30 @@ const TICK: Duration = Duration::from_secs(5);
 
 /// Never touched: what keeps sound, the screen, voice chat and streaming smooth, and the shell itself.
 const KEEP: &[&str] = &[
-    "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "dwm.exe",
-    "audiodg.exe", "fontdrvhost.exe", "svchost.exe", "msmpeng.exe", "topbar.exe", "reshell.exe", "rs-shell.exe", "task manager.exe",
-    "discord.exe", "obs64.exe", "obs32.exe", "streamlabs obs.exe", "teamspeak.exe", "ts3client_win64.exe", "mumble.exe",
+    "system",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "dwm.exe",
+    "audiodg.exe",
+    "fontdrvhost.exe",
+    "svchost.exe",
+    "msmpeng.exe",
+    "topbar.exe",
+    "reshell.exe",
+    "rs-shell.exe",
+    "task manager.exe",
+    "discord.exe",
+    "obs64.exe",
+    "obs32.exe",
+    "streamlabs obs.exe",
+    "teamspeak.exe",
+    "ts3client_win64.exe",
+    "mumble.exe",
 ];
 
 fn profile_file() -> Option<PathBuf> {
@@ -26,7 +49,9 @@ fn profile_file() -> Option<PathBuf> {
 
 /// The "Game" profile is on (rtaskmgr writes `game` as the first line of profile.txt).
 pub fn game_on() -> bool {
-    profile_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|t| t.lines().next().map(str::trim) == Some("game"))
+    profile_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .is_some_and(|t| t.lines().next().map(str::trim) == Some("game"))
 }
 
 /// Used over half a core on average during the last tick (CPU time in 100 ns units).
@@ -50,8 +75,19 @@ unsafe fn times(h: HANDLE) -> Option<(u64, u64)> {
 }
 
 fn throttle(h: HANDLE, on: bool) {
-    let s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 }, StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 } };
-    unsafe { SetProcessInformation(h, ProcessPowerThrottling, (&s as *const PROCESS_POWER_THROTTLING_STATE).cast(), size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) };
+    let s = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+        StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    };
+    unsafe {
+        SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            (&s as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
 }
 
 fn processes() -> Vec<(u32, String)> {

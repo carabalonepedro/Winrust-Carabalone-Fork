@@ -3,7 +3,8 @@
 //! heuristics (Kaspersky: HEUR:Trojan.Multi.Ifeodeb) flag it whoever set it. An earlier version's redirect is taken away.
 use crate::*;
 
-pub(crate) const TM_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+pub(crate) const TM_KEY: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 
 /// Another replacement's Debugger (Process Explorer's "Replace Task Manager" writes the same value), saved once, put back on uninstall.
 pub(crate) const TM_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rtaskmgr-win32";
@@ -44,10 +45,20 @@ pub(crate) fn tm_install() -> Result<(), String> {
         put(&d.join("rs-du.exe"), &tm_dir().join("rs-du.exe"))?;
         put(&d.join("debloat.exe"), &tm_dir().join("debloat.exe"))?; // the Speed page's optional groups (updaters, Defender, NTFS, hosts)
         // the search (and the bar's Start panel) lists Start Menu shortcuts only, so without one the task manager is invisible to them
-        soft(t!("ярлык в меню Пуск не создан, поиск не увидит диспетчер", "Start menu shortcut was not created, search will not find the task manager", ja: "スタート メニューのショートカットを作成できませんでした。検索でタスク マネージャーが見つかりません", pt: "O atalho do menu Iniciar não foi criado; a pesquisa não encontrará o gerenciador de tarefas", zh: "开始菜单快捷方式未创建，搜索将找不到任务管理器", es: "no se creó el acceso directo del menú Inicio; la búsqueda no encontrará el administrador de tareas", de: "Die Startmenü-Verknüpfung wurde nicht erstellt, die Suche findet den Task-Manager nicht", fr: "le raccourci du menu Démarrer n’a pas été créé ; le Gestionnaire des tâches ne sera pas trouvé par la recherche", tr: "Başlat menüsü kısayolu oluşturulamadı; arama Görev Yöneticisi'ni bulamayacak", tw: "未建立「開始」功能表捷徑，搜尋將找不到工作管理員"), shortcut(&start_lnk("Task manager"), &dst, ""));
+        soft(
+            t!("ярлык в меню Пуск не создан, поиск не увидит диспетчер", "Start menu shortcut was not created, search will not find the task manager", ja: "スタート メニューのショートカットを作成できませんでした。検索でタスク マネージャーが見つかりません", pt: "O atalho do menu Iniciar não foi criado; a pesquisa não encontrará o gerenciador de tarefas", zh: "开始菜单快捷方式未创建，搜索将找不到任务管理器", es: "no se creó el acceso directo del menú Inicio; la búsqueda no encontrará el administrador de tareas", de: "Die Startmenü-Verknüpfung wurde nicht erstellt, die Suche findet den Task-Manager nicht", fr: "le raccourci du menu Démarrer n’a pas été créé ; le Gestionnaire des tâches ne sera pas trouvé par la recherche", tr: "Başlat menüsü kısayolu oluşturulamadı; arama Görev Yöneticisi'ni bulamayacak", tw: "未建立「開始」功能表捷徑，搜尋將找不到工作管理員"),
+            shortcut(&start_lnk("Task manager"), &dst, ""),
+        );
         // elevated start without a UAC prompt (the exe re-launches itself through this task), so it can end protected processes
-        let task = format!("{} Register-ScheduledTask -TaskName rtaskmgr -Force -Action (New-ScheduledTaskAction -Execute '{}') -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel -Priority 4) | Out-Null", task_user(), dst.display());
-        soft(t!("задача rtaskmgr не создана, запуск от администратора будет через UAC", "rtaskmgr task was not created, launching as administrator will go through UAC", ja: "rtaskmgr タスクを作成できませんでした。管理者として起動すると UAC が表示されます", pt: "a tarefa rtaskmgr não foi criada; abrir como administrador passará pelo UAC", zh: "rtaskmgr 计划任务未创建，以管理员身份启动时会经过 UAC", es: "no se creó la tarea rtaskmgr; abrirlo como administrador pasará por el UAC", de: "Die Aufgabe rtaskmgr wurde nicht erstellt, der Start als Administrator läuft über die Benutzerkontensteuerung", fr: "la tâche rtaskmgr n’a pas été créée ; son lancement en tant qu’administrateur passera par l’UAC", tr: "rtaskmgr görevi oluşturulamadı; yönetici olarak açarken UAC devreye girecek", tw: "未建立 rtaskmgr 排程工作，以系統管理員身分啟動時將會經過 UAC 提示"), run("powershell", &["-NoProfile", "-Command", &task]));
+        let task = format!(
+            "{} Register-ScheduledTask -TaskName rtaskmgr -Force -Action (New-ScheduledTaskAction -Execute '{}') -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel -Priority 4) | Out-Null",
+            task_user(),
+            dst.display()
+        );
+        soft(
+            t!("задача rtaskmgr не создана, запуск от администратора будет через UAC", "rtaskmgr task was not created, launching as administrator will go through UAC", ja: "rtaskmgr タスクを作成できませんでした。管理者として起動すると UAC が表示されます", pt: "a tarefa rtaskmgr não foi criada; abrir como administrador passará pelo UAC", zh: "rtaskmgr 计划任务未创建，以管理员身份启动时会经过 UAC", es: "no se creó la tarea rtaskmgr; abrirlo como administrador pasará por el UAC", de: "Die Aufgabe rtaskmgr wurde nicht erstellt, der Start als Administrator läuft über die Benutzerkontensteuerung", fr: "la tâche rtaskmgr n’a pas été créée ; son lancement en tant qu’administrateur passera par l’UAC", tr: "rtaskmgr görevi oluşturulamadı; yönetici olarak açarken UAC devreye girecek", tw: "未建立 rtaskmgr 排程工作，以系統管理員身分啟動時將會經過 UAC 提示"),
+            run("powershell", &["-NoProfile", "-Command", &task]),
+        );
         Ok(())
     })
 }

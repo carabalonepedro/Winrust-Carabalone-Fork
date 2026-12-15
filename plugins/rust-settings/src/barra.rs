@@ -83,7 +83,9 @@ fn ask() -> Option<Vec<BarRow>> {
     }
     ANSWER.set(None);
     let cd = Cds { dw: ASK, cb: 0, p: null() };
-    unsafe { SendMessageTimeoutW(bar, WM_COPYDATA, me as usize, &cd as *const _ as isize, SMTO_ABORTIFHUNG, 1500, null_mut()) };
+    unsafe {
+        SendMessageTimeoutW(bar, WM_COPYDATA, me as usize, &cd as *const _ as isize, SMTO_ABORTIFHUNG, 1500, null_mut())
+    };
     let text = ANSWER.take()?;
     KEY.set(text.lines().find_map(|l| l.strip_prefix("K\t")?.parse().ok()).unwrap_or(0));
     if let Some(p) = text.lines().find(|l| l.starts_with("P\t")) {
@@ -127,7 +129,8 @@ pub fn groups(want: &[(u8, usize)], say: bool) -> Vec<Row> {
 
 /// The bar's page: its picture, what it measures, where it is, what it shows, how windows behave, the island, the defaults.
 pub fn rows() -> Vec<Row> {
-    let list = groups(&[(3, 2), (2, usize::MAX), (3, 0), (3, 1), (4, 0), (4, 1), (5, usize::MAX), (7, usize::MAX)], true);
+    let list =
+        groups(&[(3, 2), (2, usize::MAX), (3, 0), (3, 1), (4, 0), (4, 1), (5, usize::MAX), (7, usize::MAX)], true);
     if list.len() < 2 {
         return list;
     }
@@ -156,7 +159,12 @@ pub fn act(sec: u8, row: u16, chip: i32, sure: bool) {
         let mut pid = 0;
         GetWindowThreadProcessId(bar, &mut pid);
         AllowSetForegroundWindow(pid); // the colour dialog is the bar's
-        PostMessageW(bar, DO, key as usize & !0xFFFF_FFFF | (sure as usize) << 31 | (sec as usize) << 16 | row as usize, ((key << 32) | chip as u32 as u64) as isize);
+        PostMessageW(
+            bar,
+            DO,
+            key as usize & !0xFFFF_FFFF | (sure as usize) << 31 | (sec as usize) << 16 | row as usize,
+            ((key << 32) | chip as u32 as u64) as isize,
+        );
     }
 }
 
@@ -176,7 +184,16 @@ pub unsafe fn picture(dc: HDC, r: RECT, k: u8, t: &Theme, a: &App, p: &dyn Fn(i3
         let sky = mix(t.accent, t.dim, 0.75);
         shape(dc, all, mix(t.bg, sky, 0.55), rad);
         let w = all.right - all.left;
-        hill(dc, RECT { left: all.left - w / 8, top: all.top + p(46), right: all.right + w / 5, bottom: all.bottom + p(300) }, mix(t.bg, sky, 0.46));
+        hill(
+            dc,
+            RECT {
+                left: all.left - w / 8,
+                top: all.top + p(46),
+                right: all.right + w / 5,
+                bottom: all.bottom + p(300),
+            },
+            mix(t.bg, sky, 0.46),
+        );
         let h = p([40, 48, 56][size.min(2) as usize]);
         let upright = edge >= 2;
         let bar = match edge {
@@ -217,7 +234,11 @@ pub unsafe fn picture(dc: HDC, r: RECT, k: u8, t: &Theme, a: &App, p: &dyn Fn(i3
                 start((x + p(12), y));
                 x += p(40);
             }
-            for (on, name, v) in [(cpu, "CPU", 12), (mem, t!("Память", "Memory", pt: "Memória", es: "Memoria"), 41), (claude, "Claude", 38)] {
+            for (on, name, v) in [
+                (cpu, "CPU", 12),
+                (mem, t!("Память", "Memory", pt: "Memória", es: "Memoria"), 41),
+                (claude, "Claude", 38),
+            ] {
                 if on == 0 {
                     continue;
                 }
@@ -237,7 +258,12 @@ pub unsafe fn picture(dc: HDC, r: RECT, k: u8, t: &Theme, a: &App, p: &dyn Fn(i3
                 text(dc, icon, g, at((c, y)), b.text, DT_CENTER);
                 if i != 1 {
                     let w = p(if i == 0 { 18 } else { 6 });
-                    shape(dc, RECT { left: c - w / 2, top: bar.bottom - p(6), right: c + w / 2, bottom: bar.bottom - p(3) }, if i == 0 { b.accent } else { b.dim }, p(3));
+                    shape(
+                        dc,
+                        RECT { left: c - w / 2, top: bar.bottom - p(6), right: c + w / 2, bottom: bar.bottom - p(3) },
+                        if i == 0 { b.accent } else { b.dim },
+                        p(3),
+                    );
                 }
                 if i == 2 {
                     let br = RECT { left: c + p(1), top: y - p(18), right: c + p(27), bottom: y - p(1) };

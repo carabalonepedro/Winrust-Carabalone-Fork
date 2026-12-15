@@ -28,9 +28,13 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir_all(j.0.parent().unwrap()).map_err(|e| e.to_string())?;
                 let text: String = legacy().iter().filter_map(Entry::line).map(|l| l + "\n").collect();
-                let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&j.0)
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&j.0)
                     .map_err(|e| format!("{}: {e}", j.0.display()))?;
-                f.write_all(text.as_bytes()).and_then(|_| f.sync_all())
+                f.write_all(text.as_bytes())
+                    .and_then(|_| f.sync_all())
                     .map_err(|e| format!("{}: {e}", j.0.display()))?;
             }
             Err(e) => return Err(format!("{}: {e}", j.0.display())),
@@ -51,7 +55,8 @@ impl Journal {
             return Ok(());
         }
         let line = e.line().ok_or(tf!("не могу сохранить старое значение: {e:?}", "cannot save the old value: {e:?}", ja: "古い値を保存できません: {e:?}", pt: "não foi possível salvar o valor antigo: {e:?}", zh: "无法保存旧值：{e:?}", es: "no se puede guardar el valor anterior: {e:?}", de: "Der alte Wert kann nicht gespeichert werden: {e:?}", fr: "impossible d’enregistrer l’ancienne valeur : {e:?}", tr: "Eski değer kaydedilemiyor: {e:?}", tw: "無法儲存舊值：{e:?}"))?;
-        let mut f = fs::OpenOptions::new().append(true).open(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
+        let mut f =
+            fs::OpenOptions::new().append(true).open(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
         writeln!(f, "{line}").and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", self.0.display()))
     }
 
@@ -82,14 +87,19 @@ impl Journal {
 fn restore(e: &Entry) -> Result<(), String> {
     match e {
         // the change itself may have failed: a value that is not there is already restored
-        Entry::Reg { key, name, old: None } => run("reg", &["delete", key, "/v", name, "/f"]).or_else(|e| if reg_get(key, name).is_none() { Ok(()) } else { Err(e) }),
-        Entry::Reg { key, name, old: Some((ty, d)) } => run("reg", &["add", key, "/v", name, "/t", ty, "/d", d, "/f"]).or_else(|e| {
-            // UCPD denies this cosmetic value: never block uninstall (#299)
-            if name != "SearchboxTaskbarMode" { return Err(e); }
-            soft(name, Err(e));
-            Ok(())
-        }),
+        Entry::Reg { key, name, old: None } => run("reg", &["delete", key, "/v", name, "/f"])
+            .or_else(|e| if reg_get(key, name).is_none() { Ok(()) } else { Err(e) }),
+        Entry::Reg { key, name, old: Some((ty, d)) } => run("reg", &["add", key, "/v", name, "/t", ty, "/d", d, "/f"])
+            .or_else(|e| {
+                // UCPD denies this cosmetic value: never block uninstall (#299)
+                if name != "SearchboxTaskbarMode" {
+                    return Err(e);
+                }
+                soft(name, Err(e));
+                Ok(())
+            }),
         // stripped builds may have lost the service since: nothing to restore
-        Entry::Svc { name, mode } => run("sc.exe", &["config", name, "start=", mode]).or_else(|e| if run("sc.exe", &["query", name]).is_err() { Ok(()) } else { Err(e) }),
+        Entry::Svc { name, mode } => run("sc.exe", &["config", name, "start=", mode])
+            .or_else(|e| if run("sc.exe", &["query", name]).is_err() { Ok(()) } else { Err(e) }),
     }
 }

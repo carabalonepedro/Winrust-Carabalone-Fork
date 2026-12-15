@@ -64,17 +64,25 @@ pub fn monitor_info() -> Option<(usize, usize, String, bool)> {
     let (name, primary) = selected()?;
     let label = selected_path().and_then(|p| friendly_name(&p)).unwrap_or_default();
     // no EDID name (a laptop's own panel often has none): a plain name instead of "\\.\DISPLAY1"
-    let fallback = || if primary && total == 1 { winrust_common::t!("Встроенный экран", "Built-in display", ja: "内蔵ディスプレイ", pt: "Tela integrada", zh: "内置显示器", es: "Pantalla integrada", de: "Integrierter Bildschirm", fr: "Écran intégré", tr: "Yerleşik ekran", tw: "內建顯示器").to_string() } else { winrust_common::tf!("Дисплей {}", "Display {}", ja: "ディスプレイ {}", pt: "Tela {}", zh: "显示器 {}", es: "Pantalla {}", de: "Bildschirm {}", fr: "Écran {}", tr: "Ekran {}", tw: "顯示器 {}", name_text(&name).trim_start_matches(r"\\.\DISPLAY")) };
+    let fallback = || {
+        if primary && total == 1 {
+            winrust_common::t!("Встроенный экран", "Built-in display", ja: "内蔵ディスプレイ", pt: "Tela integrada", zh: "内置显示器", es: "Pantalla integrada", de: "Integrierter Bildschirm", fr: "Écran intégré", tr: "Yerleşik ekran", tw: "內建顯示器").to_string()
+        } else {
+            winrust_common::tf!("Дисплей {}", "Display {}", ja: "ディスプレイ {}", pt: "Tela {}", zh: "显示器 {}", es: "Pantalla {}", de: "Bildschirm {}", fr: "Écran {}", tr: "Ekran {}", tw: "顯示器 {}", name_text(&name).trim_start_matches(r"\\.\DISPLAY"))
+        }
+    };
     Some((SEL.get() % total.max(1) + 1, total, if label.is_empty() { fallback() } else { label }, primary))
 }
 
 /// "1 · DELL U2720Q" for each attached display, for a picker.
 pub fn monitor_names() -> Vec<String> {
     let keep = SEL.get();
-    let v = (0..attached().len()).map(|i| {
-        SEL.set(i);
-        monitor_info().map_or(format!("{}", i + 1), |m| format!("{} · {}", i + 1, m.2))
-    }).collect();
+    let v = (0..attached().len())
+        .map(|i| {
+            SEL.set(i);
+            monitor_info().map_or(format!("{}", i + 1), |m| format!("{} · {}", i + 1, m.2))
+        })
+        .collect();
     SEL.set(keep);
     v
 }
@@ -174,7 +182,13 @@ fn change(d: &DEVMODEW, save: bool) -> bool {
     let name = dev_ptr(&dev());
     unsafe {
         ChangeDisplaySettingsExW(name, d, null_mut(), CDS_TEST, null()) == DISP_CHANGE_SUCCESSFUL
-            && ChangeDisplaySettingsExW(name, d, null_mut(), if save { CDS_UPDATEREGISTRY } else { CDS_FULLSCREEN }, null()) == DISP_CHANGE_SUCCESSFUL
+            && ChangeDisplaySettingsExW(
+                name,
+                d,
+                null_mut(),
+                if save { CDS_UPDATEREGISTRY } else { CDS_FULLSCREEN },
+                null(),
+            ) == DISP_CHANGE_SUCCESSFUL
     }
 }
 
@@ -185,7 +199,8 @@ pub fn apply(m: Mode, save: bool) -> bool {
         PREV_TOPO.set(None);
     }
     let Some(mut d) = current_dm() else { return false };
-    (d.dmPelsWidth, d.dmPelsHeight, d.dmDisplayFrequency, d.dmFields) = (m.w, m.h, m.hz, DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION | DM_POSITION);
+    (d.dmPelsWidth, d.dmPelsHeight, d.dmDisplayFrequency, d.dmFields) =
+        (m.w, m.h, m.hz, DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION | DM_POSITION);
     change(&d, save)
 }
 
@@ -238,7 +253,8 @@ use windows_sys::Win32::Devices::Display::*;
 const SCALES: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
 fn header(ty: i32, size: usize, p: &DISPLAYCONFIG_PATH_INFO, target: bool) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
-    let (adapter, id) = if target { (p.targetInfo.adapterId, p.targetInfo.id) } else { (p.sourceInfo.adapterId, p.sourceInfo.id) };
+    let (adapter, id) =
+        if target { (p.targetInfo.adapterId, p.targetInfo.id) } else { (p.sourceInfo.adapterId, p.sourceInfo.id) };
     DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: ty, size: size as u32, adapterId: adapter, id }
 }
 
@@ -271,7 +287,8 @@ fn selected_path() -> Option<DISPLAYCONFIG_PATH_INFO> {
     let want = selected()?.0;
     active_paths().into_iter().find(|p| unsafe {
         let mut n: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
-        n.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(), p, false);
+        n.header =
+            header(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(), p, false);
         DisplayConfigGetDeviceInfo(&mut n.header) == 0 && n.viewGdiDeviceName == want
     })
 }
@@ -327,7 +344,11 @@ pub fn topology() -> Option<Topo> {
 /// How many screens are plugged in and usable, whether or not they are switched on now.
 pub fn connected() -> usize {
     let Some((paths, _)) = paths_of(QDC_ALL_PATHS) else { return 0 };
-    let mut ids: Vec<(u32, i32, u32)> = paths.iter().filter(|p| p.targetInfo.targetAvailable != 0).map(|p| (p.targetInfo.adapterId.LowPart, p.targetInfo.adapterId.HighPart, p.targetInfo.id)).collect();
+    let mut ids: Vec<(u32, i32, u32)> = paths
+        .iter()
+        .filter(|p| p.targetInfo.targetAvailable != 0)
+        .map(|p| (p.targetInfo.adapterId.LowPart, p.targetInfo.adapterId.HighPart, p.targetInfo.id))
+        .collect();
     ids.sort_unstable();
     ids.dedup();
     ids.len()
@@ -376,7 +397,6 @@ fn percent(min: i32, rel: i32) -> Option<u32> {
     SCALES.get(usize::try_from(rel - min).ok()?).copied()
 }
 
-
 /// Scale of the selected display in percent.
 pub fn scale() -> Option<u32> {
     let (min, cur, _) = dpi_steps(&selected_path()?)?;
@@ -414,7 +434,12 @@ struct ColorSet {
 /// HDR of the selected display: None = it cannot do HDR (or advanced color is forced off), else on or off.
 pub fn hdr() -> Option<bool> {
     let p = selected_path()?;
-    let mut g = ColorGet { h: header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size_of::<ColorGet>(), &p, true), value: 0, encoding: 0, bits: 0 };
+    let mut g = ColorGet {
+        h: header(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size_of::<ColorGet>(), &p, true),
+        value: 0,
+        encoding: 0,
+        bits: 0,
+    };
     if unsafe { DisplayConfigGetDeviceInfo(&mut g.h) } != 0 {
         return None;
     }
@@ -427,7 +452,10 @@ fn hdr_state(value: u32) -> Option<bool> {
 
 pub fn set_hdr(on: bool) -> bool {
     let Some(p) = selected_path() else { return false };
-    let mut s = ColorSet { h: header(DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, size_of::<ColorSet>(), &p, true), enable: on as u32 };
+    let mut s = ColorSet {
+        h: header(DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, size_of::<ColorSet>(), &p, true),
+        enable: on as u32,
+    };
     unsafe { DisplayConfigSetDeviceInfo(&mut s.h) == 0 }
 }
 
@@ -463,13 +491,21 @@ mod tests {
     #[test]
     #[ignore = "reads this machine's display; run with --ignored --nocapture"]
     fn live_primary_display() {
-        println!("scale {:?}, hdr {:?}, monitor {:?}, topology {:?}, connected {}", scale(), hdr(), monitor_info(), topology(), connected());
+        println!(
+            "scale {:?}, hdr {:?}, monitor {:?}, topology {:?}, connected {}",
+            scale(),
+            hdr(),
+            monitor_info(),
+            topology(),
+            connected()
+        );
     }
 
     const fn m(w: u32, h: u32, hz: u32) -> Mode {
         Mode { w, h, hz }
     }
-    const ALL: [Mode; 5] = [m(1920, 1080, 60), m(1920, 1080, 144), m(1280, 720, 60), m(2560, 1440, 60), m(2560, 1440, 120)];
+    const ALL: [Mode; 5] =
+        [m(1920, 1080, 60), m(1920, 1080, 144), m(1280, 720, 60), m(2560, 1440, 60), m(2560, 1440, 120)];
 
     #[test]
     fn resolutions_largest_first_keeping_the_rate() {
@@ -561,7 +597,15 @@ pub fn move_monitor(i: usize, x: i32, y: i32) -> bool {
         moves.push((*n, d, m.primary));
     }
     for (n, d, primary) in &moves {
-        unsafe { ChangeDisplaySettingsExW(n.as_ptr(), d, null_mut(), CDS_UPDATEREGISTRY | CDS_NORESET | if *primary { CDS_SET_PRIMARY } else { 0 }, null()) };
+        unsafe {
+            ChangeDisplaySettingsExW(
+                n.as_ptr(),
+                d,
+                null_mut(),
+                CDS_UPDATEREGISTRY | CDS_NORESET | if *primary { CDS_SET_PRIMARY } else { 0 },
+                null(),
+            )
+        };
     }
     unsafe { ChangeDisplaySettingsExW(null(), null(), null_mut(), 0, null()) == DISP_CHANGE_SUCCESSFUL }
 }

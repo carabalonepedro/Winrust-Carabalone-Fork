@@ -39,7 +39,11 @@ pub(crate) fn needs_restore_point(name: &str, installed: bool) -> bool {
 
 /// What the window's button does with the switches: (to remove, to install). A switch says "I want this installed", so
 /// only the difference is touched. `rows` is in install order; removal runs backwards (rust-explorer before topbar).
-pub(crate) fn plan(rows: &[usize], installed: impl Fn(usize) -> bool, wanted: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<usize>) {
+pub(crate) fn plan(
+    rows: &[usize],
+    installed: impl Fn(usize) -> bool,
+    wanted: impl Fn(usize) -> bool,
+) -> (Vec<usize>, Vec<usize>) {
     let remove = rows.iter().rev().copied().filter(|&i| installed(i) && !wanted(i)).collect();
     let install = rows.iter().copied().filter(|&i| !installed(i) && wanted(i)).collect();
     (remove, install)
@@ -112,7 +116,10 @@ mod tests {
         assert!(express_pick("topbar", true, false));
         assert!(!express_pick(RUST_EXPLORER, true, false), "Explorer is replaced only on request");
         assert!(express_pick(RUST_EXPLORER, true, true), "an installed one is not removed");
-        assert!(!express_pick("purge", false, false) && !express_pick("debloat", false, false), "extras never by default");
+        assert!(
+            !express_pick("purge", false, false) && !express_pick("debloat", false, false),
+            "extras never by default"
+        );
         assert!(express_pick("debloat", false, true));
     }
 
@@ -133,12 +140,20 @@ mod tests {
     #[test]
     fn safe_mode_only_adds_or_updates_the_independent_tools() {
         let names = [
-            "rust-search", "rtaskmgr-win32", "topbar", RUST_EXPLORER, "wiztree", "photoview",
-            "rust-settings", "debloat", "purge", "future-plugin",
+            "rust-search",
+            "rtaskmgr-win32",
+            "topbar",
+            RUST_EXPLORER,
+            "wiztree",
+            "photoview",
+            "rust-settings",
+            "debloat",
+            "purge",
+            "future-plugin",
         ];
-        let plan = |installed: &[usize]| safe_plan(
-            names.into_iter().enumerate().map(|(i, name)| (i, name, installed.contains(&i)))
-        );
+        let plan = |installed: &[usize]| {
+            safe_plan(names.into_iter().enumerate().map(|(i, name)| (i, name, installed.contains(&i))))
+        };
         assert_eq!(plan(&[]), (vec![4, 5, 6], false));
         assert_eq!(plan(&[0, 1, 2, 3, 4, 7, 8]), (vec![5, 6], false));
         assert_eq!(plan(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), (vec![4, 5, 6], true));

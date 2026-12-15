@@ -8,28 +8,61 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 pub fn dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
     let (mut v, mut n) = (0u32, 4u32);
-    let rc = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as _, &mut n) };
+    let rc = unsafe {
+        RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            &mut v as *mut u32 as _,
+            &mut n,
+        )
+    };
     (rc == ERROR_SUCCESS).then_some(v)
 }
 
 pub fn string(root: HKEY, key: &str, name: &str) -> Option<String> {
     let mut buf = [0u16; 256];
     let mut n = size_of_val(&buf) as u32;
-    let rc = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as _, &mut n) };
+    let rc = unsafe {
+        RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr() as _,
+            &mut n,
+        )
+    };
     // n counts bytes including the closing NUL
     (rc == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
 }
 
 /// Writes a REG_DWORD under HKCU (the key is created when missing).
 pub fn set_hkcu_dword(key: &str, name: &str, v: u32) -> bool {
-    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), REG_DWORD, &v as *const u32 as _, 4) == ERROR_SUCCESS }
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), REG_DWORD, &v as *const u32 as _, 4)
+            == ERROR_SUCCESS
+    }
 }
 
 /// Tells running programs the theme changed. In a thread: a hung window can hold the broadcast for seconds.
 pub fn announce_theme() {
     std::thread::spawn(|| {
         let what = wide("ImmersiveColorSet");
-        unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, what.as_ptr() as isize, SMTO_ABORTIFHUNG, 2000, null_mut()) };
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                what.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                2000,
+                null_mut(),
+            )
+        };
     });
 }
 
@@ -37,12 +70,17 @@ pub fn announce_theme() {
 pub fn string_long(root: HKEY, key: &str, name: &str) -> Option<String> {
     let mut n = 0u32;
     let (k, v) = (wide(key), wide(name));
-    if unsafe { RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut n) } != ERROR_SUCCESS || n < 2 {
+    if unsafe { RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), &mut n) }
+        != ERROR_SUCCESS
+        || n < 2
+    {
         return None;
     }
     let mut buf = vec![0u16; n as usize / 2 + 1];
     let mut n2 = (buf.len() * 2) as u32;
-    let rc = unsafe { RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as _, &mut n2) };
+    let rc = unsafe {
+        RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as _, &mut n2)
+    };
     (rc == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(n2 as usize / 2).saturating_sub(1)]))
 }
 
@@ -54,7 +92,14 @@ pub fn set_hkcu_string(key: &str, name: &str, v: &str) -> bool {
             return rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND;
         }
         let w = wide(v);
-        RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), REG_SZ, w.as_ptr() as _, (w.len() * 2) as u32) == ERROR_SUCCESS
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            REG_SZ,
+            w.as_ptr() as _,
+            (w.len() * 2) as u32,
+        ) == ERROR_SUCCESS
     }
 }
 
@@ -69,7 +114,9 @@ pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
         for i in 0.. {
             let mut buf = [0u16; 256];
             let mut n = buf.len() as u32;
-            if RegEnumKeyExW(h, i, buf.as_mut_ptr(), &mut n, null_mut(), null_mut(), null_mut(), null_mut()) != ERROR_SUCCESS {
+            if RegEnumKeyExW(h, i, buf.as_mut_ptr(), &mut n, null_mut(), null_mut(), null_mut(), null_mut())
+                != ERROR_SUCCESS
+            {
                 break;
             }
             out.push(String::from_utf16_lossy(&buf[..n as usize]));
@@ -87,7 +134,9 @@ pub fn wallpaper_name() -> String {
 
 /// Lets the user pick a picture and sets it as the wallpaper. Err(()) when cancelled or refused.
 pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
-    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
     let mut file = [0u16; 1024];
     let filter: Vec<u16> = "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp\0\0".encode_utf16().collect();
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
@@ -101,6 +150,8 @@ pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
         return Err(());
     }
     // SPI_SETDESKWALLPAPER writes the registry value and tells the desktop (rust-explorer follows it like explorer)
-    let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+    };
     if ok != 0 { Ok(()) } else { Err(()) }
 }

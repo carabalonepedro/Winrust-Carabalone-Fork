@@ -1,20 +1,46 @@
-﻿//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
+//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
 //! address pill) and the status line are painted by hand (double buffered, eased hover, click flash); the file list is the
 //! native list themed dark with taller rows. Its metrics follow the window DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
-use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::LibraryLoader::{GetProcAddress, LoadLibraryW}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
+use windows_sys::Win32::{
+    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+    UI::Input::KeyboardAndMouse::{GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+};
 
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 pub use winrust_common::style::{pal, ui_face};
-use winrust_common::{lang, Lang, motion, t, tf};
+use winrust_common::{Lang, lang, motion, t, tf};
 // sunk surfaces: darker than the window on the dark styles, white on the light one
 // a background the user picked is used as is: darkened, a white one turned grey (#355)
-fn own_bg() -> bool { winrust_common::style::custom_colors().is_some_and(|c| c[0] != u32::MAX) }
-pub fn listbg() -> u32 { if own_bg() || winrust_common::style::style().own() { pal().bg } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
-pub fn pill() -> u32 { if !own_bg() && winrust_common::style::style().own() { pal().hover } else if own_bg() { mix(pal().bg, pal().text, 0.06) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
-pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
+fn own_bg() -> bool {
+    winrust_common::style::custom_colors().is_some_and(|c| c[0] != u32::MAX)
+}
+pub fn listbg() -> u32 {
+    if own_bg() || winrust_common::style::style().own() {
+        pal().bg
+    } else if winrust_common::style::style().light() {
+        winrust_common::style::card()
+    } else {
+        mix(pal().bg, 0, 0.22)
+    }
+}
+pub fn pill() -> u32 {
+    if !own_bg() && winrust_common::style::style().own() {
+        pal().hover
+    } else if own_bg() {
+        mix(pal().bg, pal().text, 0.06)
+    } else if winrust_common::style::style().light() {
+        mix(pal().bg, pal().text, 0.06)
+    } else {
+        mix(pal().bg, 0, 0.35)
+    }
+}
+pub fn off() -> u32 {
+    mix(pal().dim, pal().bg, 0.45)
+}
 
 pub const CAP_H: i32 = 44; // the tabs' strip: it moves the window
 pub const CHROME_H: i32 = 120;
@@ -51,37 +77,64 @@ thread_local! {
 }
 
 /// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
-pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
-pub fn searching() -> bool { SEARCHING.with_borrow(|query| query.is_some()) }
+pub fn set_search(q: Option<String>) {
+    SEARCHING.set(q);
+}
+pub fn searching() -> bool {
+    SEARCHING.with_borrow(|query| query.is_some())
+}
 
 thread_local! { static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// The address box is taking a search (Ctrl+F, the magnifier button): what is typed is a query, not a path.
-pub fn set_asking(on: bool) { ASKING.set(on); }
-pub fn asking() -> bool { ASKING.get() }
+pub fn set_asking(on: bool) {
+    ASKING.set(on);
+}
+pub fn asking() -> bool {
+    ASKING.get()
+}
 
 /// Folder of the path part `i` of the address pill.
-pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone())) }
+pub fn crumb_path(i: usize) -> Option<PathBuf> {
+    CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone()))
+}
 
 /// Folder whose subfolders the arrow `i` lists, and where the list drops down (the toolbar's client px).
-pub fn arrow(i: usize) -> Option<(PathBuf, RECT)> { ARROWS.with_borrow(|c| c.get(i).map(|x| (x.1.clone(), x.0))) }
-pub fn arrow_open(i: i32) { OPEN_ARROW.set(i); }
-fn arrow_at(x: i32, y: i32) -> Option<usize> { ARROWS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y))) }
-fn path_hit(x: i32, y: i32) -> i32 { arrow_at(x, y).map(|i| ARROW + i as i32).or_else(|| crumb_at(x, y).map(|i| CRUMB + i as i32)).unwrap_or(NONE) }
+pub fn arrow(i: usize) -> Option<(PathBuf, RECT)> {
+    ARROWS.with_borrow(|c| c.get(i).map(|x| (x.1.clone(), x.0)))
+}
+pub fn arrow_open(i: i32) {
+    OPEN_ARROW.set(i);
+}
+fn arrow_at(x: i32, y: i32) -> Option<usize> {
+    ARROWS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y)))
+}
+fn path_hit(x: i32, y: i32) -> i32 {
+    arrow_at(x, y).map(|i| ARROW + i as i32).or_else(|| crumb_at(x, y).map(|i| CRUMB + i as i32)).unwrap_or(NONE)
+}
 
-fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y))) }
+fn crumb_at(x: i32, y: i32) -> Option<usize> {
+    CRUMBS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y)))
+}
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
-    if this_pc(dir) { return vec![(pc_label().into(), dir.to_path_buf())]; }
+    if this_pc(dir) {
+        return vec![(pc_label().into(), dir.to_path_buf())];
+    }
     let mut acc = PathBuf::new();
-    dir.components().filter_map(|c| {
-        acc.push(c.as_os_str());
-        match c {
-            std::path::Component::RootDir => None, // folded into the drive part
-            std::path::Component::Prefix(p) => { acc.push("\\"); Some((p.as_os_str().to_string_lossy().into_owned(), acc.clone())) }
-            _ => Some((c.as_os_str().to_string_lossy().into_owned(), acc.clone())),
-        }
-    }).collect()
+    dir.components()
+        .filter_map(|c| {
+            acc.push(c.as_os_str());
+            match c {
+                std::path::Component::RootDir => None, // folded into the drive part
+                std::path::Component::Prefix(p) => {
+                    acc.push("\\");
+                    Some((p.as_os_str().to_string_lossy().into_owned(), acc.clone()))
+                }
+                _ => Some((c.as_os_str().to_string_lossy().into_owned(), acc.clone())),
+            }
+        })
+        .collect()
 }
 
 thread_local! {
@@ -102,14 +155,22 @@ pub fn init_scale() {
 }
 
 pub fn set_dpi(dpi: u32) {
-    if dpi != 0 { SCALE.set(dpi as f32 / 96.0); }
+    if dpi != 0 {
+        SCALE.set(dpi as f32 / 96.0);
+    }
 }
 
-pub fn sc(v: i32) -> i32 { (v as f32 * SCALE.get()).round() as i32 }
+pub fn sc(v: i32) -> i32 {
+    (v as f32 * SCALE.get()).round() as i32
+}
 
-fn now() -> u64 { motion::now() }
+fn now() -> u64 {
+    motion::now()
+}
 
-fn ease(t: f32) -> f32 { motion::blade(t) }
+fn ease(t: f32) -> f32 {
+    motion::blade(t)
+}
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |s: u32| {
@@ -130,7 +191,9 @@ fn hv(key: i32, on: bool) -> f32 {
         e.0 = motion::step(e.0, target, dt, motion::TOUCH, motion::RELEASE);
         e.0
     });
-    if v != target { BUSY.set(true); }
+    if v != target {
+        BUSY.set(true);
+    }
     ease(v)
 }
 
@@ -138,7 +201,9 @@ fn hv(key: i32, on: bool) -> f32 {
 fn press_t(key: i32) -> f32 {
     let (k, t0) = PRESS.get();
     let t = now().saturating_sub(t0) as f32 / (motion::TOUCH + motion::RELEASE);
-    if k != key || t >= 1.0 || !motion::enabled() { return 0.0; }
+    if k != key || t >= 1.0 || !motion::enabled() {
+        return 0.0;
+    }
     BUSY.set(true);
     1.0 - ease(t)
 }
@@ -152,7 +217,9 @@ pub fn font(px: i32, weight: i32, face: &str) -> isize {
 /// Dark title bar in the bar's colours, rounded corners.
 pub fn dark_title(h: HWND) {
     unsafe {
-        let set = |attr: u32, v: i32| { DwmSetWindowAttribute(h, attr, &v as *const _ as _, 4); };
+        let set = |attr: u32, v: i32| {
+            DwmSetWindowAttribute(h, attr, &v as *const _ as _, 4);
+        };
         set(20, !winrust_common::style::style().light() as i32); // immersive dark mode, except on the light style
         set(33, if winrust_common::style::style().square() { 1 } else { 2 }); // round corners, square in the terminal and tiling styles
         set(35, pal().bg as i32); // caption
@@ -165,9 +232,15 @@ pub fn dark_title(h: HWND) {
 pub fn dark_mode() {
     unsafe {
         let m = LoadLibraryW(w("uxtheme.dll").as_ptr());
-        if m.is_null() { return; }
-        if let Some(f) = GetProcAddress(m, 135usize as *const u8) { std::mem::transmute::<_, extern "system" fn(i32) -> i32>(f)(2); } // SetPreferredAppMode(ForceDark)
-        if let Some(f) = GetProcAddress(m, 136usize as *const u8) { std::mem::transmute::<_, extern "system" fn()>(f)(); } // FlushMenuThemes
+        if m.is_null() {
+            return;
+        }
+        if let Some(f) = GetProcAddress(m, 135usize as *const u8) {
+            std::mem::transmute::<_, extern "system" fn(i32) -> i32>(f)(2);
+        } // SetPreferredAppMode(ForceDark)
+        if let Some(f) = GetProcAddress(m, 136usize as *const u8) {
+            std::mem::transmute::<_, extern "system" fn()>(f)();
+        } // FlushMenuThemes
     }
 }
 
@@ -184,8 +257,13 @@ pub unsafe fn restyle(h: HWND) {
     GLYPHS.set(0); // the old one stays: one per scale
     let (a, b) = FONTS.replace((0, 0)); // keep old fonts alive until the controls switch to their replacements
     let (list, edit) = ST.with_borrow(|s| (s.list, s.edit));
-    if list.is_null() { EnumChildWindows(h, Some(each), 0); } // Recycle Bin owns its controls
-    else { style_browser_list(list, edit); }
+    if list.is_null() {
+        EnumChildWindows(h, Some(each), 0);
+    }
+    // Recycle Bin owns its controls
+    else {
+        style_browser_list(list, edit);
+    }
     for f in [a, b].into_iter().filter(|&f| f != 0) {
         DeleteObject(f as HGDIOBJ);
     }
@@ -204,16 +282,24 @@ pub fn style_list(list: HWND) {
 pub fn style_browser_list(list: HWND, edit: HWND) {
     let (body, _) = list_fonts();
     style_list_with_font(list, body);
-    unsafe { SendMessageW(edit, WM_SETFONT, body as usize, 1); }
+    unsafe {
+        SendMessageW(edit, WM_SETFONT, body as usize, 1);
+    }
 }
 
 fn style_list_with_font(list: HWND, body: isize) {
     unsafe {
-        SetWindowTheme(list, w(if winrust_common::style::style().light() { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), ptr::null());
+        SetWindowTheme(
+            list,
+            w(if winrust_common::style::style().light() { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(),
+            ptr::null(),
+        );
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
         SetWindowTheme(hdr, w("DarkMode_ItemsView").as_ptr(), ptr::null());
         SetWindowSubclass(hdr, Some(head_sub), 3, 0);
-        for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
+        for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] {
+            SendMessageW(list, m, 0, c as isize);
+        }
         SendMessageW(list, WM_SETFONT, body as usize, 1);
         row_height(list, SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize);
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
@@ -228,7 +314,9 @@ pub fn row_height(list: HWND, on: bool) {
     unsafe {
         let il = if on { ImageList_Create(1, sc(ROW_H), ILC_COLOR32, 1, 1) as isize } else { 0 };
         let old = SendMessageW(list, LVM_SETIMAGELIST, LVSIL_STATE as usize, il);
-        if old != 0 { ImageList_Destroy(old as _); }
+        if old != 0 {
+            ImageList_Destroy(old as _);
+        }
     }
 }
 
@@ -238,7 +326,9 @@ thread_local! {
 }
 
 fn list_fonts() -> (isize, isize) {
-    if FONTS.get().0 == 0 { FONTS.set((font(15, 600, ui_face()), font(14, 400, ui_face()))); }
+    if FONTS.get().0 == 0 {
+        FONTS.set((font(15, 600, ui_face()), font(14, 400, ui_face())));
+    }
     FONTS.get()
 }
 
@@ -250,12 +340,20 @@ pub(crate) fn friendly_date(ft: u64) -> String {
     let now = (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64;
     let (today, yest) = (date_text(now), date_text(now.saturating_sub(864_000_000_000))); // 24 h in 100 ns ticks
     match s.get(..10) {
-        Some(d) if s.len() >= 16 && today.get(..10) == Some(d) => tf!("Сегодня, {}", "Today, {}", ja: "今日 {}", pt: "Hoje, {}", zh: "今天 {}", es: "Hoy, {}", de: "Heute, {}", fr: "Aujourd’hui, {}", tr: "Bugün, {}", tw: "今天 {}", &s[11..]),
-        Some(d) if s.len() >= 16 && yest.get(..10) == Some(d) => tf!("Вчера, {}", "Yesterday, {}", ja: "昨日 {}", pt: "Ontem, {}", zh: "昨天 {}", es: "Ayer, {}", de: "Gestern, {}", fr: "Hier, {}", tr: "Dün, {}", tw: "昨天 {}", &s[11..]),
+        Some(d) if s.len() >= 16 && today.get(..10) == Some(d) => {
+            tf!("Сегодня, {}", "Today, {}", ja: "今日 {}", pt: "Hoje, {}", zh: "今天 {}", es: "Hoy, {}", de: "Heute, {}", fr: "Aujourd’hui, {}", tr: "Bugün, {}", tw: "今天 {}", &s[11..])
+        }
+        Some(d) if s.len() >= 16 && yest.get(..10) == Some(d) => {
+            tf!("Вчера, {}", "Yesterday, {}", ja: "昨日 {}", pt: "Ontem, {}", zh: "昨天 {}", es: "Ayer, {}", de: "Gestern, {}", fr: "Hier, {}", tr: "Dün, {}", tw: "昨天 {}", &s[11..])
+        }
         _ => match (lang!(), s.get(5..7).and_then(|m| m.parse::<usize>().ok()), s.get(8..10)) {
             (Lang::Pt, Some(m @ 1..=12), Some(d)) => {
                 let month = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"][m - 1];
-                if s.get(..4) == today.get(..4) { format!("{} {month}, {}", d.trim_start_matches('0'), s.get(11..16).unwrap_or_default()) } else { format!("{} {month} {}", d.trim_start_matches('0'), &s[..4]) }
+                if s.get(..4) == today.get(..4) {
+                    format!("{} {month}, {}", d.trim_start_matches('0'), s.get(11..16).unwrap_or_default())
+                } else {
+                    format!("{} {month} {}", d.trim_start_matches('0'), &s[..4])
+                }
             }
             _ => s,
         },
@@ -288,8 +386,11 @@ fn items_text(k: usize) -> String {
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
-    let (drives, thumbs) = ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
-    if thumbs && !drives { return CDRF_DODEFAULT as isize; }
+    let (drives, thumbs) =
+        ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
+    if thumbs && !drives {
+        return CDRF_DODEFAULT as isize;
+    }
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
@@ -300,17 +401,32 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let n = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
             let mut last: RECT = std::mem::zeroed();
             last.left = LVIR_BOUNDS as i32;
-            if n == 0 || SendMessageW(list, LVM_GETITEMRECT, n as usize - 1, &mut last as *mut _ as isize) == 0 { last.bottom = sc(36); }
-            if last.bottom < cr.bottom { fill(dc, rc(0, last.bottom, cr.right, cr.bottom), listbg(), 0); }
+            if n == 0 || SendMessageW(list, LVM_GETITEMRECT, n as usize - 1, &mut last as *mut _ as isize) == 0 {
+                last.bottom = sc(36);
+            }
+            if last.bottom < cr.bottom {
+                fill(dc, rc(0, last.bottom, cr.right, cr.bottom), listbg(), 0);
+            }
             if n == 0 {
                 // an empty folder says so instead of showing a blank list
-                let (f_big, f_txt) = (font(40, 400, winrust_common::style::icon_face()) as HFONT, font(14, 400, ui_face()) as HFONT);
+                let (f_big, f_txt) =
+                    (font(40, 400, winrust_common::style::icon_face()) as HFONT, font(14, 400, ui_face()) as HFONT);
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mid = cr.bottom / 3;
                 let of = SelectObject(dc, f_big);
-                text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
+                text(
+                    dc,
+                    "\u{E8B7}",
+                    rc(0, mid - sc(40), cr.right, mid + sc(10)),
+                    mix(listbg(), pal().dim, 0.5),
+                    DT_CENTER,
+                );
                 SelectObject(dc, f_txt);
-                let msg = if SEARCHING.with_borrow(|s| s.is_some()) { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다") } else { t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다") };
+                let msg = if SEARCHING.with_borrow(|s| s.is_some()) {
+                    t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다")
+                } else {
+                    t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다")
+                };
                 text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
                 SelectObject(dc, of);
                 DeleteObject(f_big);
@@ -324,7 +440,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let mut st = c.try_borrow_mut().ok()?;
                 let State { dir, rows, .. } = &mut *st;
                 let r = rows.get_mut(i)?;
-                if r.icon < 0 && !r.hdr { r.icon = icon_now(&dir.join(&r.name), r.dir); }
+                if r.icon < 0 && !r.hdr {
+                    r.icon = icon_now(&dir.join(&r.name), r.dir);
+                }
                 Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr))
             });
             let Some((name, is_dir, time, size, icon, hdr)) = row else { return CDRF_DODEFAULT as isize };
@@ -344,12 +462,24 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SelectObject(dc, of);
                 return CDRF_SKIPDEFAULT as isize;
             }
-            let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0; // or a drag is over it
+            let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32
+                & (LVIS_SELECTED | LVIS_DROPHILITED)
+                != 0; // or a drag is over it
             let th = row_fade(list, i as isize, ROWHOT.get() == i as isize);
             let focus = GetFocus() == list;
             let pill = rc(sc(PAD), r.top, cr.right - sc(PAD), r.bottom);
-            let bg = if !sel { mix(listbg(), pal().hover, th) } else if winrust_common::style::style().own() { pal().active } else if focus { mix(listbg(), pal().accent, 0.20) } else { mix(listbg(), pal().text, 0.10) };
-            if bg != listbg() { fill(dc, pill, bg, 0); }
+            let bg = if !sel {
+                mix(listbg(), pal().hover, th)
+            } else if winrust_common::style::style().own() {
+                pal().active
+            } else if focus {
+                mix(listbg(), pal().accent, 0.20)
+            } else {
+                mix(listbg(), pal().text, 0.10)
+            };
+            if bg != listbg() {
+                fill(dc, pill, bg, 0);
+            }
             fill(dc, rc(pill.left, r.bottom - 1, pill.right, r.bottom), pal().line, 0);
             // a folder just entered: what it holds comes in from the side it lies on
             let (dx, fade) = enter_shift(list);
@@ -364,25 +494,55 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             if let Some(g) = line_icon(&name, is_dir, icon).filter(|_| !drives) {
                 let of = SelectObject(dc, glyph_font() as HFONT);
                 SetBkMode(dc, TRANSPARENT as i32);
-                faded(dc, g, rc(left - sc(4), r.top, left + iw + sc(4), r.bottom), if is_dir { pal().text } else { pal().dim }, DT_CENTER, fade);
+                faded(
+                    dc,
+                    g,
+                    rc(left - sc(4), r.top, left + iw + sc(4), r.bottom),
+                    if is_dir { pal().text } else { pal().dim },
+                    DT_CENTER,
+                    fade,
+                );
                 SelectObject(dc, of);
             } else if let Some(t) = crate::icons::of(&name, is_dir, size).filter(|_| !drives) {
                 crate::icons::draw(dc, left, (r.top + r.bottom - ih) / 2, iw, t);
-            } else if icon >= 0 { ImageList_Draw(himl as _, icon, dc, left, (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
+            } else if icon >= 0 {
+                ImageList_Draw(himl as _, icon, dc, left, (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT);
+            }
             let (f_name, f_det) = list_fonts();
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
-            let shown = if drives { drive_text(&name, 0) } else if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
+            let shown = if drives {
+                drive_text(&name, 0)
+            } else if hit_of_search {
+                p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned())
+            } else {
+                name.clone()
+            };
             let git = if drives || hit_of_search { None } else { crate::git::mark(&name) };
-            faded(dc, &shown, rc(left + iw + sc(14), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom), git.map_or(pal().text, |m| m.color()), DT_LEFT, fade);
-            if let Some(m) = git { text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER); }
+            faded(
+                dc,
+                &shown,
+                rc(left + iw + sc(14), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom),
+                git.map_or(pal().text, |m| m.color()),
+                DT_LEFT,
+                fade,
+            );
+            if let Some(m) = git {
+                text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER);
+            }
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { pal().text } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
             faded(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT, fade);
-            let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
+            let kind = if drives {
+                drive_text(&name, 2)
+            } else if hit_of_search {
+                p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned())
+            } else {
+                type_text(&name, is_dir)
+            };
             faded(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS, fade);
             if drives || !is_dir {
                 let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
@@ -405,15 +565,32 @@ thread_local! {
 unsafe fn row_fade(list: HWND, i: isize, on: bool) -> f32 {
     let now = now();
     let v = FADES.with_borrow_mut(|f| {
-        let k = match f.iter().position(|e| e.0 == i) { Some(k) => k, None if on => { f.push((i, 0.0, now)); f.len() - 1 } None => return 0.0 };
+        let k = match f.iter().position(|e| e.0 == i) {
+            Some(k) => k,
+            None if on => {
+                f.push((i, 0.0, now));
+                f.len() - 1
+            }
+            None => return 0.0,
+        };
         let e = &mut f[k];
-        e.1 = motion::step(e.1, if on { 1.0 } else { 0.0 }, now.saturating_sub(e.2).min(50) as f32, motion::TOUCH, motion::RELEASE);
+        e.1 = motion::step(
+            e.1,
+            if on { 1.0 } else { 0.0 },
+            now.saturating_sub(e.2).min(50) as f32,
+            motion::TOUCH,
+            motion::RELEASE,
+        );
         e.2 = now;
         let v = e.1;
-        if v == 0.0 && !on { f.swap_remove(k); }
+        if v == 0.0 && !on {
+            f.swap_remove(k);
+        }
         v
     });
-    if v != if on { 1.0 } else { 0.0 } { motion::frame(list, 4); }
+    if v != if on { 1.0 } else { 0.0 } {
+        motion::frame(list, 4);
+    }
     ease(v)
 }
 
@@ -427,7 +604,9 @@ pub fn entered(list: HWND, way: i32) {
 /// The new rows are in. Their first picture is the dear one (every text is new): drawn at once, before the movement's clock
 /// starts, or the beginning of the movement is lost to it.
 pub unsafe fn arrived(list: HWND) {
-    if ENTERED.get().1 == 0 { return; }
+    if ENTERED.get().1 == 0 {
+        return;
+    }
     UpdateWindow(list);
     ENTERED.set((ENTERED.get().0, now()));
 }
@@ -435,22 +614,30 @@ pub unsafe fn arrived(list: HWND) {
 unsafe fn enter_shift(list: HWND) -> (i32, f32) {
     let (way, t0) = ENTERED.get();
     let t = motion::progress(t0, 0.0, motion::QUICK);
-    if t >= 1.0 { return (0, 1.0); }
+    if t >= 1.0 {
+        return (0, 1.0);
+    }
     motion::frame(list, 5);
     let k = motion::enter(t);
     ((way as f32 * (1.0 - k) * sc(12) as f32).round() as i32, k)
 }
 
 fn glyph_font() -> isize {
-    if GLYPHS.get() == 0 { GLYPHS.set(font(17, 400, winrust_common::style::icon_face())); }
+    if GLYPHS.get() == 0 {
+        GLYPHS.set(font(17, 400, winrust_common::style::icon_face()));
+    }
     GLYPHS.get()
 }
 
 /// The fork's own looks draw folders as plain lines; a file wears the icon of the program that opens it (`icon`), and a
 /// drawing only when no program does. None: the icon.
 fn line_icon(name: &str, dir: bool, icon: i32) -> Option<&'static str> {
-    if !winrust_common::style::style().own() { return None; }
-    if dir { return Some("\u{E8B7}"); }
+    if !winrust_common::style::style().own() {
+        return None;
+    }
+    if dir {
+        return Some("\u{E8B7}");
+    }
     if icon >= 0 && icon != crate::no_program_icon() { None } else { file_glyph(name) }
 }
 
@@ -458,11 +645,15 @@ pub fn file_glyph(name: &str) -> Option<&'static str> {
     let ext = name.rsplit_once('.').map_or(String::new(), |x| x.1.to_ascii_lowercase());
     Some(match ext.as_str() {
         "exe" | "lnk" | "ico" | "cpl" | "msc" | "url" | "appref-ms" => return None,
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "tif" | "tiff" | "heic" | "avif" | "psd" | "raw" => "\u{E8B9}",
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "tif" | "tiff" | "heic" | "avif" | "psd" | "raw" => {
+            "\u{E8B9}"
+        }
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma" => "\u{E8D6}",
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => "\u{E714}",
         "zip" | "7z" | "rar" | "gz" | "tar" | "xz" | "bz2" | "zst" | "cab" | "iso" => "\u{F012}",
-        "rs" | "ts" | "js" | "tsx" | "jsx" | "py" | "c" | "h" | "cpp" | "hpp" | "cs" | "go" | "java" | "kt" | "swift" | "rb" | "php" | "html" | "css" | "scss" | "json" | "toml" | "yaml" | "yml" | "xml" | "sh" | "bat" | "cmd" | "ps1" | "sql" | "lua" | "vue" | "svelte" => "\u{E943}",
+        "rs" | "ts" | "js" | "tsx" | "jsx" | "py" | "c" | "h" | "cpp" | "hpp" | "cs" | "go" | "java" | "kt"
+        | "swift" | "rb" | "php" | "html" | "css" | "scss" | "json" | "toml" | "yaml" | "yml" | "xml" | "sh"
+        | "bat" | "cmd" | "ps1" | "sql" | "lua" | "vue" | "svelte" => "\u{E943}",
         "dll" | "sys" | "ini" | "cfg" | "conf" | "reg" => "\u{E713}",
         _ => "\u{E7C3}",
     })
@@ -470,7 +661,9 @@ pub fn file_glyph(name: &str) -> Option<&'static str> {
 
 /// `w`, the width of something beside the rail, as it will be once the rail has stopped: what a width switches on or off
 /// is decided by that, or buttons and columns would come and go half way.
-pub(crate) fn settled(w: i32) -> i32 { w - LAID.get().1 }
+pub(crate) fn settled(w: i32) -> i32 {
+    w - LAID.get().1
+}
 
 /// Name column takes what the other three leave, so the list never needs a horizontal scrollbar.
 pub unsafe fn fit_columns(list: HWND) {
@@ -478,7 +671,9 @@ pub unsafe fn fit_columns(list: HWND) {
     GetClientRect(list, &mut cr);
     // a narrow window does without the kind of file
     let (narrow, kind) = (settled(cr.right) < sc(640), SendMessageW(list, LVM_GETCOLUMNWIDTH, 2, 0) as i32);
-    if narrow != (kind == 0) { SendMessageW(list, LVM_SETCOLUMNWIDTH, 2, if narrow { 0 } else { sc(140) } as isize); }
+    if narrow != (kind == 0) {
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, 2, if narrow { 0 } else { sc(140) } as isize);
+    }
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
     SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(sc(200)) as isize);
 }
@@ -497,11 +692,15 @@ pub fn drive_columns(list: HWND, drives: bool) {
 }
 
 /// The list row under the pointer (-1: none), kept by the list's subclass.
-pub fn row_hot() -> isize { ROWHOT.get() }
+pub fn row_hot() -> isize {
+    ROWHOT.get()
+}
 
 /// Repaints one row (hover moved on or off it).
 unsafe fn redraw_row(list: HWND, i: isize) {
-    if i < 0 { return; }
+    if i < 0 {
+        return;
+    }
     let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
     if SendMessageW(list, LVM_GETITEMRECT, i as usize, &mut r as *mut _ as isize) != 0 {
         let mut cr: RECT = std::mem::zeroed();
@@ -513,7 +712,9 @@ unsafe fn redraw_row(list: HWND, i: isize) {
 unsafe extern "system" fn name_edit(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     if m == WM_WINDOWPOSCHANGING {
         let p = &mut *(lp as *mut WINDOWPOS);
-        if p.flags & SWP_NOMOVE == 0 { p.x = sc(PAD + 12 + 14) + 12; }
+        if p.flags & SWP_NOMOVE == 0 {
+            p.x = sc(PAD + 12 + 14) + 12;
+        }
     }
     DefSubclassProc(h, m, wp, lp)
 }
@@ -541,13 +742,20 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         if old != i {
             redraw_row(h, old);
             redraw_row(h, i);
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut tme);
         }
     } else if m == WM_MOUSELEAVE {
         redraw_row(h, ROWHOT.replace(-1));
     } else if m == WM_TIMER && wp == 4 {
-        for i in FADES.with_borrow(|f| f.iter().map(|e| e.0).collect::<Vec<_>>()) { redraw_row(h, i); }
+        for i in FADES.with_borrow(|f| f.iter().map(|e| e.0).collect::<Vec<_>>()) {
+            redraw_row(h, i);
+        }
         return 0;
     } else if m == WM_TIMER && wp == 5 {
         InvalidateRect(h, ptr::null(), 0);
@@ -560,7 +768,15 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             GetWindowRect(e as HWND, &mut r);
             MapWindowPoints(ptr::null_mut(), h, &mut r as *mut _ as *mut POINT, 2);
             SetWindowSubclass(e as HWND, Some(name_edit), 2, 0);
-            SetWindowPos(e as HWND, ptr::null_mut(), r.left, r.top, (r.right - r.left).max(sc(240)), r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(
+                e as HWND,
+                ptr::null_mut(),
+                r.left,
+                r.top,
+                (r.right - r.left).max(sc(240)),
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
         return e;
     } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
@@ -592,12 +808,29 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
                     let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir))) && !searching();
                     let sorted = !drives && SORT_COL.load(Relaxed) == i;
-                    let arrow = if !sorted { "" } else if SORT_ASC.load(Relaxed) { "  \u{2191}" } else { "  \u{2193}" };
+                    let arrow = if !sorted {
+                        ""
+                    } else if SORT_ASC.load(Relaxed) {
+                        "  \u{2191}"
+                    } else {
+                        "  \u{2193}"
+                    };
                     let f = font(14, if sorted { 600 } else { 400 }, ui_face()) as HFONT;
                     let of = SelectObject(dc, f);
                     SetBkMode(dc, TRANSPARENT as i32);
                     let align = if i == 3 { DT_RIGHT } else { DT_LEFT }; // the size column is right-aligned like its numbers
-                    text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(r.left + if i == 0 { sc(PAD + 12 + 14) + 16 } else { sc(10) }, r.top, r.right - sc(if i == 3 { PAD + 12 } else { 12 }), r.bottom), if sorted { pal().text } else { pal().dim }, align);
+                    text(
+                        dc,
+                        &format!("{}{arrow}", wstr(buf.as_ptr())),
+                        rc(
+                            r.left + if i == 0 { sc(PAD + 12 + 14) + 16 } else { sc(10) },
+                            r.top,
+                            r.right - sc(if i == 3 { PAD + 12 } else { 12 }),
+                            r.bottom,
+                        ),
+                        if sorted { pal().text } else { pal().dim },
+                        align,
+                    );
                     SelectObject(dc, of);
                     DeleteObject(f);
                     CDRF_SKIPDEFAULT as isize
@@ -611,43 +844,91 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, pill: RECT, search: RECT, acts: Vec<(i32, RECT)>, disk: RECT, home: bool }
+struct Layout {
+    tabs: Vec<RECT>,
+    close: Vec<RECT>,
+    plus: RECT,
+    back: RECT,
+    fwd: RECT,
+    up: RECT,
+    pill: RECT,
+    search: RECT,
+    acts: Vec<(i32, RECT)>,
+    disk: RECT,
+    home: bool,
+}
 
-fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
+fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
+    RECT { left: l, top: t, right: r, bottom: b }
+}
 
 fn layout(cw: i32, n: usize) -> Layout {
     let (ty0, ty1) = (sc(6), sc(38));
     // the tabs stop short of the window's buttons and leave some of the strip to hold the window by
     let room = cw - sc(8) - sc(36) - sc(winrust_common::frame::BTN_W) * 3 - sc(48);
     let tw = (room / n.max(1) as i32 - sc(4)).clamp(sc(56), sc(168));
-    let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(8) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
-    let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
+    let tabs: Vec<RECT> = (0..n as i32)
+        .map(|i| {
+            let l = sc(8) + i * (tw + sc(4));
+            rc(l, ty0, l + tw, ty1)
+        })
+        .collect();
+    let close = tabs
+        .iter()
+        .map(|t| {
+            rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))
+        })
+        .collect();
     let px = tabs.last().map_or(sc(8), |t| t.right + sc(4));
     let plus = rc(px, ty0, px + sc(32), ty1);
     let (y0, y1, bs, step) = (sc(60), sc(108), sc(36), sc(38));
     let (b0, b1) = (sc(66), sc(102));
-    let (home, drives) = ST.with(|s| s.try_borrow().map_or((false, false), |s| (is_home(&s.dir) && !searching(), this_pc(&s.dir))));
+    let (home, drives) =
+        ST.with(|s| s.try_borrow().map_or((false, false), |s| (is_home(&s.dir) && !searching(), this_pc(&s.dir))));
     let m = sc(PAD).min(cw / 20);
     let (left, right) = (m, cw - m);
     let none = rc(0, 0, 0, 0);
     if home {
         let disk = if settled(cw) >= sc(660) { rc(right - sc(210), y0, right, y1) } else { none };
         let pill = rc(left, y0, if disk.right > 0 { disk.left - sc(24) } else { right }, y1);
-        return Layout { tabs, close, plus, back: none, fwd: none, up: none, pill, search: none, acts: vec![], disk, home };
+        return Layout {
+            tabs,
+            close,
+            plus,
+            back: none,
+            fwd: none,
+            up: none,
+            pill,
+            search: none,
+            acts: vec![],
+            disk,
+            home,
+        };
     }
     let btn = |i: i32| rc(left + i * step, b0, left + i * step + bs, b1);
     let mut kinds = if drives { vec![] } else { vec![NEW, SORT, VIEW, GRID] };
     kinds.push(MORE);
     // the file buttons only while the path keeps a usable width
-    if settled(cw) >= sc(1060) && !drives { kinds.splice(0..0, (0..5).map(|i| CMD + i)); }
+    if settled(cw) >= sc(1060) && !drives {
+        kinds.splice(0..0, (0..5).map(|i| CMD + i));
+    }
     let n = kinds.len() as i32;
-    let acts: Vec<(i32, RECT)> = kinds.into_iter().enumerate().map(|(i, k)| { let x = right - (n - i as i32) * step + (step - bs); (k, rc(x, b0, x + bs, b1)) }).collect();
+    let acts: Vec<(i32, RECT)> = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let x = right - (n - i as i32) * step + (step - bs);
+            (k, rc(x, b0, x + bs, b1))
+        })
+        .collect();
     let pill = rc(btn(2).right + sc(12), y0, acts[0].1.left - sc(12), y1);
     let search = rc(pill.right - sc(44), y0, pill.right, y1);
     Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), pill, search, acts, disk: none, home }
 }
 
-fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
+fn inside(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
 
 /// The tab under (x, y), the chrome's client coordinates: files dragged over the tabs go there.
 pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
@@ -658,12 +939,26 @@ pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
 }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
-    for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
-    for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (SEARCH, &l.search), (PLUS, &l.plus)] {
-        if inside(r, x, y) { return k; }
+    for (i, c) in l.close.iter().enumerate() {
+        if inside(c, x, y) && l.tabs.len() > 1 {
+            return CLOSE + i as i32;
+        }
     }
-    for (k, r) in &l.acts { if inside(r, x, y) { return *k; } }
+    for (i, t) in l.tabs.iter().enumerate() {
+        if inside(t, x, y) {
+            return TAB + i as i32;
+        }
+    }
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (SEARCH, &l.search), (PLUS, &l.plus)] {
+        if inside(r, x, y) {
+            return k;
+        }
+    }
+    for (k, r) in &l.acts {
+        if inside(r, x, y) {
+            return *k;
+        }
+    }
     NONE
 }
 
@@ -671,13 +966,24 @@ fn hit(l: &Layout, x: i32, y: i32) -> i32 {
 pub fn place_edit(chrome: HWND) {
     unsafe {
         let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
-        if edit.is_null() { return; }
+        if edit.is_null() {
+            return;
+        }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(chrome, &mut r);
         let p = layout(r.right, 1).pill;
         let eh = sc(22);
-        MoveWindow(edit, p.left + sc(46), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(46) - sc(16)).max(0), eh, 1);
-        if GetFocus() != edit { ShowWindow(edit, SW_HIDE); } // the path parts are painted instead until the pill is clicked
+        MoveWindow(
+            edit,
+            p.left + sc(46),
+            (p.top + p.bottom - eh) / 2,
+            (p.right - p.left - sc(46) - sc(16)).max(0),
+            eh,
+            1,
+        );
+        if GetFocus() != edit {
+            ShowWindow(edit, SW_HIDE);
+        } // the path parts are painted instead until the pill is clicked
     }
 }
 
@@ -698,7 +1004,9 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     let rad = if winrust_common::style::style().square() { 0 } else { rad };
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let (wd, ht) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
-    if wd <= 0.0 || ht <= 0.0 { return; }
+    if wd <= 0.0 || ht <= 0.0 {
+        return;
+    }
     let mut g: *mut GpGraphics = ptr::null_mut();
     if rad <= 0 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
         let b = CreateSolidBrush(c);
@@ -739,13 +1047,21 @@ pub(crate) unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
 pub(crate) unsafe fn faded(dc: HDC, s: &str, r: RECT, c: u32, flags: u32, k: f32) {
     SetTextColor(dc, c);
     let t: Vec<u16> = s.encode_utf16().collect();
-    winrust_common::text::draw_text_faded(dc, &t, &r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS, (k.clamp(0.0, 1.0) * 255.0) as u8);
+    winrust_common::text::draw_text_faded(
+        dc,
+        &t,
+        &r,
+        flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        (k.clamp(0.0, 1.0) * 255.0) as u8,
+    );
 }
 
 /// A rounded highlight that eases in on hover and flashes in the accent colour on click; `base` is what it sits on.
 unsafe fn glow(dc: HDC, key: i32, r: RECT, base: u32, to: u32, rad: i32, on: bool) {
     let (t, p) = (hv(key, on), press_t(key));
-    if t > 0.01 || p > 0.0 { fill(dc, r, mix(mix(base, to, t), pal().accent, 0.45 * p), rad); }
+    if t > 0.01 || p > 0.0 {
+        fill(dc, r, mix(mix(base, to, t), pal().accent, 0.45 * p), rad);
+    }
 }
 
 unsafe fn paint_chrome(hwnd: HWND) {
@@ -754,8 +1070,23 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     // everything painting needs from the window state, copied out so nothing is borrowed while drawing
-    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone())));
-    let Some((labels, active, can_back, can_fwd, thumbs, edit, dir)) = snap else { EndPaint(hwnd, &ps); return };
+    let snap = ST.with(|c| {
+        c.try_borrow().ok().map(|s| {
+            (
+                s.tabs.iter().map(label).collect::<Vec<_>>(),
+                s.active,
+                s.hist.pos > 0,
+                s.hist.pos + 1 < s.hist.v.len(),
+                s.thumbs,
+                s.edit,
+                s.dir.clone(),
+            )
+        })
+    });
+    let Some((labels, active, can_back, can_fwd, thumbs, edit, dir)) = snap else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
@@ -767,18 +1098,29 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
     let face = winrust_common::style::icon_face();
-    let (f_txt, f_bold, f_glyph, f_small) = (font(14, 400, ui_face()) as HFONT, font(14, 600, ui_face()) as HFONT, font(16, 400, face) as HFONT, font(11, 400, face) as HFONT);
+    let (f_txt, f_bold, f_glyph, f_small) = (
+        font(14, 400, ui_face()) as HFONT,
+        font(14, 600, ui_face()) as HFONT,
+        font(16, 400, face) as HFONT,
+        font(11, 400, face) as HFONT,
+    );
     let of = SelectObject(dc, f_txt);
     let rad = sc(8); // corner diameter: the explorer's sharp 4 px
 
     // tabs; one mark slides to the active one
     let (mut from, mut to, mut t0) = TAB_AT.get();
-    if to < 0.0 { (from, to) = (active as f32, active as f32); }
+    if to < 0.0 {
+        (from, to) = (active as f32, active as f32);
+    }
     let at = |from: f32, to: f32, t0: u64| from + (to - from) * ease(motion::progress(t0, 0.0, motion::MEDIUM));
-    if to != active as f32 { (from, to, t0) = (at(from, to, t0), active as f32, now()); }
+    if to != active as f32 {
+        (from, to, t0) = (at(from, to, t0), active as f32, now());
+    }
     TAB_AT.set((from, to, t0));
     let at = at(from, to, t0);
-    if at != to { BUSY.set(true); }
+    if at != to {
+        BUSY.set(true);
+    }
     if let Some(t) = l.tabs.first() {
         let x = t.left + (at * (t.right - t.left + sc(4)) as f32).round() as i32;
         fill(dc, rc(x, t.top, x + t.right - t.left, t.bottom), pal().active, rad);
@@ -786,14 +1128,36 @@ unsafe fn paint_chrome(hwnd: HWND) {
     for (i, t) in l.tabs.iter().enumerate() {
         let on = i == active;
         let th = hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32);
-        if !on && th > 0.01 { fill(dc, *t, mix(pal().bg, pal().hover, th), rad); }
+        if !on && th > 0.01 {
+            fill(dc, *t, mix(pal().bg, pal().hover, th), rad);
+        }
         SelectObject(dc, if on { f_bold } else { f_txt });
-        text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), if on { pal().text } else { mix(pal().dim, pal().text, th) }, DT_LEFT);
+        text(
+            dc,
+            &labels[i],
+            rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom),
+            if on { pal().text } else { mix(pal().dim, pal().text, th) },
+            DT_LEFT,
+        );
         if labels.len() > 1 && (on || th > 0.05) {
             let c = l.close[i];
-            glow(dc, CLOSE + i as i32, c, if on { pal().active } else { pal().hover }, mix(pal().active, pal().text, 0.12), sc(6), hot == CLOSE + i as i32);
+            glow(
+                dc,
+                CLOSE + i as i32,
+                c,
+                if on { pal().active } else { pal().hover },
+                mix(pal().active, pal().text, 0.12),
+                sc(6),
+                hot == CLOSE + i as i32,
+            );
             SelectObject(dc, f_small);
-            text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }), DT_CENTER);
+            text(
+                dc,
+                "\u{E711}",
+                c,
+                mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }),
+                DT_CENTER,
+            );
         }
     }
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, rad, hot == PLUS);
@@ -803,8 +1167,14 @@ unsafe fn paint_chrome(hwnd: HWND) {
     // toolbar buttons
     SelectObject(dc, f_glyph);
     if !l.home {
-        for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", up_target(&dir).is_some())] {
-            if enabled { glow(dc, k, r, pal().bg, pal().hover, rad, hot == k); }
+        for (k, r, g, enabled) in [
+            (BACK, l.back, "\u{E72B}", can_back),
+            (FWD, l.fwd, "\u{E72A}", can_fwd),
+            (UP, l.up, "\u{E74A}", up_target(&dir).is_some()),
+        ] {
+            if enabled {
+                glow(dc, k, r, pal().bg, pal().hover, rad, hot == k);
+            }
             text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
         }
     }
@@ -817,14 +1187,20 @@ unsafe fn paint_chrome(hwnd: HWND) {
             MORE => ("\u{E712}", false),
             k => (CMD_GLYPHS[(k - CMD) as usize], false),
         };
-        if on { fill(dc, r, pal().active, rad); } else { glow(dc, k, r, pal().bg, pal().hover, rad, hot == k); }
+        if on {
+            fill(dc, r, pal().active, rad);
+        } else {
+            glow(dc, k, r, pal().bg, pal().hover, rad, hot == k);
+        }
         text(dc, g, r, pal().text, DT_CENTER);
     }
 
     // the path; while it is being edited, an accent outline
     let focused = !edit.is_null() && GetFocus() == edit;
     let f = hv(2000, focused);
-    if f > 0.01 { fill(dc, l.pill, mix(pal().bg, pal().accent, f), rad); }
+    if f > 0.01 {
+        fill(dc, l.pill, mix(pal().bg, pal().accent, f), rad);
+    }
     let e = if f > 0.01 { sc(2) } else { 0 };
     fill(dc, rc(l.pill.left + e, l.pill.top + e, l.pill.right - e, l.pill.bottom - e), pill(), rad);
     let searching = SEARCHING.with_borrow(|s| s.clone());
@@ -837,9 +1213,21 @@ unsafe fn paint_chrome(hwnd: HWND) {
     }
     SelectObject(dc, f_txt);
     if l.home && !focused {
-        text(dc, t!("Перейти к папке или найти файл", "Go to a folder or find a file", pt: "Ir para uma pasta ou buscar um arquivo", es: "Ir a una carpeta o buscar un archivo", de: "Ordner öffnen oder Datei suchen", fr: "Aller à un dossier ou chercher un fichier"), rc(l.pill.left + sc(46), l.pill.top, l.pill.right - sc(12), l.pill.bottom), pal().dim, DT_LEFT);
+        text(
+            dc,
+            t!("Перейти к папке или найти файл", "Go to a folder or find a file", pt: "Ir para uma pasta ou buscar um arquivo", es: "Ir a una carpeta o buscar un archivo", de: "Ordner öffnen oder Datei suchen", fr: "Aller à un dossier ou chercher un fichier"),
+            rc(l.pill.left + sc(46), l.pill.top, l.pill.right - sc(12), l.pill.bottom),
+            pal().dim,
+            DT_LEFT,
+        );
     } else if let (Some(q), false) = (&searching, focused) {
-        text(dc, &tf!("Результаты: «{}»", "Results for “{}”", pt: "Resultados de “{}”", es: "Resultados de «{}»", de: "Ergebnisse für „{}“", fr: "Résultats pour « {} »", q), rc(l.pill.left + sc(46), l.pill.top, l.search.left, l.pill.bottom), pal().text, DT_LEFT);
+        text(
+            dc,
+            &tf!("Результаты: «{}»", "Results for “{}”", pt: "Resultados de “{}”", es: "Resultados de «{}»", de: "Ergebnisse für „{}“", fr: "Résultats pour « {} »", q),
+            rc(l.pill.left + sc(46), l.pill.top, l.search.left, l.pill.bottom),
+            pal().text,
+            DT_LEFT,
+        );
     } else if !focused {
         // the path as clickable parts; the arrow after each one lists the folders in it
         let (t, b) = (first.top, first.bottom);
@@ -860,11 +1248,22 @@ unsafe fn paint_chrome(hwnd: HWND) {
         let x1 = l.search.left - sc(4);
         let parts = crumbs_of(&dir);
         SelectObject(dc, f_bold);
-        let width = |s: &str| { let mut r = rc(0, 0, 0, 0); winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX); r.right + sc(16) };
+        let width = |s: &str| {
+            let mut r = rc(0, 0, 0, 0);
+            winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            r.right + sc(16)
+        };
         let ws: Vec<i32> = parts.iter().map(|p| width(&p.0)).collect();
         // too long: the first folders go into a "..." that opens the last one of them; this folder and the one above always stay
         let mut skip = 0;
-        while skip + 2 < parts.len() && x + ws[skip..].iter().sum::<i32>() + sc(24) * (parts.len() - skip) as i32 + if skip > 0 { sc(30) } else { 0 } > x1 { skip += 1; }
+        while skip + 2 < parts.len()
+            && x + ws[skip..].iter().sum::<i32>()
+                + sc(24) * (parts.len() - skip) as i32
+                + if skip > 0 { sc(30) } else { 0 }
+                > x1
+        {
+            skip += 1;
+        }
         if skip > 0 {
             let r = rc(x, t, x + sc(30), b);
             part(CRUMB + 1, r);
@@ -875,13 +1274,17 @@ unsafe fn paint_chrome(hwnd: HWND) {
         let last = parts.len().saturating_sub(1);
         for (i, (label, path)) in parts.into_iter().enumerate().skip(skip) {
             let r = rc(x, t, (x + ws[i]).min(x1), b);
-            if r.right - r.left < sc(20) { break; }
+            if r.right - r.left < sc(20) {
+                break;
+            }
             part(CRUMB + crumbs.len() as i32, r);
             SelectObject(dc, if i == last { f_bold } else { f_txt });
             text(dc, &label, r, pal().text, DT_CENTER);
             crumbs.push((r, path.clone()));
             x = r.right;
-            if x + sc(24) <= x1 { x = arrow(&mut arrows, x, path); }
+            if x + sc(24) <= x1 {
+                x = arrow(&mut arrows, x, path);
+            }
         }
     }
     CRUMBS.set(crumbs);
@@ -892,16 +1295,24 @@ unsafe fn paint_chrome(hwnd: HWND) {
         SelectObject(dc, f_glyph);
         text(dc, "\u{E721}", s, pal().text, DT_CENTER);
     }
-    if l.disk.right > 0 { crate::home::disk(dc, l.disk, f_bold, f_txt); }
+    if l.disk.right > 0 {
+        crate::home::disk(dc, l.disk, f_bold, f_txt);
+    }
 
-    if winrust_common::frame::buttons(dc, GetParent(hwnd), cr.right, sc(CAP_H), pal().bg) { BUSY.set(true); }
+    if winrust_common::frame::buttons(dc, GetParent(hwnd), cr.right, sc(CAP_H), pal().bg) {
+        BUSY.set(true);
+    }
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_txt, f_bold, f_glyph, f_small] { DeleteObject(f); }
+    for f in [f_txt, f_bold, f_glyph, f_small] {
+        DeleteObject(f);
+    }
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() { motion::frame(hwnd, 4); }
+    if BUSY.get() {
+        motion::frame(hwnd, 4);
+    }
     EndPaint(hwnd, &ps);
 }
 
@@ -909,10 +1320,17 @@ unsafe fn paint_chrome(hwnd: HWND) {
 unsafe fn chevron(dc: HDC, r: RECT, t: f32, c: u32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let mut g: *mut GpGraphics = ptr::null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let mut pen: *mut GpPen = ptr::null_mut();
-    GdipCreatePen1(0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), 1.4 * SCALE.get(), UnitPixel, &mut pen);
+    GdipCreatePen1(
+        0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255),
+        1.4 * SCALE.get(),
+        UnitPixel,
+        &mut pen,
+    );
     let (cx, cy, k) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0, 3.6 * SCALE.get());
     let (s, co) = (t * std::f32::consts::FRAC_PI_2).sin_cos();
     let p = |x: f32, y: f32| (cx + (x * co - y * s) * k, cy + (x * s + y * co) * k);
@@ -942,9 +1360,13 @@ pub unsafe fn paint_status(h: HWND) {
             loop {
                 i = SendMessageW(s.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
                 let Some(r) = usize::try_from(i).ok().and_then(|i| s.rows.get(i)) else { break };
-                if r.hdr { continue; }
+                if r.hdr {
+                    continue;
+                }
                 n += 1;
-                if !r.dir { bytes += r.size; }
+                if !r.dir {
+                    bytes += r.size;
+                }
             }
             (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, this_pc(&s.dir) && !searching())
         })
@@ -964,7 +1386,10 @@ pub unsafe fn paint_status(h: HWND) {
             t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"),
         ][SORT_COL.load(Relaxed).min(3)];
         let right = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
-        let right = match crate::git::status_text().filter(|_| !searching()) { Some(g) => format!("{g}      {right}"), None => right };
+        let right = match crate::git::status_text().filter(|_| !searching()) {
+            Some(g) => format!("{g}      {right}"),
+            None => right,
+        };
         let git = crate::git::status_text().is_some() && !searching();
         let f = font(14, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);
@@ -972,7 +1397,13 @@ pub unsafe fn paint_status(h: HWND) {
         let mid = (strip.left + strip.right) / 2;
         text(dc, &left, rc(strip.left + sc(PAD), strip.top, mid, strip.bottom), pal().dim, DT_LEFT);
         if !drives {
-            text(dc, &right, rc(mid + if git { sc(20) } else { 0 }, strip.top, strip.right - sc(PAD), strip.bottom), pal().dim, DT_RIGHT);
+            text(
+                dc,
+                &right,
+                rc(mid + if git { sc(20) } else { 0 }, strip.top, strip.right - sc(PAD), strip.bottom),
+                pal().dim,
+                DT_RIGHT,
+            );
             if git {
                 let mut size: SIZE = std::mem::zeroed();
                 let u = w(&right);
@@ -1013,16 +1444,33 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         layout(r.right, ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())))
     };
     match m {
-        WM_NCHITTEST => return winrust_common::frame::child_hit(h, lp, sc(CAP_H), |x, y| hit(&layout_now(), x, y) == NONE),
+        WM_NCHITTEST => {
+            return winrust_common::frame::child_hit(h, lp, sc(CAP_H), |x, y| hit(&layout_now(), x, y) == NONE);
+        }
         WM_PAINT => paint_chrome(h),
         WM_ERASEBKGND => return 1,
-        WM_SIZE => { place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
-        WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_SIZE => {
+            place_edit(h);
+            InvalidateRect(h, ptr::null(), 0);
+        } // the pill and the tabs re-flow: repaint it all
+        WM_TIMER if wp == 4 => {
+            InvalidateRect(h, ptr::null(), 0);
+        }
         WM_MOUSEMOVE => {
-            let k = match hit(&layout_now(), x, y) { NONE => path_hit(x, y), k => k };
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let k = match hit(&layout_now(), x, y) {
+                NONE => path_hit(x, y),
+                k => k,
+            };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut tme);
-            if HOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
+            if HOT.replace(k) != k {
+                InvalidateRect(h, ptr::null(), 0);
+            }
         }
         WM_MOUSELEAVE => {
             HOT.set(NONE);
@@ -1050,12 +1498,20 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             InvalidateRect(h, ptr::null(), 0);
             let (act, idx) = match k {
                 VIEW | GRID => {
-                    if ST.with(|c| c.try_borrow().is_ok_and(|s| s.thumbs)) == (k == GRID) { return 0; } // the one shown already
+                    if ST.with(|c| c.try_borrow().is_ok_and(|s| s.thumbs)) == (k == GRID) {
+                        return 0;
+                    } // the one shown already
                     (8, 0)
                 }
                 NEW => (24, 0),
                 SORT => (25, 0),
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), SEARCH => (9, 0), MORE => (23, 0), PLUS => (3, 0),
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0),
+                BACK => (4, 0),
+                FWD => (5, 0),
+                UP => (6, 0),
+                SEARCH => (9, 0),
+                MORE => (23, 0),
+                PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
@@ -1075,14 +1531,15 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let dc = wp as HDC;
             SetTextColor(dc, pal().text);
             SetBkColor(dc, pill());
-            if BRUSH.get().1 != pill() || BRUSH.get().0 == 0 { DeleteObject(BRUSH.replace((CreateSolidBrush(pill()) as isize, pill())).0 as _); }
+            if BRUSH.get().1 != pill() || BRUSH.get().0 == 0 {
+                DeleteObject(BRUSH.replace((CreateSolidBrush(pill()) as isize, pill())).0 as _);
+            }
             return BRUSH.get().0;
         }
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     0
 }
-
 
 // ---------- navigation pane (left): quick access folders and the drives, like Explorer's ----------
 
@@ -1096,12 +1553,23 @@ const RAIL: i32 = 9000; // the open / close button
 const GEAR: i32 = 9001;
 
 #[derive(PartialEq)]
-struct NavItem { title: String, path: PathBuf, glyph: &'static str, cap: Option<(u64, u64)> } // empty path = section heading; cap = (free, total) bytes of a drive
+struct NavItem {
+    title: String,
+    path: PathBuf,
+    glyph: &'static str,
+    cap: Option<(u64, u64)>,
+} // empty path = section heading; cap = (free, total) bytes of a drive
 
 const NAV_DRIVE: i32 = 60; // a drive row also shows how full it is
 
 fn nav_h(it: &NavItem) -> i32 {
-    sc(if it.path.as_os_str().is_empty() { NAV_HEAD } else if it.cap.is_some() { NAV_DRIVE } else { NAV_ROW })
+    sc(if it.path.as_os_str().is_empty() {
+        NAV_HEAD
+    } else if it.cap.is_some() {
+        NAV_DRIVE
+    } else {
+        NAV_ROW
+    })
 }
 
 thread_local! {
@@ -1119,7 +1587,9 @@ thread_local! {
     static TIP: Cell<isize> = const { Cell::new(0) };
 }
 
-fn slim_marker() -> PathBuf { mixed_marker().with_file_name("rail-closed") }
+fn slim_marker() -> PathBuf {
+    mixed_marker().with_file_name("rail-closed")
+}
 fn rail_open() -> bool {
     let v = OPEN.get().unwrap_or_else(|| !slim_marker().exists());
     OPEN.set(Some(v));
@@ -1132,15 +1602,23 @@ fn rail_at() -> f32 {
 }
 
 /// The rail shows the names, or is on its way there.
-fn rail_wide() -> bool { WIDTH.get().1 > sc(NAV_SLIM) as f32 }
+fn rail_wide() -> bool {
+    WIDTH.get().1 > sc(NAV_SLIM) as f32
+}
 
 /// The rail's width in px now, in a window `cw` px wide: narrow windows keep it closed until asked.
 fn nav_width(cw: i32) -> i32 {
-    if cw >= sc(860) { NARROW_OPEN.set(false); }
+    if cw >= sc(860) {
+        NARROW_OPEN.set(false);
+    }
     let open = if cw >= sc(860) { rail_open() } else { NARROW_OPEN.get() };
     let want = sc(if open { NAV_W } else { NAV_SLIM }) as f32;
     let to = WIDTH.get().1;
-    if to == 0.0 { WIDTH.set((want, want, 0)); } else if to != want { WIDTH.set((rail_at(), want, if motion::enabled() { now() } else { 0 })); }
+    if to == 0.0 {
+        WIDTH.set((want, want, 0));
+    } else if to != want {
+        WIDTH.set((rail_at(), want, if motion::enabled() { now() } else { 0 }));
+    }
     rail_at().round() as i32
 }
 
@@ -1154,7 +1632,11 @@ pub unsafe fn toggle_rail(h: HWND) {
     }
     let open = !rail_open();
     OPEN.set(Some(open));
-    if open { let _ = fs::remove_file(slim_marker()); } else { let _ = fs::create_dir_all(slim_marker().parent().unwrap()).and_then(|_| fs::write(slim_marker(), "")); }
+    if open {
+        let _ = fs::remove_file(slim_marker());
+    } else {
+        let _ = fs::create_dir_all(slim_marker().parent().unwrap()).and_then(|_| fs::write(slim_marker(), ""));
+    }
     rail_step(h);
 }
 
@@ -1166,9 +1648,13 @@ unsafe fn rail_step(h: HWND) {
     GetClientRect(h, &mut r);
     let list = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.list));
     let quiet = !list.is_null() && GetWindowLongPtrW(list, GWL_STYLE) as u32 & WS_VISIBLE != 0;
-    if quiet { SendMessageW(list, WM_SETREDRAW, 0, 0); }
+    if quiet {
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+    }
     layout_children(r.right, r.bottom);
-    if quiet { SendMessageW(list, WM_SETREDRAW, 1, 0); }
+    if quiet {
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+    }
     RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
@@ -1177,20 +1663,30 @@ const FIRST_PIN: usize = 2; // after the Quick access heading and Home
 fn pin_rows() -> Vec<NavItem> {
     KNOWN_FOLDERS.with(|cell| {
         let folders = cell.get_or_init(pins::known_folders);
-        pins::load(folders).into_iter().map(|path| {
-            let known = folders.iter().find(|f| pins::same_path(&f.path, &path));
-            let (title, glyph) = match known {
-                Some(f) => (f.label.into(), f.glyph),
-                None => (path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(), "\u{E718}"),
-            };
-            NavItem { title, path, glyph, cap: None }
-        }).collect()
+        pins::load(folders)
+            .into_iter()
+            .map(|path| {
+                let known = folders.iter().find(|f| pins::same_path(&f.path, &path));
+                let (title, glyph) = match known {
+                    Some(f) => (f.label.into(), f.glyph),
+                    None => (path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(), "\u{E718}"),
+                };
+                NavItem { title, path, glyph, cap: None }
+            })
+            .collect()
     })
 }
 
 /// The pinned folders: path, name, icon.
-pub fn pinned() -> Vec<(PathBuf, String, &'static str)> { pin_rows().into_iter().map(|i| (i.path, i.title, if i.glyph == "\u{E718}" { "\u{E8B7}" } else { i.glyph })).collect() }
-pub fn items(k: usize) -> String { items_text(k) }
+pub fn pinned() -> Vec<(PathBuf, String, &'static str)> {
+    pin_rows()
+        .into_iter()
+        .map(|i| (i.path, i.title, if i.glyph == "\u{E718}" { "\u{E8B7}" } else { i.glyph }))
+        .collect()
+}
+pub fn items(k: usize) -> String {
+    items_text(k)
+}
 
 pub fn pin_action(path: &Path) -> Option<pins::Action> {
     KNOWN_FOLDERS.with(|cell| {
@@ -1209,15 +1705,29 @@ const CLOCK: &str = "\u{E81C}"; // only the recent folders and their heading hav
 /// The "Recent" heading and folders, without what is in `shown` already; nothing at all when there are none.
 fn recent_rows(shown: &[NavItem]) -> Vec<NavItem> {
     let dirs = crate::recents::list(RECENT, |p| shown.iter().any(|i| i.glyph != CLOCK && pins::same_path(&i.path, p)));
-    if dirs.is_empty() { return vec![]; }
-    let mut v = vec![NavItem { title: t!("Недавние", "Recent", pt: "Recentes", es: "Recientes").into(), path: PathBuf::new(), glyph: CLOCK, cap: None }];
-    v.extend(dirs.into_iter().map(|path| NavItem { title: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(), path, glyph: CLOCK, cap: None }));
+    if dirs.is_empty() {
+        return vec![];
+    }
+    let mut v = vec![NavItem {
+        title: t!("Недавние", "Recent", pt: "Recentes", es: "Recientes").into(),
+        path: PathBuf::new(),
+        glyph: CLOCK,
+        cap: None,
+    }];
+    v.extend(dirs.into_iter().map(|path| NavItem {
+        title: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+        path,
+        glyph: CLOCK,
+        cap: None,
+    }));
     v
 }
 
 /// Update the recent folders without rescanning the drives.
 pub fn nav_refresh_recents() {
-    if NAVWND.get() == 0 { return; }
+    if NAVWND.get() == 0 {
+        return;
+    }
     NAV.with_borrow_mut(|nav| {
         let rows = recent_rows(nav);
         nav.retain(|i| i.glyph != CLOCK);
@@ -1226,27 +1736,39 @@ pub fn nav_refresh_recents() {
         nav.splice(at..at, rows);
     });
     NAVHOT.set(-1);
-    unsafe { nav_scroll(NAVWND.get() as HWND, 0); }
+    unsafe {
+        nav_scroll(NAVWND.get() as HWND, 0);
+    }
     nav_dirty();
 }
 
-pub fn nav_is_recent(i: usize) -> bool { NAV.with_borrow(|n| n.get(i).is_some_and(|x| x.glyph == CLOCK)) }
+pub fn nav_is_recent(i: usize) -> bool {
+    NAV.with_borrow(|n| n.get(i).is_some_and(|x| x.glyph == CLOCK))
+}
 
 /// Update pins without rescanning the drives and portable devices.
 pub fn nav_refresh_pins() {
-    if NAVWND.get() == 0 { return; }
+    if NAVWND.get() == 0 {
+        return;
+    }
     let rows = pin_rows();
     let changed = NAV.with_borrow_mut(|nav| {
         let range = FIRST_PIN..FIRST_PIN + PIN_COUNT.get();
-        let Some(old) = nav.get(range.clone()) else { return false; };
-        if old == rows { return false; }
+        let Some(old) = nav.get(range.clone()) else {
+            return false;
+        };
+        if old == rows {
+            return false;
+        }
         PIN_COUNT.set(rows.len());
         nav.splice(range, rows);
         true
     });
     if changed {
         NAVHOT.set(-1);
-        unsafe { nav_scroll(NAVWND.get() as HWND, 0); }
+        unsafe {
+            nav_scroll(NAVWND.get() as HWND, 0);
+        }
         nav_dirty();
     }
 }
@@ -1254,56 +1776,100 @@ pub fn nav_refresh_pins() {
 /// Reads the drives again: one was plugged in or removed (#186).
 pub fn nav_refresh() {
     let h = NAVWND.get() as HWND;
-    if !h.is_null() { nav_init(h); nav_dirty(); }
+    if !h.is_null() {
+        nav_init(h);
+        nav_dirty();
+    }
 }
 
-pub fn nav_window() -> isize { NAVWND.get() }
+pub fn nav_window() -> isize {
+    NAVWND.get()
+}
 
 /// The pane's item at height `y` and the folder it opens (for a drop onto it).
-pub fn nav_at(y: i32) -> Option<(usize, PathBuf)> { nav_hit(y).and_then(|i| nav_path(i).map(|p| (i, p))) }
+pub fn nav_at(y: i32) -> Option<(usize, PathBuf)> {
+    nav_hit(y).and_then(|i| nav_path(i).map(|p| (i, p)))
+}
 
 /// Lights the item a drag is over (-1: none).
 pub fn nav_hot(i: i32) {
-    if NAVHOT.replace(i) != i { nav_dirty(); }
+    if NAVHOT.replace(i) != i {
+        nav_dirty();
+    }
 }
 
 /// Every OneDrive of this user (personal and work accounts, each with its own folder), else the one Windows names.
 fn onedrives() -> Vec<PathBuf> {
     const K: &str = r"HKCU\Software\Microsoft\OneDrive\Accounts";
-    let mut v: Vec<PathBuf> = winrust_common::reg::subkeys(K).iter().filter_map(|a| winrust_common::reg::get_text(&format!(r"{K}\{a}"), "UserFolder")).map(PathBuf::from).collect();
+    let mut v: Vec<PathBuf> = winrust_common::reg::subkeys(K)
+        .iter()
+        .filter_map(|a| winrust_common::reg::get_text(&format!(r"{K}\{a}"), "UserFolder"))
+        .map(PathBuf::from)
+        .collect();
     v.extend(env::var_os("OneDrive").map(PathBuf::from));
     let mut seen = std::collections::HashSet::new();
     v.retain(|p| p.is_dir() && seen.insert(p.to_string_lossy().to_lowercase()));
     v
 }
 
-struct Drive { root: String, title: String, kind: &'static str, cap: Option<(u64, u64)>, icon: SHSTOCKICONID }
+struct Drive {
+    root: String,
+    title: String,
+    kind: &'static str,
+    cap: Option<(u64, u64)>,
+    icon: SHSTOCKICONID,
+}
 
 thread_local! { static DRIVES: RefCell<Vec<Drive>> = const { RefCell::new(Vec::new()) }; }
 
 fn drive_inventory() -> Vec<Drive> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
     let mut drives = Vec::new();
     unsafe {
         let mask = GetLogicalDrives();
         for i in 0..26u32 {
-            if mask & (1 << i) == 0 { continue; }
+            if mask & (1 << i) == 0 {
+                continue;
+            }
             let letter = (b'A' + i as u8) as char;
             let root = format!("{letter}:\\");
             let path = w(&root);
             let (kind, icon) = match GetDriveTypeW(path.as_ptr()) {
-                2 => (t!("Съёмный диск", "Removable drive", ja: "リムーバブル ドライブ", pt: "Unidade removível", zh: "可移动驱动器"), SIID_DRIVEREMOVE),
-                3 => (t!("Локальный диск", "Local disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘", es: "Disco local", de: "Lokaler Datenträger", fr: "Disque local", tr: "Yerel disk", tw: "本機磁碟"), SIID_DRIVEFIXED),
-                4 => (t!("Сетевой диск", "Network drive", ja: "ネットワーク ドライブ", pt: "Unidade de rede", zh: "网络驱动器"), SIID_DRIVENET),
-                5 => (t!("Оптический диск", "Optical drive", ja: "光学ドライブ", pt: "Unidade ótica", zh: "光驱"), SIID_DRIVECD),
+                2 => (
+                    t!("Съёмный диск", "Removable drive", ja: "リムーバブル ドライブ", pt: "Unidade removível", zh: "可移动驱动器"),
+                    SIID_DRIVEREMOVE,
+                ),
+                3 => (
+                    t!("Локальный диск", "Local disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘", es: "Disco local", de: "Lokaler Datenträger", fr: "Disque local", tr: "Yerel disk", tw: "本機磁碟"),
+                    SIID_DRIVEFIXED,
+                ),
+                4 => (
+                    t!("Сетевой диск", "Network drive", ja: "ネットワーク ドライブ", pt: "Unidade de rede", zh: "网络驱动器"),
+                    SIID_DRIVENET,
+                ),
+                5 => (
+                    t!("Оптический диск", "Optical drive", ja: "光学ドライブ", pt: "Unidade ótica", zh: "光驱"),
+                    SIID_DRIVECD,
+                ),
                 6 => (t!("RAM-диск", "RAM disk", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘"), SIID_DRIVEFIXED),
                 _ => continue,
             };
             // Do not query a network share's metadata: an unavailable share can stall the UI.
             let mut label = [0u16; 64];
             let mut cap = None;
-            if icon != SIID_DRIVENET && GetVolumeInformationW(path.as_ptr(), label.as_mut_ptr(), label.len() as u32,
-                ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0) != 0
+            if icon != SIID_DRIVENET
+                && GetVolumeInformationW(
+                    path.as_ptr(),
+                    label.as_mut_ptr(),
+                    label.len() as u32,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                ) != 0
             {
                 let (mut free, mut total) = (0u64, 0u64);
                 if GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, ptr::null_mut()) != 0 && total > 0 {
@@ -1319,20 +1885,31 @@ fn drive_inventory() -> Vec<Drive> {
 }
 
 pub fn drive_rows() -> Vec<Row> {
-    DRIVES.with_borrow(|drives| drives.iter().map(|d| {
-        let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
-        let icon = if unsafe { SHGetStockIconInfo(d.icon, SHGSI_SYSICONINDEX, &mut info) } >= 0 { info.iSysImageIndex } else { -1 };
-        Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon, thumb: -1, hdr: false, cloud: false }
-    }).collect())
+    DRIVES.with_borrow(|drives| {
+        drives
+            .iter()
+            .map(|d| {
+                let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+                let icon = if unsafe { SHGetStockIconInfo(d.icon, SHGSI_SYSICONINDEX, &mut info) } >= 0 {
+                    info.iSysImageIndex
+                } else {
+                    -1
+                };
+                Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon, thumb: -1, hdr: false, cloud: false }
+            })
+            .collect()
+    })
 }
 
 pub fn drive_text(root: &str, column: i32) -> String {
-    DRIVES.with_borrow(|drives| drives.iter().find(|d| d.root == root).map_or_else(String::new, |d| match column {
-        0 => d.title.clone(),
-        1 => d.cap.map_or_else(String::new, |(free, _)| size_text(free)),
-        2 => d.kind.into(),
-        _ => d.cap.map_or_else(String::new, |(_, total)| size_text(total)),
-    }))
+    DRIVES.with_borrow(|drives| {
+        drives.iter().find(|d| d.root == root).map_or_else(String::new, |d| match column {
+            0 => d.title.clone(),
+            1 => d.cap.map_or_else(String::new, |(free, _)| size_text(free)),
+            2 => d.kind.into(),
+            _ => d.cap.map_or_else(String::new, |(_, total)| size_text(total)),
+        })
+    })
 }
 
 pub fn nav_init(h: HWND) {
@@ -1354,24 +1931,38 @@ pub fn nav_init(h: HWND) {
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
     let drives = drive_inventory();
     v.extend(drives.iter().map(|d| NavItem {
-        title: d.title.clone(), path: PathBuf::from(&d.root), glyph: if d.icon == SIID_DRIVENET { "\u{E8CE}" } else { "\u{EDA2}" }, cap: d.cap,
+        title: d.title.clone(),
+        path: PathBuf::from(&d.root),
+        glyph: if d.icon == SIID_DRIVENET { "\u{E8CE}" } else { "\u{EDA2}" },
+        cap: d.cap,
     }));
     DRIVES.set(drives);
     v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None });
     for d in winrust_common::wsl::distros() {
-        v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None });
+        v.push(NavItem {
+            path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")),
+            title: d,
+            glyph: "\u{E756}",
+            cap: None,
+        });
     }
     if !crate::sh::portable_devices().is_empty() {
-        v.push(NavItem { title: crate::sh::PORTABLE.into(), path: PathBuf::from(crate::sh::PORTABLE), glyph: "\u{E8EA}", cap: None }); // cell phone glyph
+        v.push(NavItem {
+            title: crate::sh::PORTABLE.into(),
+            path: PathBuf::from(crate::sh::PORTABLE),
+            glyph: "\u{E8EA}",
+            cap: None,
+        }); // cell phone glyph
     }
     NAV.with_borrow_mut(|n| *n = v);
     PIN_COUNT.set(pin_count);
 }
 
-
 /// Not a folder: the left-pane row that opens the "Map network drive" dialog.
 pub const MAPDRIVE: &str = "::mapdrive";
-pub fn nav_wnd() -> HWND { NAVWND.get() as HWND }
+pub fn nav_wnd() -> HWND {
+    NAVWND.get() as HWND
+}
 
 pub fn nav_path(i: usize) -> Option<PathBuf> {
     NAV.with_borrow(|n| n.get(i).map(|x| x.path.clone()).filter(|p| !p.as_os_str().is_empty()))
@@ -1379,7 +1970,9 @@ pub fn nav_path(i: usize) -> Option<PathBuf> {
 
 pub fn nav_dirty() {
     let h = NAVWND.get() as HWND;
-    if !h.is_null() { unsafe { InvalidateRect(h, ptr::null(), 0) }; }
+    if !h.is_null() {
+        unsafe { InvalidateRect(h, ptr::null(), 0) };
+    }
 }
 
 /// The rail on the left over the whole height, the chrome beside it on top, the list takes the rest.
@@ -1392,13 +1985,24 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let h = (ch - top - status).max(0);
     let pw = crate::pane::width(cw - nw);
     let mut d = BeginDeferWindowPos(4);
-    for (w, x, y, cx, cy) in [(chrome, nw, 0, cw - nw, top), (nav, 0, 0, nw, ch), (list, nw, top, cw - nw - pw, h), (crate::home::window(), nw, top, cw - nw, ch - top)] {
-        if !w.is_null() && !d.is_null() { d = DeferWindowPos(d, w, ptr::null_mut(), x, y, cx.max(0), cy.max(0), SWP_NOZORDER | SWP_NOACTIVATE); }
+    for (w, x, y, cx, cy) in [
+        (chrome, nw, 0, cw - nw, top),
+        (nav, 0, 0, nw, ch),
+        (list, nw, top, cw - nw - pw, h),
+        (crate::home::window(), nw, top, cw - nw, ch - top),
+    ] {
+        if !w.is_null() && !d.is_null() {
+            d = DeferWindowPos(d, w, ptr::null_mut(), x, y, cx.max(0), cy.max(0), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
-    if !d.is_null() { EndDeferWindowPos(d); }
+    if !d.is_null() {
+        EndDeferWindowPos(d);
+    }
     crate::pane::place(cw - pw, top, pw, h);
     fit_columns(list);
-    if rail_at() != WIDTH.get().1 { motion::frame(nav, 6); } // still opening or closing
+    if rail_at() != WIDTH.get().1 {
+        motion::frame(nav, 6);
+    } // still opening or closing
 }
 
 /// The pane's scroll offset after moving by `by` px: never past the first or the last item.
@@ -1411,7 +2015,9 @@ unsafe fn nav_scroll(hwnd: HWND, by: i32) {
     GetClientRect(hwnd, &mut cr);
     let content = NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>());
     let s = nav_clamp(NAVSCROLL.get(), by, content, cr.bottom - sc(NAV_TOP + NAV_END));
-    if NAVSCROLL.replace(s) != s { InvalidateRect(hwnd, ptr::null(), 0); }
+    if NAVSCROLL.replace(s) != s {
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
 }
 
 /// Where the scrolled part ends and Settings begins.
@@ -1422,27 +2028,42 @@ fn nav_bottom() -> i32 {
 }
 
 fn rail_hit(y: i32) -> i32 {
-    if (sc(12)..sc(52)).contains(&y) { RAIL } else if y >= nav_bottom() { GEAR } else { nav_hit(y).map_or(-1, |i| i as i32) }
+    if (sc(12)..sc(52)).contains(&y) {
+        RAIL
+    } else if y >= nav_bottom() {
+        GEAR
+    } else {
+        nav_hit(y).map_or(-1, |i| i as i32)
+    }
 }
 
 /// The name of what the pointer is on, shown beside the rail while it is closed.
 fn rail_name(k: i32) -> String {
     match k {
-        RAIL if rail_wide() => t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire").into(),
+        RAIL if rail_wide() => {
+            t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire").into()
+        }
         RAIL => t!("Развернуть", "Expand", pt: "Expandir", es: "Expandir", de: "Ausklappen", fr: "Développer").into(),
-        GEAR => t!("Параметры", "Settings", pt: "Configurações", es: "Configuración", de: "Einstellungen", fr: "Paramètres").into(),
+        GEAR => {
+            t!("Параметры", "Settings", pt: "Configurações", es: "Configuración", de: "Einstellungen", fr: "Paramètres")
+                .into()
+        }
         k => NAV.with_borrow(|n| n.get(k as usize).map_or(String::new(), |i| i.title.clone())),
     }
 }
 
 /// Item under y (None over headings or empty space).
 fn nav_hit(y: i32) -> Option<usize> {
-    if y < sc(NAV_TOP) || y >= nav_bottom() { return None; }
+    if y < sc(NAV_TOP) || y >= nav_bottom() {
+        return None;
+    }
     let mut top = sc(NAV_TOP) - NAVSCROLL.get();
     NAV.with_borrow(|n| {
         for (i, it) in n.iter().enumerate() {
             let hgt = nav_h(it);
-            if y >= top && y < top + hgt { return (!it.path.as_os_str().is_empty()).then_some(i); }
+            if y >= top && y < top + hgt {
+                return (!it.path.as_os_str().is_empty()).then_some(i);
+            }
             top += hgt;
         }
         None
@@ -1464,7 +2085,11 @@ unsafe fn paint_nav(hwnd: HWND) {
     DeleteObject(bg);
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (f_txt, f_glyph, f_small) = (font(15, 400, ui_face()) as HFONT, font(18, 400, winrust_common::style::icon_face()) as HFONT, font(14, 600, ui_face()) as HFONT);
+    let (f_txt, f_glyph, f_small) = (
+        font(15, 400, ui_face()) as HFONT,
+        font(18, 400, winrust_common::style::icon_face()) as HFONT,
+        font(14, 600, ui_face()) as HFONT,
+    );
     let of = SelectObject(dc, f_txt);
     // the place the tab is exactly at; inside any other folder nothing is marked
     let cur = ST.with(|c| c.try_borrow().ok().filter(|_| !searching()).map(|s| s.dir.clone())).unwrap_or_default();
@@ -1475,7 +2100,9 @@ unsafe fn paint_nav(hwnd: HWND) {
     let button = |k: i32, r: RECT, glyph: &str, title: &str, marked: f32| {
         let (th, p) = (hv(5000 + k, hot == k), press_t(5000 + k));
         let under = mix(mix(pal.bg, pal.hover, th), pal.active, p);
-        if marked < 0.5 && under != pal.bg { fill(dc, r, under, sc(12)); }
+        if marked < 0.5 && under != pal.bg {
+            fill(dc, r, under, sc(12));
+        }
         let ink = mix(pal.text, on_mark, (marked * 8.0).round() / 8.0); // in steps: each colour is a picture of its own
         SelectObject(dc, f_glyph);
         text(dc, glyph, rc(sc(10), r.top, sc(54), r.top + sc(40)), ink, DT_CENTER);
@@ -1494,10 +2121,14 @@ unsafe fn paint_nav(hwnd: HWND) {
         let (mut from, mut to, mut t0) = MARK.get();
         let at = |from: f32, to: f32, t0: u64| from + (to - from) * ease(motion::progress(t0, 0.0, motion::MEDIUM));
         let want = here.map_or(-1.0, |i| y_of(i) as f32);
-        if want != to { (from, to, t0) = if to < 0.0 || want < 0.0 { (want, want, 0) } else { (at(from, to, t0), want, now()) }; }
+        if want != to {
+            (from, to, t0) = if to < 0.0 || want < 0.0 { (want, want, 0) } else { (at(from, to, t0), want, now()) };
+        }
         MARK.set((from, to, t0));
         let mark = at(from, to, t0);
-        if mark != to { BUSY.set(true); }
+        if mark != to {
+            BUSY.set(true);
+        }
         if let Some(i) = here {
             let y = top - NAVSCROLL.get() + mark.round() as i32;
             fill(dc, rc(sc(10), y, cr.right - sc(10), y + nav_h(&n[i]) - sc(4)), pal.accent, sc(12));
@@ -1506,24 +2137,51 @@ unsafe fn paint_nav(hwnd: HWND) {
         for (i, it) in n.iter().enumerate() {
             let hgt = nav_h(it);
             if it.path.as_os_str().is_empty() {
-                if i > 0 { fill(dc, rc(sc(18), y + sc(6), cr.right - sc(18), y + sc(7)), pal.line, 0); }
+                if i > 0 {
+                    fill(dc, rc(sc(18), y + sc(6), cr.right - sc(18), y + sc(7)), pal.line, 0);
+                }
                 y += hgt;
                 continue;
             }
             let r = rc(sc(10), y, cr.right - sc(10), y + hgt - sc(4));
-            let marked = if here == Some(i) { (1.0 - (mark - to).abs() / sc(NAV_ROW) as f32).clamp(0.0, 1.0) } else { 0.0 };
+            let marked =
+                if here == Some(i) { (1.0 - (mark - to).abs() / sc(NAV_ROW) as f32).clamp(0.0, 1.0) } else { 0.0 };
             let letter = it.cap.is_some() && named < 0.5; // closed: the letter tells the drives apart
             button(i as i32, r, if letter { "" } else { it.glyph }, &it.title, marked);
             if let Some((free, total)) = it.cap {
                 // how full the drive is: red once it is more than 90 % full
                 let used = 1.0 - free as f32 / total as f32;
-                let bar = rc(mix_i(sc(18), sc(56), named), y + sc(42), mix_i(sc(46), cr.right - sc(24), named), y + sc(46));
-                let (track, ink) = if marked > 0.5 { (mix(pal.accent, on_mark, 0.25), on_mark) } else { (winrust_common::style::tok().track, if used > 0.9 { winrust_common::style::bad() } else { pal.accent }) };
+                let bar =
+                    rc(mix_i(sc(18), sc(56), named), y + sc(42), mix_i(sc(46), cr.right - sc(24), named), y + sc(46));
+                let (track, ink) = if marked > 0.5 {
+                    (mix(pal.accent, on_mark, 0.25), on_mark)
+                } else {
+                    (
+                        winrust_common::style::tok().track,
+                        if used > 0.9 { winrust_common::style::bad() } else { pal.accent },
+                    )
+                };
                 fill(dc, bar, track, sc(4));
-                fill(dc, rc(bar.left, bar.top, bar.left + (((bar.right - bar.left) as f32 * used) as i32).max(sc(4)), bar.bottom), ink, sc(4));
+                fill(
+                    dc,
+                    rc(
+                        bar.left,
+                        bar.top,
+                        bar.left + (((bar.right - bar.left) as f32 * used) as i32).max(sc(4)),
+                        bar.bottom,
+                    ),
+                    ink,
+                    sc(4),
+                );
                 if letter {
                     SelectObject(dc, f_small);
-                    text(dc, it.path.to_string_lossy().trim_end_matches('\\'), rc(sc(10), y, sc(54), y + sc(42)), mix(pal.text, on_mark, (marked * 8.0).round() / 8.0), DT_CENTER);
+                    text(
+                        dc,
+                        it.path.to_string_lossy().trim_end_matches('\\'),
+                        rc(sc(10), y, sc(54), y + sc(42)),
+                        mix(pal.text, on_mark, (marked * 8.0).round() / 8.0),
+                        DT_CENTER,
+                    );
                 }
             }
             y += hgt;
@@ -1534,15 +2192,21 @@ unsafe fn paint_nav(hwnd: HWND) {
     button(GEAR, rc(sc(10), end + sc(4), cr.right - sc(10), end + sc(44)), "\u{E713}", &rail_name(GEAR), 0.0);
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_txt, f_glyph, f_small] { DeleteObject(f); }
+    for f in [f_txt, f_glyph, f_small] {
+        DeleteObject(f);
+    }
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() { motion::frame(hwnd, 4); }
+    if BUSY.get() {
+        motion::frame(hwnd, 4);
+    }
     EndPaint(hwnd, &ps);
 }
 
-fn mix_i(a: i32, b: i32, t: f32) -> i32 { a + ((b - a) as f32 * t).round() as i32 }
+fn mix_i(a: i32, b: i32, t: f32) -> i32 {
+    a + ((b - a) as f32 * t).round() as i32
+}
 
 /// The closed rail's hint: Windows' own tooltip, following what the pointer is on.
 unsafe fn tip(h: HWND, k: i32) {
@@ -1552,8 +2216,25 @@ unsafe fn tip(h: HWND, k: i32) {
     ti.hwnd = h;
     ti.uId = h as usize;
     if TIP.get() == 0 {
-        let t = CreateWindowExW(WS_EX_TOPMOST, w("tooltips_class32").as_ptr(), ptr::null(), WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, h, ptr::null_mut(), ptr::null_mut(), ptr::null());
-        SetWindowTheme(t, w(if winrust_common::style::style().light() { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), ptr::null());
+        let t = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w("tooltips_class32").as_ptr(),
+            ptr::null(),
+            WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+            0,
+            0,
+            0,
+            0,
+            h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        );
+        SetWindowTheme(
+            t,
+            w(if winrust_common::style::style().light() { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(),
+            ptr::null(),
+        );
         let mut none = w("");
         ti.lpszText = none.as_mut_ptr();
         SendMessageW(t, TTM_ADDTOOLW, 0, &ti as *const _ as isize);
@@ -1571,22 +2252,38 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_NCHITTEST => return winrust_common::frame::child_hit(h, lp, sc(CAP_H), |_, y| rail_hit(y) < 0),
         WM_PAINT => paint_nav(h),
         WM_ERASEBKGND => return 1,
-        WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_TIMER if wp == 4 => {
+            InvalidateRect(h, ptr::null(), 0);
+        }
         WM_TIMER if wp == 6 => rail_step(GetParent(h)),
         WM_MOUSEMOVE => {
             let k = rail_hit(y);
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut tme);
-            if NAVHOT.replace(k) != k { tip(h, k); InvalidateRect(h, ptr::null(), 0); }
+            if NAVHOT.replace(k) != k {
+                tip(h, k);
+                InvalidateRect(h, ptr::null(), 0);
+            }
         }
-        WM_MOUSELEAVE => { NAVHOT.set(-1); InvalidateRect(h, ptr::null(), 0); }
+        WM_MOUSELEAVE => {
+            NAVHOT.set(-1);
+            InvalidateRect(h, ptr::null(), 0);
+        }
         // one wheel notch (120) = two rows
         WM_MOUSEWHEEL => nav_scroll(h, -i32::from((wp >> 16) as u16 as i16) * sc(NAV_ROW * 2) / 120),
         WM_RBUTTONUP => {
             if let Some((i, path)) = nav_at(y).filter(|(_, p)| p.as_os_str() != MAPDRIVE) {
                 let mut at = POINT { x: (lp & 0xFFFF) as i16 as i32, y };
                 ClientToScreen(h, &mut at);
-                if nav_is_recent(i) { crate::recent_menu(GetParent(h), path, at); return 0; }
+                if nav_is_recent(i) {
+                    crate::recent_menu(GetParent(h), path, at);
+                    return 0;
+                }
                 crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), at);
             }
         }
@@ -1594,7 +2291,11 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             let k = rail_hit(y);
             if k == RAIL || k == GEAR {
                 PRESS.set((5000 + k, now()));
-                if k == RAIL { toggle_rail(GetParent(h)); } else { PostMessageW(GetParent(h), WM_UI, 26, 0); }
+                if k == RAIL {
+                    toggle_rail(GetParent(h));
+                } else {
+                    PostMessageW(GetParent(h), WM_UI, 26, 0);
+                }
             } else if let Some(i) = nav_hit(y) {
                 PRESS.set((5000 + i as i32, now()));
                 InvalidateRect(h, ptr::null(), 0);

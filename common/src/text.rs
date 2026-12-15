@@ -12,9 +12,10 @@ use windows::{
             DirectWrite::*,
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::{
-                BS_NULL, BS_SOLID, DC_BRUSH, DC_PEN, GetBkColor, GetBkMode, GetCurrentObject, GetDCBrushColor, GetDCPenColor, GetObjectW,
-                DIBSECTION, GdiFlush, GetStockObject, GetTextColor, LPtoDP, OBJ_BITMAP, SetPixelV, GetTextMetricsW, HDC, HFONT, LOGBRUSH, LOGFONTW, LOGPEN, OBJ_BRUSH, OBJ_FONT, OBJ_PEN, OPAQUE,
-                PEN_STYLE, PS_INSIDEFRAME, PS_NULL, PS_SOLID, TEXTMETRICW,
+                BS_NULL, BS_SOLID, DC_BRUSH, DC_PEN, DIBSECTION, GdiFlush, GetBkColor, GetBkMode, GetCurrentObject,
+                GetDCBrushColor, GetDCPenColor, GetObjectW, GetStockObject, GetTextColor, GetTextMetricsW, HDC, HFONT,
+                LOGBRUSH, LOGFONTW, LOGPEN, LPtoDP, OBJ_BITMAP, OBJ_BRUSH, OBJ_FONT, OBJ_PEN, OPAQUE, PEN_STYLE,
+                PS_INSIDEFRAME, PS_NULL, PS_SOLID, SetPixelV, TEXTMETRICW,
             },
         },
     },
@@ -36,8 +37,20 @@ const DT_END_ELLIPSIS: u32 = 0x8000;
 const DT_WORD_ELLIPSIS: u32 = 0x40000;
 const DT_HIDEPREFIX: u32 = 0x100000;
 /// The flags this draws itself; with any other, GDI draws.
-const KNOWN: u32 = DT_CENTER | DT_RIGHT | DT_VCENTER | DT_BOTTOM | DT_WORDBREAK | DT_SINGLELINE | DT_NOCLIP | DT_CALCRECT | DT_NOPREFIX
-    | DT_EDITCONTROL | DT_PATH_ELLIPSIS | DT_END_ELLIPSIS | DT_WORD_ELLIPSIS | DT_HIDEPREFIX;
+const KNOWN: u32 = DT_CENTER
+    | DT_RIGHT
+    | DT_VCENTER
+    | DT_BOTTOM
+    | DT_WORDBREAK
+    | DT_SINGLELINE
+    | DT_NOCLIP
+    | DT_CALCRECT
+    | DT_NOPREFIX
+    | DT_EDITCONTROL
+    | DT_PATH_ELLIPSIS
+    | DT_END_ELLIPSIS
+    | DT_WORD_ELLIPSIS
+    | DT_HIDEPREFIX;
 
 struct Kit {
     dw: IDWriteFactory,
@@ -50,7 +63,9 @@ thread_local! {
     static KIT: RefCell<Option<Result<Kit, ()>>> = const { RefCell::new(None) };
 }
 
-fn kit() -> Result<Kit, ()> { kit_with(D2D1_ALPHA_MODE_IGNORE) }
+fn kit() -> Result<Kit, ()> {
+    kit_with(D2D1_ALPHA_MODE_IGNORE)
+}
 
 fn kit_with(alpha: D2D1_ALPHA_MODE) -> Result<Kit, ()> {
     unsafe {
@@ -76,7 +91,13 @@ fn kit_with(alpha: D2D1_ALPHA_MODE) -> Result<Kit, ()> {
 ///
 /// # Safety
 /// As DrawTextW: `dc` a valid DC, `s` `n` UTF-16 units (or NUL-terminated when `n` is -1), `rc` a valid RECT.
-pub unsafe fn draw_text(dc: *mut c_void, s: *const u16, n: i32, rc: *mut windows_sys::Win32::Foundation::RECT, flags: u32) -> i32 {
+pub unsafe fn draw_text(
+    dc: *mut c_void,
+    s: *const u16,
+    n: i32,
+    rc: *mut windows_sys::Win32::Foundation::RECT,
+    flags: u32,
+) -> i32 {
     let gdi = move || unsafe { windows_sys::Win32::Graphics::Gdi::DrawTextW(dc, s, n, rc, flags) };
     if dc.is_null() || s.is_null() || rc.is_null() || flags & !KNOWN != 0 {
         return gdi();
@@ -85,8 +106,11 @@ pub unsafe fn draw_text(dc: *mut c_void, s: *const u16, n: i32, rc: *mut windows
     let text = unsafe { std::slice::from_raw_parts(s, len) };
     let sys = unsafe { &mut *rc };
     // a text drawn before is there as a picture: every window draws the same words again at each step of a movement
-    if !text.is_empty() && flags & DT_SINGLELINE != 0 && flags & (DT_CALCRECT | DT_NOCLIP) == 0
-        && let Some(h) = LAYERS.with(|l| l.try_borrow_mut().ok().and_then(|mut l| unsafe { kept(&mut l, HDC(dc), text, sys, flags, 255) }))
+    if !text.is_empty()
+        && flags & DT_SINGLELINE != 0
+        && flags & (DT_CALCRECT | DT_NOCLIP) == 0
+        && let Some(h) = LAYERS
+            .with(|l| l.try_borrow_mut().ok().and_then(|mut l| unsafe { kept(&mut l, HDC(dc), text, sys, flags, 255) }))
     {
         return h;
     }
@@ -94,7 +118,12 @@ pub unsafe fn draw_text(dc: *mut c_void, s: *const u16, n: i32, rc: *mut windows
 }
 
 /// `draw_text` without looking for a picture. None: GDI has to do it.
-unsafe fn draw_anew(dc: *mut c_void, text: &[u16], sys: &mut windows_sys::Win32::Foundation::RECT, flags: u32) -> Option<i32> {
+unsafe fn draw_anew(
+    dc: *mut c_void,
+    text: &[u16],
+    sys: &mut windows_sys::Win32::Foundation::RECT,
+    flags: u32,
+) -> Option<i32> {
     let mut r = RECT { left: sys.left, top: sys.top, right: sys.right, bottom: sys.bottom };
     let done = KIT.with_borrow_mut(|k| {
         let k = k.get_or_insert_with(kit);
@@ -137,61 +166,122 @@ pub unsafe fn draw_text_kept(dc: *mut c_void, text: &[u16], rc: &windows_sys::Wi
 ///
 /// # Safety
 /// As `draw_text`.
-pub unsafe fn draw_text_faded(dc: *mut c_void, text: &[u16], rc: &windows_sys::Win32::Foundation::RECT, flags: u32, alpha: u8) {
-    if alpha == 0 { return; }
+pub unsafe fn draw_text_faded(
+    dc: *mut c_void,
+    text: &[u16],
+    rc: &windows_sys::Win32::Foundation::RECT,
+    flags: u32,
+    alpha: u8,
+) {
+    if alpha == 0 {
+        return;
+    }
     let done = LAYERS.with_borrow_mut(|l| unsafe { kept(l, HDC(dc), text, rc, flags, alpha) });
     if done.is_none() {
         let mut r = *rc;
         if unsafe { draw_anew(dc, text, &mut r, flags) }.is_none() {
-            unsafe { windows_sys::Win32::Graphics::Gdi::DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut r, flags) };
+            unsafe {
+                windows_sys::Win32::Graphics::Gdi::DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut r, flags)
+            };
         }
     }
 }
 
-unsafe fn kept(l: &mut Layers, dc: HDC, text: &[u16], rc: &windows_sys::Win32::Foundation::RECT, flags: u32, alpha: u8) -> Option<i32> {
+unsafe fn kept(
+    l: &mut Layers,
+    dc: HDC,
+    text: &[u16],
+    rc: &windows_sys::Win32::Foundation::RECT,
+    flags: u32,
+    alpha: u8,
+) -> Option<i32> {
     use windows::Win32::Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
     };
     let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-    if text.is_empty() || w <= 0 || h <= 0 { return Some(0); }
-    if flags & DT_SINGLELINE == 0 || flags & (DT_CALCRECT | DT_NOCLIP) != 0 || flags & !KNOWN != 0 { return None; }
+    if text.is_empty() || w <= 0 || h <= 0 {
+        return Some(0);
+    }
+    if flags & DT_SINGLELINE == 0 || flags & (DT_CALCRECT | DT_NOCLIP) != 0 || flags & !KNOWN != 0 {
+        return None;
+    }
     unsafe {
-        if GetBkMode(dc) == OPAQUE.0 as i32 { return None; }
+        if GetBkMode(dc) == OPAQUE.0 as i32 {
+            return None;
+        }
         let font = GetCurrentObject(dc, OBJ_FONT);
         let mut lf = LOGFONTW::default();
-        if GetObjectW(font, size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as *mut c_void)) == 0 { return None; }
+        if GetObjectW(font, size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as *mut c_void)) == 0 {
+            return None;
+        }
         let color = GetTextColor(dc);
         // a text that fits looks the same in any box: kept once (width 0) and put where the box wants it, so a column being
         // resized, or sliding with a panel, finds it at every width
         let mut key = (text.to_vec(), lf.lfFaceName, lf.lfHeight, lf.lfWeight, lf.lfItalic, color.0, (0, h), flags);
         let fits = l.made.get(&key).is_some_and(|m| m.1 <= w);
-        if !fits { key.6.0 = w; }
+        if !fits {
+            key.6.0 = w;
+        }
         let src = CreateCompatibleDC(Some(dc));
         l.clock += 1;
         let clock = l.clock;
         let (bmp, bw, bh, line) = match l.made.get_mut(&key) {
-            Some(m) => { m.3 = clock; (m.0, m.1, m.2, m.4) }
+            Some(m) => {
+                m.3 = clock;
+                (m.0, m.1, m.2, m.4)
+            }
             None => {
-                let Ok(k) = l.kit.get_or_insert_with(|| kit_with(D2D1_ALPHA_MODE_PREMULTIPLIED)) else { let _ = DeleteDC(src); return None };
+                let Ok(k) = l.kit.get_or_insert_with(|| kit_with(D2D1_ALPHA_MODE_PREMULTIPLIED)) else {
+                    let _ = DeleteDC(src);
+                    return None;
+                };
                 let of = SelectObject(src, font);
                 let mut need = RECT { left: 0, top: 0, right: w, bottom: h };
                 let line = draw(k, src, text, &mut need, flags | DT_CALCRECT, false);
                 // a line taller than its box spills over it (see `draw`): not from a picture the size of the box
-                let Some(line) = line.filter(|line| *line <= h) else { SelectObject(src, of); let _ = DeleteDC(src); return None };
+                let Some(line) = line.filter(|line| *line <= h) else {
+                    SelectObject(src, of);
+                    let _ = DeleteDC(src);
+                    return None;
+                };
                 let bw = w.min(need.right + 4);
-                if need.right + 4 <= w { key.6.0 = 0; }
-                let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: bw, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+                if need.right + 4 <= w {
+                    key.6.0 = 0;
+                }
+                let bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: bw,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
                 let mut bits = std::ptr::null_mut();
-                let Ok(bmp) = CreateDIBSection(Some(src), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { SelectObject(src, of); let _ = DeleteDC(src); return None };
+                let Ok(bmp) = CreateDIBSection(Some(src), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                    SelectObject(src, of);
+                    let _ = DeleteDC(src);
+                    return None;
+                };
                 let ob = SelectObject(src, bmp.into()); // a new section is all zero: transparent
                 SetBkMode(src, TRANSPARENT);
                 SetTextColor(src, color);
-                let ok = draw(k, src, text, &mut RECT { left: 0, top: 0, right: bw, bottom: h }, flags, false).is_some();
+                let ok =
+                    draw(k, src, text, &mut RECT { left: 0, top: 0, right: bw, bottom: h }, flags, false).is_some();
                 let _ = GdiFlush();
                 SelectObject(src, ob);
                 SelectObject(src, of);
-                if !ok { let _ = DeleteObject(bmp.into()); let _ = DeleteDC(src); l.kit = None; return None; }
+                if !ok {
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(src);
+                    l.kit = None;
+                    return None;
+                }
                 let size = (bw * h * 4) as usize;
                 if l.bytes + size > LAYER_BYTES {
                     // the half that has not been drawn for longest goes: what is on screen stays
@@ -200,7 +290,9 @@ unsafe fn kept(l: &mut Layers, dc: HDC, text: &[u16], rc: &windows_sys::Win32::F
                     let old = ages.get(ages.len() / 2).copied().unwrap_or(0);
                     let bytes = &mut l.bytes;
                     l.made.retain(|_, m| {
-                        if m.3 > old { return true; }
+                        if m.3 > old {
+                            return true;
+                        }
                         let _ = DeleteObject(HBITMAP(m.0 as *mut c_void).into());
                         *bytes -= (m.1 * m.2 * 4) as usize;
                         false
@@ -212,8 +304,20 @@ unsafe fn kept(l: &mut Layers, dc: HDC, text: &[u16], rc: &windows_sys::Win32::F
             }
         };
         let old = SelectObject(src, HBITMAP(bmp as *mut c_void).into());
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let x = rc.left + if flags & DT_RIGHT != 0 { w - bw } else if flags & DT_CENTER != 0 { (w - bw) / 2 } else { 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let x = rc.left
+            + if flags & DT_RIGHT != 0 {
+                w - bw
+            } else if flags & DT_CENTER != 0 {
+                (w - bw) / 2
+            } else {
+                0
+            };
         // the layered windows read their background's alpha: it stays as it was
         let keep = KeepAlpha::new(dc, &RECT { left: x, top: rc.top, right: x + bw, bottom: rc.top + bh });
         let ok = AlphaBlend(dc, x, rc.top, bw, bh, src, 0, 0, bw, bh, blend).as_bool();
@@ -264,7 +368,15 @@ unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32, kee
         None => {
             let style = if key.3 { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
             let f = unsafe {
-                k.dw.CreateTextFormat(PCWSTR(face.as_ptr()), None, DWRITE_FONT_WEIGHT(key.2 as i32), style, DWRITE_FONT_STRETCH_NORMAL, em as f32, windows::core::w!(""))
+                k.dw.CreateTextFormat(
+                    PCWSTR(face.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT(key.2 as i32),
+                    style,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    em as f32,
+                    windows::core::w!(""),
+                )
             }
             .ok()?;
             k.formats.insert(key, f.clone());
@@ -300,7 +412,11 @@ unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32, kee
             layout.SetParagraphAlignment(para).ok()?;
             if flags & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS | DT_WORD_ELLIPSIS) != 0 {
                 let sign = k.dw.CreateEllipsisTrimmingSign(&format).ok()?;
-                let granularity = if flags & DT_WORD_ELLIPSIS != 0 { DWRITE_TRIMMING_GRANULARITY_WORD } else { DWRITE_TRIMMING_GRANULARITY_CHARACTER };
+                let granularity = if flags & DT_WORD_ELLIPSIS != 0 {
+                    DWRITE_TRIMMING_GRANULARITY_WORD
+                } else {
+                    DWRITE_TRIMMING_GRANULARITY_CHARACTER
+                };
                 layout.SetTrimming(&DWRITE_TRIMMING { granularity, delimiter: 0, delimiterCount: 0 }, &sign).ok()?;
             }
         }
@@ -325,14 +441,25 @@ unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32, kee
     if flags & DT_SINGLELINE != 0 && !opaque && m.height > h {
         let line = m.height.ceil() as i32;
         let extra = line - (r.bottom - r.top);
-        let up = if flags & DT_VCENTER != 0 { extra / 2 } else if flags & DT_BOTTOM != 0 { extra } else { 0 };
+        let up = if flags & DT_VCENTER != 0 {
+            extra / 2
+        } else if flags & DT_BOTTOM != 0 {
+            extra
+        } else {
+            0
+        };
         bound.top -= up;
         bound.bottom = bound.top + line;
         unsafe { layout.SetMaxHeight(line as f32) }.ok()?;
     }
     let r = &bound;
     let c = unsafe { GetTextColor(dc) }.0;
-    let rgb = |c: u32| D2D1_COLOR_F { r: (c & 0xFF) as f32 / 255.0, g: ((c >> 8) & 0xFF) as f32 / 255.0, b: ((c >> 16) & 0xFF) as f32 / 255.0, a: 1.0 };
+    let rgb = |c: u32| D2D1_COLOR_F {
+        r: (c & 0xFF) as f32 / 255.0,
+        g: ((c >> 8) & 0xFF) as f32 / 255.0,
+        b: ((c >> 16) & 0xFF) as f32 / 255.0,
+        a: 1.0,
+    };
     let bk = unsafe { GetBkColor(dc) }.0;
     unsafe {
         let keep = if keep_alpha { KeepAlpha::new(dc, r) } else { None };
@@ -372,19 +499,27 @@ impl KeepAlpha {
             let bmp = GetCurrentObject(dc, OBJ_BITMAP);
             let mut ds = DIBSECTION::default();
             let got = GetObjectW(bmp, size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as _));
-            if got != size_of::<DIBSECTION>() as i32 { return None; }
-            if ds.dsBm.bmBitsPixel != 32 || ds.dsBm.bmBits.is_null() { return None; }
+            if got != size_of::<DIBSECTION>() as i32 {
+                return None;
+            }
+            if ds.dsBm.bmBitsPixel != 32 || ds.dsBm.bmBits.is_null() {
+                return None;
+            }
             let mut pt = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
             let _ = LPtoDP(dc, &mut pt);
             let (w, h) = (ds.dsBm.bmWidth.max(0), ds.dsBm.bmHeight.max(0));
             let x = pt[0].x.min(pt[1].x).clamp(0, w) as usize..pt[0].x.max(pt[1].x).clamp(0, w) as usize;
             let y = pt[0].y.min(pt[1].y).clamp(0, h) as usize..pt[0].y.max(pt[1].y).clamp(0, h) as usize;
-            if x.is_empty() || y.is_empty() { return None; }
+            if x.is_empty() || y.is_empty() {
+                return None;
+            }
             let (bits, stride) = (ds.dsBm.bmBits as *mut u8, ds.dsBm.bmWidthBytes as usize);
             // which way the rows run: GetObject reports a top-down DIB's height as positive too, so a pixel is set to see
             // where it lands, and both candidates are put back byte for byte
             let (px, py) = (pt[0].x, pt[0].y);
-            if px < 0 || py < 0 || px >= w || py >= h { return None; }
+            if px < 0 || py < 0 || px >= w || py >= h {
+                return None;
+            }
             let at = |row: usize| bits.add(row * stride + px as usize * 4) as *mut u32;
             let (down, up) = (at(py as usize), at((h - 1 - py) as usize));
             let _ = GdiFlush();
@@ -398,7 +533,13 @@ impl KeepAlpha {
             let bottom_up = !top_down && up.read_unaligned() & 0x00FF_FFFF == probe;
             down.write_unaligned(was_down);
             up.write_unaligned(was_up);
-            let rows = if top_down { y } else if bottom_up { h as usize - y.end..h as usize - y.start } else { return None };
+            let rows = if top_down {
+                y
+            } else if bottom_up {
+                h as usize - y.end..h as usize - y.start
+            } else {
+                return None;
+            };
             let mut k = Self { bits, stride, rows, cols: x, saved: Vec::new() };
             k.saved = k.alphas().map(|p| *p).collect();
             Some(k)
@@ -407,7 +548,9 @@ impl KeepAlpha {
 
     fn alphas(&mut self) -> impl Iterator<Item = &mut u8> {
         let (bits, stride, cols) = (self.bits, self.stride, self.cols.clone());
-        self.rows.clone().flat_map(move |y| cols.clone().map(move |x| unsafe { &mut *bits.add(y * stride + x * 4 + 3) }))
+        self.rows
+            .clone()
+            .flat_map(move |y| cols.clone().map(move |x| unsafe { &mut *bits.add(y * stride + x * 4 + 3) }))
     }
 
     fn restore(mut self) {
@@ -429,10 +572,25 @@ pub unsafe fn round_rect(dc: *mut c_void, l: i32, t: i32, r: i32, b: i32, ew: i3
         return gdi();
     }
     let Some((fill, pen)) = (unsafe { brush_and_pen(HDC(dc)) }) else { return gdi() };
-    if let (Some(c), None) = (fill, pen) && ew == eh && unsafe { round_box(dc, l, t, r, b, ew, c) } { return 1; }
+    if let (Some(c), None) = (fill, pen)
+        && ew == eh
+        && unsafe { round_box(dc, l, t, r, b, ew, c) }
+    {
+        return 1;
+    }
     let done = KIT.with_borrow_mut(|k| {
         let Ok(k) = k.get_or_insert_with(kit) else { return false };
-        unsafe { shape(k, HDC(dc), RECT { left: l, top: t, right: r, bottom: b }, ew as f32 / 2.0, eh as f32 / 2.0, fill, pen) }
+        unsafe {
+            shape(
+                k,
+                HDC(dc),
+                RECT { left: l, top: t, right: r, bottom: b },
+                ew as f32 / 2.0,
+                eh as f32 / 2.0,
+                fill,
+                pen,
+            )
+        }
     });
     if done { 1 } else { gdi() }
 }
@@ -445,53 +603,91 @@ pub unsafe fn round_rect(dc: *mut c_void, l: i32, t: i32, r: i32, b: i32, ew: i3
 /// `dc` a valid DC.
 pub unsafe fn round_box(dc: *mut c_void, l: i32, t: i32, r: i32, b: i32, d: i32, color: u32) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
-        CreateSolidBrush, DeleteDC, DeleteObject, FillRect, SelectObject,
+        AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+        CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, SelectObject,
     };
     thread_local! { static CORNERS: RefCell<HashMap<(i32, u32), isize>> = RefCell::default(); }
     let side = (d + 1) / 2; // of one corner, whole pixels
-    if side < 1 || side > 64 || r - l < 2 * side || b - t < 2 * side { return false; }
+    if side < 1 || side > 64 || r - l < 2 * side || b - t < 2 * side {
+        return false;
+    }
     unsafe {
         let src = CreateCompatibleDC(dc);
-        if src.is_null() { return false; }
+        if src.is_null() {
+            return false;
+        }
         let bmp = CORNERS.with_borrow_mut(|m| {
-            if let Some(&b) = m.get(&(d, color)) { return b; }
+            if let Some(&b) = m.get(&(d, color)) {
+                return b;
+            }
             // colours in movement make new ones at each step
-            if m.len() > 200 { for (_, b) in m.drain() { DeleteObject(b as _); } }
+            if m.len() > 200 {
+                for (_, b) in m.drain() {
+                    DeleteObject(b as _);
+                }
+            }
             let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 2 * side, biHeight: -2 * side, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 2 * side,
+                biHeight: -2 * side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
             let mut bits = std::ptr::null_mut();
             let b = CreateDIBSection(src, &bi, 0, &mut bits, std::ptr::null_mut(), 0);
-            if b.is_null() || bits.is_null() { return 0; }
+            if b.is_null() || bits.is_null() {
+                return 0;
+            }
             let px = std::slice::from_raw_parts_mut(bits as *mut u32, (4 * side * side) as usize);
             let rad = d as f32 / 2.0;
             for y in 0..side {
                 for x in 0..side {
                     // how much of the pixel lies inside the circle, by 8 x 8 points
-                    let hit = (0..64).filter(|i| {
-                        let (dx, dy) = (rad - x as f32 - ((i % 8) as f32 + 0.5) / 8.0, rad - y as f32 - ((i / 8) as f32 + 0.5) / 8.0);
-                        dx <= 0.0 || dy <= 0.0 || dx * dx + dy * dy <= rad * rad
-                    }).count() as u32;
+                    let hit = (0..64)
+                        .filter(|i| {
+                            let (dx, dy) = (
+                                rad - x as f32 - ((i % 8) as f32 + 0.5) / 8.0,
+                                rad - y as f32 - ((i / 8) as f32 + 0.5) / 8.0,
+                            );
+                            dx <= 0.0 || dy <= 0.0 || dx * dx + dy * dy <= rad * rad
+                        })
+                        .count() as u32;
                     let a = (hit * 255 + 32) / 64;
                     let ch = |v: u32| ((v & 255) * a + 127) / 255;
                     let v = a << 24 | ch(color) << 16 | ch(color >> 8) << 8 | ch(color >> 16);
                     let (mx, my) = (2 * side - 1 - x, 2 * side - 1 - y);
-                    for (x, y) in [(x, y), (mx, y), (x, my), (mx, my)] { px[(y * 2 * side + x) as usize] = v; }
+                    for (x, y) in [(x, y), (mx, y), (x, my), (mx, my)] {
+                        px[(y * 2 * side + x) as usize] = v;
+                    }
                 }
             }
             m.insert((d, color), b as isize);
             b as isize
         });
-        if bmp == 0 { DeleteDC(src); return false; }
+        if bmp == 0 {
+            DeleteDC(src);
+            return false;
+        }
         let keep = KeepAlpha::new(HDC(dc), &RECT { left: l, top: t, right: r, bottom: b });
         let brush = CreateSolidBrush(color);
-        for (l, t, r, b) in [(l + side, t, r - side, t + side), (l, t + side, r, b - side), (l + side, b - side, r - side, b)] {
+        for (l, t, r, b) in
+            [(l + side, t, r - side, t + side), (l, t + side, r, b - side), (l + side, b - side, r - side, b)]
+        {
             FillRect(dc, &windows_sys::Win32::Foundation::RECT { left: l, top: t, right: r, bottom: b }, brush);
         }
         DeleteObject(brush as _);
         let old = SelectObject(src, bmp as _);
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        for (x, y, sx, sy) in [(l, t, 0, 0), (r - side, t, side, 0), (l, b - side, 0, side), (r - side, b - side, side, side)] {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        for (x, y, sx, sy) in
+            [(l, t, 0, 0), (r - side, t, side, 0), (l, b - side, 0, side), (r - side, b - side, side, side)]
+        {
             AlphaBlend(dc, x, y, side, side, src, sx, sy, side, side, blend);
         }
         keep.map(KeepAlpha::restore);
@@ -509,7 +705,9 @@ unsafe fn brush_and_pen(dc: HDC) -> Option<(Option<u32>, Option<(u32, f32)>)> {
             Some(GetDCBrushColor(dc).0)
         } else {
             let mut lb = LOGBRUSH::default();
-            if GetObjectW(brush, size_of::<LOGBRUSH>() as i32, Some(&mut lb as *mut _ as _)) == 0 { return None; }
+            if GetObjectW(brush, size_of::<LOGBRUSH>() as i32, Some(&mut lb as *mut _ as _)) == 0 {
+                return None;
+            }
             match lb.lbStyle {
                 BS_SOLID => Some(lb.lbColor.0),
                 BS_NULL => None,
@@ -521,7 +719,9 @@ unsafe fn brush_and_pen(dc: HDC) -> Option<(Option<u32>, Option<(u32, f32)>)> {
             Some((GetDCPenColor(dc).0, 1.0))
         } else {
             let mut lp = LOGPEN::default();
-            if GetObjectW(pen, size_of::<LOGPEN>() as i32, Some(&mut lp as *mut _ as _)) == 0 { return None; } // an extended pen
+            if GetObjectW(pen, size_of::<LOGPEN>() as i32, Some(&mut lp as *mut _ as _)) == 0 {
+                return None;
+            } // an extended pen
             match PEN_STYLE(lp.lopnStyle as i32) {
                 PS_NULL => None,
                 PS_SOLID | PS_INSIDEFRAME => Some((lp.lopnColor.0, lp.lopnWidth.x.max(1) as f32)),
@@ -533,7 +733,12 @@ unsafe fn brush_and_pen(dc: HDC) -> Option<(Option<u32>, Option<(u32, f32)>)> {
 }
 
 unsafe fn shape(k: &mut Kit, dc: HDC, r: RECT, rx: f32, ry: f32, fill: Option<u32>, pen: Option<(u32, f32)>) -> bool {
-    let rgb = |c: u32| D2D1_COLOR_F { r: (c & 0xFF) as f32 / 255.0, g: ((c >> 8) & 0xFF) as f32 / 255.0, b: ((c >> 16) & 0xFF) as f32 / 255.0, a: 1.0 };
+    let rgb = |c: u32| D2D1_COLOR_F {
+        r: (c & 0xFF) as f32 / 255.0,
+        g: ((c >> 8) & 0xFF) as f32 / 255.0,
+        b: ((c >> 16) & 0xFF) as f32 / 255.0,
+        a: 1.0,
+    };
     let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
     // the outline lies inside the box, as GDI's does: half a pen in from every side
     let half = pen.map_or(0.0, |p| p.1 / 2.0);
@@ -544,7 +749,9 @@ unsafe fn shape(k: &mut Kit, dc: HDC, r: RECT, rx: f32, ry: f32, fill: Option<u3
     };
     unsafe {
         let keep = KeepAlpha::new(dc, &r);
-        if k.rt.BindDC(dc, &r).is_err() { return false; }
+        if k.rt.BindDC(dc, &r).is_err() {
+            return false;
+        }
         k.rt.BeginDraw();
         k.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         let mut ok = true;
@@ -587,7 +794,14 @@ mod tests {
             let made = |text: &str, flags: u32| {
                 let t: Vec<u16> = text.encode_utf16().collect();
                 let before = LAYERS.with_borrow(|l| l.made.len());
-                for w in 200..260 { draw_text_kept(dc, &t, &RECT { left: 0, top: 0, right: w, bottom: 40 }, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | flags); }
+                for w in 200..260 {
+                    draw_text_kept(
+                        dc,
+                        &t,
+                        &RECT { left: 0, top: 0, right: w, bottom: 40 },
+                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | flags,
+                    );
+                }
                 LAYERS.with_borrow(|l| l.made.len()) - before
             };
             assert_eq!(made("curto", 0), 1);
@@ -603,7 +817,14 @@ mod tests {
         let draw = |d: i32, kept: bool| unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
             let mut bits = std::ptr::null_mut();
             let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
             let ob = SelectObject(dc, bmp);
@@ -612,7 +833,15 @@ mod tests {
                 assert!(round_box(dc, 3, 4, 50, 34, d, 0x0020_80F0));
             } else {
                 let r = RECT { left: 3, top: 4, right: 50, bottom: 34 };
-                assert!(shape(&mut kit().unwrap(), HDC(dc), r, d as f32 / 2.0, d as f32 / 2.0, Some(0x0020_80F0), None));
+                assert!(shape(
+                    &mut kit().unwrap(),
+                    HDC(dc),
+                    r,
+                    d as f32 / 2.0,
+                    d as f32 / 2.0,
+                    Some(0x0020_80F0),
+                    None
+                ));
             }
             let _ = GdiFlush();
             let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
@@ -636,7 +865,14 @@ mod tests {
         let draw = |text: &str, align: u32, color: u32, kept: bool| unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
             let mut bits = std::ptr::null_mut();
             let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
             SelectObject(dc, bmp);
@@ -653,23 +889,39 @@ mod tests {
             let mut r = RECT { left: 10, top: 2, right: 150, bottom: 28 };
             if kept {
                 draw_text_kept(dc, &t, &r, flags | align); // makes the picture
-                FillRect(dc, &all, { let b = CreateSolidBrush(0x0030_2820); b });
+                FillRect(dc, &all, {
+                    let b = CreateSolidBrush(0x0030_2820);
+                    b
+                });
                 draw_text_kept(dc, &t, &r, flags | align); // uses it
             } else {
                 draw_text(dc, t.as_ptr(), t.len() as i32, &mut r, flags | align);
             }
             GdiFlush();
-            let px: Vec<u32> = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|p| p & 0xFF_FFFF).collect();
+            let px: Vec<u32> = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize)
+                .iter()
+                .map(|p| p & 0xFF_FFFF)
+                .collect();
             SelectObject(dc, of);
             DeleteObject(font);
             DeleteDC(dc);
             DeleteObject(bmp);
             px
         };
-        for (text, align, color) in [("Relatório gq.pdf", 0, 0xF0F0F0), ("um nome bem comprido que nao cabe na coluna", 0, 0xF0F0F0), ("12,4 MB", DT_RIGHT, 0x80A0FF), ("M", DT_CENTER, 0x101010)] {
+        for (text, align, color) in [
+            ("Relatório gq.pdf", 0, 0xF0F0F0),
+            ("um nome bem comprido que nao cabe na coluna", 0, 0xF0F0F0),
+            ("12,4 MB", DT_RIGHT, 0x80A0FF),
+            ("M", DT_CENTER, 0x101010),
+        ] {
             let (a, b) = (draw(text, align, color, false), draw(text, align, color, true));
             assert!(a.iter().any(|&p| p != a[0]), "{text}: nothing drawn");
-            let worst = a.iter().zip(&b).flat_map(|(x, y)| [0, 8, 16].map(|s| ((x >> s & 255) as i32 - (y >> s & 255) as i32).abs())).max().unwrap();
+            let worst = a
+                .iter()
+                .zip(&b)
+                .flat_map(|(x, y)| [0, 8, 16].map(|s| ((x >> s & 255) as i32 - (y >> s & 255) as i32).abs()))
+                .max()
+                .unwrap();
             assert!(worst <= 3, "{text}: off by {worst}");
         }
     }
@@ -682,7 +934,14 @@ mod tests {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             let (w, h) = (160, 48);
             let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
             let mut bits = std::ptr::null_mut();
             let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
             SelectObject(dc, bmp);
@@ -694,7 +953,10 @@ mod tests {
             let t: Vec<u16> = text.encode_utf16().collect();
             let mut r = windows_sys::Win32::Foundation::RECT { left: 4, top, right: 156, bottom };
             draw_text(dc, t.as_ptr(), t.len() as i32, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            let out = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>();
+            let out = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize)
+                .iter()
+                .map(|p| p & 0xFF_FFFF)
+                .collect::<Vec<_>>();
             DeleteObject(font);
             DeleteObject(bmp);
             DeleteDC(dc);

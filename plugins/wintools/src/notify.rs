@@ -137,7 +137,11 @@ fn geometry(body: &str, button: bool) -> Geo {
     let (tf, bf, _) = fonts();
     let dc = unsafe { GetDC(null_mut()) };
     let th = draw::height(dc, "Ag", cx - 2 * pad, &tf, DT_SINGLELINE);
-    let bh = if body.is_empty() { 0 } else { draw::height(dc, body, cx - 2 * pad, &bf, DT_WORDBREAK | DT_EDITCONTROL).min(px(84)) };
+    let bh = if body.is_empty() {
+        0
+    } else {
+        draw::height(dc, body, cx - 2 * pad, &bf, DT_WORDBREAK | DT_EDITCONTROL).min(px(84))
+    };
     unsafe { ReleaseDC(null_mut(), dc) };
     let close = RECT { left: cx - px(42), top: px(8), right: cx - px(8), bottom: px(40) };
     let title = RECT { left: pad, top: px(46), right: cx - pad, bottom: px(46) + th };
@@ -162,7 +166,14 @@ fn paint_card(dc: HDC, r: RECT, c: &Card) {
         draw::fill(dc, &RECT { bottom: r.top + 1, ..r }, p.line);
     }
     draw::icon(dc, px(18), px(16), px(16));
-    draw::text(dc, "WinRust", RECT { left: px(42), top: px(12), right: px(260), bottom: px(36) }, p.dim, &sf, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw::text(
+        dc,
+        "WinRust",
+        RECT { left: px(42), top: px(12), right: px(260), bottom: px(36) },
+        p.dim,
+        &sf,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
     if c.hover {
         if c.hot == Hot::Close {
             draw::round(dc, &c.geo.close, px(10), anim::mix(back, p.text, 0.1), None);
@@ -170,12 +181,26 @@ fn paint_card(dc: HDC, r: RECT, c: &Card) {
         draw::glyph(dc, "\u{E8BB}", c.geo.close, p.dim, 8);
     }
     draw::text(dc, &c.title, c.geo.title, p.text, &tf, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    draw::text(dc, &c.body, c.geo.body, anim::mix(p.text, back, 0.25), &bf, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+    draw::text(
+        dc,
+        &c.body,
+        c.geo.body,
+        anim::mix(p.text, back, 0.25),
+        &bf,
+        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+    );
     if let Some(b) = c.geo.button {
         let ink = draw::on(p.accent);
         let fill = if c.hot == Hot::Button { anim::mix(p.accent, ink, 0.14) } else { p.accent };
         draw::round(dc, &b, px(10), fill, None);
-        draw::text(dc, t!("Открыть", "Open"), b, ink, &Font::new("Segoe UI", 10, 600), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw::text(
+            dc,
+            t!("Открыть", "Open"),
+            b,
+            ink,
+            &Font::new("Segoe UI", 10, 600),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
     }
     // the time left, shrinking; it waits while the pointer is over the card
     let bar = RECT { top: r.bottom - px(3), ..r };
@@ -231,11 +256,23 @@ fn resting(h: HWND, y: i32) -> i32 {
 }
 
 fn tick(h: HWND) {
-    let Some((phase, since, last, x, y, hover)) = CARD.with_borrow(|c| c.as_ref().map(|c| (c.phase, c.since, c.last, c.x, c.y, c.hover))) else { return };
+    let Some((phase, since, last, x, y, hover)) =
+        CARD.with_borrow(|c| c.as_ref().map(|c| (c.phase, c.since, c.last, c.x, c.y, c.hover)))
+    else {
+        return;
+    };
     let ms = since.elapsed().as_secs_f32() * 1000.0;
     let moving = anim::enabled();
     let place = |dx: f32, alpha: f32| unsafe {
-        SetWindowPos(h, null_mut(), x + (dx * px(1) as f32) as i32, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(
+            h,
+            null_mut(),
+            x + (dx * px(1) as f32) as i32,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         SetLayeredWindowAttributes(h, 0, (alpha.clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
     };
     match phase {
@@ -264,10 +301,12 @@ fn tick(h: HWND) {
                 c.shown >= LIFE_MS
             });
             let to = resting(h, y);
-            let now = CARD.with_borrow_mut(|c| c.as_mut().map_or(y, |c| {
-                c.y = c.fall.to(to.max(c.y) as f32, winrust_common::motion::MEDIUM).round() as i32;
-                c.y
-            }));
+            let now = CARD.with_borrow_mut(|c| {
+                c.as_mut().map_or(y, |c| {
+                    c.y = c.fall.to(to.max(c.y) as f32, winrust_common::motion::MEDIUM).round() as i32;
+                    c.y
+                })
+            });
             if now != y {
                 unsafe { SetWindowPos(h, null_mut(), x, now, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
                 winrust_common::motion::frame(h, 1);
@@ -304,7 +343,9 @@ fn hit(c: &Card, at: (i32, i32)) -> Hot {
 unsafe extern "system" fn toast_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return 1,
-        WM_PAINT => draw::paint(h, |dc, r| CARD.with_borrow(|c| c.as_ref().map(|c| paint_card(dc, r, c))).unwrap_or(())),
+        WM_PAINT => {
+            draw::paint(h, |dc, r| CARD.with_borrow(|c| c.as_ref().map(|c| paint_card(dc, r, c))).unwrap_or(()))
+        }
         WM_TIMER => tick(h),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_MOUSEMOVE => {
@@ -335,7 +376,10 @@ unsafe extern "system" fn toast_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { InvalidateRect(h, null(), 0) };
         }
         WM_LBUTTONUP => {
-            let Some((hot, open)) = CARD.with_borrow(|c| c.as_ref().map(|c| (hit(c, draw::point(lp)), c.open.clone()))) else { return 0 };
+            let Some((hot, open)) = CARD.with_borrow(|c| c.as_ref().map(|c| (hit(c, draw::point(lp)), c.open.clone())))
+            else {
+                return 0;
+            };
             if hot != Hot::Close {
                 if let Some(o) = open {
                     open_target(h, &o);
@@ -364,7 +408,15 @@ fn toast(title: &str, body: &str, open: Option<String>) {
         highest = Some(highest.map_or(r.top, |t| t.min(r.top)));
     }
     let geo = geometry(body, open.is_some());
-    let h = window("wintools-toast", title, WIDTH, 100, toast_proc, WS_POPUP, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED);
+    let h = window(
+        "wintools-toast",
+        title,
+        WIDTH,
+        100,
+        toast_proc,
+        WS_POPUP,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+    );
     let p = pal();
     let rounded = unsafe {
         let (round, border) = (2u32, p.line);
@@ -382,7 +434,22 @@ fn toast(title: &str, body: &str, open: Option<String>) {
     let now = Instant::now();
     let mut fall = winrust_common::motion::Slide::NEW;
     fall.to(y as f32, 0.0);
-    CARD.set(Some(Card { fall, title: title.into(), body: body.into(), open, geo, phase: Phase::In, since: now, last: now, shown: 0.0, x, y, hover: false, hot: Hot::None, rounded }));
+    CARD.set(Some(Card {
+        fall,
+        title: title.into(),
+        body: body.into(),
+        open,
+        geo,
+        phase: Phase::In,
+        since: now,
+        last: now,
+        shown: 0.0,
+        x,
+        y,
+        hover: false,
+        hot: Hot::None,
+        rounded,
+    }));
     unsafe {
         SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
         SetWindowPos(h, HWND_TOPMOST, x + px(24), y, px(WIDTH), geo.height, SWP_NOACTIVATE);
@@ -390,7 +457,9 @@ fn toast(title: &str, body: &str, open: Option<String>) {
         winrust_common::motion::frame(h, 1);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) { continue; }
+            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) {
+                continue;
+            }
             DispatchMessageW(&m);
         }
     }
@@ -432,7 +501,12 @@ pub fn entries(all: &str, today: &str, yesterday: &str) -> Vec<Entry> {
             out.push(Entry::Day(date_label(date, today, yesterday)));
         }
         let (title, text, open) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
-        out.push(Entry::Note { time: time.get(11..).unwrap_or(time).into(), title: title.into(), text: text.into(), open: open.into() });
+        out.push(Entry::Note {
+            time: time.get(11..).unwrap_or(time).into(),
+            title: title.into(),
+            text: text.into(),
+            open: open.into(),
+        });
     }
     out
 }
@@ -465,8 +539,22 @@ fn paint_centre(h: HWND, dc: HDC, r: RECT) {
     draw::fill(dc, &r, p.bg);
     let title = Font::new("Segoe UI", 18, 600);
     let ui = Font::new("Segoe UI", 10, 400);
-    draw::text(dc, t!("Уведомления", "Notifications"), RECT { left: px(24), top: px(14), right: r.right - px(24), bottom: px(62) }, p.text, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    draw::text(dc, t!("Не беспокоить", "Do not disturb"), RECT { left: px(24), right: pill.left - px(10), ..area }, p.text, &ui, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw::text(
+        dc,
+        t!("Уведомления", "Notifications"),
+        RECT { left: px(24), top: px(14), right: r.right - px(24), bottom: px(62) },
+        p.text,
+        &title,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    draw::text(
+        dc,
+        t!("Не беспокоить", "Do not disturb"),
+        RECT { left: px(24), right: pill.left - px(10), ..area },
+        p.text,
+        &ui,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
     let k = winrust_common::motion::blade(KNOB.get());
     let mix = anim::mix;
     let tall = pill.bottom - pill.top;
@@ -474,7 +562,13 @@ fn paint_centre(h: HWND, dc: HDC, r: RECT) {
     let d = tall - px(8) + if HOT.get() == 1 { px(2) } else { 0 };
     let kx = pill.left + px(4) + (((pill.right - pill.left) - px(8) - d) as f32 * k) as i32;
     let ky = (pill.top + pill.bottom - d) / 2;
-    draw::round(dc, &RECT { left: kx, top: ky, right: kx + d, bottom: ky + d }, d, mix(p.dim, draw::on(p.accent), k), None);
+    draw::round(
+        dc,
+        &RECT { left: kx, top: ky, right: kx + d, bottom: ky + d },
+        d,
+        mix(p.dim, draw::on(p.accent), k),
+        None,
+    );
     if HOT.get() == 2 {
         draw::round(dc, &clear, px(12), p.hover, None);
     }
@@ -482,9 +576,23 @@ fn paint_centre(h: HWND, dc: HDC, r: RECT) {
     if ENTRIES.with_borrow(Vec::is_empty) {
         let mid = (px(HEAD) + r.bottom) / 2;
         draw::glyph(dc, "\u{EA8F}", RECT { top: mid - px(90), bottom: mid - px(20), ..r }, mix(p.dim, p.bg, 0.3), 32);
-        draw::text(dc, t!("Уведомлений нет", "No notifications"), RECT { top: mid - px(10), bottom: mid + px(18), ..r }, p.text, &Font::new("Segoe UI", 13, 600), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw::text(
+            dc,
+            t!("Уведомлений нет", "No notifications"),
+            RECT { top: mid - px(10), bottom: mid + px(18), ..r },
+            p.text,
+            &Font::new("Segoe UI", 13, 600),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
         let sub = t!("Здесь появятся уведомления WinRust", "WinRust notifications will appear here");
-        draw::text(dc, sub, RECT { top: mid + px(20), bottom: mid + px(44), ..r }, p.dim, &ui, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw::text(
+            dc,
+            sub,
+            RECT { top: mid + px(20), bottom: mid + px(44), ..r },
+            p.dim,
+            &ui,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
     }
 }
 
@@ -495,7 +603,14 @@ fn draw_entry(d: &DRAWITEMSTRUCT) {
         let p = pal();
         draw::fill(dc, &r, p.bg);
         match e {
-            Entry::Day(s) => draw::text(dc, &s, RECT { left: r.left + px(6), top: r.top + px(12), ..r }, p.dim, &Font::new("Segoe UI", 10, 600), DT_LEFT | DT_VCENTER | DT_SINGLELINE),
+            Entry::Day(s) => draw::text(
+                dc,
+                &s,
+                RECT { left: r.left + px(6), top: r.top + px(12), ..r },
+                p.dim,
+                &Font::new("Segoe UI", 10, 600),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            ),
             Entry::Note { time, title, text, open } => {
                 let card = RECT { top: r.top + px(4), bottom: r.bottom - px(4), right: r.right - px(4), ..r };
                 draw::round(dc, &card, px(16), draw::card(), Some(if selected { p.accent } else { p.line }));
@@ -503,16 +618,48 @@ fn draw_entry(d: &DRAWITEMSTRUCT) {
                 let small = Font::new("Segoe UI", 9, 400);
                 let tw = draw::width(dc, &time, &small);
                 let row = RECT { top: card.top + px(12), bottom: card.top + px(36), ..card };
-                draw::text(dc, &time, RECT { left: card.right - px(16) - tw, right: card.right - px(16), ..row }, p.dim, &small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                draw::text(
+                    dc,
+                    &time,
+                    RECT { left: card.right - px(16) - tw, right: card.right - px(16), ..row },
+                    p.dim,
+                    &small,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
                 let x = card.left + px(62);
                 let head = RECT { left: x, right: card.right - px(28) - tw, ..row };
-                draw::text(dc, &title, head, p.text, &Font::new("Segoe UI", 10, 600), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw::text(
+                    dc,
+                    &title,
+                    head,
+                    p.text,
+                    &Font::new("Segoe UI", 10, 600),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
                 let right = if open.is_empty() { card.right - px(16) } else { card.right - px(42) };
                 let body = RECT { left: x, top: card.top + px(38), right, bottom: card.bottom - px(10) };
-                draw::text(dc, &text, body, anim::mix(p.text, p.bg, 0.3), &Font::new("Segoe UI", 10, 400), DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+                draw::text(
+                    dc,
+                    &text,
+                    body,
+                    anim::mix(p.text, p.bg, 0.3),
+                    &Font::new("Segoe UI", 10, 400),
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                );
                 if !open.is_empty() {
                     // double click opens it
-                    draw::glyph(dc, "\u{E8A7}", RECT { left: card.right - px(38), top: card.bottom - px(34), right: card.right - px(12), bottom: card.bottom - px(10) }, p.dim, 9);
+                    draw::glyph(
+                        dc,
+                        "\u{E8A7}",
+                        RECT {
+                            left: card.right - px(38),
+                            top: card.bottom - px(34),
+                            right: card.right - px(12),
+                            bottom: card.bottom - px(10),
+                        },
+                        p.dim,
+                        9,
+                    );
                 }
             }
         }
@@ -554,7 +701,13 @@ fn knob_step(h: HWND) {
     let target = if quiet() { 1.0 } else { 0.0 };
     let now = winrust_common::motion::now();
     let dt = now.saturating_sub(KNOB_T.replace(now)) as f32;
-    let k = winrust_common::motion::step(KNOB.get(), target, dt, winrust_common::motion::QUICK, winrust_common::motion::QUICK);
+    let k = winrust_common::motion::step(
+        KNOB.get(),
+        target,
+        dt,
+        winrust_common::motion::QUICK,
+        winrust_common::motion::QUICK,
+    );
     KNOB.set(k);
     let (area, ..) = controls(h);
     unsafe {
@@ -594,7 +747,13 @@ unsafe extern "system" fn centre_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEMOVE => {
             let at = draw::point(lp);
             let (area, _, clear) = controls(h);
-            let hot = if draw::inside(&area, at) { 1 } else if draw::inside(&clear, at) { 2 } else { 0 };
+            let hot = if draw::inside(&area, at) {
+                1
+            } else if draw::inside(&clear, at) {
+                2
+            } else {
+                0
+            };
             if hot != 0 {
                 draw::hand();
             }
@@ -610,7 +769,9 @@ unsafe extern "system" fn centre_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONUP => match HOT.get() {
             1 => toggle_quiet(h),
-            2 if !ENTRIES.with_borrow(Vec::is_empty) && confirm(h, t!("Удалить все уведомления?", "Delete all notifications?")) => {
+            2 if !ENTRIES.with_borrow(Vec::is_empty)
+                && confirm(h, t!("Удалить все уведомления?", "Delete all notifications?")) =>
+            {
                 if let Some(p) = history() {
                     let _ = std::fs::remove_file(p);
                 }
@@ -667,11 +828,22 @@ mod tests {
     fn groups_by_day_newest_first() {
         let all = "2026-12-12 10:00\tOld\tx\n2026-12-13 09:00\tY\ty\tC:\\a\n2026-12-14 08:00\tNew\tz\t\n";
         let e = entries(all, "2026-12-14", "2026-12-13");
-        let note = |t: &str, ti: &str, x: &str, o: &str| Entry::Note { time: t.into(), title: ti.into(), text: x.into(), open: o.into() };
-        assert_eq!(e, [
-            Entry::Day("Сегодня".into()), note("08:00", "New", "z", ""),
-            Entry::Day("Вчера".into()), note("09:00", "Y", "y", "C:\\a"),
-            Entry::Day("12.12.2026".into()), note("10:00", "Old", "x", ""),
-        ]);
+        let note = |t: &str, ti: &str, x: &str, o: &str| Entry::Note {
+            time: t.into(),
+            title: ti.into(),
+            text: x.into(),
+            open: o.into(),
+        };
+        assert_eq!(
+            e,
+            [
+                Entry::Day("Сегодня".into()),
+                note("08:00", "New", "z", ""),
+                Entry::Day("Вчера".into()),
+                note("09:00", "Y", "y", "C:\\a"),
+                Entry::Day("12.12.2026".into()),
+                note("10:00", "Old", "x", ""),
+            ]
+        );
     }
 }

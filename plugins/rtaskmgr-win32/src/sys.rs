@@ -48,7 +48,16 @@ pub fn services() -> Vec<Svc> {
         let (mut need, mut cnt, mut resume) = (0u32, 0u32, 0u32);
         let enumerate = |buf: *mut u8, len: u32, need: &mut u32, cnt: &mut u32, resume: &mut u32| {
             EnumServicesStatusExW(
-                scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, len, need, cnt, resume, std::ptr::null(),
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                buf,
+                len,
+                need,
+                cnt,
+                resume,
+                std::ptr::null(),
             )
         };
         enumerate(null_mut(), 0, &mut need, &mut cnt, &mut resume); // узнаём нужный размер
@@ -111,13 +120,27 @@ fn with_proc<T>(pid: u32, access: u32, f: impl FnOnce(HANDLE) -> T) -> Option<T>
     }
 }
 
-pub static PRIORITIES: std::sync::LazyLock<[(&'static str, u32); 5]> = std::sync::LazyLock::new(|| [
-    (t!("Низкий", "Low", ja: "低", pt: "Baixa", zh: "低", es: "Baja", de: "Niedrig", fr: "Faible", tr: "Düşük", tw: "低"), IDLE_PRIORITY_CLASS),
-    (t!("Ниже среднего", "Below normal", ja: "通常以下", pt: "Abaixo do normal", zh: "低于正常", es: "Por debajo de lo normal", de: "Niedriger als normal", fr: "Inférieure à la normale", tr: "Normalin altında", tw: "低於標準"), BELOW_NORMAL_PRIORITY_CLASS),
-    (t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "기본"), NORMAL_PRIORITY_CLASS),
-    (t!("Выше среднего", "Above normal", ja: "通常以上", pt: "Acima do normal", zh: "高于正常", es: "Por encima de lo normal", de: "Höher als normal", fr: "Supérieure à la normale", tr: "Normalin üstünde", tw: "高於標準"), ABOVE_NORMAL_PRIORITY_CLASS),
-    (t!("Высокий", "High", ja: "高", pt: "Alta", zh: "高", es: "Alta", de: "Hoch", fr: "Élevée", tr: "Yüksek", tw: "高"), HIGH_PRIORITY_CLASS),
-]);
+pub static PRIORITIES: std::sync::LazyLock<[(&'static str, u32); 5]> = std::sync::LazyLock::new(|| {
+    [
+        (
+            t!("Низкий", "Low", ja: "低", pt: "Baixa", zh: "低", es: "Baja", de: "Niedrig", fr: "Faible", tr: "Düşük", tw: "低"),
+            IDLE_PRIORITY_CLASS,
+        ),
+        (
+            t!("Ниже среднего", "Below normal", ja: "通常以下", pt: "Abaixo do normal", zh: "低于正常", es: "Por debajo de lo normal", de: "Niedriger als normal", fr: "Inférieure à la normale", tr: "Normalin altında", tw: "低於標準"),
+            BELOW_NORMAL_PRIORITY_CLASS,
+        ),
+        (t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "기본"), NORMAL_PRIORITY_CLASS),
+        (
+            t!("Выше среднего", "Above normal", ja: "通常以上", pt: "Acima do normal", zh: "高于正常", es: "Por encima de lo normal", de: "Höher als normal", fr: "Supérieure à la normale", tr: "Normalin üstünde", tw: "高於標準"),
+            ABOVE_NORMAL_PRIORITY_CLASS,
+        ),
+        (
+            t!("Высокий", "High", ja: "高", pt: "Alta", zh: "高", es: "Alta", de: "Hoch", fr: "Élevée", tr: "Yüksek", tw: "高"),
+            HIGH_PRIORITY_CLASS,
+        ),
+    ]
+});
 
 pub fn set_priority(pid: u32, class: u32) -> bool {
     with_proc(pid, PROCESS_SET_INFORMATION, |h| unsafe { SetPriorityClass(h, class) != 0 }).unwrap_or(false)
@@ -176,9 +199,11 @@ unsafe extern "system" {
 }
 
 pub fn suspend(pid: u32, on: bool) -> bool {
-    with_proc(pid, 0x0800 /*PROCESS_SUSPEND_RESUME*/, |h| unsafe {
-        (if on { NtSuspendProcess(h) } else { NtResumeProcess(h) }) >= 0
-    })
+    with_proc(
+        pid,
+        0x0800, /*PROCESS_SUSPEND_RESUME*/
+        |h| unsafe { (if on { NtSuspendProcess(h) } else { NtResumeProcess(h) }) >= 0 },
+    )
     .unwrap_or(false)
 }
 
@@ -191,14 +216,28 @@ pub fn is_admin() -> bool {
 /// с правами администратора и без окна UAC. false — задачи нет или она не запустилась.
 pub fn run_elevated_task() -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("schtasks").args(["/run", "/tn", "rtaskmgr"]).creation_flags(0x0800_0000).status().is_ok_and(|s| s.success())
+    std::process::Command::new("schtasks")
+        .args(["/run", "/tn", "rtaskmgr"])
+        .creation_flags(0x0800_0000)
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Запускает себя заново с запросом UAC и аргументами `args`. true — пользователь согласился.
 pub fn relaunch_as_admin(args: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let (verb, path, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
-    unsafe { winapi::um::shellapi::ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), params.as_ptr(), std::ptr::null(), 1) as usize > 32 }
+    unsafe {
+        winapi::um::shellapi::ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            path.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            1,
+        ) as usize
+            > 32
+    }
 }
 
 // ---------- системный диспетчер задач ----------
@@ -213,13 +252,28 @@ pub fn taskmgr_args(args: &[String]) -> Option<String> {
 /// Создаёт процесс под отладкой и сразу отпускает: такой запуск проходит мимо IFEO "Debugger".
 /// Возвращает (дескриптор процесса, код ошибки CreateProcess).
 fn spawn_past_ifeo(exe: &str, cmdline: &str) -> Result<HANDLE, u32> {
-    use winapi::um::{debugapi::DebugActiveProcessStop, processthreadsapi::*, winbase::{DEBUG_ONLY_THIS_PROCESS, DebugSetProcessKillOnExit}};
+    use winapi::um::{
+        debugapi::DebugActiveProcessStop,
+        processthreadsapi::*,
+        winbase::{DEBUG_ONLY_THIS_PROCESS, DebugSetProcessKillOnExit},
+    };
     unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let mut cmd = wide(cmdline);
-        let ok = CreateProcessW(wide(exe).as_ptr(), cmd.as_mut_ptr(), null_mut(), null_mut(), 0, DEBUG_ONLY_THIS_PROCESS, null_mut(), null_mut(), &mut si, &mut pi);
+        let ok = CreateProcessW(
+            wide(exe).as_ptr(),
+            cmd.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            0,
+            DEBUG_ONLY_THIS_PROCESS,
+            null_mut(),
+            null_mut(),
+            &mut si,
+            &mut pi,
+        );
         if ok == 0 {
             return Err(GetLastError());
         }
@@ -251,19 +305,25 @@ unsafe extern "system" {
     fn DwmSetWindowAttribute(h: winapi::shared::windef::HWND, attr: u32, v: *const std::ffi::c_void, size: u32) -> i32;
 }
 
-
 /// Тёмная/светлая рамка и заголовок окна.
 pub fn set_dark_titlebar(h: winapi::shared::windef::HWND, dark: bool) {
     let v = dark as i32;
-    unsafe { DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &v as *const i32 as *const _, 4) };
+    unsafe {
+        DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &v as *const i32 as *const _, 4)
+    };
 }
 
 /// Заголовки видимых окон верхнего уровня по PID (без окон-владельцев и без пустых заголовков).
 /// `InternalGetWindowText` everywhere here: the plain one sends the window a message, and one of our own windows may be waiting
 /// for this very reading.
 pub fn window_titles() -> HashMap<u32, String> {
-    use winapi::shared::{minwindef::{BOOL, LPARAM}, windef::HWND};
-    use winapi::um::winuser::{EnumWindows, GetWindow, InternalGetWindowText, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER};
+    use winapi::shared::{
+        minwindef::{BOOL, LPARAM},
+        windef::HWND,
+    };
+    use winapi::um::winuser::{
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, InternalGetWindowText, IsWindowVisible,
+    };
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         unsafe {
             let map = &mut *(l as *mut HashMap<u32, String>);
@@ -299,7 +359,12 @@ pub fn set_efficiency(pid: u32, on: bool) -> bool {
     }
     with_proc(pid, PROCESS_SET_INFORMATION, |h| unsafe {
         let t = Throttle { version: 1, control: 1 /*EXECUTION_SPEED*/, state: on as u32 };
-        let a = SetProcessInformation(h, 4 /*ProcessPowerThrottling*/, &t as *const _ as *const _, std::mem::size_of::<Throttle>() as u32) != 0;
+        let a = SetProcessInformation(
+            h,
+            4, /*ProcessPowerThrottling*/
+            &t as *const _ as *const _,
+            std::mem::size_of::<Throttle>() as u32,
+        ) != 0;
         let b = SetPriorityClass(h, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) != 0;
         a || b
     })
@@ -360,7 +425,12 @@ mod tests {
 /// Учётная запись, от имени которой запущен процесс: «Пользователь» или «ДОМЕН\Пользователь» для чужих.
 /// Для защищённых системных процессов токен недоступен — возвращает None (вызывающий считает их системными).
 pub fn process_user(pid: u32) -> Option<String> {
-    use winapi::um::{processthreadsapi::OpenProcessToken, securitybaseapi::GetTokenInformation, winbase::LookupAccountSidW, winnt::{TOKEN_QUERY, TOKEN_USER}};
+    use winapi::um::{
+        processthreadsapi::OpenProcessToken,
+        securitybaseapi::GetTokenInformation,
+        winbase::LookupAccountSidW,
+        winnt::{TOKEN_QUERY, TOKEN_USER},
+    };
     with_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
         let mut tok: HANDLE = null_mut();
         if OpenProcessToken(h, TOKEN_QUERY, &mut tok) == 0 {
@@ -368,7 +438,13 @@ pub fn process_user(pid: u32) -> Option<String> {
         }
         let mut buf = [0u64; 64]; // u64: TOKEN_USER holds pointers, a byte array is not aligned for it
         let mut need = 0u32;
-        let ok = GetTokenInformation(tok, 1 /*TokenUser*/, buf.as_mut_ptr() as *mut _, size_of_val(&buf) as u32, &mut need) != 0;
+        let ok = GetTokenInformation(
+            tok,
+            1, /*TokenUser*/
+            buf.as_mut_ptr() as *mut _,
+            size_of_val(&buf) as u32,
+            &mut need,
+        ) != 0;
         CloseHandle(tok);
         if !ok {
             return None;
@@ -381,7 +457,11 @@ pub fn process_user(pid: u32) -> Option<String> {
         }
         let (n, dm) = (String::from_utf16_lossy(&name[..nl as usize]), String::from_utf16_lossy(&dom[..dl as usize]));
         let local = std::env::var("COMPUTERNAME").unwrap_or_default();
-        Some(if dm.is_empty() || dm.eq_ignore_ascii_case(&local) || dm.eq_ignore_ascii_case("NT AUTHORITY") { n } else { format!("{dm}\\{n}") })
+        Some(if dm.is_empty() || dm.eq_ignore_ascii_case(&local) || dm.eq_ignore_ascii_case("NT AUTHORITY") {
+            n
+        } else {
+            format!("{dm}\\{n}")
+        })
     })
     .flatten()
 }
@@ -408,7 +488,14 @@ pub fn cpu_times() -> Option<CpuTimes> {
     }
     let mut buf = vec![Spi::default(); 1024];
     let mut ret = 0u32;
-    let st = unsafe { NtQuerySystemInformation(8 /*SystemProcessorPerformanceInformation*/, buf.as_mut_ptr() as *mut _, (buf.len() * size_of::<Spi>()) as u32, &mut ret) };
+    let st = unsafe {
+        NtQuerySystemInformation(
+            8, /*SystemProcessorPerformanceInformation*/
+            buf.as_mut_ptr() as *mut _,
+            (buf.len() * size_of::<Spi>()) as u32,
+            &mut ret,
+        )
+    };
     if st < 0 {
         return None;
     }
@@ -427,8 +514,14 @@ pub fn dpc_share(a: CpuTimes, b: CpuTimes) -> (f32, f32) {
 
 /// Видимые окна верхнего уровня, которые Windows считает зависшими (не обрабатывают сообщения 5 с).
 pub fn hung_windows() -> Vec<(u32, String)> {
-    use winapi::shared::{minwindef::{BOOL, LPARAM}, windef::HWND};
-    use winapi::um::winuser::{EnumWindows, GetWindow, InternalGetWindowText, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, GW_OWNER};
+    use winapi::shared::{
+        minwindef::{BOOL, LPARAM},
+        windef::HWND,
+    };
+    use winapi::um::winuser::{
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, InternalGetWindowText, IsHungAppWindow,
+        IsWindowVisible,
+    };
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         unsafe {
             let v = &mut *(l as *mut Vec<(u32, String)>);
@@ -453,7 +546,9 @@ pub fn hung_windows() -> Vec<(u32, String)> {
 
 /// Диалог выбора файла (тот же, что у кнопки «Обзор…» в «Выполнить»). None — отменили.
 pub fn pick_file(owner: HWND, initial: &str) -> Option<String> {
-    use winapi::um::commdlg::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    use winapi::um::commdlg::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
     let mut buf = [0u16; 1024];
     let start: Vec<u16> = initial.trim().trim_matches('"').encode_utf16().take(1023).collect();
     buf[..start.len()].copy_from_slice(&start);
@@ -496,14 +591,33 @@ pub fn run_task(cmd: &str) -> bool {
         si.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let mut line = wide(cmd);
-        let ok = CreateProcessW(std::ptr::null(), line.as_mut_ptr(), null_mut(), null_mut(), 0, 0, null_mut(), null_mut(), &mut si, &mut pi) != 0;
+        let ok = CreateProcessW(
+            std::ptr::null(),
+            line.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            &mut si,
+            &mut pi,
+        ) != 0;
         if ok {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
             return true;
         }
         let (op, file) = (wide("open"), wide(cmd));
-        winapi::um::shellapi::ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) as usize > 32
+        winapi::um::shellapi::ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        ) as usize
+            > 32
     }
 }
 
@@ -514,11 +628,23 @@ pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
     use winapi::um::{
         processthreadsapi::{OpenProcessToken, PROCESS_INFORMATION, ProcessIdToSessionId, STARTUPINFOW},
         securitybaseapi::DuplicateTokenEx,
-        winnt::{SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, MAXIMUM_ALLOWED},
+        winnt::{
+            MAXIMUM_ALLOWED, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+        },
     };
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn CreateProcessWithTokenW(tok: HANDLE, logon: u32, app: *const u16, cmd: *mut u16, flags: u32, env: *mut std::ffi::c_void, dir: *const u16, si: *mut STARTUPINFOW, pi: *mut PROCESS_INFORMATION) -> i32;
+        fn CreateProcessWithTokenW(
+            tok: HANDLE,
+            logon: u32,
+            app: *const u16,
+            cmd: *mut u16,
+            flags: u32,
+            env: *mut std::ffi::c_void,
+            dir: *const u16,
+            si: *mut STARTUPINFOW,
+            pi: *mut PROCESS_INFORMATION,
+        ) -> i32;
     }
     let mut mine = 0u32;
     unsafe { ProcessIdToSessionId(std::process::id(), &mut mine) };
@@ -533,7 +659,8 @@ pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
                 return false;
             }
             let mut prim: HANDLE = null_mut();
-            let dup = DuplicateTokenEx(tok, MAXIMUM_ALLOWED, null_mut(), SecurityImpersonation, TokenPrimary, &mut prim) != 0;
+            let dup =
+                DuplicateTokenEx(tok, MAXIMUM_ALLOWED, null_mut(), SecurityImpersonation, TokenPrimary, &mut prim) != 0;
             CloseHandle(tok);
             if !dup {
                 return false;
@@ -542,7 +669,17 @@ pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
             si.cb = size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(cmdline);
-            let r = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), 0x0400 /*CREATE_UNICODE_ENVIRONMENT*/, null_mut(), std::ptr::null(), &mut si, &mut pi) != 0;
+            let r = CreateProcessWithTokenW(
+                prim,
+                0,
+                std::ptr::null(),
+                cmd.as_mut_ptr(),
+                0x0400, /*CREATE_UNICODE_ENVIRONMENT*/
+                null_mut(),
+                std::ptr::null(),
+                &mut si,
+                &mut pi,
+            ) != 0;
             if r {
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
@@ -591,7 +728,8 @@ fn started(pid: u32) -> Option<u64> {
     with_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
         let mut t: [winapi::shared::minwindef::FILETIME; 4] = std::mem::zeroed();
         let [made, exit, kernel, user] = &mut t;
-        (winapi::um::processthreadsapi::GetProcessTimes(h, made, exit, kernel, user) != 0).then(|| (made.dwHighDateTime as u64) << 32 | made.dwLowDateTime as u64)
+        (winapi::um::processthreadsapi::GetProcessTimes(h, made, exit, kernel, user) != 0)
+            .then(|| (made.dwHighDateTime as u64) << 32 | made.dwLowDateTime as u64)
     })?
 }
 

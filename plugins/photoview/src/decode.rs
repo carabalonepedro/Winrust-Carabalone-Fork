@@ -21,13 +21,13 @@ pub fn com_init() {
 /// EXIF orientation (1..8) -> the WIC transform that makes the picture upright.
 fn transform(orientation: u16) -> i32 {
     match orientation {
-        2 => 8,      // mirrored
-        3 => 2,      // 180
-        4 => 16,     // mirrored vertically
-        5 => 1 | 8,  // transpose
-        6 => 1,      // 90 clockwise
-        7 => 3 | 8,  // transverse
-        8 => 3,      // 90 counter-clockwise
+        2 => 8,     // mirrored
+        3 => 2,     // 180
+        4 => 16,    // mirrored vertically
+        5 => 1 | 8, // transpose
+        6 => 1,     // 90 clockwise
+        7 => 3 | 8, // transverse
+        8 => 3,     // 90 counter-clockwise
         _ => 0,
     }
 }
@@ -35,7 +35,8 @@ fn transform(orientation: u16) -> i32 {
 pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let dec = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let dec =
+            f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let frame = dec.GetFrame(0)?;
         let orientation = frame
             .GetMetadataQueryReader()
@@ -46,7 +47,14 @@ pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
             })
             .unwrap_or(1);
         let conv = f.CreateFormatConverter()?;
-        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
         let mut src: IWICBitmapSource = conv.cast()?;
         let t = transform(orientation);
         if t != 0 {
@@ -74,7 +82,15 @@ pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
 pub fn scaled(img: &Img, w: i32, h: i32) -> Option<Vec<u8>> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let bmp = f.CreateBitmapFromMemory(img.w as u32, img.h as u32, &GUID_WICPixelFormat32bppBGRA, img.w as u32 * 4, &img.bgra).ok()?;
+        let bmp = f
+            .CreateBitmapFromMemory(
+                img.w as u32,
+                img.h as u32,
+                &GUID_WICPixelFormat32bppBGRA,
+                img.w as u32 * 4,
+                &img.bgra,
+            )
+            .ok()?;
         let sc = f.CreateBitmapScaler().ok()?;
         if sc.Initialize(&bmp, w as u32, h as u32, WICBitmapInterpolationModeHighQualityCubic).is_err() {
             sc.Initialize(&bmp, w as u32, h as u32, WICBitmapInterpolationModeFant).ok()?;
@@ -150,11 +166,16 @@ mod tests {
 
     #[test]
     fn shrinking_keeps_the_colour_and_the_size() {
-        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+        };
         let img = Img { w: 64, h: 48, bgra: [40u8, 120, 200, 255].repeat(64 * 48) };
         let out = scaled(&img, 16, 12).expect("WIC scaler");
         assert_eq!(out.len(), 16 * 12 * 4);
-        assert!(out.chunks_exact(4).all(|p| p.iter().zip([40u8, 120, 200, 255]).all(|(&a, b)| a.abs_diff(b) <= 1)), "a flat colour stays flat");
+        assert!(
+            out.chunks_exact(4).all(|p| p.iter().zip([40u8, 120, 200, 255]).all(|(&a, b)| a.abs_diff(b) <= 1)),
+            "a flat colour stays flat"
+        );
     }
 
     #[test]

@@ -40,7 +40,10 @@ fn busy(was: (u64, u64), now: (u64, u64)) -> u64 {
 }
 
 fn own() -> Vec<Gauge> {
-    use windows_sys::Win32::System::{SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}, Threading::GetSystemTimes};
+    use windows_sys::Win32::System::{
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        Threading::GetSystemTimes,
+    };
     let mut v = Vec::new();
     if crate::opt(Opt::CpuWidget) != 0 {
         let mut t: [FILETIME; 3] = unsafe { zeroed() };
@@ -55,7 +58,11 @@ fn own() -> Vec<Gauge> {
         let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
         m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         unsafe { GlobalMemoryStatusEx(&mut m) };
-        v.push(Gauge { key: GAUGE_MEM, name: t!("ОЗУ", "RAM", pt: "Memória", es: "Memoria"), pct: Some(m.dwMemoryLoad as i32) });
+        v.push(Gauge {
+            key: GAUGE_MEM,
+            name: t!("ОЗУ", "RAM", pt: "Memória", es: "Memoria"),
+            pct: Some(m.dwMemoryLoad as i32),
+        });
     }
     if crate::opt(Opt::ClaudeWidget) != 0 {
         crate::claude::tick(unsafe { now_ms() });
@@ -106,7 +113,9 @@ const RING: i32 = 26; // the ring before a gauge's text, with its air
 /// The widest a built-in pill can get: a percentage is 0..100, so "CPU 100%" needs the room "CPU 9%" gets as well.
 fn sample(s: &str) -> String {
     match s.rsplit_once(' ') {
-        Some((name, n)) if n == "—" || n.strip_suffix('%').is_some_and(|n| n.parse::<u32>().is_ok()) => format!("{name} 100%"),
+        Some((name, n)) if n == "—" || n.strip_suffix('%').is_some_and(|n| n.parse::<u32>().is_ok()) => {
+            format!("{name} 100%")
+        }
         _ => s.into(), // a mod's own text: no pattern to widen it to, the latch below keeps it from wobbling
     }
 }
@@ -155,7 +164,13 @@ fn spans() -> Vec<(i32, i32)> {
         let dc = CreateCompatibleDC(null_mut());
         let ws = slots(dc, bar_fonts()[0], &t);
         DeleteDC(dc);
-        ws.iter().scan(sc(GAP), |x, w| { let l = *x; *x += w + sc(GAP); Some((l, l + w)) }).collect()
+        ws.iter()
+            .scan(sc(GAP), |x, w| {
+                let l = *x;
+                *x += w + sc(GAP);
+                Some((l, l + w))
+            })
+            .collect()
     }
 }
 
@@ -195,7 +210,12 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
             text(dc, s, rc, p.text, DT_CENTER);
             continue;
         };
-        let open = fly::usage_open() == Some(match g.key { GAUGE_MEM => 0, GAUGE_CPU => 1, _ => 2 });
+        let open = fly::usage_open()
+            == Some(match g.key {
+                GAUGE_MEM => 0,
+                GAUGE_CPU => 1,
+                _ => 2,
+            });
         let lit = hv(g.key, hot == g.key || open);
         let down = press_t(g.key);
         if lit > 0.01 || down > 0.0 {

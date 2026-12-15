@@ -121,7 +121,12 @@ impl Worker {
         self.ticks += 1;
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        let kind = ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::OnlyIfNotSet);
+        let kind = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet);
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         self.nets.refresh(true);
         let cores = self.sys.cpus().len().max(1) as f32;
@@ -136,7 +141,8 @@ impl Worker {
                 let look = missing.entry(pid).or_insert((0, 0));
                 if ticks >= look.1 {
                     // «файла нет» подтверждаем двумя проверками подряд (через 3 такта), иначе проверяем раз в минуту
-                    look.0 = if exe.as_deref().is_some_and(suspect::file_missing) { look.0.saturating_add(1) } else { 0 };
+                    look.0 =
+                        if exe.as_deref().is_some_and(suspect::file_missing) { look.0.saturating_add(1) } else { 0 };
                     look.1 = ticks + if look.0 == 1 { 3 } else { 60 };
                 }
                 let d = p.disk_usage();
@@ -149,7 +155,14 @@ impl Worker {
                     mem: p.memory(),
                     commit: p.virtual_memory(), // sysinfo reads PrivateUsage there on Windows
                     disk: d.read_bytes + d.written_bytes,
-                    user: users.entry(pid).or_insert_with(|| sys::process_user(pid).unwrap_or_else(|| t!("СИСТЕМА", "SYSTEM", ja: "SYSTEM", pt: "SYSTEM", zh: "SYSTEM").into())).clone(),
+                    user: users
+                        .entry(pid)
+                        .or_insert_with(|| {
+                            sys::process_user(pid).unwrap_or_else(|| {
+                                t!("СИСТЕМА", "SYSTEM", ja: "SYSTEM", pt: "SYSTEM", zh: "SYSTEM").into()
+                            })
+                        })
+                        .clone(),
                     exists: look.0 < 2,
                 };
                 (pid, raw)
@@ -183,6 +196,10 @@ impl Worker {
 fn disk_capacity() -> u64 {
     use sysinfo::Disks;
     Disks::new_with_refreshed_list()
-        .map(|d| (&d).into_iter().find(|x| x.mount_point().to_string_lossy().to_uppercase().starts_with("C:")).map_or(0, |x| x.total_space()))
+        .map(|d| {
+            (&d).into_iter()
+                .find(|x| x.mount_point().to_string_lossy().to_uppercase().starts_with("C:"))
+                .map_or(0, |x| x.total_space())
+        })
         .unwrap_or(0)
 }

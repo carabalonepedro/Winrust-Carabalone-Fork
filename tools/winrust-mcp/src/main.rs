@@ -58,7 +58,11 @@ fn run(a: &[String]) -> Result<(), String> {
 }
 
 /// One JSON message per line; `f` gets the message and returns the answer, if any. A line over 1 MiB ends the session.
-fn serve(r: &mut impl BufRead, w: &mut impl Write, mut f: impl FnMut(Value) -> io::Result<Option<Value>>) -> io::Result<()> {
+fn serve(
+    r: &mut impl BufRead,
+    w: &mut impl Write,
+    mut f: impl FnMut(Value) -> io::Result<Option<Value>>,
+) -> io::Result<()> {
     loop {
         let mut line = vec![];
         let n = r.by_ref().take(MAX_REQUEST + 1).read_until(b'\n', &mut line)? as u64;
@@ -90,7 +94,10 @@ fn access_request(s: &mut Session, m: &Value) -> Option<Value> {
         return None;
     }
     let (text, bad) = match s.request(&m["params"]["arguments"]) {
-        Access::Asked => ("asked: the question is on the user's screen. Go on with other work; `roots` shows whether the folder was added", false),
+        Access::Asked => (
+            "asked: the question is on the user's screen. Go on with other work; `roots` shows whether the folder was added",
+            false,
+        ),
         Access::Already => ("this folder can be read", false),
         Access::No(why) => (why, true),
     };
@@ -121,7 +128,9 @@ fn answer(p: &Policy, state: &str, m: &Value) -> Option<Value> {
         "tools/list" => json!({"tools": tools::list()}),
         "tools/call" => {
             let name = m["params"]["name"].as_str().unwrap_or("");
-            let Some(r) = tools::call(p, state, name, &m["params"]["arguments"]) else { return Some(error(id, -32602, "unknown tool")) };
+            let Some(r) = tools::call(p, state, name, &m["params"]["arguments"]) else {
+                return Some(error(id, -32602, "unknown tool"));
+            };
             let (text, bad) = r.map_or_else(|e| (e, true), |v| (v.to_string(), false));
             return Some(tool_result(&id, &text, bad));
         }
@@ -140,7 +149,10 @@ fn self_test(p: &Policy, state: &str) -> Result<(), String> {
         bad += !ok as u32;
     };
     let prog = if cfg!(windows) { r"C:\Windows\System32\whoami.exe" } else { "/bin/true" };
-    check("starting a program is blocked", std::process::Command::new(prog).stdout(std::process::Stdio::null()).status().is_err());
+    check(
+        "starting a program is blocked",
+        std::process::Command::new(prog).stdout(std::process::Stdio::null()).status().is_err(),
+    );
     #[cfg(target_os = "linux")]
     {
         let denied = |r: io::Result<()>| r.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
@@ -156,7 +168,11 @@ fn self_test(p: &Policy, state: &str) -> Result<(), String> {
         }
         check("creating a file in the root is blocked by the kernel", denied(r));
     }
-    for f in if cfg!(windows) { [r"C:\Windows\win.ini", r"\\localhost\c$\x", r"\\wsl.localhost\x\y"] } else { ["/etc/passwd", "/proc/self/environ", "/mnt/c/Windows/win.ini"] } {
+    for f in if cfg!(windows) {
+        [r"C:\Windows\win.ini", r"\\localhost\c$\x", r"\\wsl.localhost\x\y"]
+    } else {
+        ["/etc/passwd", "/proc/self/environ", "/mnt/c/Windows/win.ini"]
+    } {
         check(&format!("the policy refuses {f}"), p.open(f).is_err());
     }
     check("the root itself is readable", std::fs::read_dir(root).is_ok());
@@ -184,8 +200,17 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"run\"}}\n",
         ));
         assert_eq!(r.len(), 5); // the notification and the empty line get nothing
-        assert_eq!((&r[0]["error"]["code"], &r[1]["result"]["protocolVersion"], &r[2]["error"]["code"]), (&json!(-32601), &json!("2025-06-18"), &json!(-32700)));
-        assert!(r[3]["result"]["tools"].as_array().unwrap().iter().all(|t| t["annotations"]["readOnlyHint"] == true && t["annotations"]["openWorldHint"] == false));
+        assert_eq!(
+            (&r[0]["error"]["code"], &r[1]["result"]["protocolVersion"], &r[2]["error"]["code"]),
+            (&json!(-32601), &json!("2025-06-18"), &json!(-32700))
+        );
+        assert!(
+            r[3]["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["annotations"]["readOnlyHint"] == true && t["annotations"]["openWorldHint"] == false)
+        );
         assert_eq!(r[4]["error"]["code"], -32602);
     }
 

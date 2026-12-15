@@ -10,12 +10,12 @@ const STAY_MS: u32 = 1200; // after the last change
 
 #[derive(Clone, Copy)]
 struct Show {
-    t0: u64,         // opening (or closing) since
+    t0: u64, // opening (or closing) since
     closing: bool,
-    from: f32,       // how open it was then, 0..1
+    from: f32, // how open it was then, 0..1
     at: (i32, i32),
-    now: i32,        // the number shown
-    was: (i32, u64), // the one it replaced, and when
+    now: i32,         // the number shown
+    was: (i32, u64),  // the one it replaced, and when
     bump: (u64, i32), // the limit was hit at, towards
 }
 
@@ -35,20 +35,48 @@ fn open_at(s: &Show) -> f32 {
 
 /// Where the card is pushed aside at `t` 0..1 of a bump: out and back.
 fn bump(t: f32) -> f32 {
-    if t <= 0.0 || t >= 1.0 { 0.0 } else if t < 0.5 { motion::blade(t * 2.0) } else { 1.0 - motion::blade(t * 2.0 - 1.0) }
+    if t <= 0.0 || t >= 1.0 {
+        0.0
+    } else if t < 0.5 {
+        motion::blade(t * 2.0)
+    } else {
+        1.0 - motion::blade(t * 2.0 - 1.0)
+    }
 }
 
 /// Shows the level now in `VOL`, centred on `cx`; `up` is the way the person turned the wheel.
 pub(crate) unsafe fn show(cx: i32, up: Option<bool>) {
     let (v, _) = VOL.get();
-    if v < 0 { return; }
+    if v < 0 {
+        return;
+    }
     if WND.get().is_null() {
         let (class, hi) = (wide("topbar_volume"), GetModuleHandleW(null()));
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
-        WND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: hi,
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        });
+        WND.set(CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            class.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        ));
     }
     let h = WND.get();
-    if h.is_null() { return; }
+    if h.is_null() {
+        return;
+    }
     let (mut s, now) = (ST.get(), motion::now());
     let hidden = IsWindowVisible(h) == 0;
     if hidden || s.closing {
@@ -98,14 +126,34 @@ unsafe fn place(h: HWND) -> bool {
     let dx = (bump(t) * sc(4) as f32) as i32 * s.bump.1;
     let rise = ((1.0 - e) * sc(12) as f32) as i32;
     SetLayeredWindowAttributes(h, 0, (e * 255.0) as u8, LWA_ALPHA);
-    SetWindowPos(h, null_mut(), s.at.0 + dx, s.at.1 + if at_top() { -rise } else { rise }, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(
+        h,
+        null_mut(),
+        s.at.0 + dx,
+        s.at.1 + if at_top() { -rise } else { rise },
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
     t < 1.0 || s.closing || e < 1.0
 }
 
 /// The speaker with its three waves, each lit on its own: from 1 %, 34 % and 67 %. Muted: no waves and a stroke across.
-pub(crate) unsafe fn speaker(dc: HDC, cx: i32, cy: i32, size: i32, vol: i32, muted: bool, ink: u32, off: u32, key: i32) {
+pub(crate) unsafe fn speaker(
+    dc: HDC,
+    cx: i32,
+    cy: i32,
+    size: i32,
+    vol: i32,
+    muted: bool,
+    ink: u32,
+    off: u32,
+    key: i32,
+) {
     let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let u = size as f32 / 20.0; // drawn on a 20 x 20 grid
     let (x, y) = (cx as f32 - 10.0 * u, cy as f32 - 10.0 * u);
@@ -123,7 +171,9 @@ pub(crate) unsafe fn speaker(dc: HDC, cx: i32, cy: i32, size: i32, vol: i32, mut
     }
     for (i, (from, rad)) in [(1, 3.0f32), (34, 5.8), (67, 8.6)].into_iter().enumerate() {
         let l = motion::level(key + i as i32, !muted && vol >= from);
-        if muted { continue; }
+        if muted {
+            continue;
+        }
         let p = pen(mix(off, ink, l));
         GdipDrawArc(g, p, x + (9.0 - rad) * u, y + (10.0 - rad) * u, rad * 2.0 * u, rad * 2.0 * u, -40.0, 80.0);
         GdipDeletePen(p);
@@ -159,20 +209,30 @@ unsafe fn paint(h: HWND) {
     let bar = |r: i32| RECT { left: x0, top: my - sc(4), right: r, bottom: my + sc(4) };
     fill(dc, bar(x1), t.track, sc(8));
     let x = x0 + ((x1 - x0) as f32 * f) as i32;
-    if x - x0 > sc(2) { fill(dc, bar(x), if muted { p.dim } else { p.accent }, sc(8)); }
+    if x - x0 > sc(2) {
+        fill(dc, bar(x), if muted { p.dim } else { p.accent }, sc(8));
+    }
     // the number: the old one leaves the way the new one pushes it
     let e = motion::progress(s.was.1, 0.0, motion::QUICK);
     let up = s.now > s.was.0;
     let num = |n: i32, dy: f32, a: f32| {
         let d = (dy * sc(12) as f32) as i32;
-        text(dc, &n.to_string(), RECT { left: sc(212), top: d, right: cr.right - sc(16), bottom: cr.bottom + d }, mix(t.menu, p.text, a), DT_RIGHT);
+        text(
+            dc,
+            &n.to_string(),
+            RECT { left: sc(212), top: d, right: cr.right - sc(16), bottom: cr.bottom + d },
+            mix(t.menu, p.text, a),
+            DT_RIGHT,
+        );
     };
     let out = motion::progress(s.was.1, 0.0, motion::TOUCH);
     if s.was.1 != 0 && e < 1.0 {
         motion::BUSY.set(true);
         let (i, o) = (motion::enter(e), motion::leave(out));
         let way = if up { 1.0 } else { -1.0 };
-        if out < 1.0 { num(s.was.0, -way * o, 1.0 - o); }
+        if out < 1.0 {
+            num(s.was.0, -way * o, 1.0 - o);
+        }
         num(s.now, way * (1.0 - i), i);
     } else {
         num(s.now, 0.0, 1.0);
@@ -182,7 +242,9 @@ unsafe fn paint(h: HWND) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if motion::BUSY.get() { motion::frame(h, FRAME); }
+    if motion::BUSY.get() {
+        motion::frame(h, FRAME);
+    }
     EndPaint(h, &ps);
 }
 
@@ -191,7 +253,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == FRAME => {
-            if place(h) { motion::frame(h, FRAME); }
+            if place(h) {
+                motion::frame(h, FRAME);
+            }
             InvalidateRect(h, null(), 0);
         }
         WM_TIMER if wp == HIDE => {

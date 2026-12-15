@@ -73,8 +73,35 @@ pub(crate) unsafe fn sync() {
         release();
         let hi = GetModuleHandleW(null());
         let class = wide("topbar_second");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
-        let made = want.iter().map(|&m| (CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, m[0], m[1], 1, 1, null_mut(), null_mut(), hi, null()), m)).collect();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: hi,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        });
+        let made = want
+            .iter()
+            .map(|&m| {
+                (
+                    CreateWindowExW(
+                        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                        class.as_ptr(),
+                        null(),
+                        WS_POPUP,
+                        m[0],
+                        m[1],
+                        1,
+                        1,
+                        null_mut(),
+                        null_mut(),
+                        hi,
+                        null(),
+                    ),
+                    m,
+                )
+            })
+            .collect();
         BARS.set(made);
     }
     for (w, m) in bars() {
@@ -204,21 +231,35 @@ fn tray_icon_bounds(client: RECT, count: usize, slot: usize) -> RECT {
 }
 
 pub(super) unsafe fn tray_icon_rects(index: usize) -> Vec<(HWND, RECT)> {
-    bars().into_iter().filter_map(|(window, _)| {
-        if IsWindowVisible(window) == 0 { return None; }
-        let shown = icons(window);
-        let slot = shown.iter().position(|&i| i == index)?;
-        let mut client = RECT::default();
-        (GetClientRect(window, &mut client) != 0)
-            .then_some((window, tray_icon_bounds(client, shown.len(), slot)))
-    }).collect()
+    bars()
+        .into_iter()
+        .filter_map(|(window, _)| {
+            if IsWindowVisible(window) == 0 {
+                return None;
+            }
+            let shown = icons(window);
+            let slot = shown.iter().position(|&i| i == index)?;
+            let mut client = RECT::default();
+            (GetClientRect(window, &mut client) != 0).then_some((window, tray_icon_bounds(client, shown.len(), slot)))
+        })
+        .collect()
 }
 
 unsafe fn choose(hwnd: HWND) {
     let monitor = monitor_of(hwnd);
     let keys = kept(&kept_file(), monitor);
-    let all: Vec<(String, String)> = TAPPS.with_borrow(|t| t.iter().filter(|x| !x.hidden).map(|x| (x.key.clone(), x.tip.lines().next().unwrap_or("").trim().to_string())).collect());
-    let items = all.iter().map(|(key, tip)| fly::MItem::new(if tip.is_empty() { key.clone() } else { tip.clone() }).on(keys.contains(key))).collect();
+    let all: Vec<(String, String)> = TAPPS.with_borrow(|t| {
+        t.iter()
+            .filter(|x| !x.hidden)
+            .map(|x| (x.key.clone(), x.tip.lines().next().unwrap_or("").trim().to_string()))
+            .collect()
+    });
+    let items = all
+        .iter()
+        .map(|(key, tip)| {
+            fly::MItem::new(if tip.is_empty() { key.clone() } else { tip.clone() }).on(keys.contains(key))
+        })
+        .collect();
     let head = (null_mut(), "\u{E7F4}", t!("Значки на этом мониторе", "Icons on this monitor", ja: "このモニターのアイコン", pt: "Ícones neste monitor", zh: "此显示器上的图标", es: "Iconos en este monitor", de: "Symbole auf diesem Monitor", fr: "Icônes sur cet écran", tr: "Bu ekrandaki simgeler", tw: "此顯示器上的圖示").to_string(), t!("Нажмите, чтобы показать или убрать", "Click to show or hide", ja: "クリックで表示 / 非表示", pt: "Clique para mostrar ou ocultar", zh: "点击显示或隐藏", es: "Haz clic para mostrar u ocultar", de: "Klicken zum Ein- oder Ausblenden", fr: "Cliquez pour afficher ou masquer", tr: "Göstermek veya gizlemek için tıkla", tw: "按一下以顯示或隱藏").to_string());
     let mut b: RECT = zeroed();
     GetWindowRect(hwnd, &mut b);
@@ -242,7 +283,9 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     BTNS.with_borrow(|b| {
         let own = |i: &usize| b[*i].mon == m;
         // Start, then pins with no window here (their primary entry launches), then this monitor's buttons
-        let idle = |i: &usize| *i > 0 && b[*i].mon == 0 && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin);
+        let idle = |i: &usize| {
+            *i > 0 && b[*i].mon == 0 && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin)
+        };
         std::iter::once(0).chain((0..b.len()).filter(idle)).chain((0..b.len()).filter(own)).collect()
     })
 }
@@ -261,9 +304,7 @@ unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
     }
     let own = crate::opt(crate::Opt::OwnMonitor) != 0;
     let labeled: Vec<bool> = BTNS.with_borrow(|btns| {
-        list.iter()
-            .map(|&i| i > 0 && btns.get(i).is_some_and(|b| !(own && b.mon == 0) && !b.wins.is_empty()))
-            .collect()
+        list.iter().map(|&i| i > 0 && btns.get(i).is_some_and(|b| !(own && b.mon == 0) && !b.wins.is_empty())).collect()
     });
     let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W);
     let side = clock_w() + tray;
@@ -298,7 +339,11 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
         return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
     }
     let list = shown(w);
-    slots(r.right, &list).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or(NONE, |(idx, _)| list[idx] as i32)
+    slots(r.right, &list)
+        .iter()
+        .enumerate()
+        .find(|&(_, &(sx, sw))| x >= sx && x < sx + sw)
+        .map_or(NONE, |(idx, _)| list[idx] as i32)
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -363,11 +408,34 @@ unsafe fn paint(hwnd: HWND) {
                     DrawIconEx(dc, ix, mid - isz / 2 - sc(1), ic, isz, isz, 0, null_mut(), DI_NORMAL);
                 }
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
-                text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
+                let tc = if act || att {
+                    pal().text
+                } else if min {
+                    mix(pal().dim, pal().text, 0.3)
+                } else {
+                    mix(pal().text, pal().dim, 0.15)
+                };
+                text(
+                    dc,
+                    &b.title,
+                    RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) },
+                    tc,
+                    DT_LEFT,
+                );
                 let pw = if act { sc(24) } else { sc(8) };
-                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, col, sc(3));
+                let col = if act || att {
+                    pal().accent
+                } else if min {
+                    mix(pal().dim, pal().bg, 0.45)
+                } else {
+                    pal().dim
+                };
+                fill(
+                    dc,
+                    RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) },
+                    col,
+                    sc(3),
+                );
             } else {
                 let isz = icon_px().min(bw - sc(6));
                 if !ic.is_null() {
@@ -375,7 +443,17 @@ unsafe fn paint(hwnd: HWND) {
                 }
                 if !away && !b.wins.is_empty() {
                     let pw = if act { sc(18) } else { sc(6) };
-                    fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, if act || att { pal().accent } else { pal().dim }, sc(3));
+                    fill(
+                        dc,
+                        RECT {
+                            left: x + (bw - pw) / 2,
+                            top: bot - sc(4),
+                            right: x + (bw + pw) / 2,
+                            bottom: bot - sc(1),
+                        },
+                        if act || att { pal().accent } else { pal().dim },
+                        sc(3),
+                    );
                 }
             }
         }
@@ -436,7 +514,9 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
         1.. => {
             let mut wins = BTNS.with_borrow(|b| b.get(i as usize).map(|b| b.wins.clone())).unwrap_or_default();
             if crate::opt(crate::Opt::OwnMonitor) != 0 {
-                wins.retain(|&w| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+                wins.retain(|&w| {
+                    MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                });
             }
             let at = wins.iter().position(|&w| w == GetForegroundWindow());
             match msg {
@@ -472,7 +552,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE => {
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut tme);
             let now = (hwnd, hit(hwnd, x));
             if HOT.replace(now) != now {

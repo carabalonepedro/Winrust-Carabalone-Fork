@@ -15,13 +15,18 @@ pub struct Node {
 }
 
 #[derive(Clone, Debug)]
-pub struct Dom { pub nodes: Vec<Node> }
+pub struct Dom {
+    pub nodes: Vec<Node>,
+}
 
-const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param"];
+const VOID: &[&str] =
+    &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param"];
 const MAX_DEPTH: usize = 120; // bounds recursion everywhere downstream (JSON, styling)
 
 impl Dom {
-    fn new() -> Dom { Dom { nodes: vec![Node { tag: "#root".into(), ..Default::default() }] } }
+    fn new() -> Dom {
+        Dom { nodes: vec![Node { tag: "#root".into(), ..Default::default() }] }
+    }
 
     pub fn add(&mut self, parent: usize, mut n: Node) -> usize {
         n.parent = parent;
@@ -47,11 +52,15 @@ impl Dom {
 
     pub fn text_content(&self, id: usize) -> String {
         let n = &self.nodes[id];
-        if n.tag.is_empty() { return n.text.clone(); }
+        if n.tag.is_empty() {
+            return n.text.clone();
+        }
         n.kids.iter().map(|&k| self.text_content(k)).collect()
     }
 
-    pub fn find(&self, tag: &str) -> Option<usize> { self.descendants().into_iter().find(|&i| self.nodes[i].tag == tag) }
+    pub fn find(&self, tag: &str) -> Option<usize> {
+        self.descendants().into_iter().find(|&i| self.nodes[i].tag == tag)
+    }
 
     fn detached(&mut self, tag: &str) -> usize {
         self.nodes.push(Node { tag: tag.into(), ..Default::default() });
@@ -66,28 +75,44 @@ impl Dom {
     /// Guarantee root > html > [head, body].
     fn normalize(&mut self) {
         let root_kids = std::mem::take(&mut self.nodes[0].kids);
-        let html = root_kids.iter().copied().find(|&k| self.nodes[k].tag == "html").unwrap_or_else(|| self.detached("html"));
+        let html =
+            root_kids.iter().copied().find(|&k| self.nodes[k].tag == "html").unwrap_or_else(|| self.detached("html"));
         self.nodes[html].parent = 0;
         self.nodes[0].kids = vec![html];
-        for k in root_kids { if k != html { self.move_to(k, html); } }
+        for k in root_kids {
+            if k != html {
+                self.move_to(k, html);
+            }
+        }
         let kids = std::mem::take(&mut self.nodes[html].kids);
         let head = kids.iter().copied().find(|&k| self.nodes[k].tag == "head").unwrap_or_else(|| self.detached("head"));
         let body = kids.iter().copied().find(|&k| self.nodes[k].tag == "body").unwrap_or_else(|| self.detached("body"));
         self.nodes[html].kids = vec![head, body];
         self.nodes[head].parent = html;
         self.nodes[body].parent = html;
-        for k in kids { if k != head && k != body { self.move_to(k, body); } }
+        for k in kids {
+            if k != head && k != body {
+                self.move_to(k, body);
+            }
+        }
     }
 
     /// Removes comment nodes from the tree the page is laid out from (they stay in the arena, so node numbers do not move) and joins the text around them.
     pub fn strip_comments(&mut self) {
         for id in 0..self.nodes.len() {
-            if !self.nodes[id].kids.iter().any(|&k| self.nodes[k].tag == COMMENT) { continue; }
+            if !self.nodes[id].kids.iter().any(|&k| self.nodes[k].tag == COMMENT) {
+                continue;
+            }
             let mut out: Vec<usize> = vec![];
             for k in std::mem::take(&mut self.nodes[id].kids) {
-                if self.nodes[k].tag == COMMENT { continue; }
+                if self.nodes[k].tag == COMMENT {
+                    continue;
+                }
                 match out.last() {
-                    Some(&l) if self.nodes[l].tag.is_empty() && self.nodes[k].tag.is_empty() => { let t = std::mem::take(&mut self.nodes[k].text); self.nodes[l].text.push_str(&t); }
+                    Some(&l) if self.nodes[l].tag.is_empty() && self.nodes[k].tag.is_empty() => {
+                        let t = std::mem::take(&mut self.nodes[k].text);
+                        self.nodes[l].text.push_str(&t);
+                    }
                     _ => out.push(k),
                 }
             }
@@ -95,12 +120,18 @@ impl Dom {
         }
     }
 
-    pub fn has_comments(&self) -> bool { self.nodes.iter().any(|n| n.tag == COMMENT) }
+    pub fn has_comments(&self) -> bool {
+        self.nodes.iter().any(|n| n.tag == COMMENT)
+    }
 
     pub fn to_json(&self, id: usize) -> Value {
         let n = &self.nodes[id];
-        if n.tag.is_empty() { return Value::String(n.text.clone()); }
-        if n.tag == COMMENT { return serde_json::json!({ "m": n.text }); }
+        if n.tag.is_empty() {
+            return Value::String(n.text.clone());
+        }
+        if n.tag == COMMENT {
+            return serde_json::json!({ "m": n.text });
+        }
         let a: Map<String, Value> = n.attrs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
         let mut m = Map::new();
         m.insert("t".into(), Value::String(n.tag.clone()));
@@ -119,12 +150,26 @@ impl Dom {
 
 fn add_json(dom: &mut Dom, parent: usize, v: &Value) -> Option<()> {
     match v {
-        Value::String(s) => { dom.add(parent, Node { text: s.clone(), ..Default::default() }); }
-        Value::Object(m) if m.contains_key("m") => { dom.add(parent, Node { tag: COMMENT.into(), text: m["m"].as_str().unwrap_or("").to_string(), ..Default::default() }); }
+        Value::String(s) => {
+            dom.add(parent, Node { text: s.clone(), ..Default::default() });
+        }
+        Value::Object(m) if m.contains_key("m") => {
+            dom.add(
+                parent,
+                Node { tag: COMMENT.into(), text: m["m"].as_str().unwrap_or("").to_string(), ..Default::default() },
+            );
+        }
         Value::Object(m) => {
-            let attrs = m.get("a")?.as_object()?.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect();
+            let attrs = m
+                .get("a")?
+                .as_object()?
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                .collect();
             let id = dom.add(parent, Node { tag: m.get("t")?.as_str()?.to_string(), attrs, ..Default::default() });
-            for c in m.get("c")?.as_array()? { add_json(dom, id, c)?; }
+            for c in m.get("c")?.as_array()? {
+                add_json(dom, id, c)?;
+            }
         }
         _ => return None,
     }
@@ -148,7 +193,9 @@ fn tag_end(s: &str, from: usize) -> usize {
             (x, y) if x != 0 && x == y => q = 0,
             _ => {}
         }
-        if !b[i].is_ascii_whitespace() { prev = b[i]; }
+        if !b[i].is_ascii_whitespace() {
+            prev = b[i];
+        }
         i += 1;
     }
     b.len()
@@ -161,55 +208,104 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
 fn parse_attrs(s: &str) -> Vec<(String, String)> {
     let (b, mut i, mut out): (&[u8], usize, Vec<(String, String)>) = (s.as_bytes(), 0, vec![]);
     loop {
-        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') { i += 1; }
-        if i >= b.len() { break; }
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
         let s0 = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'/' { i += 1; }
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'/' {
+            i += 1;
+        }
         let name = s[s0..i].to_ascii_lowercase();
-        while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
         let mut val = String::new();
         if i < b.len() && b[i] == b'=' {
             i += 1;
-            while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
             if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
                 let q = b[i];
                 i += 1;
                 let v0 = i;
-                while i < b.len() && b[i] != q { i += 1; }
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
                 val = decode(&s[v0..i]);
                 i = (i + 1).min(b.len());
             } else {
                 let v0 = i;
-                while i < b.len() && !b[i].is_ascii_whitespace() { i += 1; }
+                while i < b.len() && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
                 val = decode(&s[v0..i]);
             }
         }
-        if i == s0 { i += 1; }
-        if !name.is_empty() && !out.iter().any(|(k, _)| *k == name) { out.push((name, val)); }
+        if i == s0 {
+            i += 1;
+        }
+        if !name.is_empty() && !out.iter().any(|(k, _)| *k == name) {
+            out.push((name, val));
+        }
     }
     out
 }
 
 pub fn decode(s: &str) -> String {
-    if !s.contains('&') { return s.into(); }
+    if !s.contains('&') {
+        return s.into();
+    }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(p) = rest.find('&') {
         out.push_str(&rest[..p]);
         rest = &rest[p..];
         let ent = rest.find(';').filter(|&e| e <= 10).map(|e| &rest[1..e]);
-        let ch = ent.and_then(|e| Some(match e {
-            "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'', "nbsp" => ' ', "mdash" => '—', "ndash" => '–',
-            "hellip" => '…', "copy" => '©', "reg" => '®', "laquo" => '«', "raquo" => '»', "rsaquo" => '›', "lsaquo" => '‹',
-            "middot" => '·', "bull" => '•', "times" => '×', "larr" => '←', "rarr" => '→', "euro" => '€',
-            _ => {
-                let n = e.strip_prefix('#')?;
-                char::from_u32(match n.strip_prefix(['x', 'X']) { Some(h) => u32::from_str_radix(h, 16).ok()?, None => n.parse().ok()? })?
-            }
-        }));
+        let ch = ent.and_then(|e| {
+            Some(match e {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                "nbsp" => ' ',
+                "mdash" => '—',
+                "ndash" => '–',
+                "hellip" => '…',
+                "copy" => '©',
+                "reg" => '®',
+                "laquo" => '«',
+                "raquo" => '»',
+                "rsaquo" => '›',
+                "lsaquo" => '‹',
+                "middot" => '·',
+                "bull" => '•',
+                "times" => '×',
+                "larr" => '←',
+                "rarr" => '→',
+                "euro" => '€',
+                _ => {
+                    let n = e.strip_prefix('#')?;
+                    char::from_u32(match n.strip_prefix(['x', 'X']) {
+                        Some(h) => u32::from_str_radix(h, 16).ok()?,
+                        None => n.parse().ok()?,
+                    })?
+                }
+            })
+        });
         match (ch, ent) {
-            (Some(c), Some(e)) => { out.push(c); rest = &rest[e.len() + 2..]; }
-            _ => { out.push('&'); rest = &rest[1..]; }
+            (Some(c), Some(e)) => {
+                out.push(c);
+                rest = &rest[e.len() + 2..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[1..];
+            }
         }
     }
     out + rest
@@ -222,25 +318,37 @@ fn implied_close(dom: &Dom, stack: &mut Vec<usize>, name: &str) {
         "td" | "th" => (&["td", "th"], &["tr", "table"]),
         "tr" => (&["tr"], &["table"]),
         "option" => (&["option"], &["select"]),
-        "p" | "div" | "ul" | "ol" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "form" | "pre" | "blockquote" | "section"
-        | "article" | "header" | "footer" | "nav" | "main" | "aside" | "hr" | "fieldset" => {
-            if stack.len() > 1 && dom.nodes[*stack.last().unwrap()].tag == "p" { stack.pop(); }
+        "p" | "div" | "ul" | "ol" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "form" | "pre"
+        | "blockquote" | "section" | "article" | "header" | "footer" | "nav" | "main" | "aside" | "hr" | "fieldset" => {
+            if stack.len() > 1 && dom.nodes[*stack.last().unwrap()].tag == "p" {
+                stack.pop();
+            }
             return;
         }
         _ => return,
     };
     for k in (1..stack.len()).rev() {
         let tag = dom.nodes[stack[k]].tag.as_str();
-        if targets.contains(&tag) { stack.truncate(k); return; }
-        if stops.contains(&tag) { return; }
+        if targets.contains(&tag) {
+            stack.truncate(k);
+            return;
+        }
+        if stops.contains(&tag) {
+            return;
+        }
     }
 }
 
 fn push_text(dom: &mut Dom, stack: &[usize], text: &str, doc: bool) {
     let p = *stack.last().unwrap();
-    if doc && p == 0 && text.trim().is_empty() { return; }
+    if doc && p == 0 && text.trim().is_empty() {
+        return;
+    }
     if let Some(&l) = dom.nodes[p].kids.last() {
-        if dom.nodes[l].tag.is_empty() { dom.nodes[l].text.push_str(text); return; }
+        if dom.nodes[l].tag.is_empty() {
+            dom.nodes[l].text.push_str(text);
+            return;
+        }
     }
     dom.add(p, Node { text: text.into(), ..Default::default() });
 }
@@ -256,34 +364,62 @@ pub fn parse(html: &str, doc: bool) -> Dom {
             if rest.starts_with("<!--") {
                 let end = rest[4..].find("-->").map(|e| 4 + e);
                 // kept for scripts (hydration looks for <!--[--> anchors); a document's root-level comments are dropped so node numbering stays that of <html>
-                if !(doc && stack.len() == 1) { dom.add(*stack.last().unwrap(), Node { tag: COMMENT.into(), text: rest[4..end.unwrap_or(rest.len())].into(), ..Default::default() }); }
+                if !(doc && stack.len() == 1) {
+                    dom.add(
+                        *stack.last().unwrap(),
+                        Node {
+                            tag: COMMENT.into(),
+                            text: rest[4..end.unwrap_or(rest.len())].into(),
+                            ..Default::default()
+                        },
+                    );
+                }
                 i = end.map_or(html.len(), |e| i + e + 3);
                 continue;
             }
             if rest.starts_with("<?") {
                 // `<?x>` is a bogus comment whose data is `?x` (Lit marks its child parts this way)
                 let end = rest.find('>').unwrap_or(rest.len());
-                if !(doc && stack.len() == 1) { dom.add(*stack.last().unwrap(), Node { tag: COMMENT.into(), text: rest[1..end].into(), ..Default::default() }); }
+                if !(doc && stack.len() == 1) {
+                    dom.add(
+                        *stack.last().unwrap(),
+                        Node { tag: COMMENT.into(), text: rest[1..end].into(), ..Default::default() },
+                    );
+                }
                 i = (i + end + 1).min(html.len());
                 continue;
             }
-            if rest.starts_with("<!") || rest.starts_with("<?") { i = rest.find('>').map_or(html.len(), |e| i + e + 1); continue; }
+            if rest.starts_with("<!") || rest.starts_with("<?") {
+                i = rest.find('>').map_or(html.len(), |e| i + e + 1);
+                continue;
+            }
             let closing = rest.starts_with("</");
             let first = rest.as_bytes().get(if closing { 2 } else { 1 }).copied().unwrap_or(0);
-            if !first.is_ascii_alphabetic() { push_text(&mut dom, &stack, "<", doc); i += 1; continue; }
+            if !first.is_ascii_alphabetic() {
+                push_text(&mut dom, &stack, "<", doc);
+                i += 1;
+                continue;
+            }
             let end = tag_end(html, i);
             let inner = &html[i + 1 + closing as usize..end];
             i = (end + 1).min(html.len());
             let nlen = inner.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(inner.len());
             let name = inner[..nlen].to_ascii_lowercase();
             if closing {
-                if let Some(k) = (1..stack.len()).rev().find(|&k| dom.nodes[stack[k]].tag == name) { stack.truncate(k); }
+                if let Some(k) = (1..stack.len()).rev().find(|&k| dom.nodes[stack[k]].tag == name) {
+                    stack.truncate(k);
+                }
                 continue;
             }
             implied_close(&dom, &mut stack, &name);
             let void = VOID.contains(&name.as_str());
-            let id = dom.add(*stack.last().unwrap(), Node { tag: name.clone(), attrs: parse_attrs(&inner[nlen..]), ..Default::default() });
-            if void || stack.len() >= MAX_DEPTH { continue; }
+            let id = dom.add(
+                *stack.last().unwrap(),
+                Node { tag: name.clone(), attrs: parse_attrs(&inner[nlen..]), ..Default::default() },
+            );
+            if void || stack.len() >= MAX_DEPTH {
+                continue;
+            }
             stack.push(id);
             if matches!(name.as_str(), "script" | "style" | "title" | "textarea") {
                 let j = find_ci(&html[i..], &format!("</{name}")).map_or(html.len(), |e| i + e);
@@ -300,7 +436,9 @@ pub fn parse(html: &str, doc: bool) -> Dom {
             i = end;
         }
     }
-    if doc { dom.normalize(); }
+    if doc {
+        dom.normalize();
+    }
     dom
 }
 
@@ -308,7 +446,13 @@ pub fn parse(html: &str, doc: bool) -> Dom {
 mod tests {
     use super::*;
 
-    fn tags(d: &Dom) -> Vec<String> { d.descendants().into_iter().skip(1).map(|i| if d.nodes[i].tag.is_empty() { format!("'{}'", d.nodes[i].text) } else { d.nodes[i].tag.clone() }).collect() }
+    fn tags(d: &Dom) -> Vec<String> {
+        d.descendants()
+            .into_iter()
+            .skip(1)
+            .map(|i| if d.nodes[i].tag.is_empty() { format!("'{}'", d.nodes[i].text) } else { d.nodes[i].tag.clone() })
+            .collect()
+    }
 
     #[test]
     fn stray_quote_after_a_value_does_not_swallow_the_next_tags() {

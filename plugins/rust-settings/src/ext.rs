@@ -37,7 +37,10 @@ pub fn valid_proxy(s: &str) -> bool {
 
 /// A script address for automatic configuration: http(s) or file URL.
 pub fn valid_pac(s: &str) -> bool {
-    s.is_empty() || (s.len() <= 400 && ["http://", "https://", "file://"].iter().any(|p| s.to_ascii_lowercase().starts_with(p)) && !s.chars().any(|c| c.is_control() || c == ' '))
+    s.is_empty()
+        || (s.len() <= 400
+            && ["http://", "https://", "file://"].iter().any(|p| s.to_ascii_lowercase().starts_with(p))
+            && !s.chars().any(|c| c.is_control() || c == ' '))
 }
 
 /// Saves the proxy address (or the script address) and tells running programs to read the settings again.
@@ -67,7 +70,8 @@ pub struct Vpn {
 }
 
 fn user_pbk() -> Option<String> {
-    let p = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Network\Connections\Pbk\rasphone.pbk");
+    let p =
+        std::path::PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Network\Connections\Pbk\rasphone.pbk");
     p.is_file().then(|| p.to_string_lossy().into_owned())
 }
 
@@ -152,7 +156,11 @@ pub fn dial(name: &str, pbk: Option<&str>) -> Result<(), String> {
             if !h.is_null() {
                 RasHangUpW(h);
             }
-            return Err(if rc == ERROR_AUTHENTICATION_FAILURE as u32 || saved == 0 { t!("Нет сохранённого пароля: введите его один раз в параметрах VPN Windows", "No saved password: enter it once in Windows' VPN settings", ja: "保存されたパスワードがありません。Windows の VPN 設定で一度入力してください", pt: "Nenhuma senha salva: digite-a uma vez nas configurações de VPN do Windows", zh: "没有保存的密码：请先在 Windows 的 VPN 设置中输入一次", es: "No hay contraseña guardada: introdúcela una vez en la configuración de VPN de Windows", de: "Kein gespeichertes Kennwort: Geben Sie es einmal in den VPN-Einstellungen von Windows ein", fr: "Aucun mot de passe enregistré : saisissez-le une fois dans les paramètres VPN de Windows", tr: "Kayıtlı parola yok: Windows VPN ayarlarından bir kez gir", tw: "沒有已儲存的密碼：請先在 Windows VPN 設定中輸入一次").into() } else { ras_error(rc) });
+            return Err(if rc == ERROR_AUTHENTICATION_FAILURE as u32 || saved == 0 {
+                t!("Нет сохранённого пароля: введите его один раз в параметрах VPN Windows", "No saved password: enter it once in Windows' VPN settings", ja: "保存されたパスワードがありません。Windows の VPN 設定で一度入力してください", pt: "Nenhuma senha salva: digite-a uma vez nas configurações de VPN do Windows", zh: "没有保存的密码：请先在 Windows 的 VPN 设置中输入一次", es: "No hay contraseña guardada: introdúcela una vez en la configuración de VPN de Windows", de: "Kein gespeichertes Kennwort: Geben Sie es einmal in den VPN-Einstellungen von Windows ein", fr: "Aucun mot de passe enregistré : saisissez-le une fois dans les paramètres VPN de Windows", tr: "Kayıtlı parola yok: Windows VPN ayarlarından bir kez gir", tw: "沒有已儲存的密碼：請先在 Windows VPN 設定中輸入一次").into()
+            } else {
+                ras_error(rc)
+            });
         }
         Ok(())
     }
@@ -205,7 +213,15 @@ pub fn dir_bytes(dir: &Path, min_age: Duration) -> u64 {
     rd.flatten()
         .filter_map(|e| Some((e.path(), std::fs::symlink_metadata(e.path()).ok()?)))
         .filter(|(_, m)| !reparse(m))
-        .map(|(p, m)| if m.is_dir() { dir_bytes(&p, min_age) } else if old_enough(&m, min_age) { m.len() } else { 0 })
+        .map(|(p, m)| {
+            if m.is_dir() {
+                dir_bytes(&p, min_age)
+            } else if old_enough(&m, min_age) {
+                m.len()
+            } else {
+                0
+            }
+        })
         .sum()
 }
 
@@ -228,7 +244,9 @@ pub fn clean_temp(done: impl FnOnce(String) + Send + 'static) {
     std::thread::spawn(move || {
         let (b, n) = clean_dir(&temp_dir(), TEMP_AGE);
         TEMP_BYTES.store(dir_bytes(&temp_dir(), TEMP_AGE), Relaxed);
-        done(tf!("Удалено файлов: {} ({})", "Files deleted: {} ({})", ja: "削除したファイル: {} ({})", pt: "Arquivos excluídos: {} ({})", zh: "已删除文件：{}（{}）", es: "Archivos eliminados: {} ({})", de: "Gelöschte Dateien: {} ({})", fr: "Fichiers supprimés : {} ({})", tr: "Silinen dosyalar: {} ({})", tw: "已刪除檔案：{}（{}）", n, crate::power::size(b)));
+        done(
+            tf!("Удалено файлов: {} ({})", "Files deleted: {} ({})", ja: "削除したファイル: {} ({})", pt: "Arquivos excluídos: {} ({})", zh: "已删除文件：{}（{}）", es: "Archivos eliminados: {} ({})", de: "Gelöschte Dateien: {} ({})", fr: "Fichiers supprimés : {} ({})", tr: "Silinen dosyalar: {} ({})", tw: "已刪除檔案：{}（{}）", n, crate::power::size(b)),
+        );
     });
 }
 
@@ -293,7 +311,13 @@ pub fn gains(kelvin: u32) -> [f32; 3] {
     let t = kelvin.clamp(1000, 6500) as f32 / 100.0;
     let r = if t <= 66.0 { 255.0 } else { 329.698_73 * (t - 60.0).powf(-0.133_204_76) };
     let g = if t <= 66.0 { 99.470_8 * t.ln() - 161.119_57 } else { 288.122_17 * (t - 60.0).powf(-0.075_514_85) };
-    let b = if t >= 66.0 { 255.0 } else if t <= 19.0 { 0.0 } else { 138.517_73 * (t - 10.0).ln() - 305.044_8 };
+    let b = if t >= 66.0 {
+        255.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        138.517_73 * (t - 10.0).ln() - 305.044_8
+    };
     [r, g, b].map(|c| (c / 255.0).clamp(0.0, 1.0))
 }
 
@@ -369,13 +393,25 @@ pub fn programs() -> Vec<App> {
     for (root, path) in [(HKEY_LOCAL_MACHINE, base), (HKEY_LOCAL_MACHINE, wow), (HKEY_CURRENT_USER, base)] {
         for sub in sys::subkeys(root, path) {
             let key = format!(r"{path}\{sub}");
-            let Some(name) = sys::string_long(root, &key, "DisplayName").filter(|n| !n.trim().is_empty()) else { continue };
-            let Some(cmd) = sys::string_long(root, &key, "UninstallString").filter(|c| !c.trim().is_empty()) else { continue };
-            if sys::dword(root, &key, "SystemComponent") == Some(1) || sys::string_long(root, &key, "ParentKeyName").is_some() {
+            let Some(name) = sys::string_long(root, &key, "DisplayName").filter(|n| !n.trim().is_empty()) else {
+                continue;
+            };
+            let Some(cmd) = sys::string_long(root, &key, "UninstallString").filter(|c| !c.trim().is_empty()) else {
+                continue;
+            };
+            if sys::dword(root, &key, "SystemComponent") == Some(1)
+                || sys::string_long(root, &key, "ParentKeyName").is_some()
+            {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
-                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd });
+                out.push(App {
+                    date: sys::string(root, &key, "InstallDate").unwrap_or_default(),
+                    kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0),
+                    version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(),
+                    name,
+                    uninstall: cmd,
+                });
             }
         }
     }

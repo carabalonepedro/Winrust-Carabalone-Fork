@@ -1,9 +1,10 @@
 //! Сеть по процессам: ETW-сессия провайдера Microsoft-Windows-Kernel-Network.
 //! Запускать сессию можно только с правами администратора; без них модуль не используется.
 use std::{collections::HashMap, ptr::null, ptr::null_mut, sync::Mutex};
-use windows_sys::{core::GUID, Win32::System::Diagnostics::Etw::*};
+use windows_sys::{Win32::System::Diagnostics::Etw::*, core::GUID};
 
-const KERNEL_NETWORK: GUID = GUID { data1: 0x7DD42A49, data2: 0x5329, data3: 0x4832, data4: [0x8D, 0xFD, 0x43, 0xD9, 0x79, 0x15, 0x3A, 0x88] };
+const KERNEL_NETWORK: GUID =
+    GUID { data1: 0x7DD42A49, data2: 0x5329, data3: 0x4832, data4: [0x8D, 0xFD, 0x43, 0xD9, 0x79, 0x15, 0x3A, 0x88] };
 const SESSION: &str = "RTaskMgrNet";
 
 /// pid -> (принято, отправлено) байт с прошлого `drain`.
@@ -18,7 +19,8 @@ fn ctl(v: u64) -> CONTROLTRACE_HANDLE {
 }
 
 fn is_kernel_network(g: &GUID) -> bool {
-    (g.data1, g.data2, g.data3, g.data4) == (KERNEL_NETWORK.data1, KERNEL_NETWORK.data2, KERNEL_NETWORK.data3, KERNEL_NETWORK.data4)
+    (g.data1, g.data2, g.data3, g.data4)
+        == (KERNEL_NETWORK.data1, KERNEL_NETWORK.data2, KERNEL_NETWORK.data3, KERNEL_NETWORK.data4)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -69,14 +71,29 @@ pub fn start() -> Option<Session> {
     unsafe {
         // сессия могла остаться от упавшего экземпляра — гасим её
         let mut stale = props_buffer(&name);
-        ControlTraceW(ctl(0), name.as_ptr(), stale.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES, EVENT_TRACE_CONTROL_STOP);
+        ControlTraceW(
+            ctl(0),
+            name.as_ptr(),
+            stale.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            EVENT_TRACE_CONTROL_STOP,
+        );
 
         let mut props = props_buffer(&name);
         let mut handle = ctl(0);
         if StartTraceW(&mut handle, name.as_ptr(), props.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) != 0 {
             return None;
         }
-        if EnableTraceEx2(handle, &KERNEL_NETWORK, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION as u8, u64::MAX, 0, 0, null()) != 0 {
+        if EnableTraceEx2(
+            handle,
+            &KERNEL_NETWORK,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION as u8,
+            u64::MAX,
+            0,
+            0,
+            null(),
+        ) != 0
+        {
             ControlTraceW(handle, null(), props.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES, EVENT_TRACE_CONTROL_STOP);
             return None;
         }
@@ -100,7 +117,14 @@ pub fn start() -> Option<Session> {
 pub fn stop(s: Session) {
     let name = wide(SESSION);
     let mut props = props_buffer(&name);
-    unsafe { ControlTraceW(ctl(s.handle), null(), props.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES, EVENT_TRACE_CONTROL_STOP) };
+    unsafe {
+        ControlTraceW(
+            ctl(s.handle),
+            null(),
+            props.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            EVENT_TRACE_CONTROL_STOP,
+        )
+    };
 }
 
 /// Забирает накопленные байты по процессам (и обнуляет счётчики).

@@ -5,7 +5,8 @@ use crate::*;
 pub(crate) const STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-search";
 pub(crate) const SB_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search";
 
-pub(crate) const SH_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe";
+pub(crate) const SH_KEY: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe";
 /// Asks the launcher (rs-launcher) to end Windows' search UI whenever it appears.
 pub(crate) const BLOCK_KEY: &str = r"HKLM\SOFTWARE\WinRust\search";
 
@@ -20,12 +21,17 @@ pub(crate) fn journal() -> Result<Journal, String> {
         if run("reg", &["query", STATE]).is_err() && !prog_dir().join("rs.exe").is_file() {
             return vec![]; // never installed
         }
-        let ws = svc_mode(reg_dword(STATE, "WSearchStart"), reg_dword(STATE, "WSearchDelayed")).unwrap_or("delayed-auto");
+        let ws =
+            svc_mode(reg_dword(STATE, "WSearchStart"), reg_dword(STATE, "WSearchDelayed")).unwrap_or("delayed-auto");
         let sb = reg_dword(STATE, "SearchboxMode").unwrap_or(2);
         vec![
             Entry::Svc { name: "WSearch".into(), mode: ws.into() },
             Entry::Reg { key: SH_KEY.into(), name: "Debugger".into(), old: None },
-            Entry::Reg { key: SB_KEY.into(), name: "SearchboxTaskbarMode".into(), old: Some(("REG_DWORD".into(), sb.to_string())) },
+            Entry::Reg {
+                key: SB_KEY.into(),
+                name: "SearchboxTaskbarMode".into(),
+                old: Some(("REG_DWORD".into(), sb.to_string())),
+            },
         ]
     })?;
     let _ = run("reg", &["delete", STATE, "/f"]);
@@ -45,7 +51,10 @@ pub(crate) fn install() -> Result<(), String> {
         let _ = run("taskkill", &["/f", "/im", "rs-launcher.exe"]);
         put(&src.join("rs-launcher.exe"), &dst)?;
         if logon_task("rs-launcher", &dst) {
-            let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/f"]);
+            let _ = run(
+                "reg",
+                &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/f"],
+            );
         } else {
             run(dst.to_str().unwrap(), &["--autostart"])?; // fallback: Run key
         }

@@ -53,13 +53,20 @@ mod tests {
 
     fn restore_steps(start: u32, state: ServiceState) -> Vec<String> {
         let steps = RefCell::new(Vec::new());
-        restore_start_and_state(start, state, || Ok(false), |m| {
-            steps.borrow_mut().push(format!("start mode {m}"));
-            Ok(())
-        }, |s| {
-            steps.borrow_mut().push(format!("{s:?}"));
-            Ok(())
-        }).unwrap();
+        restore_start_and_state(
+            start,
+            state,
+            || Ok(false),
+            |m| {
+                steps.borrow_mut().push(format!("start mode {m}"));
+                Ok(())
+            },
+            |s| {
+                steps.borrow_mut().push(format!("{s:?}"));
+                Ok(())
+            },
+        )
+        .unwrap();
         steps.into_inner()
     }
 
@@ -76,16 +83,29 @@ mod tests {
 
     #[test]
     fn failed_startup_restore_prevents_runtime_change() {
-        let failed = restore_start_and_state(3, ServiceState::Running, || Ok(false),
-            |_| Err("cannot restore startup mode".into()), |_| panic!("service state changed"));
+        let failed = restore_start_and_state(
+            3,
+            ServiceState::Running,
+            || Ok(false),
+            |_| Err("cannot restore startup mode".into()),
+            |_| panic!("service state changed"),
+        );
         assert_eq!(failed, Err("cannot restore startup mode".into()));
     }
 
     #[test]
     fn restores_disabled_mode_when_start_fails_without_temporary_enable() {
         let start = Cell::new(3);
-        let failed = restore_start_and_state(4, ServiceState::Running, || Ok(false),
-            |mode| { start.set(mode); Ok(()) }, |_| Err("cannot start service".into()));
+        let failed = restore_start_and_state(
+            4,
+            ServiceState::Running,
+            || Ok(false),
+            |mode| {
+                start.set(mode);
+                Ok(())
+            },
+            |_| Err("cannot start service".into()),
+        );
         assert_eq!(failed, Err("cannot start service".into()));
         assert_eq!(start.get(), 4);
     }
@@ -94,13 +114,21 @@ mod tests {
     fn enables_a_disabled_stopped_service_until_it_is_running() {
         let start = Cell::new(4);
         let state = Cell::new(ServiceState::Stopped);
-        restore_start_and_state(4, ServiceState::Running, || Ok(true),
-            |mode| { start.set(mode); Ok(()) },
+        restore_start_and_state(
+            4,
+            ServiceState::Running,
+            || Ok(true),
+            |mode| {
+                start.set(mode);
+                Ok(())
+            },
             |service_state| {
                 assert_eq!(start.get(), 3);
                 state.set(service_state);
                 Ok(())
-            }).unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(start.get(), 4);
         assert_eq!(state.get(), ServiceState::Running);
     }
@@ -108,12 +136,19 @@ mod tests {
     #[test]
     fn restores_the_disabled_mode_even_if_start_fails() {
         let start = Cell::new(4);
-        let result = restore_start_and_state(4, ServiceState::Running, || Ok(true),
-            |mode| { start.set(mode); Ok(()) },
+        let result = restore_start_and_state(
+            4,
+            ServiceState::Running,
+            || Ok(true),
+            |mode| {
+                start.set(mode);
+                Ok(())
+            },
             |_| {
                 assert_eq!(start.get(), 3);
                 Err("cannot start service".into())
-            });
+            },
+        );
         assert_eq!(result, Err("cannot start service".into()));
         assert_eq!(start.get(), 4);
     }

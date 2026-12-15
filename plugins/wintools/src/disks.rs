@@ -15,7 +15,7 @@ use winrust_common::{t, tf};
 
 #[derive(Clone, Default)]
 struct Volume {
-    guid: String, // \\?\Volume{..}\
+    guid: String,  // \\?\Volume{..}\
     mount: String, // "C:\" or empty
     label: String,
     fs: String,
@@ -46,7 +46,9 @@ pub fn size_text(n: u64) -> String {
 
 /// Opened with no access rights: the queries below need none, so no administrator either.
 fn device(path: &str) -> Option<HANDLE> {
-    let h = unsafe { CreateFileW(w(path).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut()) };
+    let h = unsafe {
+        CreateFileW(w(path).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut())
+    };
     (h != INVALID_HANDLE_VALUE).then_some(h)
 }
 
@@ -54,7 +56,18 @@ fn device(path: &str) -> Option<HANDLE> {
 fn ioctl(h: HANDLE, code: u32, input: &[u8]) -> Option<Vec<u64>> {
     let mut out = vec![0u64; 4096];
     let mut n = 0;
-    let ok = unsafe { DeviceIoControl(h, code, input.as_ptr().cast(), input.len() as u32, out.as_mut_ptr().cast(), (out.len() * 8) as u32, &mut n, null_mut()) };
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            code,
+            input.as_ptr().cast(),
+            input.len() as u32,
+            out.as_mut_ptr().cast(),
+            (out.len() * 8) as u32,
+            &mut n,
+            null_mut(),
+        )
+    };
     (ok != 0).then_some(out)
 }
 
@@ -73,7 +86,19 @@ fn volumes() -> Vec<Volume> {
             v.mount = from_w(&paths);
         }
         let (mut label, mut fs) = ([0u16; 261], [0u16; 261]);
-        if unsafe { GetVolumeInformationW(name.as_ptr(), label.as_mut_ptr(), 261, null_mut(), null_mut(), null_mut(), fs.as_mut_ptr(), 261) } != 0 {
+        if unsafe {
+            GetVolumeInformationW(
+                name.as_ptr(),
+                label.as_mut_ptr(),
+                261,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                fs.as_mut_ptr(),
+                261,
+            )
+        } != 0
+        {
             (v.label, v.fs) = (from_w(&label), from_w(&fs));
         }
         unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut v.free, null_mut(), null_mut()) };
@@ -119,10 +144,18 @@ fn load() {
     };
     let mut heads = vec![];
     let mut at = 0;
-    let volume_cells = |v: &Volume| (v.mount.clone(), v.label.clone(), v.fs.clone(), if v.fs.is_empty() { String::new() } else { size_text(v.free) });
+    let volume_cells = |v: &Volume| {
+        (
+            v.mount.clone(),
+            v.label.clone(),
+            v.fs.clone(),
+            if v.fs.is_empty() { String::new() } else { size_text(v.free) },
+        )
+    };
     for n in 0..64u32 {
         let Some(h) = device(&format!(r"\\.\PhysicalDrive{n}")) else { continue };
-        let size = ioctl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[]).map_or(0, |b| unsafe { (*(b.as_ptr() as *const DISK_GEOMETRY_EX)).DiskSize } as u64);
+        let size = ioctl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[])
+            .map_or(0, |b| unsafe { (*(b.as_ptr() as *const DISK_GEOMETRY_EX)).DiskSize } as u64);
         heads.push((at, n));
         add([&tf!("Диск {n}: {}", "Disk {n}: {}", model(h)), "", "", "", &size_text(size), ""], None);
         at += 1;
@@ -137,7 +170,17 @@ fn load() {
                 }
                 let v = volumes.iter().position(|v| v.disk == Some((n, p.StartingOffset))).map(|i| volumes.remove(i));
                 let (mount, label, fs, free) = v.as_ref().map(&volume_cells).unwrap_or_default();
-                add([&format!("    {} {}", t!("Раздел", "Partition"), p.PartitionNumber), &mount, &label, &fs, &size_text(p.PartitionLength as u64), &free], v);
+                add(
+                    [
+                        &format!("    {} {}", t!("Раздел", "Partition"), p.PartitionNumber),
+                        &mount,
+                        &label,
+                        &fs,
+                        &size_text(p.PartitionLength as u64),
+                        &free,
+                    ],
+                    v,
+                );
                 at += 1;
             }
         }
@@ -162,7 +205,13 @@ fn current(h: HWND) -> Option<Volume> {
 
 fn denied(h: HWND) {
     let e = std::io::Error::last_os_error();
-    info(h, &format!("{e}\n\n{}", t!("Нужны права администратора: меню «Действие».", "Administrator rights are needed: see the Action menu.")));
+    info(
+        h,
+        &format!(
+            "{e}\n\n{}",
+            t!("Нужны права администратора: меню «Действие».", "Administrator rights are needed: see the Action menu.")
+        ),
+    );
 }
 
 fn rename(h: HWND) {
@@ -188,9 +237,19 @@ fn letter(h: HWND) {
         return info(h, t!("Букву системного диска менять нельзя", "The system drive keeps its letter"));
     }
     if !v.mount.is_empty() && v.mount.len() != 3 {
-        return info(h, t!("Том подключён в папку, здесь его не переназначить", "The volume is mounted in a folder; it cannot be changed here"));
+        return info(
+            h,
+            t!(
+                "Том подключён в папку, здесь его не переназначить",
+                "The volume is mounted in a folder; it cannot be changed here"
+            ),
+        );
     }
-    let Some(s) = prompt(h, t!("Новая буква (пусто — убрать)", "New letter (empty removes it)"), v.mount.get(..1).unwrap_or("")) else { return };
+    let Some(s) =
+        prompt(h, t!("Новая буква (пусто — убрать)", "New letter (empty removes it)"), v.mount.get(..1).unwrap_or(""))
+    else {
+        return;
+    };
     let new = if s.trim().is_empty() {
         None
     } else {
@@ -199,7 +258,16 @@ fn letter(h: HWND) {
             _ => return info(h, t!("Эта буква занята или не подходит", "That letter is taken or not valid")),
         }
     };
-    if !v.mount.is_empty() && !confirm(h, &tf!("Программы, которые обращаются к {}, перестанут находить файлы. Продолжить?", "Programs that use {} will no longer find their files. Continue?", v.mount)) {
+    if !v.mount.is_empty()
+        && !confirm(
+            h,
+            &tf!(
+                "Программы, которые обращаются к {}, перестанут находить файлы. Продолжить?",
+                "Programs that use {} will no longer find their files. Continue?",
+                v.mount
+            ),
+        )
+    {
         return;
     }
     // a volume holds one letter here: free the old one first and give it back if the new one fails
@@ -239,7 +307,13 @@ fn target(h: HWND) -> Option<(Volume, char)> {
     match destructible(&v.mount, &system, &exe) {
         Some(c) => Some((v, c)),
         None => {
-            info(h, t!("Здесь можно менять только тома с буквой, кроме системного", "Only lettered volumes other than the system one can be changed here"));
+            info(
+                h,
+                t!(
+                    "Здесь можно менять только тома с буквой, кроме системного",
+                    "Only lettered volumes other than the system one can be changed here"
+                ),
+            );
             None
         }
     }
@@ -253,7 +327,9 @@ fn typed_letter(h: HWND, what: &str, letter: char) -> bool {
 /// One Storage command; only numbers and a checked letter ever go into it.
 fn storage(h: HWND, command: String) {
     use std::os::windows::process::CommandExt;
-    let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; try {{ {command} | Out-Null }} catch {{ [Console]::Out.Write($_.Exception.Message); exit 1 }}");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; try {{ {command} | Out-Null }} catch {{ [Console]::Out.Write($_.Exception.Message); exit 1 }}"
+    );
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     // shortcut: the window waits for the command; move to a thread if a resize takes too long to sit through
     let out = std::process::Command::new(format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"))
@@ -262,7 +338,17 @@ fn storage(h: HWND, command: String) {
         .output();
     match out {
         Ok(o) if o.status.success() => {}
-        Ok(o) => info(h, &format!("{}\n\n{}", String::from_utf8_lossy(&o.stdout).trim(), t!("Возможно, нужны права администратора: меню «Действие».", "Administrator rights may be needed: see the Action menu."))),
+        Ok(o) => info(
+            h,
+            &format!(
+                "{}\n\n{}",
+                String::from_utf8_lossy(&o.stdout).trim(),
+                t!(
+                    "Возможно, нужны права администратора: меню «Действие».",
+                    "Administrator rights may be needed: see the Action menu."
+                )
+            ),
+        ),
         Err(e) => info(h, &e.to_string()),
     }
     load();
@@ -273,14 +359,24 @@ fn format_volume(h: HWND) {
     // Windows' own dialog: it shows what will be lost and asks again
     let code = unsafe { SHFormatDrive(h, (c as u8 - b'A') as u32, SHFMT_ID_DEFAULT, 0) };
     if code == SHFMT_ERROR || code == SHFMT_NOFORMAT {
-        info(h, t!("Форматирование не выполнено (нужны права администратора?)", "Not formatted (administrator rights needed?)"));
+        info(
+            h,
+            t!(
+                "Форматирование не выполнено (нужны права администратора?)",
+                "Not formatted (administrator rights needed?)"
+            ),
+        );
     }
     load();
 }
 
 fn delete(h: HWND) {
     let Some((v, c)) = target(h) else { return };
-    let what = tf!("Удалить раздел {c}: «{}» и все файлы на нём? Это не отменить.", "Delete partition {c}: '{}' and every file on it? This cannot be undone.", v.label);
+    let what = tf!(
+        "Удалить раздел {c}: «{}» и все файлы на нём? Это не отменить.",
+        "Delete partition {c}: '{}' and every file on it? This cannot be undone.",
+        v.label
+    );
     if confirm(h, &what) && typed_letter(h, &what, c) {
         storage(h, format!("Remove-Partition -DriveLetter {c} -Confirm:$false"));
     }
@@ -294,7 +390,10 @@ pub fn gigabytes(s: &str) -> Option<u64> {
 
 fn resize(h: HWND) {
     let Some((_, c)) = target(h) else { return };
-    let Some(s) = prompt(h, &tf!("Новый размер {c}: в гигабайтах", "New size of {c}: in gigabytes"), "") else { return };
+    let Some(s) = prompt(h, &tf!("Новый размер {c}: в гигабайтах", "New size of {c}: in gigabytes"), "")
+    else {
+        return;
+    };
     let Some(bytes) = gigabytes(&s) else { return info(h, t!("Это не размер", "That is not a size")) };
     let what = tf!("Изменить размер {c}: на {s} ГБ?", "Resize {c}: to {s} GB?");
     if confirm(h, &what) && typed_letter(h, &what, c) {
@@ -308,7 +407,11 @@ fn create(h: HWND) {
     let Some(n) = HEADS.with_borrow(|v| v.iter().find(|d| Some(d.0) == row).map(|d| d.1)) else {
         return info(h, t!("Выберите строку диска", "Select a disk line"));
     };
-    let Some(s) = prompt(h, t!("Размер в гигабайтах (пусто — всё свободное)", "Size in gigabytes (empty = all free space)"), "") else { return };
+    let Some(s) =
+        prompt(h, t!("Размер в гигабайтах (пусто — всё свободное)", "Size in gigabytes (empty = all free space)"), "")
+    else {
+        return;
+    };
     let size = if s.trim().is_empty() {
         "-UseMaximumSize".to_string()
     } else {
@@ -317,29 +420,52 @@ fn create(h: HWND) {
             None => return info(h, t!("Это не размер", "That is not a size")),
         }
     };
-    if confirm(h, &tf!("Создать новый том NTFS на диске {n}?", "Create a new NTFS volume on disk {n}?")) {
+    if confirm(h, &tf!("Создать новый том NTFS на диске {n}?", "Create a new NTFS volume on disk {n}?"))
+    {
         // only the partition made here is formatted
-        storage(h, format!("New-Partition -DiskNumber {n} {size} -AssignDriveLetter | Format-Volume -FileSystem NTFS -Confirm:$false"));
+        storage(
+            h,
+            format!(
+                "New-Partition -DiskNumber {n} {size} -AssignDriveLetter | Format-Volume -FileSystem NTFS -Confirm:$false"
+            ),
+        );
     }
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
-            LIST.set(list(h, 1, &[(t!("Диск / раздел", "Disk / partition"), 260), (t!("Буква", "Letter"), 60), (t!("Метка", "Label"), 150), (t!("Файловая система", "File system"), 110), (t!("Размер", "Size"), 90), (t!("Свободно", "Free"), 90)]) as isize);
-            menu(h, &[(t!("Действие", "Action"), &[
-                (1, t!("Открыть", "Open")),
-                (2, t!("Изменить метку…", "Change label…")),
-                (3, t!("Изменить букву…", "Change letter…")),
-                (0, ""),
-                (6, t!("Форматировать…", "Format…")),
-                (7, t!("Изменить размер…", "Resize…")),
-                (8, t!("Создать том на диске…", "New volume on disk…")),
-                (9, t!("Удалить раздел…", "Delete partition…")),
-                (0, ""),
-                (4, t!("Обновить\tF5", "Refresh\tF5")),
-                (5, t!("Перезапустить от администратора", "Restart as administrator")),
-            ])]);
+            LIST.set(list(
+                h,
+                1,
+                &[
+                    (t!("Диск / раздел", "Disk / partition"), 260),
+                    (t!("Буква", "Letter"), 60),
+                    (t!("Метка", "Label"), 150),
+                    (t!("Файловая система", "File system"), 110),
+                    (t!("Размер", "Size"), 90),
+                    (t!("Свободно", "Free"), 90),
+                ],
+            ) as isize);
+            menu(
+                h,
+                &[(
+                    t!("Действие", "Action"),
+                    &[
+                        (1, t!("Открыть", "Open")),
+                        (2, t!("Изменить метку…", "Change label…")),
+                        (3, t!("Изменить букву…", "Change letter…")),
+                        (0, ""),
+                        (6, t!("Форматировать…", "Format…")),
+                        (7, t!("Изменить размер…", "Resize…")),
+                        (8, t!("Создать том на диске…", "New volume on disk…")),
+                        (9, t!("Удалить раздел…", "Delete partition…")),
+                        (0, ""),
+                        (4, t!("Обновить\tF5", "Refresh\tF5")),
+                        (5, t!("Перезапустить от администратора", "Restart as administrator")),
+                    ],
+                )],
+            );
             load();
         }
         WM_SIZE => {
@@ -381,7 +507,9 @@ mod tests {
     #[test]
     fn sizes_and_letters() {
         assert_eq!(destructible("D:\\", "C:", r"C:\a\w.exe"), Some('D'));
-        for (mount, exe) in [("C:\\", r"C:\w.exe"), ("c:\\", "x"), ("E:\\", r"e:\w.exe"), ("", "x"), ("D:\\mnt\\", "x"), ("A:\\", "x")] {
+        for (mount, exe) in
+            [("C:\\", r"C:\w.exe"), ("c:\\", "x"), ("E:\\", r"e:\w.exe"), ("", "x"), ("D:\\mnt\\", "x"), ("A:\\", "x")]
+        {
             assert_eq!(destructible(mount, "C:", exe), None, "{mount}");
         }
         assert_eq!(gigabytes("1,5"), Some(3 << 29));

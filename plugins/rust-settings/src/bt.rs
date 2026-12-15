@@ -24,15 +24,16 @@ pub struct Dev {
 
 #[derive(Default, Clone)]
 pub struct State {
-    pub bt: Option<bool>,        // a Bluetooth radio: on or off; None without one
-    pub air: Option<bool>,       // every radio is off
+    pub bt: Option<bool>,  // a Bluetooth radio: on or off; None without one
+    pub air: Option<bool>, // every radio is off
     pub paired: Vec<Dev>,
     pub nearby: Vec<Dev>,
     pub scanning: bool,
-    pub note: String,            // the outcome of the last pairing / removal
+    pub note: String, // the outcome of the last pairing / removal
 }
 
-static STATE: Mutex<State> = Mutex::new(State { bt: None, air: None, paired: vec![], nearby: vec![], scanning: false, note: String::new() });
+static STATE: Mutex<State> =
+    Mutex::new(State { bt: None, air: None, paired: vec![], nearby: vec![], scanning: false, note: String::new() });
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn state() -> State {
@@ -72,7 +73,11 @@ fn list(paired: bool) -> Vec<Dev> {
         .into_iter()
         .filter_map(|d| {
             let (id, name) = (d.Id().ok()?.to_string(), d.Name().ok()?.to_string());
-            let connected = paired && BluetoothDevice::FromIdAsync(&HSTRING::from(&id)).and_then(|a| a.join()).and_then(|b| b.ConnectionStatus()).is_ok_and(|c| c.0 == 1);
+            let connected = paired
+                && BluetoothDevice::FromIdAsync(&HSTRING::from(&id))
+                    .and_then(|a| a.join())
+                    .and_then(|b| b.ConnectionStatus())
+                    .is_ok_and(|c| c.0 == 1);
             (!name.trim().is_empty()).then_some(Dev { id, name, connected })
         })
         .collect();

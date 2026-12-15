@@ -59,9 +59,17 @@ mod tests {
     fn a_real_file_and_directory_are_supported_but_namespaces_stay_in_windows() {
         let dir = std::env::current_dir().unwrap();
         let file = dir.join("Cargo.toml");
-        assert_eq!(Target::explorer_args(&format!("/select,\"{}\"", file.display())), Some(Target::Select(file.to_string_lossy().into())));
-        assert_eq!(Target::explorer_args(&format!("/e,\"{}\"", dir.display())), Some(Target::Directory(dir.to_string_lossy().into())));
-        for address in ["shell:MyComputerFolder", "shell:ControlPanelFolder", "ms-settings:", "/factory,{1234} -Embedding"] {
+        assert_eq!(
+            Target::explorer_args(&format!("/select,\"{}\"", file.display())),
+            Some(Target::Select(file.to_string_lossy().into()))
+        );
+        assert_eq!(
+            Target::explorer_args(&format!("/e,\"{}\"", dir.display())),
+            Some(Target::Directory(dir.to_string_lossy().into()))
+        );
+        for address in
+            ["shell:MyComputerFolder", "shell:ControlPanelFolder", "ms-settings:", "/factory,{1234} -Embedding"]
+        {
             assert_eq!(Target::explorer_args(address), None);
         }
     }

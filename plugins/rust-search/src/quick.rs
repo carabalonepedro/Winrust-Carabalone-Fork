@@ -1,7 +1,10 @@
 //! Instant rows of the search card, shown above the file results: a calculator, Windows tools and settings by name, the
 //! commands of the user's mods, `kill <name>` for running programs. A row is one string
 //! "\u{1}title\u{1}subtitle\u{1}glyph\u{1}action" so it travels in the same list as the file paths.
-use winrust_common::{mods::{self, Mod}, t, tf};
+use winrust_common::{
+    mods::{self, Mod},
+    t, tf,
+};
 
 pub const TAG: char = '\u{1}';
 /// The command of a script mod's hotkey or search command: "rhai:<script>:<h|c><index>" (rs-launcher calls the closure).
@@ -32,7 +35,8 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
         v.push(row(&format!("= {s}"), t!("Калькулятор  ·  ↵ копировать", "Calculator  ·  ↵ copy", ja: "電卓  ·  ↵ コピー", pt: "Calculadora  ·  ↵ copiar", zh: "计算器  ·  ↵ 复制", es: "Calculadora  ·  ↵ copiar", de: "Rechner  ·  ↵ kopieren", fr: "Calculatrice  ·  ↵ copier", tr: "Hesap makinesi · kopyalamak için Enter", tw: "小算盤  ·  ↵ 複製"), "\u{E8EF}", &format!("copy:{s}")));
     }
     if let Some(name) = ql.strip_prefix("kill ").map(str::trim).filter(|n| !n.is_empty()) {
-        let mut p: Vec<(u32, String)> = procs().into_iter().filter(|(pid, n)| *pid > 4 && n.to_lowercase().contains(name)).collect();
+        let mut p: Vec<(u32, String)> =
+            procs().into_iter().filter(|(pid, n)| *pid > 4 && n.to_lowercase().contains(name)).collect();
         p.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
         for (pid, n) in p.into_iter().take(6) {
             v.push(row(&tf!("Завершить {n}", "End {n}", ja: "{n} を終了", pt: "Encerrar {n}", zh: "结束 {n}", es: "Finalizar {n}", de: "{n} beenden", fr: "Fin {n}", tr: "{n} işlemini sonlandır", tw: "結束 {n}"), &format!("PID {pid}"), "\u{E711}", &format!("kill:{pid}")));
@@ -51,7 +55,9 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
         }
     }
     // wintools has its own Start Menu entry for these: keep Windows' row only when the command itself is typed
-    let ours = !cfg!(test) && std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"wintools\wintools.exe").is_file());
+    let ours = !cfg!(test)
+        && std::env::var_os("ProgramFiles")
+            .is_some_and(|p| std::path::Path::new(&p).join(r"wintools\wintools.exe").is_file());
     let replaced = |c: &str| ["notepad", "calc", "regedit", "devmgmt.msc", "diskmgmt.msc", "eventvwr.msc"].contains(&c);
     let known = crate::run::KNOWN.iter().filter(|k| !(ours && replaced(k.0) && !k.0.starts_with(&ql))).filter(|k| {
         let d = t!(k.1, k.2, ja: k.3, pt: k.4, zh: k.5).to_lowercase();
@@ -65,7 +71,8 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
 
 /// A store action: (install?, checked by a moderator?, file) from "modadd:v:file" / "moddel:u:file" (the store window).
 pub fn store_act(act: &str) -> Option<(bool, bool, &str)> {
-    let (add, rest) = act.strip_prefix("modadd:").map(|r| (true, r)).or_else(|| act.strip_prefix("moddel:").map(|r| (false, r)))?;
+    let (add, rest) =
+        act.strip_prefix("modadd:").map(|r| (true, r)).or_else(|| act.strip_prefix("moddel:").map(|r| (false, r)))?;
     let (v, file) = rest.split_once(':')?;
     Some((add, v == "v", file))
 }
@@ -79,9 +86,19 @@ fn store_rows(v: &mut Vec<String>) {
 
 /// The text as arithmetic (+ - * / % ^, parentheses, decimal point or comma), when it has at least one operator.
 pub fn calc(s: &str) -> Option<f64> {
-    let t: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).map(|c| match c { ',' => '.', '×' | 'x' => '*', '÷' => '/', c => c }).collect();
+    let t: Vec<char> = s
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            ',' => '.',
+            '×' | 'x' => '*',
+            '÷' => '/',
+            c => c,
+        })
+        .collect();
     let ops = t.iter().skip(1).any(|c| "+-*/%^".contains(*c));
-    if !ops || !t.iter().any(char::is_ascii_digit) || !t.iter().all(|c| c.is_ascii_digit() || "+-*/%^().".contains(*c)) {
+    if !ops || !t.iter().any(char::is_ascii_digit) || !t.iter().all(|c| c.is_ascii_digit() || "+-*/%^().".contains(*c))
+    {
         return None;
     }
     let mut p = Parser { t: &t, i: 0 };
@@ -112,7 +129,11 @@ impl Parser<'_> {
         while let Some(c @ ('*' | '/' | '%')) = self.peek() {
             self.i += 1;
             let r = self.power()?;
-            v = match c { '*' => v * r, '/' => v / r, _ => v % r };
+            v = match c {
+                '*' => v * r,
+                '/' => v / r,
+                _ => v % r,
+            };
         }
         Some(v)
     }
@@ -126,8 +147,14 @@ impl Parser<'_> {
     }
     fn unary(&mut self) -> Option<f64> {
         match self.peek()? {
-            '-' => { self.i += 1; Some(-self.unary()?) }
-            '+' => { self.i += 1; self.unary() }
+            '-' => {
+                self.i += 1;
+                Some(-self.unary()?)
+            }
+            '+' => {
+                self.i += 1;
+                self.unary()
+            }
             '(' => {
                 self.i += 1;
                 let v = self.sum()?;
@@ -182,13 +209,17 @@ mod tests {
         assert!(m.is_empty(), "\"wifi\" is not in \"restart wi-fi\"");
         let m = answers("wi-fi", &[Mod::Command { name: "Restart Wi-Fi".into(), cmd: "x".into() }], Vec::new);
         assert_eq!(split(&m[0]).map(|x| x.3), Some("run:x"));
-        assert!(answers("редактор реестра", &[], Vec::new).iter().any(|r| split(r).is_some_and(|x| x.3 == "run:regedit")));
+        assert!(
+            answers("редактор реестра", &[], Vec::new).iter().any(|r| split(r).is_some_and(|x| x.3 == "run:regedit"))
+        );
         assert_eq!(split(r"C:\a.txt"), None);
     }
 
     #[test]
     fn store() {
-        let acts = |q: &str| answers(q, &[], Vec::new).iter().filter_map(|r| split(r).map(|x| x.3.to_string())).collect::<Vec<_>>();
+        let acts = |q: &str| {
+            answers(q, &[], Vec::new).iter().filter_map(|r| split(r).map(|x| x.3.to_string())).collect::<Vec<_>>()
+        };
         assert_eq!(acts("mods")[0], "store");
         assert_eq!(acts("магазин")[0], "store");
         assert!(!acts("modem").contains(&"store".to_string()), "only the whole word opens the store");

@@ -21,14 +21,14 @@ impl Rgb {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     pub dark: bool,
-    pub bg: Rgb,       // фон страницы и таблицы
-    pub nav: Rgb,      // боковая панель
+    pub bg: Rgb,  // фон страницы и таблицы
+    pub nav: Rgb, // боковая панель
     pub nav_hover: Rgb,
-    pub panel: Rgb,    // плашки, поле поиска
+    pub panel: Rgb, // плашки, поле поиска
     pub text: Rgb,
-    pub dim: Rgb,      // приглушённый текст
+    pub dim: Rgb, // приглушённый текст
     pub border: Rgb,
-    pub sel: Rgb,      // выбранная строка
+    pub sel: Rgb, // выбранная строка
     pub hover: Rgb,
     pub accent: Rgb,
     pub heat0: Rgb, // «тепловая» подсветка ячеек: от малого значения
@@ -36,15 +36,17 @@ pub struct Theme {
     pub warn: Rgb,
     pub bad: Rgb,
     pub good: Rgb,
-    pub on_accent: Rgb, // текст поверх акцента
-    pub outline: Rgb,   // выключенный переключатель
+    pub on_accent: Rgb,  // текст поверх акцента
+    pub outline: Rgb,    // выключенный переключатель
     pub chart: [Rgb; 4], // ЦП, память, диск, сеть
 }
 
 /// Цвета выбранного стиля WinRust; если в настройках диспетчера выбрана другая яркость — Zinco или Brasa.
 pub fn looks(dark: bool) -> (&'static Pal, Tokens, &'static Pal) {
     use winrust_common::style::*;
-    if style().light() != dark { return (pal(), tok(), bar_pal()) }
+    if style().light() != dark {
+        return (pal(), tok(), bar_pal());
+    }
     let (p, t, r) = look_of(!dark);
     (p, *t, r)
 }
@@ -241,7 +243,14 @@ impl<'a> G<'a> {
 
     /// Текст, который проявляется: `k` от 0 до 1.
     pub fn text_fade(&self, r: R, s: &str, f: Font, c: Rgb, k: f32) {
-        self.text_at(r, s, f, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, (k.clamp(0.0, 1.0) * 255.0) as u8)
+        self.text_at(
+            r,
+            s,
+            f,
+            c,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            (k.clamp(0.0, 1.0) * 255.0) as u8,
+        )
     }
 
     pub fn text_right(&self, r: R, s: &str, f: Font, c: Rgb) {
@@ -258,7 +267,13 @@ impl<'a> G<'a> {
         unsafe {
             let old = SelectObject(self.dc, self.fonts.get(f) as HGDIOBJ);
             let mut rc = RECT { left: 0, top: 0, right: w.max(10), bottom: 0 };
-            winrust_common::text::draw_text(self.dc as _, ws.as_ptr(), ws.len() as i32, &mut rc as *mut _ as _, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            winrust_common::text::draw_text(
+                self.dc as _,
+                ws.as_ptr(),
+                ws.len() as i32,
+                &mut rc as *mut _ as _,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+            );
             SelectObject(self.dc, old);
             rc.bottom
         }
@@ -304,7 +319,8 @@ impl<'a> G<'a> {
         }
         unsafe {
             let brush = CreateSolidBrush(c.c());
-            let (ob, op) = (SelectObject(self.dc, brush as HGDIOBJ), SelectObject(self.dc, GetStockObject(NULL_PEN as i32)));
+            let (ob, op) =
+                (SelectObject(self.dc, brush as HGDIOBJ), SelectObject(self.dc, GetStockObject(NULL_PEN as i32)));
             Polygon(self.dc, pts.as_ptr(), pts.len() as i32);
             SelectObject(self.dc, ob);
             SelectObject(self.dc, op);
@@ -314,7 +330,9 @@ impl<'a> G<'a> {
 
     pub fn icon(&self, hicon: isize, x: i32, y: i32, size: i32) {
         if hicon != 0 {
-            unsafe { DrawIconEx(self.dc, x, y, hicon as _, size, size, 0, null_mut(), 3 /*DI_NORMAL*/) };
+            unsafe {
+                DrawIconEx(self.dc, x, y, hicon as _, size, size, 0, null_mut(), 3 /*DI_NORMAL*/)
+            };
         }
     }
 
@@ -339,7 +357,13 @@ pub fn heat(th: &Theme, value: f64, scale: f64) -> Rgb {
 /// Человекочитаемые единицы.
 pub fn fmt_mem(bytes: u64) -> String {
     let mb = bytes as f64 / 1_048_576.0;
-    if mb >= 1000.0 { tf!("{} МБ", "{} MB", ja: "{} MB", pt: "{} MB", zh: "{} MB", fr: "{} Mo", group_thousands(mb as u64)) } else if mb >= 100.0 { tf!("{:.0} МБ", "{:.0} MB", ja: "{:.0} MB", pt: "{:.0} MB", zh: "{:.0} MB", fr: "{ :.0} Mo", mb) } else { tf!("{:.1} МБ", "{:.1} MB", ja: "{:.1} MB", pt: "{:.1} MB", zh: "{:.1} MB", fr: "{ :.1} Mo", mb) }
+    if mb >= 1000.0 {
+        tf!("{} МБ", "{} MB", ja: "{} MB", pt: "{} MB", zh: "{} MB", fr: "{} Mo", group_thousands(mb as u64))
+    } else if mb >= 100.0 {
+        tf!("{:.0} МБ", "{:.0} MB", ja: "{:.0} MB", pt: "{:.0} MB", zh: "{:.0} MB", fr: "{ :.0} Mo", mb)
+    } else {
+        tf!("{:.1} МБ", "{:.1} MB", ja: "{:.1} MB", pt: "{:.1} MB", zh: "{:.1} MB", fr: "{ :.1} Mo", mb)
+    }
 }
 
 pub fn group_thousands(n: u64) -> String {
@@ -353,9 +377,6 @@ pub fn group_thousands(n: u64) -> String {
     }
     out
 }
-
-
-
 
 pub fn fmt_uptime(secs: u64) -> String {
     format!("{}:{:02}:{:02}:{:02}", secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60)

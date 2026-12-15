@@ -4,7 +4,10 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering::Relaxed},
 };
-use windows::UI::Notifications::{KnownNotificationBindings, Management::UserNotificationListener, Management::UserNotificationListenerAccessStatus, NotificationKinds, UserNotification};
+use windows::UI::Notifications::{
+    KnownNotificationBindings, Management::UserNotificationListener, Management::UserNotificationListenerAccessStatus,
+    NotificationKinds, UserNotification,
+};
 
 #[derive(Clone)]
 pub struct Note {
@@ -13,7 +16,7 @@ pub struct Note {
     pub title: String,
     pub body: String,
     pub text: String, // both, in one line
-    pub at: i64, // seconds since 1970, UTC
+    pub at: i64,      // seconds since 1970, UTC
 }
 
 /// How many the panel shows.
@@ -29,9 +32,15 @@ fn one_line(parts: &[String]) -> String {
 }
 
 fn note(n: &UserNotification) -> windows::core::Result<Note> {
-    let texts = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
+    let texts =
+        n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
     let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).collect();
-    let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
+    let app = n
+        .AppInfo()
+        .and_then(|a| a.DisplayInfo())
+        .and_then(|d| d.DisplayName())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     let at = n.CreationTime().map_or(0, |t| t.UniversalTime / 10_000_000 - 11_644_473_600);
     let title = parts.first().map(|p| one_line(std::slice::from_ref(p))).unwrap_or_default();
     Ok(Note { id: n.Id()?, app, title, body: one_line(parts.get(1..).unwrap_or_default()), text: one_line(&parts), at })
@@ -54,7 +63,10 @@ fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
         return;
     }
     std::thread::spawn(move || {
-        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        unsafe {
+            let _ =
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
         if let (Some(f), Ok(l)) = (f, UserNotificationListener::Current()) {
             f(&l);
         }
@@ -66,7 +78,14 @@ fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
 /// Made-up notifications for `--preview`: a picture of the panel shows nobody's messages.
 fn sample() -> Vec<Note> {
     let now = crate::usage::utc_now();
-    let n = |id, app: &str, title: &str, body: &str, ago: i64| Note { id, app: app.into(), title: title.into(), body: body.into(), text: format!("{title} {body}"), at: now - ago };
+    let n = |id, app: &str, title: &str, body: &str, ago: i64| Note {
+        id,
+        app: app.into(),
+        title: title.into(),
+        body: body.into(),
+        text: format!("{title} {body}"),
+        at: now - ago,
+    };
     vec![
         n(1, "Chat", "Family", "Did anyone bring the charger?", 120),
         n(2, "Browser", "Download complete", "fonts-test.zip, 2.4 MB", 900),
@@ -120,15 +139,26 @@ pub fn poll() {
         return;
     }
     std::thread::spawn(|| {
-        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        unsafe {
+            let _ =
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
         if let Ok(Some(v)) = read() {
             let new = fresh(&mut SEEN.lock().unwrap(), &v);
             *LIST.lock().unwrap() = Some(v);
             let mut quns = 0;
-            let free = unsafe { windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) } < 0 || quns == 5; // QUNS_ACCEPTS_NOTIFICATIONS
+            let free =
+                unsafe { windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) } < 0 || quns == 5; // QUNS_ACCEPTS_NOTIFICATIONS
             if !new.is_empty() && free && quiet().is_none() {
                 FRESH.lock().unwrap().extend(new.into_iter().take(ROWS));
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(super::BAR.load(Relaxed) as _, super::TOAST, 0, 0) };
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        super::BAR.load(Relaxed) as _,
+                        super::TOAST,
+                        0,
+                        0,
+                    )
+                };
             }
         }
         BUSY.store(false, Relaxed);
@@ -141,7 +171,14 @@ pub fn open(id: u32) {
     std::thread::spawn(move || {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
         let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        unsafe { MessageBoxW(std::ptr::null_mut(), wide(&n.text).as_ptr(), wide(&n.app).as_ptr(), MB_TOPMOST | MB_SETFOREGROUND) };
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide(&n.text).as_ptr(),
+                wide(&n.app).as_ptr(),
+                MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        };
     });
 }
 
@@ -195,8 +232,14 @@ mod tests {
     #[test]
     #[ignore]
     fn what_a_look_costs() {
-        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
-        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetCurrentProcess, GetProcessTimes},
+        };
+        unsafe {
+            let _ =
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
         let cpu = || unsafe {
             let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
             let (mut a, mut b, mut k, mut u) = (z, z, z, z);
@@ -210,7 +253,14 @@ mod tests {
 
     #[test]
     fn only_what_came_since_the_last_look_is_fresh() {
-        let n = |id| super::Note { id, app: String::new(), title: String::new(), body: String::new(), text: String::new(), at: 0 };
+        let n = |id| super::Note {
+            id,
+            app: String::new(),
+            title: String::new(),
+            body: String::new(),
+            text: String::new(),
+            at: 0,
+        };
         let ids = |v: Vec<super::Note>| v.iter().map(|n| n.id).collect::<Vec<_>>();
         let mut seen = None;
         assert!(super::fresh(&mut seen, &[n(1), n(2)]).is_empty()); // the bar just started

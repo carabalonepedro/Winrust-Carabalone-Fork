@@ -5,20 +5,23 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     mem::{size_of, zeroed},
     os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
     ptr::{null, null_mut},
-    thread,
     sync::Mutex,
-    collections::HashMap,
     sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed},
+    thread,
 };
 #[macro_use]
 extern crate winrust_common;
 use winrust_common as i18n;
-use winrust_common::{motion, style::{Style, bad, card, good, on_accent, rgb, style, tok, ui_face, warn}};
+use winrust_common::{
+    motion,
+    style::{Style, bad, card, good, on_accent, rgb, style, tok, ui_face, warn},
+};
 
 thread_local! {
     static ON_BAR: Cell<bool> = const { Cell::new(false) }; // the bar itself is being painted
@@ -27,47 +30,53 @@ thread_local! {
 /// While one lives, `pal()` is the bar's palette (a shade away from the panels') instead of the windows'.
 struct BarInk(bool);
 impl BarInk {
-    fn new() -> Self { BarInk(ON_BAR.replace(true)) }
+    fn new() -> Self {
+        BarInk(ON_BAR.replace(true))
+    }
 }
 impl Drop for BarInk {
-    fn drop(&mut self) { ON_BAR.set(self.0) }
+    fn drop(&mut self) {
+        ON_BAR.set(self.0)
+    }
 }
 
 fn pal() -> &'static winrust_common::style::Pal {
     if ON_BAR.get() { winrust_common::style::bar_pal() } else { winrust_common::style::pal() }
 }
-mod clip;
+mod badges;
 mod claude; // the Claude limits widget
+mod clip;
+mod daily; // a new wallpaper every day (Bing's image of the day)
+mod file_manager;
+mod fly;
+mod guard; // closes the shell processes the task manager was asked to block
+mod hist;
+mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
+mod lang;
+mod notes;
+mod notif; // notifications under the calendar
+mod openbot; // OpenBot's floating island, which the notch frames
+mod preview_material;
+mod quick;
+mod rem; // reminders of the calendar
+mod run;
+mod second; // a bar on every other monitor
+mod settings;
+mod shot;
+mod status;
+mod thumbs;
+mod tray;
 mod usage; // what uses the memory, the processor and Claude's limits
 mod volume; // the card that answers the wheel and the volume keys
 mod widgets; // the mods' widgets on the bar
-mod hist;
-mod fly;
-mod file_manager;
-mod quick;
-mod tray;
-mod status;
-mod run;
-mod shot;
-mod lang;
-mod settings;
-mod second; // a bar on every other monitor
-mod notes;
-mod notif; // notifications under the calendar
-mod rem; // reminders of the calendar
-mod badges;
-mod daily; // a new wallpaper every day (Bing's image of the day)
-mod guard; // closes the shell processes the task manager was asked to block
-mod openbot; // OpenBot's floating island, which the notch frames
-mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
-mod thumbs;
-mod preview_material;
 mod wmi;
-use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
         Media::Audio::{Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
-        System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile, STGM},
+        System::Com::{
+            CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
+            STGM,
+        },
         UI::Shell::{IShellLinkW, ShellLink},
     },
     core::{Interface, PCWSTR},
@@ -79,9 +88,11 @@ use windows_sys::Win32::{
         Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute},
         Gdi::*,
         GdiPlus::{
-            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath, GdipSetPixelOffsetMode,
-            GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, PixelOffsetModeHalf, SmoothingModeAntiAlias,
-            GdipCreatePen1, GdipDeletePen, GdipDrawArc, GdipDrawLine, GdipFillEllipse, GdipSetPenEndCap, GdipSetPenStartCap, GpPen, LineCapRound, UnitPixel,
+            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
+            GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawArc,
+            GdipDrawLine, GdipFillEllipse, GdipFillPath, GdipSetPenEndCap, GdipSetPenStartCap, GdipSetPixelOffsetMode,
+            GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill,
+            LineCapRound, PixelOffsetModeHalf, SmoothingModeAntiAlias, UnitPixel,
         },
     },
     NetworkManagement::WiFi::*,
@@ -93,6 +104,7 @@ use windows_sys::Win32::{
     },
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
+use {lang::*, run::*, settings::*, shot::*, status::*, tray::*};
 
 /// A corner radius in logical px, 0 in the square styles.
 fn rr(v: i32) -> i32 {
@@ -112,7 +124,11 @@ fn dock() -> bool {
 }
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 unsafe fn bar_x() -> i32 {
-    if i18n::style::side() == i18n::style::Side::Left { -bar_off() } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off() }
+    if i18n::style::side() == i18n::style::Side::Left {
+        -bar_off()
+    } else {
+        GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off()
+    }
 }
 /// Top-left of the bar window now.
 unsafe fn bar_pos() -> (i32, i32) {
@@ -120,7 +136,11 @@ unsafe fn bar_pos() -> (i32, i32) {
 }
 /// Screen x of a popup of width `w` next to a side bar.
 unsafe fn side_x(w: i32) -> i32 {
-    if i18n::style::side() == i18n::style::Side::Left { bar_h() + sc(8) } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() - sc(8) - w }
+    if i18n::style::side() == i18n::style::Side::Left {
+        bar_h() + sc(8)
+    } else {
+        GetSystemMetrics(SM_CXSCREEN) - bar_h() - sc(8) - w
+    }
 }
 /// Length of the bar's long axis: the screen height for a side bar, the width otherwise.
 unsafe fn axis_len() -> i32 {
@@ -146,12 +166,24 @@ unsafe fn bar_y() -> i32 {
 }
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
 unsafe fn pop_y(h: i32) -> i32 {
-    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_h() + sc(8) } else { bar_top() - sc(8) - h }
+    if vert() {
+        GetSystemMetrics(SM_CYSCREEN) - sc(8) - h
+    } else if at_top() {
+        bar_h() + sc(8)
+    } else {
+        bar_top() - sc(8) - h
+    }
 }
 /// Height in px a popup next to the bar can take without leaving the screen (8 px kept free at both ends).
 unsafe fn pop_room() -> i32 {
     let sh = GetSystemMetrics(SM_CYSCREEN);
-    if vert() { sh - sc(16) } else if at_top() { sh - bar_h() - sc(16) } else { bar_top() - sc(16) }
+    if vert() {
+        sh - sc(16)
+    } else if at_top() {
+        sh - bar_h() - sc(16)
+    } else {
+        bar_top() - sc(16)
+    }
 }
 const CALLBACK: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
@@ -226,7 +258,7 @@ struct Btn {
     pin: Option<usize>,
     wins: Vec<HWND>,
     icon: HICON, // the window's icon for unpinned buttons, looked up on refresh, not every animation frame
-    mon: isize, // the other monitor whose bar alone shows it; 0 = primary
+    mon: isize,  // the other monitor whose bar alone shows it; 0 = primary
     title: String,
 }
 
@@ -257,7 +289,34 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, ClaudeWidget, DailyWallpaper }
+pub(crate) enum Opt {
+    NoSearch,
+    NoTaskView,
+    NoGear,
+    StartFirst,
+    Keyboard,
+    BigAltTab,
+    HideDelay,
+    SearchPill,
+    FontPct,
+    NoToasts,
+    CpuWidget,
+    MemWidget,
+    NoStore,
+    NoAltHover,
+    ClickPreview,
+    OwnMonitor,
+    PrtScRegion,
+    NoKill,
+    NeverCombine,
+    PreviewGlass,
+    AppIconPx,
+    Island,
+    IslandNotch,
+    IslandSlim,
+    ClaudeWidget,
+    DailyWallpaper,
+}
 pub(crate) const OPTS: [(Opt, &str); 26] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
@@ -280,7 +339,7 @@ pub(crate) const OPTS: [(Opt, &str); 26] = [
     (Opt::NeverCombine, "topbar-never-combine.txt"),
     (Opt::PreviewGlass, "topbar-preview-glass.txt"),
     (Opt::AppIconPx, "topbar-app-icon-px.txt"), // 0: follow the Icons size; else the app icons' size in logical px
-    (Opt::Island, "topbar-island.txt"), // the Dynamic Island at the top of the screen
+    (Opt::Island, "topbar-island.txt"),         // the Dynamic Island at the top of the screen
     (Opt::IslandNotch, "topbar-island-notch.txt"), // 1: hangs from the top edge like a notch instead of floating
     (Opt::IslandSlim, "topbar-island-slim.txt"), // 1: folds into a thin line when nothing is going on
     (Opt::ClaudeWidget, "topbar-widget-claude.txt"), // 1: Claude's usage limits, with Claude Code's login
@@ -289,7 +348,11 @@ pub(crate) const OPTS: [(Opt, &str); 26] = [
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
 fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
-    OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
+    OPT_VALS.get_or_init(|| {
+        OPTS.map(|(_, f)| {
+            std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()
+        })
+    })
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
@@ -325,7 +388,14 @@ fn uses(name: &str) -> u32 {
     USAGE
         .lock()
         .unwrap()
-        .get_or_insert_with(|| std::fs::read_to_string(appdata_file("topbar-usage.txt")).unwrap_or_default().lines().filter_map(|l| l.rsplit_once('\t')).filter_map(|(k, n)| Some((k.to_string(), n.parse().ok()?))).collect())
+        .get_or_insert_with(|| {
+            std::fs::read_to_string(appdata_file("topbar-usage.txt"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.rsplit_once('\t'))
+                .filter_map(|(k, n)| Some((k.to_string(), n.parse().ok()?)))
+                .collect()
+        })
         .get(name)
         .copied()
         .unwrap_or(0)
@@ -341,7 +411,10 @@ fn bump_name(name: &str) {
     let mut g = USAGE.lock().unwrap();
     let m = g.as_mut().unwrap();
     *m.entry(name).or_insert(0) += 1;
-    let _ = std::fs::write(appdata_file("topbar-usage.txt"), m.iter().map(|(k, n)| format!("{k}\t{n}\n")).collect::<String>());
+    let _ = std::fs::write(
+        appdata_file("topbar-usage.txt"),
+        m.iter().map(|(k, n)| format!("{k}\t{n}\n")).collect::<String>(),
+    );
 }
 fn lnk_uses(lnk: &std::path::Path) -> u32 {
     uses(&lnk.file_stem().unwrap_or_default().to_string_lossy().to_lowercase())
@@ -496,8 +569,27 @@ unsafe fn fly_refresh() {
 
 unsafe fn tray_window(hi: HINSTANCE) {
     let fc = wide("topbar_trayfly");
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(fly_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: fc.as_ptr(), ..zeroed() });
-    TRAYFLY.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, fc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(fly_proc),
+        hInstance: hi,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: fc.as_ptr(),
+        ..zeroed()
+    });
+    TRAYFLY.set(CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+        fc.as_ptr(),
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        hi,
+        null(),
+    ));
 }
 
 unsafe fn fly_toggle() {
@@ -531,8 +623,11 @@ unsafe fn hide_tray_flyout(window: HWND) {
 
 unsafe fn tray_foreground_changed(window: HWND, pid: u32) {
     let flyout = TRAYFLY.get();
-    if !window.is_null() && window != flyout && IsWindowVisible(flyout) != 0
-        && (pid == 0 || pid != TRAY_MENU_OWNER.get()) {
+    if !window.is_null()
+        && window != flyout
+        && IsWindowVisible(flyout) != 0
+        && (pid == 0 || pid != TRAY_MENU_OWNER.get())
+    {
         hide_tray_flyout(flyout);
     }
 }
@@ -541,9 +636,17 @@ unsafe fn tray_foreground_changed(window: HWND, pid: u32) {
 unsafe fn choose_shown() {
     let shown = SHOWN.with_borrow(|s| s.clone()).unwrap_or_default();
     let all: Vec<(String, String)> = TAPPS.with_borrow(|t| {
-        t.iter().filter(|x| !x.hidden).map(|x| (x.key.clone(), x.tip.lines().next().unwrap_or("").trim().to_string())).collect()
+        t.iter()
+            .filter(|x| !x.hidden)
+            .map(|x| (x.key.clone(), x.tip.lines().next().unwrap_or("").trim().to_string()))
+            .collect()
     });
-    let items = all.iter().map(|(key, tip)| fly::MItem::new(if tip.is_empty() { key.clone() } else { tip.clone() }).on(shown.contains(key))).collect();
+    let items = all
+        .iter()
+        .map(|(key, tip)| {
+            fly::MItem::new(if tip.is_empty() { key.clone() } else { tip.clone() }).on(shown.contains(key))
+        })
+        .collect();
     let head = (
         null_mut(),
         "\u{E7F4}",
@@ -603,7 +706,17 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let (x, y) = (sc(8) + (n % cols) as i32 * sc(FCELL), sc(8) + (n / cols) as i32 * sc(FCELL));
                     let l = motion::hover(712_000 + n as i32, FHOT.get() == n as i32);
                     if l > 0.0 {
-                        fill(dc, RECT { left: x + sc(2), top: y + sc(2), right: x + sc(FCELL - 2), bottom: y + sc(FCELL - 2) }, mix(pal().bg, pal().hover, l), sc(16));
+                        fill(
+                            dc,
+                            RECT {
+                                left: x + sc(2),
+                                top: y + sc(2),
+                                right: x + sc(FCELL - 2),
+                                bottom: y + sc(FCELL - 2),
+                            },
+                            mix(pal().bg, pal().hover, l),
+                            sc(16),
+                        );
                     }
                     if FHOT.get() == n as i32 {
                         tip = ti.tip.clone();
@@ -624,20 +737,34 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 };
             }
             SetTextColor(dc, if FHOT.get() >= 0 { pal().text } else { pal().dim });
-            let mut tr = RECT { left: sc(16), top: r.bottom - sc(FNAME + 4), right: r.right - sc(16), bottom: r.bottom - sc(6) };
-            winrust_common::text::draw_text(dc, wide(&tip).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER);
+            let mut tr =
+                RECT { left: sc(16), top: r.bottom - sc(FNAME + 4), right: r.right - sc(16), bottom: r.bottom - sc(6) };
+            winrust_common::text::draw_text(
+                dc,
+                wide(&tip).as_ptr(),
+                -1,
+                &mut tr,
+                DT_LEFT | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER,
+            );
             SelectObject(dc, of);
             BitBlt(wdc, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
             SelectObject(dc, screen_bmp);
             DeleteObject(bmp);
             DeleteDC(dc);
-            if motion::BUSY.get() { motion::frame(hwnd, 2); }
+            if motion::BUSY.get() {
+                motion::frame(hwnd, 2);
+            }
             EndPaint(hwnd, &ps);
             0
         }
         WM_ERASEBKGND => 1,
         WM_MOUSEMOVE => {
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut tme);
             if FHOT.replace(cell_at(lp)) != cell_at(lp) {
                 InvalidateRect(hwnd, null(), 0);
@@ -651,10 +778,13 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let i = cell_at(lp);
-            let ti = over_idx().get(i.max(0) as usize).and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| ((x.hwnd, x.uid, x.cb, x.ver), x.key.clone()))));
+            let ti = over_idx()
+                .get(i.max(0) as usize)
+                .and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| ((x.hwnd, x.uid, x.cb, x.ver), x.key.clone()))));
             if let (true, Some((t, key))) = (i >= 0, ti) {
                 // middle-click, or Ctrl+left for touchpads without a middle button
-                let move_to_bar = msg == WM_MBUTTONDOWN || (msg == WM_LBUTTONDOWN && GetAsyncKeyState(VK_CONTROL as i32) < 0);
+                let move_to_bar =
+                    msg == WM_MBUTTONDOWN || (msg == WM_LBUTTONDOWN && GetAsyncKeyState(VK_CONTROL as i32) < 0);
                 if move_to_bar {
                     toggle_shown(&key);
                     fly_refresh();
@@ -697,15 +827,38 @@ mod tray_flyout_tests {
     #[test]
     fn overflow_stays_open_for_icon_clicks_and_the_apps_menu() {
         unsafe {
-            let create = || CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
-                WS_POPUP | WS_VISIBLE, -28000, -26000, 96, 96, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            let create = || {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    wide("STATIC").as_ptr(),
+                    null(),
+                    WS_POPUP | WS_VISIBLE,
+                    -28000,
+                    -26000,
+                    96,
+                    96,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            };
             let flyout = create();
             let owner = create();
             assert!(!flyout.is_null() && !owner.is_null());
             TRAYFLY.set(flyout);
             const CALLBACK: u32 = WM_APP + 16;
-            TAPPS.set(vec![TIcon { hwnd: owner, uid: 7, guid: [0; 16], icon: null_mut(), cb: CALLBACK,
-                ver: 0, hidden: false, tip: String::new(), key: "tray-test".into() }]);
+            TAPPS.set(vec![TIcon {
+                hwnd: owner,
+                uid: 7,
+                guid: [0; 16],
+                icon: null_mut(),
+                cb: CALLBACK,
+                ver: 0,
+                hidden: false,
+                tip: String::new(),
+                key: "tray-test".into(),
+            }]);
             let at = (sc(18) << 16 | sc(18)) as LPARAM;
             for (click, release) in [(WM_LBUTTONDOWN, WM_LBUTTONUP), (WM_RBUTTONDOWN, WM_RBUTTONUP)] {
                 fly_proc(flyout, click, 0, at);
@@ -739,7 +892,11 @@ mod tray_flyout_tests {
 pub(crate) unsafe fn fnt(px: i32, weight: i32, icon: bool) -> HFONT {
     thread_local! { static MADE: RefCell<HashMap<(i32, i32, &'static str), isize>> = RefCell::new(HashMap::new()); }
     let face = if icon { winrust_common::style::icon_face() } else { ui_face() };
-    MADE.with_borrow_mut(|m| *m.entry((sc(px), weight, face)).or_insert_with(|| CreateFontW(-sc(px), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize)) as HFONT
+    MADE.with_borrow_mut(|m| {
+        *m.entry((sc(px), weight, face)).or_insert_with(|| {
+            CreateFontW(-sc(px), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize
+        })
+    }) as HFONT
 }
 
 unsafe fn tip_font() -> HFONT {
@@ -761,7 +918,9 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, pal().text);
     let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
-    TIP.with_borrow(|s| winrust_common::text::draw_text(dc, wide(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK));
+    TIP.with_borrow(|s| {
+        winrust_common::text::draw_text(dc, wide(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK)
+    });
     SelectObject(dc, of);
     DeleteObject(f);
     EndPaint(hwnd, &ps);
@@ -854,7 +1013,15 @@ unsafe fn show_tip(s: String, cx: i32) {
         return;
     }
     let x = (cx - w / 2).min(GetSystemMetrics(SM_CXSCREEN) - w - sc(4)).max(sc(4));
-    SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(
+        tw,
+        HWND_TOPMOST,
+        x,
+        if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) },
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
     InvalidateRect(tw, null(), 1);
 }
 
@@ -900,7 +1067,8 @@ unsafe fn alt_tab(back: bool) {
         let mut v: Vec<HWND> = Vec::new();
         EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
         // per monitor: only the windows on the active window's monitor (when there is another one to switch to), shown on that monitor
-        let mut mon = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        let mut mon =
+            RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         if i18n::style::alttab_per_monitor() && !v.is_empty() {
             let of = |w: HWND| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
             let m0 = of(v[0]);
@@ -918,7 +1086,16 @@ unsafe fn alt_tab(back: bool) {
         if n == 0 {
             return SWITCHING.store(false, Relaxed);
         }
-        SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
+        SW.set((
+            v,
+            if n == 1 {
+                0
+            } else if back {
+                n - 1
+            } else {
+                1
+            },
+        ));
         SW_MON.set(mon);
         // a game in mouse-look clips the pointer to a pixel at its center and re-clips it while it keeps the focus, so the
         // pointer snaps back the moment it leaves the cards. Take the focus (as the system switcher does) so the game lets
@@ -952,12 +1129,29 @@ unsafe fn sw_layout(sw: HWND) {
     let pad = sc(thumbs::GAP) + sc(4);
     let wins = SW.with_borrow(|(v, _)| v.clone());
     let k = if opt(Opt::BigAltTab) != 0 { 5 } else { 3 }; // halves: bigger than the hover previews (#190)
-    let (mut rects, tw, th) = thumbs::grid(wins.len(), scr * 9 / 10 - 2 * pad, sch * 8 / 10 - 2 * pad, sc(thumbs::CARD_W * k / 2), sc(thumbs::CARD_H * k / 2), sc(thumbs::GAP));
-    rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
+    let (mut rects, tw, th) = thumbs::grid(
+        wins.len(),
+        scr * 9 / 10 - 2 * pad,
+        sch * 8 / 10 - 2 * pad,
+        sc(thumbs::CARD_W * k / 2),
+        sc(thumbs::CARD_H * k / 2),
+        sc(thumbs::GAP),
+    );
+    rects
+        .iter_mut()
+        .for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
     let (w, h) = (tw + 2 * pad, th + 2 * pad);
     SW_CARDS.with_borrow_mut(|(_, ids)| thumbs::unregister(sw, ids));
     winrust_common::round_corners(sw, w, h, rr(18), false);
-    SetWindowPos(sw, HWND_TOPMOST, mon.left + (scr - w) / 2, mon.top + (sch - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(
+        sw,
+        HWND_TOPMOST,
+        mon.left + (scr - w) / 2,
+        mon.top + (sch - h) / 2,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
     let ids = thumbs::register(sw, &wins, &rects);
     SW_CARDS.set((rects, ids));
 }
@@ -1023,32 +1217,43 @@ unsafe fn alt_done(cancel: bool) {
 unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     let at = || SW_CARDS.with_borrow(|(r, _)| thumbs::card_at(r, x, y));
-    let close_at = |k| SW_CARDS.with_borrow(|(r, _)| {
-        let c = thumbs::close_rect(&r[k]);
-        x >= c.left && x < c.right && y >= c.top && y < c.bottom
-    });
+    let close_at = |k| {
+        SW_CARDS.with_borrow(|(r, _)| {
+            let c = thumbs::close_rect(&r[k]);
+            x >= c.left && x < c.right && y >= c.top && y < c.bottom
+        })
+    };
     let close_shown = |k| SW_HOVER.get() == Some(k) || SW.with_borrow(|(_, i)| *i == k);
     match msg {
-        WM_PAINT => SW.with_borrow(|(v, sel)| SW_CARDS.with_borrow(|(r, ids)| thumbs::paint(hwnd, v, r, ids, Some(*sel), SW_HOVER.get()))),
+        WM_PAINT => SW.with_borrow(|(v, sel)| {
+            SW_CARDS.with_borrow(|(r, ids)| thumbs::paint(hwnd, v, r, ids, Some(*sel), SW_HOVER.get()))
+        }),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_MOUSEMOVE => {
             if SW_PT.get().is_some_and(|p| nudged(p, cursor(), sc(10))) {
                 return 0;
             }
             SW_PT.set(None);
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut tme);
             let hit = at();
             let hover_changed = SW_HOVER.replace(hit) != hit;
             // Even when hovering does not pick a window, show which card can be closed.
-            let selection_changed = opt(Opt::NoAltHover) == 0 && hit.is_some_and(|k|
-                SW.with_borrow_mut(|(_, i)| std::mem::replace(i, k)) != k);
+            let selection_changed = opt(Opt::NoAltHover) == 0
+                && hit.is_some_and(|k| SW.with_borrow_mut(|(_, i)| std::mem::replace(i, k)) != k);
             if hover_changed || selection_changed {
                 InvalidateRect(hwnd, null(), 0);
             }
         }
         WM_MOUSELEAVE => {
-            if SW_HOVER.take().is_some() { InvalidateRect(hwnd, null(), 0); }
+            if SW_HOVER.take().is_some() {
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         WM_LBUTTONDOWN => {
             let hit = at().filter(|&k| close_at(k) && close_shown(k));
@@ -1070,9 +1275,15 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 alt_done(false);
             }
         }
-        WM_MBUTTONUP => { if let Some(k) = at() { alt_close(k); } }
+        WM_MBUTTONUP => {
+            if let Some(k) = at() {
+                alt_close(k);
+            }
+        }
         WM_MOUSEWHEEL => alt_tab((wp >> 16) as i16 > 0),
-        WM_TIMER if wp == SW_CLIP_TIMER => { ClipCursor(null()); }
+        WM_TIMER if wp == SW_CLIP_TIMER => {
+            ClipCursor(null());
+        }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
@@ -1172,9 +1383,17 @@ unsafe fn place(hwnd: HWND) {
     if vert() {
         let left = i18n::style::side() == i18n::style::Side::Left;
         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
-        ab.rc = if left { RECT { left: 0, top: 0, right: strip, bottom: cy } } else { RECT { left: cx - strip, top: 0, right: cx, bottom: cy } };
+        ab.rc = if left {
+            RECT { left: 0, top: 0, right: strip, bottom: cy }
+        } else {
+            RECT { left: cx - strip, top: 0, right: cx, bottom: cy }
+        };
         SHAppBarMessage(ABM_QUERYPOS, &mut ab);
-        if left { ab.rc.left = sane_edge(ab.rc.left, cx) } else { ab.rc.right = cx - sane_edge(cx - ab.rc.right, cx) }
+        if left {
+            ab.rc.left = sane_edge(ab.rc.left, cx)
+        } else {
+            ab.rc.right = cx - sane_edge(cx - ab.rc.right, cx)
+        }
         if left { ab.rc.right = ab.rc.left + strip } else { ab.rc.left = ab.rc.right - strip }
     } else if at_top() {
         ab.uEdge = ABE_TOP;
@@ -1193,7 +1412,17 @@ unsafe fn place(hwnd: HWND) {
     // No explorer (rs-shell / rust-explorer): nobody handles appbars, so set the work area ourselves. Without it maximized
     // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
-    let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
+    let work = if vert() {
+        if ab.uEdge == ABE_LEFT {
+            RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy }
+        } else {
+            RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy }
+        }
+    } else if at_top() {
+        RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy }
+    } else {
+        RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top }
+    };
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
     let (x, w) = bar_x_w();
@@ -1201,7 +1430,11 @@ unsafe fn place(hwnd: HWND) {
     // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
     let corner: i32 = if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / default
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
-    SetWindowRgn(hwnd, if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    SetWindowRgn(
+        hwnd,
+        if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() },
+        1,
+    );
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
     } else {
@@ -1227,7 +1460,11 @@ unsafe fn set_work_area(mut want: RECT) {
     let cur = mi.rcWork;
     if (cur.left, cur.top, cur.right, cur.bottom) != (want.left, want.top, want.right, want.bottom) {
         // SPIF_SENDCHANGE waits for every top-level window (took ~3 s, #94): set quietly and post the notice instead
-        work_log(&format!("área de trabalho {:?} -> {:?}", (cur.left, cur.top, cur.right, cur.bottom), (want.left, want.top, want.right, want.bottom)));
+        work_log(&format!(
+            "área de trabalho {:?} -> {:?}",
+            (cur.left, cur.top, cur.right, cur.bottom),
+            (want.left, want.top, want.right, want.bottom)
+        ));
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut want as *mut _ as *mut _, 0);
         PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0);
         EnumWindows(Some(fit_maximized), &want as *const RECT as isize);
@@ -1237,7 +1474,11 @@ unsafe fn set_work_area(mut want: RECT) {
 /// The work-area changes and the windows refit, with the time, in %LOCALAPPDATA%\WinRust\work-area.log (the last 200
 /// lines): what happened when a maximized window shows a blank band.
 fn work_log(line: &str) {
-    let Some(f) = std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("WinRust").join("work-area.log")) else { return };
+    let Some(f) =
+        std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("WinRust").join("work-area.log"))
+    else {
+        return;
+    };
     let _ = std::fs::create_dir_all(f.parent().unwrap());
     let old = std::fs::read_to_string(&f).unwrap_or_default();
     let mut lines: Vec<&str> = old.lines().collect();
@@ -1246,13 +1487,16 @@ fn work_log(line: &str) {
     let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { zeroed() };
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
     let stamp = format!("{:02}/{:02} {:02}:{:02}:{:02}", st.wDay, st.wMonth, st.wHour, st.wMinute, st.wSecond);
-    let _ = std::fs::write(&f, lines.iter().map(|l| format!("{l}\n")).collect::<String>() + &format!("{stamp} {line}\n"));
+    let _ =
+        std::fs::write(&f, lines.iter().map(|l| format!("{l}\n")).collect::<String>() + &format!("{stamp} {line}\n"));
 }
 
 /// Explorer and display changes can reset the work area after the bar has already claimed its edge.
 unsafe fn work_area_drifted() -> bool {
     let want = BAR_WORK.get();
-    if want.0 < 0 { return false; }
+    if want.0 < 0 {
+        return false;
+    }
     let mut current: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut current as *mut _ as *mut _, 0) != 0
         && (current.left, current.top, current.right, current.bottom) != want
@@ -1275,18 +1519,39 @@ unsafe fn may_fix_drift() -> bool {
 unsafe extern "system" fn fit_maximized(h: HWND, lp: isize) -> i32 {
     let want = &*(lp as *const RECT);
     // the work area belongs to one monitor: a window maximized on another one would be cut to a sliver
-    if IsWindowVisible(h) == 0 || IsZoomed(h) == 0 || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != MonitorFromRect(want, MONITOR_DEFAULTTONEAREST) {
+    if IsWindowVisible(h) == 0
+        || IsZoomed(h) == 0
+        || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != MonitorFromRect(want, MONITOR_DEFAULTTONEAREST)
+    {
         return 1;
     }
     let mut r: RECT = zeroed();
     GetWindowRect(h, &mut r);
-    let f =GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER); // a maximized window overhangs by its border
-    let n = RECT { left: r.left.max(want.left - f), top: r.top.max(want.top - f), right: r.right.min(want.right + f), bottom: r.bottom.min(want.bottom + f) };
-    if (n.left, n.top, n.right, n.bottom) != (r.left, r.top, r.right, r.bottom) && n.right > n.left && n.bottom > n.top {
+    let f = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER); // a maximized window overhangs by its border
+    let n = RECT {
+        left: r.left.max(want.left - f),
+        top: r.top.max(want.top - f),
+        right: r.right.min(want.right + f),
+        bottom: r.bottom.min(want.bottom + f),
+    };
+    if (n.left, n.top, n.right, n.bottom) != (r.left, r.top, r.right, r.bottom) && n.right > n.left && n.bottom > n.top
+    {
         // FRAMECHANGED: WinUI and WebView2 apps (WhatsApp) can keep laying out for the old size after a resize from outside,
         // leaving a blank band until they are restored and maximized again; a frame change makes them measure again
-        SetWindowPos(h, null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        work_log(&format!("ajustada a janela maximizada {h:?}: {:?} -> {:?}", (r.left, r.top, r.right, r.bottom), (n.left, n.top, n.right, n.bottom)));
+        SetWindowPos(
+            h,
+            null_mut(),
+            n.left,
+            n.top,
+            n.right - n.left,
+            n.bottom - n.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        work_log(&format!(
+            "ajustada a janela maximizada {h:?}: {:?} -> {:?}",
+            (r.left, r.top, r.right, r.bottom),
+            (n.left, n.top, n.right, n.bottom)
+        ));
     }
     fit_normal(h);
     1
@@ -1362,7 +1627,15 @@ unsafe fn fit_restored(w: HWND) {
         return;
     }
     let work = mi.rcWork;
-    SetWindowPos(w, null_mut(), work.left, work.top, work.right - work.left, work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    SetWindowPos(
+        w,
+        null_mut(),
+        work.left,
+        work.top,
+        work.right - work.left,
+        work.bottom - work.top,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+    );
 }
 
 // ---------- data: windows, pins, tray apps, volume, wifi, battery ----------
@@ -1374,7 +1647,9 @@ thread_local! {
 unsafe fn exe_of(h: HWND) -> String {
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, &mut pid);
-    if let Some(e) = EXE_CACHE.with_borrow(|c| c.get(&(h as usize)).filter(|(p, e)| *p == pid && !e.is_empty()).map(|(_, e)| e.clone())) {
+    if let Some(e) = EXE_CACHE
+        .with_borrow(|c| c.get(&(h as usize)).filter(|(p, e)| *p == pid && !e.is_empty()).map(|(_, e)| e.clone()))
+    {
         return e;
     }
     let p = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
@@ -1402,7 +1677,14 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
     let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
-    if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && GetWindowTextLengthW(h) > 0 && app_style(ex) && !skipped {
+    if IsWindowVisible(h) != 0
+        && GetWindow(h, GW_OWNER).is_null()
+        && cloaked == 0
+        && !ours
+        && GetWindowTextLengthW(h) > 0
+        && app_style(ex)
+        && !skipped
+    {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
@@ -1427,7 +1709,8 @@ unsafe fn resolve_cmd(s: &str) -> String {
         return e;
     }
     let mut b = [0u16; 520];
-    let n = SearchPathW(null(), wide(&e).as_ptr(), wide(".exe").as_ptr(), b.len() as u32, b.as_mut_ptr(), null_mut()) as usize;
+    let n = SearchPathW(null(), wide(&e).as_ptr(), wide(".exe").as_ptr(), b.len() as u32, b.as_mut_ptr(), null_mut())
+        as usize;
     if n > 0 && n < b.len() { String::from_utf16_lossy(&b[..n]) } else { e }
 }
 
@@ -1515,7 +1798,9 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
 unsafe fn msix_exe_icon(exe: &str) -> HICON {
     let Some((family, _)) = msix_family(exe) else { return null_mut() };
     let prefix = format!("{family}!");
-    let Some(id) = fly::apps_folder().into_iter().map(|a| a.1).find(|id| id.to_lowercase().starts_with(&prefix)) else { return null_mut() };
+    let Some(id) = fly::apps_folder().into_iter().map(|a| a.1).find(|id| id.to_lowercase().starts_with(&prefix)) else {
+        return null_mut();
+    };
     item_icon(&format!(r"shell:AppsFolder\{id}"), icon_px())
 }
 
@@ -1547,7 +1832,9 @@ unsafe fn item_icon(path: &str, px: i32) -> HICON {
         Foundation::SIZE,
         UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY},
     };
-    let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(path).as_ptr()), None) else { return null_mut() };
+    let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(path).as_ptr()), None) else {
+        return null_mut();
+    };
     let Ok(f) = item.cast::<IShellItemImageFactory>() else { return null_mut() };
     let Ok(bmp) = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY) else { return null_mut() };
     let color = bmp.0 as HBITMAP;
@@ -1568,13 +1855,17 @@ unsafe fn reload_icons() {
     PINS.with_borrow_mut(|pins| {
         for pin in pins.iter_mut() {
             let icon = lnk_icon(&pin.lnk, &pin.target);
-            if !pin.icon.is_null() { DestroyIcon(pin.icon); }
+            if !pin.icon.is_null() {
+                DestroyIcon(pin.icon);
+            }
             pin.icon = icon;
         }
     });
     EXE_ICONS.with_borrow_mut(|icons| {
         for icon in icons.values() {
-            if !icon.is_null() { DestroyIcon(*icon); }
+            if !icon.is_null() {
+                DestroyIcon(*icon);
+            }
         }
         icons.clear();
     });
@@ -1601,15 +1892,26 @@ unsafe fn win_icon(w: HWND) -> HICON {
         }
         return own(w);
     }
-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| {
-        let ic = msix_exe_icon(&exe);
-        if ic.is_null() { item_icon(&exe, icon_px()) } else { ic }
-    }));
+    let ic = EXE_ICONS.with_borrow_mut(|m| {
+        *m.entry(exe.clone()).or_insert_with(|| {
+            let ic = msix_exe_icon(&exe);
+            if ic.is_null() { item_icon(&exe, icon_px()) } else { ic }
+        })
+    });
     if ic.is_null() { own(w) } else { ic }
 }
 
 fn is_host(exe: &str) -> bool {
-    const HOSTS: [&str; 8] = ["applicationframehost.exe", "javaw.exe", "java.exe", "pythonw.exe", "python.exe", "mmc.exe", "rundll32.exe", "dllhost.exe"];
+    const HOSTS: [&str; 8] = [
+        "applicationframehost.exe",
+        "javaw.exe",
+        "java.exe",
+        "pythonw.exe",
+        "python.exe",
+        "mmc.exe",
+        "rundll32.exe",
+        "dllhost.exe",
+    ];
     HOSTS.iter().any(|h| exe.rsplit('\\').next() == Some(*h))
 }
 
@@ -1690,8 +1992,17 @@ fn pin_order_file() -> PathBuf {
 
 /// The pins' current order, as the .lnk file names, one per line.
 unsafe fn save_pin_order() {
-    let text: String = PINS.with_borrow(|p| p.iter().map(|x| format!("{}
-", std::path::Path::new(&wstr_of(&x.lnk)).file_name().unwrap_or_default().to_string_lossy())).collect());
+    let text: String = PINS.with_borrow(|p| {
+        p.iter()
+            .map(|x| {
+                format!(
+                    "{}
+",
+                    std::path::Path::new(&wstr_of(&x.lnk)).file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+            .collect()
+    });
     let _ = std::fs::write(pin_order_file(), text);
 }
 
@@ -1708,7 +2019,14 @@ unsafe fn pin_key(lnk: &[u16]) -> (String, String) {
 
 /// The AppUserModelID a shortcut carries (Store and web app pins), "" if none.
 unsafe fn lnk_aumid(lnk: &[u16]) -> String {
-    use windows::{core::GUID, Win32::{Foundation::PROPERTYKEY, System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::IPropertyStore}};
+    use windows::{
+        Win32::{
+            Foundation::PROPERTYKEY,
+            System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc},
+            UI::Shell::PropertiesSystem::IPropertyStore,
+        },
+        core::GUID,
+    };
     (|| -> Option<String> {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
@@ -1725,7 +2043,14 @@ unsafe fn lnk_aumid(lnk: &[u16]) -> String {
 
 /// The AppUserModelID a window carries (Store apps, installed web apps), "" if none.
 unsafe fn win_aumid(h: HWND) -> String {
-    use windows::{core::GUID, Win32::{Foundation::{HWND as WHWND, PROPERTYKEY}, System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}}};
+    use windows::{
+        Win32::{
+            Foundation::{HWND as WHWND, PROPERTYKEY},
+            System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc},
+            UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+        },
+        core::GUID,
+    };
     (|| -> Option<String> {
         let ps: IPropertyStore = SHGetPropertyStoreForWindow(WHWND(h)).ok()?;
         let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 }; // PKEY_AppUserModel_ID
@@ -1754,24 +2079,43 @@ unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
     let mut n = 0u32;
     let (key, val) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"), wide("FavoritesResolve"));
-    if RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_BINARY, null_mut(), null_mut(), &mut n) != 0 || n == 0 {
+    if RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_BINARY, null_mut(), null_mut(), &mut n)
+        != 0
+        || n == 0
+    {
         return vec![];
     }
     let mut blob = vec![0u8; n as usize];
-    if RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_BINARY, null_mut(), blob.as_mut_ptr().cast(), &mut n) != 0 {
+    if RegGetValueW(
+        HKEY_CURRENT_USER,
+        key.as_ptr(),
+        val.as_ptr(),
+        RRF_RT_REG_BINARY,
+        null_mut(),
+        blob.as_mut_ptr().cast(),
+        &mut n,
+    ) != 0
+    {
         return vec![];
     }
     // every entry starts with the ShellLink header (size 0x4C + the shell link CLSID)
     const HEAD: [u8; 20] = [0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
-    let starts: Vec<usize> = (0..blob.len().saturating_sub(HEAD.len())).filter(|&i| blob[i..i + HEAD.len()] == HEAD).collect();
+    let starts: Vec<usize> =
+        (0..blob.len().saturating_sub(HEAD.len())).filter(|&i| blob[i..i + HEAD.len()] == HEAD).collect();
     let dir = appdata_file("topbar-taskband");
     let _ = std::fs::create_dir_all(&dir);
     // copies from an earlier run: a pin removed in Windows since must not linger
-    std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))).for_each(|e| {
-        let _ = std::fs::remove_file(e.path());
-    });
+    std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+        .for_each(|e| {
+            let _ = std::fs::remove_file(e.path());
+        });
     let tmp = dir.join("tmp.lnk");
-    let gone: Vec<String> = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().map(str::to_string).collect();
+    let gone: Vec<String> =
+        std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().map(str::to_string).collect();
     let mut out = vec![];
     for (k, &a) in starts.iter().enumerate() {
         let b = starts.get(k + 1).copied().unwrap_or(blob.len());
@@ -1789,7 +2133,9 @@ unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
             let real = PathBuf::from(&key.0);
             // Windows still lists this pin but its file is gone (deleted by hand or a cleaner): bring back our last copy
             if !real.is_file() {
-                if let Some(bk) = real.file_name().map(|n| appdata_file(r"topbar-taskband\backup").join(n)).filter(|b| b.is_file()) {
+                if let Some(bk) =
+                    real.file_name().map(|n| appdata_file(r"topbar-taskband\backup").join(n)).filter(|b| b.is_file())
+                {
                     let _ = std::fs::copy(bk, &real);
                 }
             }
@@ -1800,8 +2146,12 @@ unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
             continue;
         }
         // a readable, stable file name: the exe's name (or the app id's) plus a hash of the whole key
-        let base = key.0.strip_prefix("aumid:").unwrap_or_else(|| std::path::Path::new(&key.0).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
-        let stem: String = base.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).take(40).collect();
+        let base = key
+            .0
+            .strip_prefix("aumid:")
+            .unwrap_or_else(|| std::path::Path::new(&key.0).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+        let stem: String =
+            base.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).take(40).collect();
         let h = key_line(&key).bytes().fold(5381u32, |h, c| h.wrapping_mul(33) ^ c as u32);
         let file = dir.join(format!("{stem}-{h:08x}.lnk"));
         if std::fs::copy(&tmp, &file).is_ok() {
@@ -1817,9 +2167,19 @@ unsafe fn load_pins() {
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
     let replacement = i18n::replacement_file_manager();
     file_manager::INSTALLED.set(replacement.clone());
-    PINS.with_borrow_mut(|pins| pins.drain(..).for_each(|p| { DestroyIcon(p.icon); }));
+    PINS.with_borrow_mut(|pins| {
+        pins.drain(..).for_each(|p| {
+            DestroyIcon(p.icon);
+        })
+    });
     let dir = PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
+        .collect();
     files.sort();
     // keep a copy of every pin shortcut, for taskband_links() to restore from (copies of pins removed in Windows are harmless: only a pin Windows still lists is restored)
     let bk = appdata_file(r"topbar-taskband\backup");
@@ -1840,15 +2200,43 @@ unsafe fn load_pins() {
             files.push(f.clone());
         }
     }
-    let at: HashMap<PathBuf, usize> = files.iter().cloned().zip(&keys).map(|(f, k)| (f, fav.iter().position(|(fk, _)| fk == k).unwrap_or(usize::MAX))).collect();
+    let at: HashMap<PathBuf, usize> = files
+        .iter()
+        .cloned()
+        .zip(&keys)
+        .map(|(f, k)| (f, fav.iter().position(|(fk, _)| fk == k).unwrap_or(usize::MAX)))
+        .collect();
     files.sort_by_key(|f| at[f]); // stable: pins the taskbar does not list keep the most-used order, after the listed ones
     // an order the user set (Move left / right) wins; pins not in it keep the order above, after the listed ones
-    let order: Vec<String> = std::fs::read_to_string(pin_order_file()).unwrap_or_default().lines().map(|l| l.to_lowercase()).collect();
-    files.sort_by_key(|f| order.iter().position(|n| *n == f.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).unwrap_or(usize::MAX));
-    let suppressed = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().any(|s| s == file_manager::UNPINNED);
+    let order: Vec<String> =
+        std::fs::read_to_string(pin_order_file()).unwrap_or_default().lines().map(|l| l.to_lowercase()).collect();
+    files.sort_by_key(|f| {
+        order
+            .iter()
+            .position(|n| *n == f.file_name().unwrap_or_default().to_string_lossy().to_lowercase())
+            .unwrap_or(usize::MAX)
+    });
+    let suppressed =
+        std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().any(|s| s == file_manager::UNPINNED);
     PINS.set(load_pin_files(files, replacement.as_deref(), suppressed));
     // topbar-taskband\pins.log: one line per pin, problems marked, so a blank icon or a dead pin shows up without looking at the bar
-    let log: String = PINS.with_borrow(|p| p.iter().map(|x| format!("{}{} | {} {}\n", if x.icon.is_null() { "NO-ICON " } else { "" }, if !x.target.is_empty() && !std::path::Path::new(&x.target).exists() { "MISSING-TARGET" } else { "ok" }, x.target, x.args)).collect());
+    let log: String = PINS.with_borrow(|p| {
+        p.iter()
+            .map(|x| {
+                format!(
+                    "{}{} | {} {}\n",
+                    if x.icon.is_null() { "NO-ICON " } else { "" },
+                    if !x.target.is_empty() && !std::path::Path::new(&x.target).exists() {
+                        "MISSING-TARGET"
+                    } else {
+                        "ok"
+                    },
+                    x.target,
+                    x.args
+                )
+            })
+            .collect()
+    });
     let _ = std::fs::write(appdata_file(r"topbar-taskband\pins.log"), log);
     // once: a File Explorer pin for a new install, unless the user's original pin already fills that slot
     let marker = appdata_file("topbar-explorer-pin.txt");
@@ -1860,7 +2248,11 @@ unsafe fn load_pins() {
     }
 }
 
-unsafe fn load_pin_files(files: Vec<PathBuf>, replacement: Option<&std::path::Path>, mut manager_seen: bool) -> Vec<Pin> {
+unsafe fn load_pin_files(
+    files: Vec<PathBuf>,
+    replacement: Option<&std::path::Path>,
+    mut manager_seen: bool,
+) -> Vec<Pin> {
     let mut pins = Vec::new();
     for f in files {
         let lnk = wide(&f.to_string_lossy());
@@ -1890,12 +2282,19 @@ fn file_explorer_exe() -> String {
 
 /// Keep the original pin matching for standalone installs that do not replace the Windows shell.
 fn as_pinned_exe(exe: &str, explorer: &str, explorer_pinned: bool) -> String {
-    if explorer_pinned && exe.ends_with(r"\rust-explorer\rust-explorer.exe") { explorer.to_string() } else { exe.to_string() }
+    if explorer_pinned && exe.ends_with(r"\rust-explorer\rust-explorer.exe") {
+        explorer.to_string()
+    } else {
+        exe.to_string()
+    }
 }
 
 /// `...\app-1.0.9001\discord.exe` without the version folder: Squirrel apps (Discord, Slack...) move on every update.
 fn unversioned(exe: &str) -> String {
-    exe.split('\\').filter(|p| !p.strip_prefix("app-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))).collect::<Vec<_>>().join(r"\")
+    exe.split('\\')
+        .filter(|p| !p.strip_prefix("app-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())))
+        .collect::<Vec<_>>()
+        .join(r"\")
 }
 
 /// A window of `exe` (with AppUserModelID `id`) belongs to a pin of another exe (#198): the same AppUserModelID, a pin of
@@ -1906,8 +2305,13 @@ fn pin_of_other_exe(target: &str, args: &str, aumid: &str, exe: &str, id: &str) 
     }
     let args = args.to_lowercase();
     if let (Some(dir), Some(at)) = (target.strip_suffix(r"\update.exe"), args.find("--processstart")) {
-        let name = args[at + "--processstart".len()..].trim_start_matches(['=', ' ', '"']).split(['"', ' ']).next().unwrap_or("");
-        return !name.is_empty() && exe.strip_prefix(dir).is_some_and(|r| r.starts_with('\\') && r.rsplit('\\').next() == Some(name));
+        let name = args[at + "--processstart".len()..]
+            .trim_start_matches(['=', ' ', '"'])
+            .split(['"', ' '])
+            .next()
+            .unwrap_or("");
+        return !name.is_empty()
+            && exe.strip_prefix(dir).is_some_and(|r| r.starts_with('\\') && r.rsplit('\\').next() == Some(name));
     }
     !exe.is_empty() && unversioned(target) == unversioned(exe)
 }
@@ -1918,7 +2322,9 @@ thread_local! {
 
 pub(crate) fn refresh_buttons() {
     if file_manager::replacement() != i18n::replacement_file_manager() {
-        unsafe { load_pins(); }
+        unsafe {
+            load_pins();
+        }
     }
     let mut wins: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
@@ -1941,7 +2347,15 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
         wins
     };
     let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0, title: String::new() }];
-    PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut(), mon: 0, title: String::new() })));
+    PINS.with_borrow(|pins| {
+        btns.extend((0..pins.len()).map(|i| Btn {
+            pin: Some(i),
+            wins: vec![],
+            icon: null_mut(),
+            mon: 0,
+            title: String::new(),
+        }))
+    });
     let active = file_manager::replacement().is_some();
     let manager = PINS.with_borrow(|p| p.iter().position(|p| p.file_manager));
     let mut loose: Vec<HWND> = Vec::new();
@@ -1951,19 +2365,29 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     for w in ordered {
         let exe = unsafe { exe_of(w) };
         if active && unsafe { file_manager::window(w, &exe) } {
-            if let Some(i) = manager { btns[1 + i].wins.push(w); } else { loose.push(w); }
+            if let Some(i) = manager {
+                btns[1 + i].wins.push(w);
+            } else {
+                loose.push(w);
+            }
             continue;
         }
         let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
         // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin or window without one
         // takes any window of its exe
         let pin = PINS.with_borrow(|p| {
-            let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].file_manager && !p[i].target.is_empty() && p[i].target == exe).collect();
+            let mine: Vec<usize> =
+                (0..p.len()).filter(|&i| !p[i].file_manager && !p[i].target.is_empty() && p[i].target == exe).collect();
             let id = unsafe { win_meta(w).0 };
             if mine.is_empty() {
-                return (0..p.len()).find(|&i| !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
+                return (0..p.len()).find(|&i| {
+                    !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id)
+                });
             }
-            mine.iter().copied().find(|&i| !id.is_empty() && p[i].aumid == id).or_else(|| mine.iter().copied().find(|&i| id.is_empty() || p[i].aumid.is_empty()))
+            mine.iter()
+                .copied()
+                .find(|&i| !id.is_empty() && p[i].aumid == id)
+                .or_else(|| mine.iter().copied().find(|&i| id.is_empty() || p[i].aumid.is_empty()))
         });
         match pin {
             Some(i) if !split || btns[1 + i].wins.is_empty() => {
@@ -1988,7 +2412,13 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     }
     if split {
         for w in loose {
-            btns.push(Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 }, mon: 0, title: unsafe { win_title(w) } });
+            btns.push(Btn {
+                pin: None,
+                wins: vec![w],
+                icon: unsafe { win_meta(w).1 },
+                mon: 0,
+                title: unsafe { win_title(w) },
+            });
         }
     } else {
         // EnumWindows lists by z-order, so clicking a window would jump its button to the front: keep the order they first appeared in
@@ -2000,13 +2430,22 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
                 // windows of one app share a button (a click then offers the list); generic hosts (Store apps, java...) stay apart (#90)
                 // the window's own AppUserModelID is part of the key: a web app installed from Brave runs as brave.exe too (#118, #117)
                 let exe = unsafe { exe_of(w) };
-                let key = if active && unsafe { file_manager::window(w, &exe) } { file_manager::UNPINNED.to_string() }
-                    else { format!("{exe}|{}", unsafe { win_meta(w).0 }) };
+                let key = if active && unsafe { file_manager::window(w, &exe) } {
+                    file_manager::UNPINNED.to_string()
+                } else {
+                    format!("{exe}|{}", unsafe { win_meta(w).0 })
+                };
                 let same = (!exe.is_empty() && !is_host(&exe)).then(|| keys.iter().position(|k| *k == key)).flatten();
                 match same {
                     Some(i) => btns[i].wins.push(w),
                     None => {
-                        btns.push(Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 }, mon: 0, title: String::new() });
+                        btns.push(Btn {
+                            pin: None,
+                            wins: vec![w],
+                            icon: unsafe { win_meta(w).1 },
+                            mon: 0,
+                            title: String::new(),
+                        });
                         keys.push(key);
                     }
                 }
@@ -2031,7 +2470,9 @@ fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
                 order.push(key.clone());
             }
         }
-        btns[1..].sort_by_key(|b| key_for_button(b).and_then(|key| order.iter().position(|x| *x == key)).unwrap_or(usize::MAX));
+        btns[1..].sort_by_key(|b| {
+            key_for_button(b).and_then(|key| order.iter().position(|x| *x == key)).unwrap_or(usize::MAX)
+        });
     });
     let mut primary = btns.len();
     if opt(Opt::OwnMonitor) != 0 && second::enabled() {
@@ -2055,7 +2496,13 @@ fn by_monitor(btns: Vec<Btn>, main: isize, of: impl Fn(HWND) -> isize) -> (Vec<B
             let wins: Vec<HWND> = b.wins.iter().copied().filter(|&w| of(w) == m).collect();
             // secondary bars draw Start and idle pins from the primary entries
             if !wins.is_empty() || (m == main && (i == 0 || b.pin.is_some())) {
-                out.push(Btn { pin: b.pin, wins, icon: b.icon, mon: if m == main { 0 } else { m }, title: b.title.clone() });
+                out.push(Btn {
+                    pin: b.pin,
+                    wins,
+                    icon: b.icon,
+                    mon: if m == main { 0 } else { m },
+                    title: b.title.clone(),
+                });
             }
         }
         if m == main {
@@ -2081,7 +2528,9 @@ unsafe fn win_meta(w: HWND) -> (String, HICON) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
     let now = now_ms();
-    if let Some(v) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid && now.saturating_sub(e.1) < META_TTL).map(|e| (e.2.clone(), e.3))) {
+    if let Some(v) = META.with_borrow(|m| {
+        m.get(&(w as usize)).filter(|e| e.0 == pid && now.saturating_sub(e.1) < META_TTL).map(|e| (e.2.clone(), e.3))
+    }) {
         return v;
     }
     let v = (win_aumid(w), win_icon(w));
@@ -2103,7 +2552,9 @@ thread_local! {
 unsafe fn pkg_family(w: HWND) -> String {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
-    if let Some(f) = FAMILY.with_borrow(|m| m.get(&pid).filter(|(t, _)| t.elapsed() < std::time::Duration::from_secs(4)).map(|(_, f)| f.clone())) {
+    if let Some(f) = FAMILY.with_borrow(|m| {
+        m.get(&pid).filter(|(t, _)| t.elapsed() < std::time::Duration::from_secs(4)).map(|(_, f)| f.clone())
+    }) {
         return f;
     }
     let p = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
@@ -2143,12 +2594,21 @@ unsafe fn badge(dc: HDC, ix: i32, iy: i32, isz: i32, b: Option<badges::Badge>) {
         badges::Badge::Glyph => String::new(),
     };
     let h = if label.is_empty() { (isz * 3 / 8).max(sc(7)) } else { (isz * 9 / 16).max(sc(10)) };
-    let w = match label.len() { 0 | 1 => h, 2 => h * 4 / 3, _ => h * 5 / 3 };
+    let w = match label.len() {
+        0 | 1 => h,
+        2 => h * 4 / 3,
+        _ => h * 5 / 3,
+    };
     let (right, bottom) = (ix + isz + h / 4, iy + isz + h / 4);
     let r = RECT { left: right - w, top: bottom - h, right, bottom };
     // a ring in the bar's colour keeps the badge apart from the icon under it
     let ring = sc(1).max(1);
-    fill(dc, RECT { left: r.left - ring, top: r.top - ring, right: r.right + ring, bottom: r.bottom + ring }, pal().bg, h);
+    fill(
+        dc,
+        RECT { left: r.left - ring, top: r.top - ring, right: r.right + ring, bottom: r.bottom + ring },
+        pal().bg,
+        h,
+    );
     fill(dc, r, tok().badge, h);
     if !label.is_empty() {
         let face = wide(ui_face());
@@ -2178,7 +2638,13 @@ fn refresh() {
 /// The buttons: on window events (win_event) and every few seconds as a safety net.
 fn refresh_windows() {
     refresh_buttons();
-    BTNS.with_borrow(|b| b.iter().flat_map(|b| &b.wins).for_each(|&w| unsafe { hide_stub(w); fit_normal(w); fit_restored(w) }));
+    BTNS.with_borrow(|b| {
+        b.iter().flat_map(|b| &b.wins).for_each(|&w| unsafe {
+            hide_stub(w);
+            fit_normal(w);
+            fit_restored(w)
+        })
+    });
 }
 
 /// Everything polled once a second: battery, volume, wifi, explorer, dead tray icons.
@@ -2268,11 +2734,23 @@ pub(crate) fn set_power_shown(on: bool) {
 /// Restart or shut down after a confirmation, so a stray click does not end the session.
 unsafe fn power_click(key: i32) {
     let (q, arg) = if key == POW_R {
-        (t!("Перезагрузить компьютер?", "Restart the computer?", ja: "コンピューターを再起動しますか?", pt: "Reiniciar o computador?", zh: "要重启计算机吗？", es: "¿Reiniciar el equipo?", de: "Computer neu starten?", fr: "Redémarrer l’ordinateur ?", tr: "Bilgisayar yeniden başlatılsın mı?", tw: "要重新啟動電腦嗎？"), "/r")
+        (
+            t!("Перезагрузить компьютер?", "Restart the computer?", ja: "コンピューターを再起動しますか?", pt: "Reiniciar o computador?", zh: "要重启计算机吗？", es: "¿Reiniciar el equipo?", de: "Computer neu starten?", fr: "Redémarrer l’ordinateur ?", tr: "Bilgisayar yeniden başlatılsın mı?", tw: "要重新啟動電腦嗎？"),
+            "/r",
+        )
     } else {
-        (t!("Выключить компьютер?", "Shut down the computer?", ja: "コンピューターをシャットダウンしますか?", pt: "Desligar o computador?", zh: "要关闭计算机吗？", es: "¿Apagar el equipo?", de: "Computer herunterfahren?", fr: "Arrêter l’ordinateur ?", tr: "Bilgisayar kapatılsın mı?", tw: "要關閉電腦嗎？"), "/s")
+        (
+            t!("Выключить компьютер?", "Shut down the computer?", ja: "コンピューターをシャットダウンしますか?", pt: "Desligar o computador?", zh: "要关闭计算机吗？", es: "¿Apagar el equipo?", de: "Computer herunterfahren?", fr: "Arrêter l’ordinateur ?", tr: "Bilgisayar kapatılsın mı?", tw: "要關閉電腦嗎？"),
+            "/s",
+        )
     };
-    if MessageBoxW(BAR.load(Relaxed) as HWND, wide(q).as_ptr(), wide("WinRust").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
+    if MessageBoxW(
+        BAR.load(Relaxed) as HWND,
+        wide(q).as_ptr(),
+        wide("WinRust").as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+    ) == IDYES
+    {
         let _ = Command::new("shutdown.exe").args([arg, "/t", "0"]).creation_flags(NO_WINDOW).spawn();
     }
 }
@@ -2281,8 +2759,12 @@ unsafe fn power_click(key: i32) {
 /// enforcement" for one boot, so nothing in the boot configuration has to be changed and put back.
 pub(crate) unsafe fn restart_menu(x: i32) {
     let items = vec![
-        fly::MItem::new(t!("Особые варианты загрузки", "Advanced startup", ja: "起動オプション", pt: "Inicialização avançada", zh: "高级启动", es: "Inicio avanzado", de: "Erweiterter Start", fr: "Démarrage avancé", tr: "Gelişmiş başlangıç", tw: "進階啟動")),
-        fly::MItem::new(t!("Настройки UEFI (BIOS)", "UEFI (BIOS) settings", ja: "UEFI (BIOS) 設定", pt: "Configurações UEFI (BIOS)", zh: "UEFI (BIOS) 设置", es: "Configuración de UEFI (BIOS)", de: "UEFI-/BIOS-Einstellungen", fr: "Paramètres UEFI (BIOS)", tr: "UEFI (BIOS) ayarları", tw: "UEFI (BIOS) 設定")),
+        fly::MItem::new(
+            t!("Особые варианты загрузки", "Advanced startup", ja: "起動オプション", pt: "Inicialização avançada", zh: "高级启动", es: "Inicio avanzado", de: "Erweiterter Start", fr: "Démarrage avancé", tr: "Gelişmiş başlangıç", tw: "進階啟動"),
+        ),
+        fly::MItem::new(
+            t!("Настройки UEFI (BIOS)", "UEFI (BIOS) settings", ja: "UEFI (BIOS) 設定", pt: "Configurações UEFI (BIOS)", zh: "UEFI (BIOS) 设置", es: "Configuración de UEFI (BIOS)", de: "UEFI-/BIOS-Einstellungen", fr: "Paramètres UEFI (BIOS)", tr: "UEFI (BIOS) ayarları", tw: "UEFI (BIOS) 設定"),
+        ),
     ];
     let sub = t!("Безопасный режим, отключение проверки драйверов", "Safe Mode, driver signature off", ja: "セーフ モード、ドライバー署名の無効化", pt: "Modo de segurança, assinatura de drivers", zh: "安全模式、禁用驱动签名", es: "Modo seguro, sin firma de controladores", de: "Abgesicherter Modus, Treibersignatur aus", fr: "Mode sans échec, signature des pilotes désactivée", tr: "Güvenli Mod, sürücü imzası kapalı", tw: "安全模式，停用驅動程式簽章");
     fly::menu(x, Some((null_mut(), "\u{E777}", t!("Перезагрузить в…", "Restart to…", ja: "再起動先…", pt: "Reiniciar em…", zh: "重启到…", es: "Reiniciar en…", de: "Neu starten in …", fr: "Redémarrer vers…", tr: "Şununla yeniden başlat…", tw: "重新啟動至…").to_string(), sub.to_string())), items, |i| {
@@ -2299,7 +2781,12 @@ pub(crate) unsafe fn restart_menu(x: i32) {
 pub(crate) fn close_bar() {
     thread::spawn(|| unsafe {
         use winrust_common::{launch, proc, settings};
-        let with = |exe: &str, arg: &str| proc::pids(exe).into_iter().filter(|&p| proc::cmdline(p).is_some_and(|c| c.contains(arg))).collect::<Vec<_>>();
+        let with = |exe: &str, arg: &str| {
+            proc::pids(exe)
+                .into_iter()
+                .filter(|&p| proc::cmdline(p).is_some_and(|c| c.contains(arg)))
+                .collect::<Vec<_>>()
+        };
         with("rs-shell.exe", "--overlay").into_iter().for_each(proc::kill); // it restarts a missing bar
         if find_other("Shell_TrayWnd").is_null() {
             with("rust-explorer.exe", "--desktop").into_iter().for_each(proc::kill); // Explorer does not become the shell next to it
@@ -2327,7 +2814,17 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
         glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
-        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
+        text(
+            dc,
+            match k {
+                POW_R => "\u{E777}",
+                POW_S => "\u{E7E8}",
+                _ => "\u{E765}",
+            },
+            rc,
+            pal().text,
+            DT_CENTER,
+        );
     }
 }
 
@@ -2377,7 +2874,13 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
             match fly::typed().filter(|q| !q.is_empty()) {
                 Some(q) => text(dc, &pill_text(&q), at, pal().text, DT_LEFT),
-                None => text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색"), at, pal().dim, DT_LEFT),
+                None => text(
+                    dc,
+                    t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색"),
+                    at,
+                    pal().dim,
+                    DT_LEFT,
+                ),
             }
             SelectObject(dc, f_glyph);
             continue;
@@ -2397,7 +2900,7 @@ struct Layout {
     power: (i32, i32),
     apps: (i32, i32),
     sys: (i32, i32),
-    lead: i32, // how many slots the row gives to search and Task View
+    lead: i32,       // how many slots the row gives to search and Task View
     wid: (i32, i32), // the mods' widgets, between the tray icons and the system group
     clock: (i32, i32),
     btn_x: Vec<i32>,
@@ -2426,7 +2929,15 @@ impl Layout {
     }
 }
 
-pub(crate) fn compute_widths(avail: i32, gap: i32, compact_n: i32, labeled_n: i32, icon_min: i32, icon_max: i32, label_max: i32) -> (i32, i32) {
+pub(crate) fn compute_widths(
+    avail: i32,
+    gap: i32,
+    compact_n: i32,
+    labeled_n: i32,
+    icon_min: i32,
+    icon_max: i32,
+    label_max: i32,
+) -> (i32, i32) {
     let total = (compact_n + labeled_n).max(1);
     let gaps = (total - 1).max(0) * gap;
     if labeled_n > 0 && avail - gaps - compact_n * icon_max >= labeled_n * icon_max {
@@ -2439,8 +2950,18 @@ pub(crate) fn compute_widths(avail: i32, gap: i32, compact_n: i32, labeled_n: i3
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum DragButton { Pin(Vec<u16>), Window(isize) }
-struct ButtonDrag { button: DragButton, start_x: i32, start_y: i32, moved: bool, grab: i32, cur_x: i32 } // grab: where on the button it was taken
+enum DragButton {
+    Pin(Vec<u16>),
+    Window(isize),
+}
+struct ButtonDrag {
+    button: DragButton,
+    start_x: i32,
+    start_y: i32,
+    moved: bool,
+    grab: i32,
+    cur_x: i32,
+} // grab: where on the button it was taken
 thread_local! { static BUTTON_DRAG: RefCell<Option<ButtonDrag>> = const { RefCell::new(None) }; }
 // where each button was last drawn (x), so one that changed slot glides there instead of jumping (Windows-style reorder)
 thread_local! { static SLIDE: RefCell<Vec<(DragButton, f32)>> = const { RefCell::new(Vec::new()) }; }
@@ -2451,24 +2972,33 @@ fn slide_x(key: &Option<DragButton>, target: i32) -> i32 {
     SLIDE.with_borrow_mut(|v| {
         let at = match v.iter_mut().find(|(k, _)| k == key) {
             Some(e) => e,
-            None => { v.push((key.clone(), target as f32)); v.last_mut().unwrap() }
+            None => {
+                v.push((key.clone(), target as f32));
+                v.last_mut().unwrap()
+            }
         };
         let d = target as f32 - at.1;
         at.1 = if d.abs() < 1.0 { target as f32 } else { at.1 + d * 0.3 };
-        if at.1 != target as f32 { BUSY.set(true); }
+        if at.1 != target as f32 {
+            BUSY.set(true);
+        }
         at.1.round() as i32
     })
 }
 
 fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
-    if from >= items.len() || to >= items.len() || from == to { return false; }
+    if from >= items.len() || to >= items.len() || from == to {
+        return false;
+    }
     let item = items.remove(from);
     items.insert(to, item);
     true
 }
 
 fn button_key(index: i32) -> Option<DragButton> {
-    if index < 1 { return None; }
+    if index < 1 {
+        return None;
+    }
     BTNS.with_borrow(|b| b.get(index as usize).and_then(key_for_button))
 }
 
@@ -2481,7 +3011,16 @@ fn key_for_button(button: &Btn) -> Option<DragButton> {
 
 fn save_button_order() {
     BUTTON_ORDER.with_borrow(|order| {
-        let pins = order.iter().filter_map(|key| match key { DragButton::Pin(path) => Some(std::path::Path::new(&wstr_of(path)).file_name().unwrap_or_default().to_string_lossy().into_owned()), _ => None }).collect::<Vec<_>>().join("\n");
+        let pins = order
+            .iter()
+            .filter_map(|key| match key {
+                DragButton::Pin(path) => Some(
+                    std::path::Path::new(&wstr_of(path)).file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let _ = std::fs::write(appdata_file("topbar-pin-order.txt"), pins);
     });
 }
@@ -2495,8 +3034,18 @@ fn reorder_buttons(from: DragButton, to: DragButton) {
         }
     });
     if changed {
-        let pins: Vec<Vec<u16>> = BUTTON_ORDER.with_borrow(|order| order.iter().filter_map(|key| match key { DragButton::Pin(path) => Some(path.clone()), _ => None }).collect());
-        PINS.with_borrow_mut(|items| items.sort_by_key(|item| pins.iter().position(|p| *p == item.lnk).unwrap_or(usize::MAX)));
+        let pins: Vec<Vec<u16>> = BUTTON_ORDER.with_borrow(|order| {
+            order
+                .iter()
+                .filter_map(|key| match key {
+                    DragButton::Pin(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        PINS.with_borrow_mut(|items| {
+            items.sort_by_key(|item| pins.iter().position(|p| *p == item.lnk).unwrap_or(usize::MAX))
+        });
         refresh_buttons();
     }
 }
@@ -2521,7 +3070,9 @@ unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
 
 /// The button under `axis`: button i sits in slot i + `lead` from x0 (Layout::btn_pos); Start (0) is never a target.
 fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, lead: i32) -> Option<i32> {
-    if count <= 1 || bw <= 0 || gap < 0 || axis < x0 || axis >= apps_left { return None; }
+    if count <= 1 || bw <= 0 || gap < 0 || axis < x0 || axis >= apps_left {
+        return None;
+    }
     Some(((axis - x0 + gap / 2) / (bw + gap) - lead).clamp(1, count - 1))
 }
 
@@ -2542,7 +3093,9 @@ fn layout(w: i32) -> Layout {
     let lead = lead_keys().len() as i32;
     let sz_idx = i18n::style::bar_size() as usize % 3;
     if show_labels() {
-        let labeled: Vec<bool> = BTNS.with_borrow(|b| b.iter().take(primary_n()).enumerate().map(|(i, b)| i > 0 && !b.wins.is_empty()).collect());
+        let labeled: Vec<bool> = BTNS.with_borrow(|b| {
+            b.iter().take(primary_n()).enumerate().map(|(i, b)| i > 0 && !b.wins.is_empty()).collect()
+        });
         let (icon_min, icon_max, label_max) = (sc(16), sc(44 + [-6, 0, 8][sz_idx]), sc(160 + [-12, 0, 20][sz_idx]));
         let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
         let idle_pins = labeled.iter().skip(1).filter(|&&on| !on).count() as i32;
@@ -2563,7 +3116,8 @@ fn layout(w: i32) -> Layout {
         let right_limit = right_edge - row_w;
         let centered = (w - row_w) / 2;
         let x0 = if i18n::style::align_left() { left_min } else { centered }.min(right_limit).max(left_min);
-        let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
+        let start_x =
+            if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
         let mut btn_x = Vec::with_capacity(labeled.len());
         let mut btn_w = Vec::with_capacity(labeled.len());
         if !labeled.is_empty() {
@@ -2589,7 +3143,11 @@ fn layout(w: i32) -> Layout {
     let gear_air = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
     let left_min = wl + sc(GEAR_X.0) + if sl { pitch + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
     let room = (apps.0 - sc(8) - left_min).max(sc(16)); // from the left end of the row to the tray icons
-    let bw = if group_n * (pitch + gap) - gap <= room { pitch } else { (((room + gap) / group_n) - gap).clamp(sc(16), pitch) };
+    let bw = if group_n * (pitch + gap) - gap <= room {
+        pitch
+    } else {
+        (((room + gap) / group_n) - gap).clamp(sc(16), pitch)
+    };
     let group_w = group_n * (bw + gap) - gap;
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = (apps.0 - sc(8) - group_w).max(left_min);
@@ -2631,7 +3189,17 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.sys.0 {
         let d = x - l.sys.0;
         let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
-        return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
+        return if d < lw {
+            LANG
+        } else if d < lw + ww {
+            WIFI_I
+        } else if d < lw + ww + sc(SYS_VOL) {
+            VOL_I
+        } else if BAT.get().0 >= 0 {
+            BAT_I
+        } else {
+            NONE
+        };
     }
     if x >= l.apps.0 {
         return TAPP + (x - l.apps.0) / sc(24);
@@ -2644,7 +3212,11 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         }
         let slot = d / (l.bw + l.gap);
         if slot < lead_n {
-            return if d % (l.bw + l.gap) >= l.bw { NONE } else { slot_key(slot, lead_keys(), opt(Opt::StartFirst) != 0, sl) };
+            return if d % (l.bw + l.gap) >= l.bw {
+                NONE
+            } else {
+                slot_key(slot, lead_keys(), opt(Opt::StartFirst) != 0, sl)
+            };
         }
         for i in 1..l.btn_x.len() {
             let bx = l.btn_x[i];
@@ -2656,7 +3228,11 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     let n = primary_n() as i32 + l.lead - i32::from(sl);
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
+    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n {
+        NONE
+    } else {
+        slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl)
+    }
 }
 
 // ---------- animation ----------
@@ -2687,7 +3263,11 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
         let dt = now.saturating_sub(e.1).min(50) as f32; // a long pause must not make the first frame jump
         e.1 = now;
         // a mark that grows or a panel's chevron takes longer than a colour under the pointer
-        let (up, down) = if (2000..3000).contains(&key) || key == TF_KEY { (motion::MEDIUM, motion::MEDIUM) } else { (motion::TOUCH, motion::RELEASE) };
+        let (up, down) = if (2000..3000).contains(&key) || key == TF_KEY {
+            (motion::MEDIUM, motion::MEDIUM)
+        } else {
+            (motion::TOUCH, motion::RELEASE)
+        };
         e.0 = motion::step(e.0, target, dt, up, down);
         e.0
     });
@@ -2739,7 +3319,8 @@ unsafe fn bar_anim(hwnd: HWND) {
 
 unsafe fn bar_step(hwnd: HWND) {
     // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    let target =
+        if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
@@ -2781,7 +3362,9 @@ pub(crate) unsafe fn fullscreen_monitors(bar: HWND) -> Vec<[i32; 4]> {
     let fg = GetForegroundWindow();
     let mut cls = [0u16; 16];
     let n = GetClassNameW(fg, cls.as_mut_ptr(), 16).max(0) as usize;
-    let desktop = fg.is_null() || fg == GetShellWindow() || matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW");
+    let desktop = fg.is_null()
+        || fg == GetShellWindow()
+        || matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW");
     let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     let mut found: Vec<[i32; 4]> = now.iter().map(|m| [m.left, m.top, m.right, m.bottom]).collect();
     HELD.with_borrow_mut(|held| {
@@ -2803,7 +3386,9 @@ pub(crate) unsafe fn fullscreen_monitors(bar: HWND) -> Vec<[i32; 4]> {
             GetWindowRect(w, &mut r);
             let caption = GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
             let m = mi.rcMonitor;
-            let keep = cloaked == 0 && covers_monitor(r, m, caption, IsZoomed(w) != 0) && keeps_fullscreen(w == fg, desktop, mon == fg_mon);
+            let keep = cloaked == 0
+                && covers_monitor(r, m, caption, IsZoomed(w) != 0)
+                && keeps_fullscreen(w == fg, desktop, mon == fg_mon);
             if keep {
                 found.push([m.left, m.top, m.right, m.bottom]);
             }
@@ -2835,7 +3420,16 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     }
     let mut cls = [0u16; 64];
     let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
-    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustExplorer" | "WinRustClip" | "WinRustBarSettings") {
+    if matches!(
+        String::from_utf16_lossy(&cls[..n]).as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "RustExplorer"
+            | "WinRustClip"
+            | "WinRustBarSettings"
+    ) {
         return None; // the desktop itself is full size (rs-shell's desktop is a rust-explorer window; a file manager is never "fullscreen")
     }
     let mut r: RECT = zeroed();
@@ -2870,7 +3464,12 @@ unsafe fn fs_settled(now_fs: bool) -> bool {
     }
     // the same window back with a frame (video left fullscreen) or gone: no game switching, no wait (#269)
     let w = FS_WND.get() as HWND;
-    if !w.is_null() && (IsWindow(w) == 0 || (GetForegroundWindow() == w && IsIconic(w) == 0 && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION)) {
+    if !w.is_null()
+        && (IsWindow(w) == 0
+            || (GetForegroundWindow() == w
+                && IsIconic(w) == 0
+                && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION))
+    {
         FS_OFF.set(0);
         return false;
     }
@@ -2915,8 +3514,12 @@ fn in_the_way(class: &str, zoomed: bool, win: [i32; 4], bar: [i32; 4]) -> bool {
 /// Smart auto-hide: the foreground window on the bar's monitor is maximized or reaches under the bar (#458).
 pub(crate) unsafe fn front_covers(bar_wnd: HWND, bar: [i32; 4]) -> bool {
     let fg = GetForegroundWindow();
-    if fg.is_null() || fg == bar_wnd || IsIconic(fg) != 0 || IsWindowVisible(fg) == 0
-        || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(bar_wnd, MONITOR_DEFAULTTOPRIMARY) {
+    if fg.is_null()
+        || fg == bar_wnd
+        || IsIconic(fg) != 0
+        || IsWindowVisible(fg) == 0
+        || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(bar_wnd, MONITOR_DEFAULTTOPRIMARY)
+    {
         return false;
     }
     let mut cls = [0u16; 64];
@@ -2929,7 +3532,8 @@ pub(crate) unsafe fn front_covers(bar_wnd: HWND, bar: [i32; 4]) -> bool {
 /// Where the shown primary bar is.
 unsafe fn bar_area() -> [i32; 4] {
     if vert() {
-        let x = if i18n::style::side() == i18n::style::Side::Left { 0 } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() };
+        let x =
+            if i18n::style::side() == i18n::style::Side::Left { 0 } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() };
         [x, 0, x + bar_h(), GetSystemMetrics(SM_CYSCREEN)]
     } else {
         let (x, w) = bar_x_w();
@@ -2949,8 +3553,16 @@ unsafe fn fs_update(hwnd: HWND) {
     let sh = GetSystemMetrics(SM_CYSCREEN);
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let over = if vert() {
-        if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
+        if i18n::style::side() == i18n::style::Side::Left {
+            pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0)
+        } else {
+            pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0)
+        }
+    } else if at_top() {
+        pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0)
+    } else {
+        pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0)
+    };
     let hides = match i18n::style::autohide_mode() {
         i18n::style::AutoHide::Always => true,
         i18n::style::AutoHide::Smart => !fly::any_open() && front_covers(hwnd, bar_area()),
@@ -2959,7 +3571,13 @@ unsafe fn fs_update(hwnd: HWND) {
     if fs || !hides || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
-    let desk = !fs && hides && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
+    let desk = !fs
+        && hides
+        && now.saturating_sub(DESK_T.get())
+            >= match opt(Opt::HideDelay) {
+                0 => 2000,
+                ms => ms as u64,
+            }; // #321
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
     }
@@ -3009,7 +3627,10 @@ unsafe fn dock_covered() -> bool {
 
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) || i18n::style::autohide_mode() == i18n::style::AutoHide::Always {
+    if FULLSCREEN.load(Relaxed)
+        || DESK_HIDE.load(Relaxed)
+        || i18n::style::autohide_mode() == i18n::style::AutoHide::Always
+    {
         return;
     }
     if BAR_P.get() < 1.0 {
@@ -3033,15 +3654,21 @@ unsafe fn drag_hover(hwnd: HWND) {
     let mut p = POINT { x: 0, y: 0 };
     GetCursorPos(&mut p);
     // our own presses are in BUTTON_DRAG: not a drag from outside
-    let held = GetAsyncKeyState(VK_LBUTTON as i32) < 0 && BUTTON_DRAG.with_borrow(|d| d.is_none()) && WindowFromPoint(p) == hwnd;
+    let held = GetAsyncKeyState(VK_LBUTTON as i32) < 0
+        && BUTTON_DRAG.with_borrow(|d| d.is_none())
+        && WindowFromPoint(p) == hwnd;
     let mut h = NONE;
     if held {
         ScreenToClient(hwnd, &mut p);
         h = hit(hwnd, p.x, p.y);
     }
-    if DRAG_OVER.replace(h) != h || button_key(h).is_none() { return; }
+    if DRAG_OVER.replace(h) != h || button_key(h).is_none() {
+        return;
+    }
     let w = BTNS.with_borrow(|b| b.get(h as usize).and_then(|b| b.wins.first().copied()));
-    if let Some(w) = w.filter(|&w| GetForegroundWindow() != w) { bring(w); }
+    if let Some(w) = w.filter(|&w| GetForegroundWindow() != w) {
+        bring(w);
+    }
 }
 
 /// SetForegroundWindow that also works when the request comes from a keyboard hook (we have not "received input" then).
@@ -3080,7 +3707,11 @@ pub(crate) unsafe fn bring(w: HWND) {
     wp.length = size_of::<WINDOWPLACEMENT>() as u32;
     let placed = GetWindowPlacement(w, &mut wp) != 0;
     let was_iconic = IsIconic(w) != 0;
-    let remembered = WAS_MAX.with_borrow_mut(|v| v.iter().position(|&x| x == w).map(|i| { v.swap_remove(i); }));
+    let remembered = WAS_MAX.with_borrow_mut(|v| {
+        v.iter().position(|&x| x == w).map(|i| {
+            v.swap_remove(i);
+        })
+    });
     let was_max = was_iconic && (remembered.is_some() || (placed && wp.flags & RESTORE_TO_MAX != 0));
     if was_max && placed {
         // show it maximized straight away: SwitchToThisWindow first restores it, and maximizing after visibly flickers
@@ -3179,7 +3810,8 @@ unsafe fn bolt(dc: HDC, r: RECT) {
     let (h, cx) = (r.bottom - r.top, (r.left + r.right) / 2);
     let w = h * 2 / 3;
     // corners in tenths of the bolt's box
-    let pts = [(6, 0), (0, 6), (4, 6), (3, 10), (10, 4), (6, 4), (8, 0)].map(|(x, y)| POINT { x: cx - w / 2 + w * x / 10, y: r.top + h * y / 10 });
+    let pts = [(6, 0), (0, 6), (4, 6), (3, 10), (10, 4), (6, 4), (8, 0)]
+        .map(|(x, y)| POINT { x: cx - w / 2 + w * x / 10, y: r.top + h * y / 10 });
     let (pen, brush) = (g::CreatePen(g::PS_SOLID, sc(1).max(1), pal().bg), g::CreateSolidBrush(pal().text));
     let (op, ob) = (g::SelectObject(dc as _, pen), g::SelectObject(dc as _, brush));
     g::Polygon(dc as _, pts.as_ptr() as _, pts.len() as i32);
@@ -3192,7 +3824,13 @@ unsafe fn bolt(dc: HDC, r: RECT) {
 unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     let w = wide(s);
-    winrust_common::text::draw_text(dc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    winrust_common::text::draw_text(
+        dc,
+        w.as_ptr(),
+        -1,
+        &mut r,
+        flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
 }
 
 unsafe fn icon_of(h: HWND) -> HICON {
@@ -3241,7 +3879,15 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
 
 /// Window events (WINEVENT_OUTOFCONTEXT: delivered on the bar's thread inside GetMessageW). Instead of enumerating every
 /// window twice a second, the bar looks again ~30 ms after something that can change a button happened.
-unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, w: HWND, id: i32, child: i32, _: u32, _: u32) {
+unsafe extern "system" fn win_event(
+    _: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+    ev: u32,
+    w: HWND,
+    id: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
     if id != 0 || child != 0 || w.is_null() {
         return; // only whole windows (not carets, cursors, parts of controls)
     }
@@ -3258,15 +3904,19 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
         0x0003 => {
             let mut pid = 0;
             GetWindowThreadProcessId(w, &mut pid);
-            if w == GetForegroundWindow() { tray_foreground_changed(w, pid); }
-            if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() { return; }
+            if w == GetForegroundWindow() {
+                tray_foreground_changed(w, pid);
+            }
+            if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() {
+                return;
+            }
             island::wake(); // back on top of the newly active app at once
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
-        0x8001 => known(),                                                   // destroyed: it can no longer be asked anything, but it may be one of ours
-        0x800C => (uncombine() && known()) || (!known() && top()),            // title set: update labels or add a newly titled window
-        _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
+        0x8001 => known(), // destroyed: it can no longer be asked anything, but it may be one of ours
+        0x800C => (uncombine() && known()) || (!known() && top()), // title set: update labels or add a newly titled window
+        _ => top() || known(), // created, shown, hidden, cloaked, uncloaked, minimized, restored
     };
     if relevant && !WIN_DIRTY.replace(true) {
         SetTimer(bar, 8, 30, None);
@@ -3277,10 +3927,27 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
 unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, &b.title, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
-    (uncombine(), GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts()).hash(&mut h);
+    BTNS.with_borrow(|b| {
+        b.iter().for_each(|b| {
+            (b.pin, b.icon as usize, &b.title, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>())
+                .hash(&mut h)
+        })
+    });
+    (
+        uncombine(),
+        GetForegroundWindow() as usize,
+        BAT.get(),
+        VOL.get(),
+        WIFI.get(),
+        INET.get(),
+        EXPLORER_UP.load(Relaxed),
+        clock_texts(),
+    )
+        .hash(&mut h);
     PINS.with_borrow(|pins| pins.iter().for_each(|p| (p.icon as usize, p.file_manager).hash(&mut h)));
-    TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
+    TAPPS.with_borrow(|t| {
+        t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h))
+    });
     h.finish()
 }
 
@@ -3327,9 +3994,14 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
-                let t = ((icon_sc(8) as f32)) as i32;
+                let t = (icon_sc(8) as f32) as i32;
                 let g = sc(1).max(1);
-                let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
+                let tint = [
+                    mix(pal().accent, pal().text, 0.35),
+                    mix(pal().accent, pal().text, 0.15),
+                    mix(pal().accent, pal().text, 0.15),
+                    pal().accent,
+                ];
                 for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
                     let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
                     fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
@@ -3353,18 +4025,36 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 // the running-app pill stands on the edge facing the screen's border
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let pl = sc(6) + (sc(12) as f32 * ta) as i32;
-                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
+                let col = if act || att {
+                    pal().accent
+                } else if min {
+                    mix(pal().dim, pal().bg, 0.45)
+                } else {
+                    pal().dim
+                };
                 let px = if left { sc(1) } else { cr.right - sc(4) };
                 fill(dc, RECT { left: px, top: mid - pl / 2, right: px + sc(3), bottom: mid + pl / 2 }, col, sc(3));
             }
         }
     });
 
-    fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
+    fill(
+        dc,
+        RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 },
+        pal().line,
+        0,
+    );
 
     glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
     let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
-    chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
+    chevron(
+        dc,
+        cx,
+        l.apps.0 + sc(12),
+        icon_sc(5),
+        if left { 90.0 } else { 270.0 } + 180.0 * turn,
+        mix(pal().text, pal().accent, turn),
+    );
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
@@ -3383,7 +4073,10 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     paint_power(dc, &l, hot, f_glyph, cell);
     glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = cell(l.sys.0 + sc(SYS_LANG + 2), l.sys.1 - l.sys.0 - sc(SYS_LANG + 2));
-    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
+    let (tg, pg) = (
+        hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)),
+        press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)),
+    );
     if tg > 0.01 || pg > 0.0 {
         fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().active, pg), sc(8));
     }
@@ -3393,18 +4086,42 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
-    let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
+    let vg = if muted || vol == 0 {
+        "\u{E74F}"
+    } else if vol < 34 {
+        "\u{E993}"
+    } else if vol < 67 {
+        "\u{E994}"
+    } else {
+        "\u{E995}"
+    };
     let y1 = y0 + sc(SYS_WIFI);
     text(dc, vg, cell(y1, sc(SYS_VOL)), if muted { bad() } else { pal().text }, DT_CENTER);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
-        let col = if ac { good() } else if pct <= 15 { bad() } else { pal().text };
+        let col = if ac {
+            good()
+        } else if pct <= 15 {
+            bad()
+        } else {
+            pal().text
+        };
         let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
         let (bx, by) = (cx - bw / 2 - sc(1), y1 + sc(SYS_VOL));
         fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
-        fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
+        fill(
+            dc,
+            RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) },
+            mix(pal().bg, pal().hover, tg),
+            sc(3),
+        );
         battery_level(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, pct, ac, col);
-        fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
+        fill(
+            dc,
+            RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) },
+            col,
+            sc(1),
+        );
         SelectObject(dc, f_small);
         text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
     }
@@ -3416,7 +4133,13 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(
+        dc,
+        &dt,
+        RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom },
+        mix(pal().dim, pal().text, 0.35),
+        DT_CENTER,
+    );
 }
 
 thread_local! {
@@ -3435,7 +4158,17 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let key = key_of((
+        cr.right,
+        h,
+        vert(),
+        at_top(),
+        i18n::style::side() == i18n::style::Side::Left,
+        style().light(),
+        format!("{:?}", style()),
+        [p.bg, p.text, p.line, p.accent],
+        SCALE.get().to_bits(),
+    ));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -3455,7 +4188,12 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
         fill(dc, cr, pal().bg, 0);
     } else {
         for y in 0..h {
-            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
+            fill(
+                dc,
+                RECT { left: 0, top: y, right: cr.right, bottom: y + 1 },
+                mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)),
+                0,
+            );
         }
     }
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
@@ -3481,8 +4219,13 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
 /// The bar's four fonts, made again only when the scale, icon size or style's faces change.
 unsafe fn bar_fonts() -> [HFONT; 4] {
     let icon_size = i18n::style::icon_size();
-    let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
-    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64 ^ (style().own() as u64) << 32;
+    let pct = match opt(Opt::FontPct) {
+        0 => 100,
+        p => p as i32,
+    }; // text only (#240)
+    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size)
+        ^ pct as u64
+        ^ (style().own() as u64) << 32;
     let (fonts, k) = FONTS.get();
     if k == key {
         return fonts;
@@ -3493,7 +4236,12 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
     let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
-    let fonts = [font(&face, if style().own() { 14 } else { 13 } * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, if style().own() { 14 } else { 13 } * pct / 100, 600)];
+    let fonts = [
+        font(&face, if style().own() { 14 } else { 13 } * pct / 100, 400),
+        font(&face, 12 * pct / 100, 400),
+        font(&gface, icon_px, 400),
+        font(&face, if style().own() { 14 } else { 13 } * pct / 100, 600),
+    ];
     FONTS.set((fonts, key));
     fonts
 }
@@ -3582,7 +4330,20 @@ unsafe fn bar_picture() {
     read_volume();
     widgets::poll();
     refresh_buttons();
-    let h = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), null(), WS_POPUP | WS_VISIBLE, 0, 200, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+    let h = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        class.as_ptr(),
+        null(),
+        WS_POPUP | WS_VISIBLE,
+        0,
+        200,
+        GetSystemMetrics(SM_CXSCREEN),
+        bar_h(),
+        null_mut(),
+        null_mut(),
+        hi,
+        null(),
+    );
     SetTimer(h, 1, 1000, None);
 }
 
@@ -3596,7 +4357,12 @@ pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: 
     px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha));
     let size = SIZE { cx: cr.right, cy: cr.bottom };
     let from = POINT { x: 0, y: 0 };
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
     UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0
 }
 
@@ -3625,182 +4391,328 @@ unsafe fn paint(hwnd: HWND) {
     let of = SelectObject(dc, f_txt);
 
     'horiz: {
-
-    if vert() {
-        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
-        break 'horiz;
-    }
-    let l = layout(cr.right);
-    let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
-    let mid = (top + bot) / 2;
-    let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
-    // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
-    let dragging = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| (d.button.clone(), d.cur_x - d.grab)));
-    let hot = if dragging.is_some() { -1 } else { HOT.get() };
-    let active_bg = if style().own() { pal().hover } else { mix(pal().active, pal().accent, 0.12) }; // the focused app's button: a hint of the accent, not plain grey
-
-    paint_lead(dc, &l, hot, f_glyph, cell);
-
-    // Start, pinned apps, open windows (center)
-    SelectObject(dc, f_txt);
-    BTNS.with_borrow(|btns| {
-        let n = btns.len().min(PRIMARY_N.get());
-        let keys: Vec<Option<DragButton>> = (0..n).map(|i| if i == 0 { None } else { key_for_button(&btns[i]) }).collect();
-        let mut order: Vec<usize> = (0..n).collect();
-        if let Some((d, _)) = &dragging {
-            if let Some(p) = keys.iter().position(|k| k.as_ref() == Some(d)) { order.remove(p); order.push(p); }
+        if vert() {
+            paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+            break 'horiz;
         }
-        for i in order {
-            let b = &btns[i];
-            let lifted = dragging.as_ref().is_some_and(|(d, _)| keys[i].as_ref() == Some(d));
-            let x = if lifted {
-                let x = dragging.as_ref().map_or(0, |d| d.1).clamp(l.x0, (l.apps.0 - l.bw).max(l.x0));
-                SLIDE.with_borrow_mut(|v| if let Some(e) = v.iter_mut().find(|(k, _)| Some(k) == keys[i].as_ref()) { e.1 = x as f32 }); // dropping glides from here
-                x
-            } else if i == 0 { l.btn_pos(0) } else { slide_x(&keys[i], l.btn_pos(i as i32)) };
-            let bw = l.btn_width(i as i32);
-            let r = RECT { left: x, top, right: x + bw, bottom: bot };
-            let labeled = show_labels() && i > 0 && !b.wins.is_empty() && bw > l.bw + sc(16);
-            let act = b.wins.contains(&fg);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let (th, ta, tp) = (if lifted { 1.0 } else { hv(i as i32, hot == i as i32) }, hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
-                let base = if labeled { mix(pal().bg, pal().text, 0.05) } else { pal().bg };
-                fill(dc, r, mix(mix(mix(base, pal().hover, th), active_bg, ta), pal().active, tp), sc(8));
-            } else if labeled {
-                fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
-            }
-            if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
-            }
-            if i == 0 {
-                // Windows logo in four tiles, lit from the top left; one pixel down on click
-                let t = ((icon_sc(8) as f32)) as i32;
-                let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
-                let tint = [mix(pal().accent, pal().text, 0.35), mix(pal().accent, pal().text, 0.15), mix(pal().accent, pal().text, 0.15), pal().accent];
-                for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
-                    let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
-                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
+        let l = layout(cr.right);
+        let fg = GetForegroundWindow();
+        let (top, bot) = (sc(4), h - sc(4));
+        let mid = (top + bot) / 2;
+        let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
+        // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
+        let dragging =
+            BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| (d.button.clone(), d.cur_x - d.grab)));
+        let hot = if dragging.is_some() { -1 } else { HOT.get() };
+        let active_bg = if style().own() { pal().hover } else { mix(pal().active, pal().accent, 0.12) }; // the focused app's button: a hint of the accent, not plain grey
+
+        paint_lead(dc, &l, hot, f_glyph, cell);
+
+        // Start, pinned apps, open windows (center)
+        SelectObject(dc, f_txt);
+        BTNS.with_borrow(|btns| {
+            let n = btns.len().min(PRIMARY_N.get());
+            let keys: Vec<Option<DragButton>> =
+                (0..n).map(|i| if i == 0 { None } else { key_for_button(&btns[i]) }).collect();
+            let mut order: Vec<usize> = (0..n).collect();
+            if let Some((d, _)) = &dragging {
+                if let Some(p) = keys.iter().position(|k| k.as_ref() == Some(d)) {
+                    order.remove(p);
+                    order.push(p);
                 }
-                continue;
             }
-            let ic = match b.pin {
-                Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
-                None => b.icon,
-            };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
-            if labeled {
-                let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32) as i32;
-                let ix = x + sc(8);
-                if !ic.is_null() {
-                    DrawIconEx(dc, ix, mid - isz / 2 - sc(1) + (sc(1) as f32 * tp).round() as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+            for i in order {
+                let b = &btns[i];
+                let lifted = dragging.as_ref().is_some_and(|(d, _)| keys[i].as_ref() == Some(d));
+                let x = if lifted {
+                    let x = dragging.as_ref().map_or(0, |d| d.1).clamp(l.x0, (l.apps.0 - l.bw).max(l.x0));
+                    SLIDE.with_borrow_mut(|v| {
+                        if let Some(e) = v.iter_mut().find(|(k, _)| Some(k) == keys[i].as_ref()) {
+                            e.1 = x as f32
+                        }
+                    }); // dropping glides from here
+                    x
+                } else if i == 0 {
+                    l.btn_pos(0)
+                } else {
+                    slide_x(&keys[i], l.btn_pos(i as i32))
+                };
+                let bw = l.btn_width(i as i32);
+                let r = RECT { left: x, top, right: x + bw, bottom: bot };
+                let labeled = show_labels() && i > 0 && !b.wins.is_empty() && bw > l.bw + sc(16);
+                let act = b.wins.contains(&fg);
+                let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
+                let (th, ta, tp) = (
+                    if lifted { 1.0 } else { hv(i as i32, hot == i as i32) },
+                    hv(2000 + i as i32, act),
+                    press_t(i as i32),
+                );
+                if th > 0.01 || ta > 0.01 || tp > 0.0 {
+                    let base = if labeled { mix(pal().bg, pal().text, 0.05) } else { pal().bg };
+                    fill(dc, r, mix(mix(mix(base, pal().hover, th), active_bg, ta), pal().active, tp), sc(8));
+                } else if labeled {
+                    fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
                 }
-                badge(dc, ix, mid - isz / 2 - sc(1) + (sc(1) as f32 * tp).round() as i32, isz, badge_of(b));
-                let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
-                text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
-                let pw = sc(8) + (sc(16) as f32 * ta) as i32;
-                let py = bot - sc(4);
-                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                fill(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
-            } else {
-                // squeezes a little on click, lifts a pixel on hover; the size itself never changes
-                let isz = (icon_px().min(bw - sc(6)).min(bot - top - sc(4)) as f32) as i32;
-                if !ic.is_null() {
-                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) + (sc(1) as f32 * tp).round() as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                if att {
+                    fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
                 }
-                badge(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) + (sc(1) as f32 * tp).round() as i32, isz, badge_of(b));
-                if !b.wins.is_empty() {
+                if i == 0 {
+                    // Windows logo in four tiles, lit from the top left; one pixel down on click
+                    let t = (icon_sc(8) as f32) as i32;
+                    let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
+                    let tint = [
+                        mix(pal().accent, pal().text, 0.35),
+                        mix(pal().accent, pal().text, 0.15),
+                        mix(pal().accent, pal().text, 0.15),
+                        pal().accent,
+                    ];
+                    for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
+                        let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
+                        fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, tint[k], sc(3));
+                    }
+                    continue;
+                }
+                let ic = match b.pin {
+                    Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
+                    None => b.icon,
+                };
+                let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+                if labeled {
+                    let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32) as i32;
+                    let ix = x + sc(8);
+                    if !ic.is_null() {
+                        DrawIconEx(
+                            dc,
+                            ix,
+                            mid - isz / 2 - sc(1) + (sc(1) as f32 * tp).round() as i32,
+                            ic,
+                            isz,
+                            isz,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        );
+                    }
+                    badge(dc, ix, mid - isz / 2 - sc(1) + (sc(1) as f32 * tp).round() as i32, isz, badge_of(b));
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                    let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
+                    let tc = if act || att {
+                        pal().text
+                    } else if min {
+                        mix(pal().dim, pal().text, 0.3)
+                    } else {
+                        mix(pal().text, pal().dim, 0.15)
+                    };
+                    text(
+                        dc,
+                        &b.title,
+                        RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) },
+                        tc,
+                        DT_LEFT,
+                    );
+                    let pw = sc(8) + (sc(16) as f32 * ta) as i32;
                     let py = bot - sc(4);
-                    let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                    fill(dc, RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) }, col, sc(3));
-                    if b.wins.len() > 1 {
-                        // a second, shorter pill: more than one window behind this button
-                        fill(dc, RECT { left: x + (bw + pw) / 2 + sc(2), top: py, right: x + (bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
+                    let col = if act || att {
+                        pal().accent
+                    } else if min {
+                        mix(pal().dim, pal().bg, 0.45)
+                    } else {
+                        pal().dim
+                    };
+                    fill(
+                        dc,
+                        RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) },
+                        col,
+                        sc(3),
+                    );
+                } else {
+                    // squeezes a little on click, lifts a pixel on hover; the size itself never changes
+                    let isz = (icon_px().min(bw - sc(6)).min(bot - top - sc(4)) as f32) as i32;
+                    if !ic.is_null() {
+                        DrawIconEx(
+                            dc,
+                            x + (bw - isz) / 2,
+                            mid - isz / 2 - sc(2) + (sc(1) as f32 * tp).round() as i32,
+                            ic,
+                            isz,
+                            isz,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        );
+                    }
+                    badge(
+                        dc,
+                        x + (bw - isz) / 2,
+                        mid - isz / 2 - sc(2) + (sc(1) as f32 * tp).round() as i32,
+                        isz,
+                        badge_of(b),
+                    );
+                    if !b.wins.is_empty() {
+                        let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+                        let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
+                        let py = bot - sc(4);
+                        let col = if act || att {
+                            pal().accent
+                        } else if min {
+                            mix(pal().dim, pal().bg, 0.45)
+                        } else {
+                            pal().dim
+                        };
+                        fill(
+                            dc,
+                            RECT { left: x + (bw - pw) / 2, top: py, right: x + (bw + pw) / 2, bottom: py + sc(3) },
+                            col,
+                            sc(3),
+                        );
+                        if b.wins.len() > 1 {
+                            // a second, shorter pill: more than one window behind this button
+                            fill(
+                                dc,
+                                RECT {
+                                    left: x + (bw + pw) / 2 + sc(2),
+                                    top: py,
+                                    right: x + (bw + pw) / 2 + sc(5),
+                                    bottom: py + sc(3),
+                                },
+                                col,
+                                sc(3),
+                            );
+                        }
                     }
                 }
             }
-        }
-        SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
-    });
+            SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry
+        });
 
-    // a hairline between the app buttons and the tray side
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
+        // a hairline between the app buttons and the tray side
+        fill(
+            dc,
+            RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) },
+            pal().line,
+            0,
+        );
 
-    // tray apps
-    glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-    SelectObject(dc, f_glyph);
-    let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
-    let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
-    let cc = cell(l.apps.0, sc(24));
-    chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(pal().text, pal().accent, turn));
-    SelectObject(dc, f_txt);
-    let bar = bar_idx();
-    TAPPS.with_borrow(|t| {
-        for (k, &ix) in bar.iter().enumerate() {
-            let (i, ti) = (k + 1, &t[ix]);
-            let x = l.apps.0 + i as i32 * sc(24);
-            glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(x, sc(24)), pal().bg, pal().hover, sc(8));
-            if !ti.icon.is_null() {
-                let r = tray::main_icon_bounds(cr, x);
-                let size = r.right - r.left;
-                DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+        // tray apps
+        glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+        SelectObject(dc, f_glyph);
+        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
+        let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
+        let cc = cell(l.apps.0, sc(24));
+        chevron(
+            dc,
+            (cc.left + cc.right) / 2,
+            mid,
+            icon_sc(5),
+            if at_top() { 180.0 } else { 0.0 } + 180.0 * turn,
+            mix(pal().text, pal().accent, turn),
+        );
+        SelectObject(dc, f_txt);
+        let bar = bar_idx();
+        TAPPS.with_borrow(|t| {
+            for (k, &ix) in bar.iter().enumerate() {
+                let (i, ti) = (k + 1, &t[ix]);
+                let x = l.apps.0 + i as i32 * sc(24);
+                glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(x, sc(24)), pal().bg, pal().hover, sc(8));
+                if !ti.icon.is_null() {
+                    let r = tray::main_icon_bounds(cr, x);
+                    let size = r.right - r.left;
+                    DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                }
             }
+        });
+
+        widgets::paint(dc, l.wid.0, top, bot, hot);
+        // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
+        paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+        let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
+        glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
+        let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
+        let (tg, pg) = (
+            hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)),
+            press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)),
+        );
+        if tg > 0.01 || pg > 0.0 {
+            fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().active, pg), sc(8));
         }
-    });
-
-    widgets::paint(dc, l.wid.0, top, bot, hot);
-    // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
-    paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
-    let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
-    glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
-    let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
-    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
-    if tg > 0.01 || pg > 0.0 {
-        fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().active, pg), sc(8));
-    }
-    let x = tb.left + sc(SYS_LANG);
-    SelectObject(dc, f_bold);
-    LANG_LABEL.with_borrow(|label| text(dc, label, cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER));
-    net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
-    SelectObject(dc, f_glyph);
-    let (vol, muted) = VOL.get();
-    let xv = x + sc(SYS_WIFI);
-    volume::speaker(dc, xv + sc(SYS_VOL) / 2, mid, icon_sc(19), vol, muted, if muted { bad() } else { pal().text }, mix(pal().bg, pal().text, 0.3), 711_000);
-    if motion::BUSY.take() { BUSY.set(true); }
-    let (pct, ac) = BAT.get();
-    if pct >= 0 {
-        let x = xv + sc(SYS_VOL);
-        let col = if ac { good() } else if pct <= 15 { bad() } else { pal().text };
-        let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
-        let by = mid - bh / 2;
-        fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
-        fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
-        battery_level(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, pct, ac, col);
-        fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
-        SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
-    }
-
-    // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
-    let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
-    glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
-    let (tm, dt) = clock_texts();
-    if clock_line() {
-        let inner = RECT { left: cb.left + sc(CLOCK_PAD), right: cb.right - sc(CLOCK_PAD), ..cb };
-        SelectObject(dc, f_txt);
-        text(dc, &clock_day(), inner, pal().text, DT_LEFT);
+        let x = tb.left + sc(SYS_LANG);
         SelectObject(dc, f_bold);
-        text(dc, &tm, inner, pal().text, DT_RIGHT);
-    } else {
-        SelectObject(dc, f_bold);
-        text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
-        SelectObject(dc, f_small);
-        text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
-    }
+        LANG_LABEL.with_borrow(|label| text(dc, label, cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER));
+        net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
+        SelectObject(dc, f_glyph);
+        let (vol, muted) = VOL.get();
+        let xv = x + sc(SYS_WIFI);
+        volume::speaker(
+            dc,
+            xv + sc(SYS_VOL) / 2,
+            mid,
+            icon_sc(19),
+            vol,
+            muted,
+            if muted { bad() } else { pal().text },
+            mix(pal().bg, pal().text, 0.3),
+            711_000,
+        );
+        if motion::BUSY.take() {
+            BUSY.set(true);
+        }
+        let (pct, ac) = BAT.get();
+        if pct >= 0 {
+            let x = xv + sc(SYS_VOL);
+            let col = if ac {
+                good()
+            } else if pct <= 15 {
+                bad()
+            } else {
+                pal().text
+            };
+            let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
+            let by = mid - bh / 2;
+            fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
+            fill(
+                dc,
+                RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) },
+                mix(pal().bg, pal().hover, tg),
+                sc(3),
+            );
+            battery_level(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, pct, ac, col);
+            fill(
+                dc,
+                RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) },
+                col,
+                sc(1),
+            ); // terminal nub
+            SelectObject(dc, f_txt);
+            text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        }
+
+        // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
+        let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+        glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
+        let (tm, dt) = clock_texts();
+        if clock_line() {
+            let inner = RECT { left: cb.left + sc(CLOCK_PAD), right: cb.right - sc(CLOCK_PAD), ..cb };
+            SelectObject(dc, f_txt);
+            text(dc, &clock_day(), inner, pal().text, DT_LEFT);
+            SelectObject(dc, f_bold);
+            text(dc, &tm, inner, pal().text, DT_RIGHT);
+        } else {
+            SelectObject(dc, f_bold);
+            text(
+                dc,
+                &tm,
+                RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) },
+                pal().text,
+                DT_CENTER,
+            );
+            SelectObject(dc, f_small);
+            text(
+                dc,
+                &dt,
+                RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom },
+                mix(pal().dim, pal().text, 0.35),
+                DT_CENTER,
+            );
+        }
     }
 
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
@@ -3856,7 +4768,14 @@ unsafe fn close_window(w: HWND) {
     if PostMessageW(w, WM_CLOSE, 0, 0) == 0 {
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, &mut pid);
-        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/PID {pid}")).as_ptr(), null(), SW_HIDE);
+        ShellExecuteW(
+            null_mut(),
+            wide("runas").as_ptr(),
+            wide("taskkill.exe").as_ptr(),
+            wide(&format!("/PID {pid}")).as_ptr(),
+            null(),
+            SW_HIDE,
+        );
     }
 }
 
@@ -3892,13 +4811,19 @@ unsafe fn open(path: &[u16]) {
     if p.to_lowercase().starts_with("ms-settings:") {
         return winrust_common::settings::open(&p); // needs Explorer as shell: it is started for the time Settings is open
     }
-    if let Some(exe) = file_manager::replacement() && let Some(target) = file_manager::target(&p, &exe) {
+    if let Some(exe) = file_manager::replacement()
+        && let Some(target) = file_manager::target(&p, &exe)
+    {
         target.launch(&exe, false);
         return;
     }
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
-    let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
+    let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") {
+        Some(p[r"shell:appsfolder\".len()..].to_string())
+    } else {
+        msix_app_id(&p)
+    };
     if aumid.is_some_and(|id| activate_app(&id)) {
         return;
     }
@@ -3928,16 +4853,40 @@ fn wstr_of(w: &[u16]) -> String {
 fn windows_ru(n: usize) -> String {
     use i18n::Lang;
     let w = match lang!() {
-        Lang::En | Lang::Cs => if n == 1 { "window" } else { "windows" },
-        Lang::Pt => if n == 1 { "janela" } else { "janelas" },
+        Lang::En | Lang::Cs => {
+            if n == 1 {
+                "window"
+            } else {
+                "windows"
+            }
+        }
+        Lang::Pt => {
+            if n == 1 {
+                "janela"
+            } else {
+                "janelas"
+            }
+        }
         Lang::Ja => "ウィンドウ",
         Lang::Zh => "个窗口",
         Lang::ZhTw => "個視窗",
         Lang::Tr => "pencere",
         Lang::Ko => "개 창",
-        Lang::Fr => if n == 1 { "fenêtre" } else { "fenêtres" },
+        Lang::Fr => {
+            if n == 1 {
+                "fenêtre"
+            } else {
+                "fenêtres"
+            }
+        }
         Lang::De => "Fenster",
-        Lang::Es => if n == 1 { "ventana" } else { "ventanas" },
+        Lang::Es => {
+            if n == 1 {
+                "ventana"
+            } else {
+                "ventanas"
+            }
+        }
         Lang::Ru => match (n % 10, n % 100) {
             (1, x) if x != 11 => "окно",
             (2..=4, x) if !(12..=14).contains(&x) => "окна",
@@ -3962,13 +4911,28 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
         Close,
         Kill,
     }
-    let (wins, pin, bicon) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon)).unwrap_or((vec![], None, null_mut())));
+    let (wins, pin, bicon) = BTNS.with_borrow(|b| {
+        b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon)).unwrap_or((vec![], None, null_mut()))
+    });
     let exe = wins.first().map(|&w| exe_of(w)).unwrap_or_default();
-    let (lnk, picon, manager_pin) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon, x.file_manager)))).unwrap_or_default();
-    let manager = file_manager::replacement().filter(|_| manager_pin || (pin.is_none() && wins.first().is_some_and(|&w| file_manager::window(w, &exe))));
-    let launch = if let Some(rx) = &manager { rx.to_string_lossy().into_owned() } else if lnk.is_empty() { exe.clone() } else { lnk.clone() };
+    let (lnk, picon, manager_pin) = pin
+        .and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon, x.file_manager))))
+        .unwrap_or_default();
+    let manager = file_manager::replacement()
+        .filter(|_| manager_pin || (pin.is_none() && wins.first().is_some_and(|&w| file_manager::window(w, &exe))));
+    let launch = if let Some(rx) = &manager {
+        rx.to_string_lossy().into_owned()
+    } else if lnk.is_empty() {
+        exe.clone()
+    } else {
+        lnk.clone()
+    };
     let stem = std::path::Path::new(&launch).file_stem().unwrap_or_default().to_string_lossy().to_string();
-    let name: String = if manager.is_some() { file_manager::NAME.into() } else { stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect() };
+    let name: String = if manager.is_some() {
+        file_manager::NAME.into()
+    } else {
+        stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect()
+    };
     let sub = match (wins.len(), pin.is_some()) {
         (0, _) => t!("Закреплено · не запущено", "Pinned · not running", ja: "固定済み · 未起動", pt: "Fixado · não está em execução", zh: "已固定 · 未运行", es: "Anclado · sin ejecutar", de: "Angeheftet · nicht gestartet", fr: "Épinglé · inactif", tr: "Sabitlenmiş · çalışmıyor", tw: "已釘選 · 未執行").to_string(),
         (n, true) => tf!("Закреплено · {}", "Pinned · {}", ja: "固定済み · {}", pt: "Fixado · {}", zh: "已固定 · {}", es: "Anclado · {}", de: "Angeheftet · {}", fr: "Épinglé · {}", tr: "Sabitlenmiş · {}", tw: "已釘選 · {}", windows_ru(n)),
@@ -3980,11 +4944,18 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
         for &w in wins.iter().take(6) {
             let mut b = [0u16; 256];
             let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
-            items.push((fly::MItem { icon: icon_of(w), ..fly::MItem::new(String::from_utf16_lossy(&b[..n])).closable() }, A::Win(w)));
+            items.push((
+                fly::MItem { icon: icon_of(w), ..fly::MItem::new(String::from_utf16_lossy(&b[..n])).closable() },
+                A::Win(w),
+            ));
         }
     }
     if !launch.is_empty() {
-        let it = fly::MItem::new(if wins.is_empty() { t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기") } else { t!("Новое окно", "New window", ja: "新しいウィンドウ", pt: "Nova janela", zh: "新建窗口", es: "Nueva ventana", de: "Neues Fenster", fr: "Nouvelle fenêtre", tr: "Yeni pencere", tw: "開啟新視窗") });
+        let it = fly::MItem::new(if wins.is_empty() {
+            t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기")
+        } else {
+            t!("Новое окно", "New window", ja: "新しいウィンドウ", pt: "Nova janela", zh: "新建窗口", es: "Nueva ventana", de: "Neues Fenster", fr: "Nouvelle fenêtre", tr: "Yeni pencere", tw: "開啟新視窗")
+        });
         items.push((if items.is_empty() { it } else { it.sep() }, A::Open));
     }
     if pin.is_some() {
@@ -4017,14 +4988,22 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     let acts: Vec<A> = items.iter().map(|x| x.1).collect();
     let rows: Vec<Option<HWND>> = acts.iter().map(|a| if let A::Win(w) = *a { Some(w) } else { None }).collect();
     let items = items.into_iter().map(|x| x.0).collect();
-    let first_pid = wins.first().map_or(0, |&w| { let mut pid = 0; GetWindowThreadProcessId(w, &mut pid); pid });
+    let first_pid = wins.first().map_or(0, |&w| {
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        pid
+    });
     fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
                 bring(w);
             }
             Some(A::Open) => {
-                if let Some(rx) = &manager { open_file_manager(rx, !wins.is_empty()); } else { open(&wide(&launch)); }
+                if let Some(rx) = &manager {
+                    open_file_manager(rx, !wins.is_empty());
+                } else {
+                    open(&wide(&launch));
+                }
             }
             Some(A::Pin) => {
                 // by path, not by the index seen when the menu opened: PINS may have changed meanwhile
@@ -4041,10 +5020,17 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                 if let Some(p) = PINS.with_borrow(|p| p.iter().position(|x| wstr_of(&x.lnk) == lnk)) {
                     let to = if matches!(a, A::Left) { p.wrapping_sub(1) } else { p + 1 };
                     if PINS.with_borrow_mut(|v| (to < v.len()).then(|| v.swap(p, to))).is_some() {
-                        let pins: Vec<DragButton> = PINS.with_borrow(|v| v.iter().map(|p| DragButton::Pin(p.lnk.clone())).collect());
+                        let pins: Vec<DragButton> =
+                            PINS.with_borrow(|v| v.iter().map(|p| DragButton::Pin(p.lnk.clone())).collect());
                         BUTTON_ORDER.with_borrow_mut(|order| {
                             let mut pins = pins.into_iter();
-                            for entry in order.iter_mut() { if matches!(entry, DragButton::Pin(_)) { if let Some(pin) = pins.next() { *entry = pin; } } }
+                            for entry in order.iter_mut() {
+                                if matches!(entry, DragButton::Pin(_)) {
+                                    if let Some(pin) = pins.next() {
+                                        *entry = pin;
+                                    }
+                                }
+                            }
                         });
                         save_pin_order();
                         refresh_buttons();
@@ -4068,7 +5054,14 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                 for pid in pids {
                     let p = OpenProcess(1, 0, pid); // PROCESS_TERMINATE; works on elevated apps when the bar itself runs elevated
                     if p.is_null() || TerminateProcess(p, 1) == 0 {
-                        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
+                        ShellExecuteW(
+                            null_mut(),
+                            wide("runas").as_ptr(),
+                            wide("taskkill.exe").as_ptr(),
+                            wide(&format!("/F /T /PID {pid}")).as_ptr(),
+                            null(),
+                            SW_HIDE,
+                        );
                     }
                     if !p.is_null() {
                         CloseHandle(p);
@@ -4106,7 +5099,9 @@ unsafe fn monitors() -> Vec<[i32; 4]> {
 fn next_spot((x, y): (i32, i32), mons: &[[i32; 4]]) -> Option<(i32, i32)> {
     let i = mons.iter().position(|m| x >= m[0] && x < m[2] && y >= m[1] && y < m[3])?;
     let (a, b) = (mons[i], *mons.get((i + 1) % mons.len()).filter(|_| mons.len() > 1)?);
-    let part = |v: i32, a0: i32, a1: i32, b0: i32, b1: i32| b0 + ((v - a0) as i64 * (b1 - b0) as i64 / (a1 - a0).max(1) as i64) as i32;
+    let part = |v: i32, a0: i32, a1: i32, b0: i32, b1: i32| {
+        b0 + ((v - a0) as i64 * (b1 - b0) as i64 / (a1 - a0).max(1) as i64) as i32
+    };
     Some((part(x, a[0], a[2], b[0], b[2]), part(y, a[1], a[3], b[1], b[3])))
 }
 
@@ -4173,7 +5168,10 @@ fn set_manager_unpinned(unpin: bool) -> bool {
         return false;
     }
     let mut text: String = text.lines().filter(|l| *l != file_manager::UNPINNED).map(|l| format!("{l}\n")).collect();
-    if unpin { text.push_str(file_manager::UNPINNED); text.push('\n'); }
+    if unpin {
+        text.push_str(file_manager::UNPINNED);
+        text.push('\n');
+    }
     std::fs::create_dir_all(appdata_file("topbar-taskband")).is_ok() && std::fs::write(file, text).is_ok()
 }
 
@@ -4181,8 +5179,11 @@ unsafe fn unpin(i: usize) {
     let Some(p) = PINS.with_borrow_mut(|p| (i < p.len()).then(|| p.remove(i))) else { return };
     if p.file_manager {
         // Leave the original shortcuts usable in Windows and if replacement is disabled.
-        if set_manager_unpinned(true) { DestroyIcon(p.icon); }
-        else { PINS.with_borrow_mut(|pins| pins.insert(i, p)); }
+        if set_manager_unpinned(true) {
+            DestroyIcon(p.icon);
+        } else {
+            PINS.with_borrow_mut(|pins| pins.insert(i, p));
+        }
         return;
     }
     let n = p.lnk.iter().position(|&c| c == 0).unwrap_or(p.lnk.len());
@@ -4217,7 +5218,13 @@ fn proc_args(pid: u32) -> String {
         return String::new();
     }
     // the PEB first (microseconds); WMI only for a process that cannot be opened for reading
-    let cl = winrust_common::proc::cmdline(pid).or_else(|| wmi::string(r"root\cimv2", &format!("SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}"), "CommandLine"));
+    let cl = winrust_common::proc::cmdline(pid).or_else(|| {
+        wmi::string(
+            r"root\cimv2",
+            &format!("SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}"),
+            "CommandLine",
+        )
+    });
     let cl = cl.map(|c| c.trim().to_string()).unwrap_or_default();
     let rest = match cl.strip_prefix('"') {
         Some(r) => r.split_once('"').map_or("", |x| x.1),
@@ -4240,8 +5247,12 @@ unsafe fn pin_exe(path: &str, args: &str) {
         file_manager::is_alias(lnk.as_deref(), &exe, &args, &aumid, rx)
     });
     if let Some(rx) = &manager {
-        if set_manager_unpinned(false) { load_pins(); }
-        if PINS.with_borrow(|p| p.iter().any(|p| p.file_manager)) { return; }
+        if set_manager_unpinned(false) {
+            load_pins();
+        }
+        if PINS.with_borrow(|p| p.iter().any(|p| p.file_manager)) {
+            return;
+        }
         exe = rx.to_string_lossy().to_lowercase();
         is_lnk = false;
     }
@@ -4249,11 +5260,20 @@ unsafe fn pin_exe(path: &str, args: &str) {
     if exe.is_empty() || PINS.with_borrow(|p| p.iter().any(|p| p.target == exe && p.args == args)) {
         return;
     }
-    let stem = std::path::Path::new(if is_lnk { path } else { exe }).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let stem = std::path::Path::new(if is_lnk { path } else { exe })
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     let name: String = stem.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c }).collect();
     let _ = std::fs::create_dir_all(pin_dir());
     // a free name: two pins of one exe with different arguments (two browser profiles) must not overwrite each other
-    let Some(file) = (1..).map(|n| pin_dir().join(if n == 1 { format!("{name}.lnk") } else { format!("{name} ({n}).lnk") })).find(|p| !p.exists()) else { return };
+    let Some(file) = (1..)
+        .map(|n| pin_dir().join(if n == 1 { format!("{name}.lnk") } else { format!("{name} ({n}).lnk") }))
+        .find(|p| !p.exists())
+    else {
+        return;
+    };
     let lnk = wide(&file.to_string_lossy());
     let ok = if is_lnk && std::fs::copy(path, &file).is_ok() {
         Some(())
@@ -4271,10 +5291,22 @@ unsafe fn pin_exe(path: &str, args: &str) {
         // pinned again: no longer on the unpinned list
         let line = key_line(&(exe.to_string(), args.to_lowercase()));
         if let Ok(t) = std::fs::read_to_string(unpinned_file()) {
-            let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
+            let _ = std::fs::write(
+                unpinned_file(),
+                t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>(),
+            );
         }
         let icon = lnk_icon(&lnk, exe);
-        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon, file_manager: manager.is_some() }));
+        PINS.with_borrow_mut(|p| {
+            p.push(Pin {
+                lnk,
+                target: exe.to_string(),
+                args,
+                aumid: String::new(),
+                icon,
+                file_manager: manager.is_some(),
+            })
+        });
     }
 }
 
@@ -4321,7 +5353,14 @@ pub(crate) fn purge_installed() -> bool {
 unsafe fn open_purge() {
     if let Some(pf) = std::env::var_os("ProgramFiles") {
         let exe = PathBuf::from(pf).join(r"purge\purge.exe");
-        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide("--ask").as_ptr(), null(), SW_SHOWNORMAL);
+        ShellExecuteW(
+            null_mut(),
+            wide("runas").as_ptr(),
+            wide(&exe.to_string_lossy()).as_ptr(),
+            wide("--ask").as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -4329,7 +5368,14 @@ unsafe fn open_cleaner() {
     let Some(pf) = std::env::var_os("ProgramFiles") else { return };
     let exe = PathBuf::from(pf).join(r"rtaskmgr\rs-du.exe");
     if exe.is_file() {
-        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide("C: --clean --ask").as_ptr(), null(), SW_SHOWNORMAL);
+        ShellExecuteW(
+            null_mut(),
+            wide("runas").as_ptr(),
+            wide(&exe.to_string_lossy()).as_ptr(),
+            wide("C: --clean --ask").as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -4360,18 +5406,60 @@ unsafe fn open_launcher() -> bool {
 /// Win+X: (label in ru/en/ja/pt/zh, target); "!" targets are actions of ours, the rest goes through `open`.
 const WINX_TOOLS: [(&str, &str, &str, &str, &str, &str); 16] = [
     ("Центр мобильности", "Mobility Center", "モビリティ センター", "Central de Mobilidade", "移动中心", "mblctr.exe"),
-    ("Приложения и возможности", "Apps and Features", "アプリと機能", "Aplicativos e Recursos", "应用和功能", "ms-settings:appsfeatures"),
+    (
+        "Приложения и возможности",
+        "Apps and Features",
+        "アプリと機能",
+        "Aplicativos e Recursos",
+        "应用和功能",
+        "ms-settings:appsfeatures",
+    ),
     ("Электропитание", "Power Options", "電源オプション", "Opções de Energia", "电源选项", "powercfg.cpl"),
-    ("Просмотр событий", "Event Viewer", "イベント ビューアー", "Visualizador de Eventos", "事件查看器", "eventvwr.msc"),
+    (
+        "Просмотр событий",
+        "Event Viewer",
+        "イベント ビューアー",
+        "Visualizador de Eventos",
+        "事件查看器",
+        "eventvwr.msc",
+    ),
     ("Система", "System", "システム", "Sistema", "系统", "ms-settings:about"),
-    ("Диспетчер устройств", "Device Manager", "デバイス マネージャー", "Gerenciador de Dispositivos", "设备管理器", "devmgmt.msc"),
-    ("Сетевые подключения", "Network Connections", "ネットワーク接続", "Conexões de Rede", "网络连接", "ms-settings:network"),
+    (
+        "Диспетчер устройств",
+        "Device Manager",
+        "デバイス マネージャー",
+        "Gerenciador de Dispositivos",
+        "设备管理器",
+        "devmgmt.msc",
+    ),
+    (
+        "Сетевые подключения",
+        "Network Connections",
+        "ネットワーク接続",
+        "Conexões de Rede",
+        "网络连接",
+        "ms-settings:network",
+    ),
     ("Управление дисками", "Disk Management", "ディスクの管理", "Gerenciamento de Disco", "磁盘管理", "diskmgmt.msc"),
-    ("Управление компьютером", "Computer Management", "コンピューターの管理", "Gerenciamento do Computador", "计算机管理", "compmgmt.msc"),
+    (
+        "Управление компьютером",
+        "Computer Management",
+        "コンピューターの管理",
+        "Gerenciamento do Computador",
+        "计算机管理",
+        "compmgmt.msc",
+    ),
     ("Терминал", "Terminal", "ターミナル", "Terminal", "终端", "!term"),
     ("Диспетчер задач", "Task Manager", "タスク マネージャー", "Gerenciador de Tarefas", "任务管理器", "taskmgr.exe"),
     ("Параметры", "Settings", "設定", "Configurações", "设置", "ms-settings:"),
-    ("Проводник", "File Explorer", "エクスプローラー", "Explorador de Arquivos", "文件资源管理器", "shell:MyComputerFolder"),
+    (
+        "Проводник",
+        "File Explorer",
+        "エクスプローラー",
+        "Explorador de Arquivos",
+        "文件资源管理器",
+        "shell:MyComputerFolder",
+    ),
     ("Выполнить", "Run", "ファイル名を指定して実行", "Executar", "运行", "!run"),
     ("Рабочий стол", "Desktop", "デスクトップ", "Área de Trabalho", "桌面", "!desktop"),
     ("Представление задач", "Task View", "タスク ビュー", "Visão de Tarefas", "任务视图", "!taskview"),
@@ -4385,7 +5473,8 @@ const WINX_POWER: [(&str, &str, &str, &str, &str, &str); 5] = [
 ];
 /// The letters of each Win+X item in order, Windows' own (#321): Win+X, U, U shuts down; U, R restarts. The test below
 /// keeps them on their items: one item added on top once shifted them all, and U, U hibernated.
-const WINX_KEYS: [&str; 21] = ["b", "f", "o", "v", "y", "m", "w", "k", "g", "i", "t", "n", "e", "r", "d", "", "", "us", "uh", "ur", "uu"];
+const WINX_KEYS: [&str; 21] =
+    ["b", "f", "o", "v", "y", "m", "w", "k", "g", "i", "t", "n", "e", "r", "d", "", "", "us", "uh", "ur", "uu"];
 
 unsafe fn start_menu() {
     let bar = BAR.load(Relaxed) as HWND;
@@ -4403,10 +5492,14 @@ unsafe fn start_menu() {
     let head = (null_mut(), "\u{E700}", t!("Пуск", "Start", ja: "開始", pt: "Iniciar", zh: "启动", es: "Iniciar", fr: "Démarrer", tr: "Başlat", tw: "啟動").to_string(), String::new());
     fly::menu(tip_cx(&bar_layout(bar), 0), Some(head), items, move |i| {
         let Some(&to) = targets.get(i) else { return };
-        let quiet = |c: &mut Command| { let _ = c.creation_flags(NO_WINDOW).spawn(); };
+        let quiet = |c: &mut Command| {
+            let _ = c.creation_flags(NO_WINDOW).spawn();
+        };
         match to {
             "!term" => {
-                let wt = std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join(r"Microsoft\WindowsApps\wt.exe")).filter(|p| p.is_file());
+                let wt = std::env::var_os("LOCALAPPDATA")
+                    .map(|b| PathBuf::from(b).join(r"Microsoft\WindowsApps\wt.exe"))
+                    .filter(|p| p.is_file());
                 open(&wide(if wt.is_some() { "wt.exe" } else { "powershell.exe" }));
             }
             "taskmgr.exe" => run::open_task_manager(),
@@ -4427,7 +5520,15 @@ unsafe fn start_menu() {
 /// Puts the open, not minimized windows side by side in the work area.
 /// A window dropped with the pointer on the screen edge snaps (Windows 11 style): left / right edge = that half of the monitor's
 /// work area, top edge = maximized. Only resizable windows; without Explorer nothing else does this.
-unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, w: HWND, id: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn snap_proc(
+    _: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+    ev: u32,
+    w: HWND,
+    id: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
     if id != 0 || w.is_null() {
         return;
     }
@@ -4516,7 +5617,9 @@ unsafe fn frame(w: HWND) -> RECT {
 /// How far to move `r` so that its nearest edge within `d` px lands on one of the edges (0 when none is that close).
 /// `xs`/`ys`: the vertical / horizontal lines it may stick to.
 fn magnet(r: RECT, xs: &[i32], ys: &[i32], d: i32) -> (i32, i32) {
-    let best = |a: i32, b: i32, es: &[i32]| es.iter().flat_map(|&e| [e - a, e - b]).filter(|v| v.abs() <= d).min_by_key(|v| v.abs()).unwrap_or(0);
+    let best = |a: i32, b: i32, es: &[i32]| {
+        es.iter().flat_map(|&e| [e - a, e - b]).filter(|v| v.abs() <= d).min_by_key(|v| v.abs()).unwrap_or(0)
+    };
     (best(r.left, r.right, xs), best(r.top, r.bottom, ys))
 }
 
@@ -4569,7 +5672,8 @@ unsafe fn win_num(n: usize) {
 }
 
 unsafe fn tile_windows() {
-    let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
+    let wins: Vec<HWND> =
+        BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
     if wins.is_empty() {
         return;
     }
@@ -4604,7 +5708,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         }
         SEARCH if left => {
             // our search (rs-launcher listens for Alt+Space); without it the Start panel's own search
-            let exe = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rs-search\rs-launcher.exe")).filter(|p| p.is_file());
+            let exe = std::env::var_os("ProgramFiles")
+                .map(|p| PathBuf::from(p).join(r"rs-search\rs-launcher.exe"))
+                .filter(|p| p.is_file());
             if let Some(exe) = exe {
                 if !open_launcher() {
                     // killed: restart it; faked Alt+Space opens the window menu (#291)
@@ -4632,13 +5738,24 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
-        GAUGE_CPU..=GAUGE_MEM => fly::usage(match h { GAUGE_MEM => 0, GAUGE_CPU => 1, _ => 2 }, tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
+        GAUGE_CPU..=GAUGE_MEM => fly::usage(
+            match h {
+                GAUGE_MEM => 0,
+                GAUGE_CPU => 1,
+                _ => 2,
+            },
+            tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h),
+        ),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
             let items = vec![
-                fly::MItem::new(t!("Настройка даты и времени", "Adjust date and time", ja: "日付と時刻を調整する", pt: "Ajustar data e hora", es: "Ajustar fecha y hora", de: "Datum und Uhrzeit anpassen", fr: "Régler la date et l’heure", tr: "Tarih ve saati ayarla", tw: "調整日期和時間")),
-                fly::MItem::new(t!("Параметры уведомлений", "Notification settings", ja: "通知の設定", pt: "Configurações de notificação", es: "Configuración de notificaciones", de: "Benachrichtigungseinstellungen", fr: "Paramètres des notifications", tr: "Bildirim ayarları", tw: "通知設定")),
+                fly::MItem::new(
+                    t!("Настройка даты и времени", "Adjust date and time", ja: "日付と時刻を調整する", pt: "Ajustar data e hora", es: "Ajustar fecha y hora", de: "Datum und Uhrzeit anpassen", fr: "Régler la date et l’heure", tr: "Tarih ve saati ayarla", tw: "調整日期和時間"),
+                ),
+                fly::MItem::new(
+                    t!("Параметры уведомлений", "Notification settings", ja: "通知の設定", pt: "Configurações de notificação", es: "Configuración de notificaciones", de: "Benachrichtigungseinstellungen", fr: "Paramètres des notifications", tr: "Bildirim ayarları", tw: "通知設定"),
+                ),
             ];
             fly::menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), CLOCK), None, items, |i| {
                 if i == 0 {
@@ -4663,31 +5780,40 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     choose_shown(); // right-click / two-finger tap: manage which icons stay on the bar
                 }
             } else if mid || (left && GetAsyncKeyState(VK_CONTROL as i32) < 0) {
-                if let Some(k) = bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.key.clone()))) {
+                if let Some(k) =
+                    bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.key.clone())))
+                {
                     toggle_shown(&k); // back into the flyout
                     fly_refresh();
                 }
             } else {
-                let ti = bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver))));
+                let ti = bar_idx()
+                    .get(slot - 1)
+                    .and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver))));
                 ti.into_iter().for_each(|ti| tray_click(ti, left));
             }
         }
         0 if left => fly::toggle_click(fly::Kind::Start),
         0 => start_menu(),
         1.. => {
-            let (wins, pin) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin))).unwrap_or_default();
+            let (wins, pin) =
+                BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin))).unwrap_or_default();
             match (wins.first(), left) {
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                 (None, true) => {
-                    let launch = PINS.with_borrow_mut(|pins| pin.and_then(|i| pins.get_mut(i)).map(|p| {
-                        if !p.file_manager {
-                            p.target = fix_msix_pin(&p.lnk, &p.target).unwrap_or(std::mem::take(&mut p.target));
-                        }
-                        (p.file_manager, p.lnk.clone())
-                    }));
+                    let launch = PINS.with_borrow_mut(|pins| {
+                        pin.and_then(|i| pins.get_mut(i)).map(|p| {
+                            if !p.file_manager {
+                                p.target = fix_msix_pin(&p.lnk, &p.target).unwrap_or(std::mem::take(&mut p.target));
+                            }
+                            (p.file_manager, p.lnk.clone())
+                        })
+                    });
                     if let Some((manager, lnk)) = launch {
                         if manager {
-                            if let Some(exe) = file_manager::replacement() { open_file_manager(&exe, false); }
+                            if let Some(exe) = file_manager::replacement() {
+                                open_file_manager(&exe, false);
+                            }
                         } else {
                             open(&lnk);
                         }
@@ -4734,7 +5860,11 @@ struct ShellHookInfo {
 unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     let (w, l) = ((*info).hwnd, bar_layout(bar));
     let exe = exe_of(w);
-    let i = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)).or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe))));
+    let i = BTNS.with_borrow(|b| {
+        b.iter()
+            .position(|b| b.wins.contains(&w))
+            .or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe)))
+    });
     let (x, bw) = match i {
         Some(i) => (l.btn_pos(i as i32), l.btn_width(i as i32)),
         None => ((l.x0 + l.apps.0) / 2, l.bw), // no button (yet): the middle of the bar
@@ -4751,20 +5881,23 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
 /// Screen x of the middle of a bar element, for its tooltip and menus.
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     // along the bar: screen x for a bottom bar, screen y for a side bar
-    (if vert() { 0 } else { bar_x_w().0 }) + match h {
-        GEAR => l.gear_x + sc(GEAR_X.1 / 2),
-        SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
-        CLOCK => (l.clock.0 + l.clock.1) / 2,
-        SHOWDESK => l.clock.1 + sc(3),
-        POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
-        LANG => l.sys.0 + sc(21),
-        WIFI_I => l.sys.0 + sc(58),
-        VOL_I => l.sys.0 + sc(90),
-        BAT_I => l.sys.0 + sc(130),
-        GAUGE_CPU..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
-        t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
-        i => l.btn_pos(i) + l.btn_width(i) / 2,
-    }
+    (if vert() { 0 } else { bar_x_w().0 })
+        + match h {
+            GEAR => l.gear_x + sc(GEAR_X.1 / 2),
+            SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
+            CLOCK => (l.clock.0 + l.clock.1) / 2,
+            SHOWDESK => l.clock.1 + sc(3),
+            POW_R | POW_S | KEYB => {
+                l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16)
+            }
+            LANG => l.sys.0 + sc(21),
+            WIFI_I => l.sys.0 + sc(58),
+            VOL_I => l.sys.0 + sc(90),
+            BAT_I => l.sys.0 + sc(130),
+            GAUGE_CPU..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
+            t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
+            i => l.btn_pos(i) + l.btn_width(i) / 2,
+        }
 }
 
 unsafe fn bar_layout(hwnd: HWND) -> Layout {
@@ -4786,11 +5919,15 @@ unsafe fn appbar_new(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if (msg == WM_THEMECHANGED || (msg == WM_SETTINGCHANGE && wp == 0)) && i18n::style::refresh_windows_look() {
         // A saved look can change the bar's shape and opacity too, not just its RGB palette.
-        if BAR.load(Relaxed) != 0 { relook(true); }
+        if BAR.load(Relaxed) != 0 {
+            relook(true);
+        }
         i18n::style::broadcast();
         fly::invalidate();
         for popup in [SWWND.get(), thumbs::PVWND.get(), TIPWND.get(), TRAYFLY.get()] {
-            if !popup.is_null() && IsWindowVisible(popup) != 0 { InvalidateRect(popup, null(), 0); }
+            if !popup.is_null() && IsWindowVisible(popup) != 0 {
+                InvalidateRect(popup, null(), 0);
+            }
         }
     }
     if msg != 0 && msg == SH_MSG.get() {
@@ -4800,7 +5937,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         let w = lp as HWND;
         match wp {
-            0x8006 => FLASH.with_borrow_mut(|f| if !f.contains(&w) { f.push(w) }), // HSHELL_FLASH
+            0x8006 => FLASH.with_borrow_mut(|f| {
+                if !f.contains(&w) {
+                    f.push(w)
+                }
+            }), // HSHELL_FLASH
             4 | 0x8004 | 2 => FLASH.with_borrow_mut(|f| f.retain(|&x| x != w)), // activated (HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED), destroyed
             _ => return 0,
         }
@@ -4879,7 +6020,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ALT_UP if wp == 2 => alt_close(SW.with_borrow(|(_, i)| *i)),
         ALT_UP => alt_done(wp == 1),
         TOAST => {
-            let text = notif::FRESH.lock().unwrap().drain(..).map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
+            let text = notif::FRESH
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|n| format!("{}\n{}", n.app, n.text))
+                .collect::<Vec<_>>()
+                .join("\n\n");
             if !text.is_empty() && !fly::any_open() {
                 show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK));
                 SetTimer(hwnd, 6, 6000, None);
@@ -4889,9 +6036,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP if wp == 2 => clip_notice(hwnd),
         SNIP => clip::start(),
         VOLKEY => {
-            if wp == 2 { toggle_mute() } else { add_volume(if wp == 0 { 4 } else { -4 }) }
+            if wp == 2 {
+                toggle_mute()
+            } else {
+                add_volume(if wp == 0 { 4 } else { -4 })
+            }
             hide_tip(hwnd);
-            volume::show(tip_cx(&bar_layout(hwnd), VOL_I), match wp { 0 => Some(true), 1 => Some(false), _ => None });
+            volume::show(
+                tip_cx(&bar_layout(hwnd), VOL_I),
+                match wp {
+                    0 => Some(true),
+                    1 => Some(false),
+                    _ => None,
+                },
+            );
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
@@ -4905,7 +6063,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             hide_taskbar_if_shown();
-            if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            if work_area_drifted() && may_fix_drift() {
+                place(hwnd);
+            }
             refresh_status();
             usage::net_tick();
             if widgets::poll() {
@@ -4915,7 +6075,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let l = bar_layout(bar);
                 let mut cr: RECT = zeroed();
                 GetClientRect(bar, &mut cr);
-                let strip = RECT { left: (l.wid.0 - sc(4)).max(0), top: 0, right: (l.wid.1 + sc(4)).min(cr.right), bottom: cr.bottom };
+                let strip = RECT {
+                    left: (l.wid.0 - sc(4)).max(0),
+                    top: 0,
+                    right: (l.wid.1 + sc(4)).min(cr.right),
+                    bottom: cr.bottom,
+                };
                 if strip.right > strip.left {
                     InvalidateRect(bar, &strip, 0);
                 }
@@ -4931,16 +6096,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
-            BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { d.cur_x = x; if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
+            BUTTON_DRAG.with_borrow_mut(|d| {
+                if let Some(d) = d {
+                    d.cur_x = x;
+                    if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) {
+                        d.moved = true;
+                    }
+                }
+            });
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
-                if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
+                if let Some(to) = drag_target(hwnd, x, y) {
+                    reorder_buttons(from, to);
+                }
                 hide_tip(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut tme);
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
@@ -5001,7 +6180,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ReleaseCapture();
                 let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 if drag.moved {
-                    if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
+                    if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) {
+                        reorder_buttons(drag.button, to);
+                    }
                     save_button_order();
                 } else if button_key(target).as_ref() == Some(&drag.button) {
                     click(target, true, false);
@@ -5009,7 +6190,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, null(), 0);
             }
         }
-        WM_CAPTURECHANGED => { if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
+        WM_CAPTURECHANGED => {
+            if BUTTON_DRAG.take().is_some_and(|d| d.moved) {
+                save_button_order();
+            }
+        }
         CALLBACK => {
             if wp == ABN_FULLSCREENAPP as usize {
                 fs_update(hwnd);
@@ -5019,7 +6204,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DISPLAYCHANGE => place(hwnd),
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
-            if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            if work_area_drifted() && may_fix_drift() {
+                place(hwnd);
+            }
         }
         WM_DESTROY => {
             lang::stop();
@@ -5027,7 +6214,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
             SHAppBarMessage(ABM_REMOVE, &mut ab);
-            set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
+            set_work_area(RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            }); // ours: give the strip back
             second::release();
             show_taskbar(OLD_STATE.get());
             forget_taskbar_state();
@@ -5048,7 +6240,12 @@ fn main() {
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
-            set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // a killed bar's reserved strip
+            set_work_area(RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            }); // a killed bar's reserved strip
             second::restore_work_areas();
             announce(); // a killed bar took its tray icons with it; apps re-register with explorer
             return;
@@ -5089,7 +6286,12 @@ fn main() {
                     fly::MItem::new(t!("Завершить процесс", "End process", ja: "プロセスを終了", pt: "Finalizar processo", zh: "结束进程", es: "Finalizar proceso", de: "Prozess beenden", fr: "Terminer le processus", tr: "İşlemi sonlandır", tw: "結束處理程序")).danger(),
                 ];
                 let sub = tf!("Запущено · {}", "Running · {}", ja: "実行中 · {}", pt: "Em execução · {}", zh: "运行中 · {}", es: "En ejecución · {}", de: "Aktiv · {}", fr: "En cours · {}", tr: "Çalışıyor · {}", tw: "執行中 · {}", windows_ru(3));
-                fly::menu(GetSystemMetrics(SM_CXSCREEN) / 2, Some((null_mut(), "\u{E8A5}", "Notepad".into(), sub)), items, |_| {});
+                fly::menu(
+                    GetSystemMetrics(SM_CXSCREEN) / 2,
+                    Some((null_mut(), "\u{E8A5}", "Notepad".into(), sub)),
+                    items,
+                    |_| {},
+                );
                 fly::menu_closer(|_| {});
             } else {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -5101,8 +6303,24 @@ fn main() {
                     "notes" => fly::toggle(fly::Kind::Ntf),
                     "start" => fly::toggle(fly::Kind::Start),
                     "tray" => {
-                        let icon = |id: *const u16, tip: &str| TIcon { hwnd: null_mut(), uid: 1, guid: [0; 16], icon: LoadIconW(null_mut(), id), cb: 0, ver: 0, hidden: false, tip: tip.into(), key: tip.into() };
-                        TAPPS.set(vec![icon(IDI_INFORMATION, "One"), icon(IDI_WARNING, "Two"), icon(IDI_ERROR, "Three"), icon(IDI_QUESTION, "Four"), icon(IDI_APPLICATION, "Five")]);
+                        let icon = |id: *const u16, tip: &str| TIcon {
+                            hwnd: null_mut(),
+                            uid: 1,
+                            guid: [0; 16],
+                            icon: LoadIconW(null_mut(), id),
+                            cb: 0,
+                            ver: 0,
+                            hidden: false,
+                            tip: tip.into(),
+                            key: tip.into(),
+                        };
+                        TAPPS.set(vec![
+                            icon(IDI_INFORMATION, "One"),
+                            icon(IDI_WARNING, "Two"),
+                            icon(IDI_ERROR, "Three"),
+                            icon(IDI_QUESTION, "Four"),
+                            icon(IDI_APPLICATION, "Five"),
+                        ]);
                         tray_window(GetModuleHandleW(null()));
                         fly_toggle();
                         FHOT.set(1);
@@ -5111,11 +6329,20 @@ fn main() {
                         if p == "claude" {
                             claude::tick(now_ms()); // the widget may be off here
                             for _ in 0..50 {
-                                if claude::usage().is_some() { break; }
+                                if claude::usage().is_some() {
+                                    break;
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(100));
                             }
                         }
-                        fly::usage(match p.as_str() { "mem" => 0, "cpu" => 1, _ => 2 }, GetSystemMetrics(SM_CXSCREEN) / 2)
+                        fly::usage(
+                            match p.as_str() {
+                                "mem" => 0,
+                                "cpu" => 1,
+                                _ => 2,
+                            },
+                            GetSystemMetrics(SM_CXSCREEN) / 2,
+                        )
                     }
                     "volume" => {
                         volume::show(GetSystemMetrics(SM_CXSCREEN) / 2, None);
@@ -5133,7 +6360,10 @@ fn main() {
         }
         // Atomic single-instance guard (FindWindow alone raced when two launchers started us at once); the handle lives until exit.
         let m = windows_sys::Win32::System::Threading::CreateMutexW(null(), 0, wide("Local\\topbar-single").as_ptr());
-        if m.is_null() || GetLastError() == ERROR_ALREADY_EXISTS || !FindWindowW(wide("topbar").as_ptr(), null()).is_null() {
+        if m.is_null()
+            || GetLastError() == ERROR_ALREADY_EXISTS
+            || !FindWindowW(wide("topbar").as_ptr(), null()).is_null()
+        {
             return; // already running
         }
         // our Shell_TrayWnd up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
@@ -5157,7 +6387,12 @@ fn main() {
         SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
         ReleaseDC(null_mut(), dc);
         // our own list once the user moved an icon; before that, what Windows 11 shows on its taskbar
-        SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()).or_else(windows_promoted));
+        SHOWN.set(
+            std::fs::read_to_string(appdata_file("topbar-tray.txt"))
+                .ok()
+                .map(|s| s.lines().map(str::to_string).collect())
+                .or_else(windows_promoted),
+        );
         load_pins();
         fly::init(GetModuleHandleW(null()));
         thread::spawn(fly::load_apps);
@@ -5165,13 +6400,50 @@ fn main() {
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());
         let class = wide("topbar");
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hi,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            bar_h(),
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        );
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
         let tc = wide("Shell_TrayWnd");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
-        HOST.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, tc.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hi, null()));
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(tray_proc),
+            hInstance: hi,
+            lpszClassName: tc.as_ptr(),
+            ..zeroed()
+        });
+        HOST.set(CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            tc.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        ));
         // The bar may run elevated while apps and explorer do not; UIPI would drop their messages to us (icon data, appbar callbacks).
         settings::bridge();
         ChangeWindowMessageFilterEx(HOST.get(), WM_COPYDATA, MSGFLT_ALLOW, null_mut());
@@ -5188,21 +6460,78 @@ fn main() {
         }
         tray_window(hi);
         let tipc = wide("topbar_tip");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: hi, lpszClassName: tipc.as_ptr(), ..zeroed() });
-        TIPWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, tipc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(tip_proc),
+            hInstance: hi,
+            lpszClassName: tipc.as_ptr(),
+            ..zeroed()
+        });
+        TIPWND.set(CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            tipc.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        ));
         let swc = wide("topbar_alttab");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(sw_proc), hInstance: hi, lpszClassName: swc.as_ptr(), ..zeroed() });
-        SWWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, swc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(sw_proc),
+            hInstance: hi,
+            lpszClassName: swc.as_ptr(),
+            ..zeroed()
+        });
+        SWWND.set(CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            swc.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        ));
         let pvc = wide("topbar_preview");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumbs::pv_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: pvc.as_ptr(), ..zeroed() });
-        thumbs::PVWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, pvc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(thumbs::pv_proc),
+            hInstance: hi,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: pvc.as_ptr(),
+            ..zeroed()
+        });
+        thumbs::PVWND.set(CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            pvc.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        ));
         OLD_STATE.set(remember_taskbar_state());
         appbar_new(hwnd);
         // Without explorer nobody is the "taskman" window, so Windows treats minimized windows as loose icons and leaves
         // them as caption stubs on the desktop. Becoming that window (what explorer's taskbar does) makes them hide properly
         // and gets us HSHELL_GETMINRECT. Only when explorer's taskbar is absent: with it running its own registration stays.
         if find_other("Shell_TrayWnd").is_null() {
-            if let Some(f) = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), b"SetTaskmanWindow\0".as_ptr()) {
+            if let Some(f) =
+                GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), b"SetTaskmanWindow\0".as_ptr())
+            {
                 std::mem::transmute::<_, unsafe extern "system" fn(HWND) -> i32>(f)(hwnd);
             }
         }
@@ -5232,7 +6561,10 @@ fn main() {
         }
         thread::spawn(|| {
             // every key waits for this thread: a game using all cores must not delay it (#308)
-            windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                15,
+            ); // THREAD_PRIORITY_TIME_CRITICAL
             let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
             // Windows silently drops a low-level hook that once answers too slowly (busy boot), leaving Win+R, Start and
             // Alt+Tab dead with no explorer to fall back on: set it again now and then. Callbacks run only inside
@@ -5283,39 +6615,87 @@ mod tests {
     fn switcher_close_preserves_selection_until_the_window_closes() {
         use super::*;
         use windows_sys::Win32::{
-            System::{StationsAndDesktops::*, Threading::{GetCurrentProcessId, GetCurrentThreadId}},
+            System::{
+                StationsAndDesktops::*,
+                Threading::{GetCurrentProcessId, GetCurrentThreadId},
+            },
             UI::Accessibility::{SetWinEventHook, UnhookWinEvent},
         };
 
         unsafe extern "system" fn app_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-            if msg == WM_CLOSE && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 { return 0; } // the app vetoes close
+            if msg == WM_CLOSE && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                return 0;
+            } // the app vetoes close
             DefWindowProcW(hwnd, msg, wp, lp)
         }
 
         unsafe {
             let original = GetThreadDesktop(GetCurrentThreadId());
             let desk_name = wide(&format!("WinRustCloseTest-{}", std::process::id()));
-            let desk = CreateDesktopW(desk_name.as_ptr(), null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null());
+            let desk = CreateDesktopW(
+                desk_name.as_ptr(),
+                null(),
+                null(),
+                0,
+                DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+                null(),
+            );
             assert!(!desk.is_null());
             assert_ne!(SetThreadDesktop(desk), 0);
             let hi = GetModuleHandleW(null());
             let (switcher_class, app_class) = (wide("WinRustTestSwitcher"), wide("WinRustTestCloseApp"));
             let classes: [(&[u16], WNDPROC); 2] = [(&switcher_class, Some(sw_proc)), (&app_class, Some(app_proc))];
             for (class, proc) in classes {
-                RegisterClassW(&WNDCLASSW { lpfnWndProc: proc, hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: proc,
+                    hInstance: hi,
+                    lpszClassName: class.as_ptr(),
+                    ..zeroed()
+                });
             }
-            let sw = CreateWindowExW(WS_EX_NOACTIVATE, switcher_class.as_ptr(), null(), WS_POPUP, 0, 0, 240, 100, null_mut(), null_mut(), hi, null());
-            let app = || CreateWindowExW(0, app_class.as_ptr(), wide("Test app").as_ptr(), WS_POPUP | WS_VISIBLE | WS_MINIMIZEBOX, 30, 30, 200, 100, null_mut(), null_mut(), hi, null());
+            let sw = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                switcher_class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                100,
+                null_mut(),
+                null_mut(),
+                hi,
+                null(),
+            );
+            let app = || {
+                CreateWindowExW(
+                    0,
+                    app_class.as_ptr(),
+                    wide("Test app").as_ptr(),
+                    WS_POPUP | WS_VISIBLE | WS_MINIMIZEBOX,
+                    30,
+                    30,
+                    200,
+                    100,
+                    null_mut(),
+                    null_mut(),
+                    hi,
+                    null(),
+                )
+            };
             let [pointed, selected] = [app(), app()];
             assert!([sw, pointed, selected].iter().all(|w| !w.is_null()));
             ShowWindow(pointed, SW_SHOWMINNOACTIVE);
             SWWND.set(sw);
             SW_MON.set(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
             SW.set((vec![pointed, selected], 1));
-            SW_CARDS.set((vec![
-                RECT { left: 10, top: 10, right: 100, bottom: 90 },
-                RECT { left: 110, top: 10, right: 200, bottom: 90 },
-            ], Vec::new()));
+            SW_CARDS.set((
+                vec![
+                    RECT { left: 10, top: 10, right: 100, bottom: 90 },
+                    RECT { left: 110, top: 10, right: 200, bottom: 90 },
+                ],
+                Vec::new(),
+            ));
             ShowWindow(sw, SW_SHOWNOACTIVATE);
 
             let opt = &opt_vals()[Opt::NoAltHover as usize];
@@ -5356,7 +6736,15 @@ mod tests {
             dispatch_close(selected);
             assert_ne!(IsWindowVisible(sw), 0);
 
-            let hook = SetWinEventHook(0x8001, 0x8003, null_mut(), Some(win_event), GetCurrentProcessId(), GetCurrentThreadId(), 0);
+            let hook = SetWinEventHook(
+                0x8001,
+                0x8003,
+                null_mut(),
+                Some(win_event),
+                GetCurrentProcessId(),
+                GetCurrentThreadId(),
+                0,
+            );
             assert!(!hook.is_null());
             SetWindowLongPtrW(pointed, GWLP_USERDATA, 1);
             click_close();
@@ -5365,7 +6753,9 @@ mod tests {
             let start = std::time::Instant::now();
             while SW.with_borrow(|(wins, _)| wins.len()) > 1 && start.elapsed().as_secs() < 2 {
                 let mut msg: MSG = zeroed();
-                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 { DispatchMessageW(&msg); }
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
                 thread::sleep(std::time::Duration::from_millis(10));
             }
             UnhookWinEvent(hook);
@@ -5390,11 +6780,27 @@ mod tests {
         assert_eq!(targets.len(), super::WINX_KEYS.len(), "an item without a letter (or a letter without an item)");
         let key = |to: &str| super::WINX_KEYS[targets.iter().position(|&t| t == to).unwrap()];
         // the letters Windows' own Win+X menu uses
-        for (to, k) in [("mblctr.exe", "b"), ("ms-settings:appsfeatures", "f"), ("powercfg.cpl", "o"), ("eventvwr.msc", "v"), ("ms-settings:about", "y"),
-            ("devmgmt.msc", "m"), ("ms-settings:network", "w"), ("diskmgmt.msc", "k"), ("compmgmt.msc", "g"), ("!term", "i"), ("taskmgr.exe", "t"),
-            ("ms-settings:", "n"), ("shell:MyComputerFolder", "e"), ("!run", "r"), ("!desktop", "d"), ("!sleep", "us"), ("!hibernate", "uh"),
-            ("!restart", "ur"), ("!shutdown", "uu")]
-        {
+        for (to, k) in [
+            ("mblctr.exe", "b"),
+            ("ms-settings:appsfeatures", "f"),
+            ("powercfg.cpl", "o"),
+            ("eventvwr.msc", "v"),
+            ("ms-settings:about", "y"),
+            ("devmgmt.msc", "m"),
+            ("ms-settings:network", "w"),
+            ("diskmgmt.msc", "k"),
+            ("compmgmt.msc", "g"),
+            ("!term", "i"),
+            ("taskmgr.exe", "t"),
+            ("ms-settings:", "n"),
+            ("shell:MyComputerFolder", "e"),
+            ("!run", "r"),
+            ("!desktop", "d"),
+            ("!sleep", "us"),
+            ("!hibernate", "uh"),
+            ("!restart", "ur"),
+            ("!shutdown", "uu"),
+        ] {
             assert_eq!(key(to), k, "{to}");
         }
     }
@@ -5409,20 +6815,29 @@ mod tests {
 
     #[test]
     fn an_overlay_of_a_tray_app_gets_no_button() {
-        use super::{app_style, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW};
+        use super::{WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, app_style};
         const NOACTIVATE: u32 = 0x0800_0000;
         assert!(app_style(0), "an ordinary window");
         assert!(app_style(WS_EX_APPWINDOW));
         assert!(app_style(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW), "a tool window that asks for a button");
         assert!(!app_style(WS_EX_TOOLWINDOW), "a plain tool window");
-        assert!(!app_style(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | NOACTIVATE), "a full-screen layer that cannot be activated");
+        assert!(
+            !app_style(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | NOACTIVATE),
+            "a full-screen layer that cannot be activated"
+        );
         assert!(app_style(NOACTIVATE), "no-activate alone is not a tool window: it keeps its button");
     }
 
     #[test]
     fn work_area_fights_end() {
         let mut g = (0, 0);
-        let ok: Vec<bool> = (0..5).map(|i| { let (n, ok) = super::drift_gate(g, 1000 + i); g = n; ok }).collect();
+        let ok: Vec<bool> = (0..5)
+            .map(|i| {
+                let (n, ok) = super::drift_gate(g, 1000 + i);
+                g = n;
+                ok
+            })
+            .collect();
         assert_eq!(ok, [true, true, true, false, false]);
         assert!(super::drift_gate(g, 70_000).1);
     }
@@ -5448,7 +6863,8 @@ mod tests {
     #[test]
     fn clock_cell_fits_every_locale() {
         use super::*;
-        const LOCALES: [(u32, &str); 5] = [(0x0409, "en-US"), (0x0419, "ru-RU"), (0x0411, "ja-JP"), (0x0416, "pt-BR"), (0x0804, "zh-CN")];
+        const LOCALES: [(u32, &str); 5] =
+            [(0x0409, "en-US"), (0x0419, "ru-RU"), (0x0411, "ja-JP"), (0x0416, "pt-BR"), (0x0804, "zh-CN")];
         unsafe {
             SCALE.set(2.0); // the 200 % case, the tightest one: everything else scales with it
             let [_, f_date, _, f_time] = bar_fonts(); // the fonts the bar paints the clock with
@@ -5578,7 +6994,8 @@ mod tests {
 
     #[test]
     fn msix_family_from_package_path() {
-        let f = super::msix_family(r"C:\Program Files\WindowsApps\Claude_5.11492.5.0_x64__pzs8sxrjxfjjc\app\claude.exe");
+        let f =
+            super::msix_family(r"C:\Program Files\WindowsApps\Claude_5.11492.5.0_x64__pzs8sxrjxfjjc\app\claude.exe");
         assert_eq!(f, Some(("claude_pzs8sxrjxfjjc".into(), r"app\claude.exe".into())));
         assert_eq!(super::msix_family(r"C:\Program Files\Steam\steam.exe"), None);
     }
@@ -5590,7 +7007,15 @@ mod tests {
         let Some((fam, _)) = super::msix_family(old) else { panic!() };
         let mut n = 0u32;
         let mut len = 0u32;
-        unsafe { windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily(super::wide(&fam).as_ptr(), &mut n, std::ptr::null_mut(), &mut len, std::ptr::null_mut()) };
+        unsafe {
+            windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily(
+                super::wide(&fam).as_ptr(),
+                &mut n,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+            )
+        };
         if n == 0 {
             return;
         }
@@ -5599,9 +7024,13 @@ mod tests {
         unsafe {
             use windows::Win32::System::Com::*;
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let sl: windows::Win32::UI::Shell::IShellLinkW = CoCreateInstance(&windows::Win32::UI::Shell::ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            let sl: windows::Win32::UI::Shell::IShellLinkW =
+                CoCreateInstance(&windows::Win32::UI::Shell::ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
             sl.SetPath(windows::core::PCWSTR(super::wide(old).as_ptr())).unwrap();
-            windows::core::Interface::cast::<IPersistFile>(&sl).unwrap().Save(windows::core::PCWSTR(super::wide(&tmp.to_string_lossy()).as_ptr()), true).unwrap();
+            windows::core::Interface::cast::<IPersistFile>(&sl)
+                .unwrap()
+                .Save(windows::core::PCWSTR(super::wide(&tmp.to_string_lossy()).as_ptr()), true)
+                .unwrap();
             let lnk = super::wide(&tmp.to_string_lossy());
             let new = super::fix_msix_pin(&lnk, old).expect("re-pointed");
             assert!(std::path::Path::new(&new).exists() && new.ends_with(r"\app\claude.exe"), "{new}");
@@ -5655,7 +7084,8 @@ mod monitor_tests {
         let h = |n: usize| n as HWND;
         let b = |pin, wins: Vec<HWND>| Btn { pin, wins, icon: null_mut(), mon: 0, title: "win".into() };
         // window numbers double as their monitor: 1 = primary, 2 = the other one
-        let (out, primary) = by_monitor(vec![b(None, vec![]), b(Some(0), vec![h(2)]), b(None, vec![h(1), h(2)])], 1, |w| w as isize);
+        let (out, primary) =
+            by_monitor(vec![b(None, vec![]), b(Some(0), vec![h(2)]), b(None, vec![h(1), h(2)])], 1, |w| w as isize);
         let got: Vec<(isize, usize, &str)> = out.iter().map(|b| (b.mon, b.wins.len(), b.title.as_str())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0, "win"), (0, 0, "win"), (0, 1, "win"), (2, 1, "win"), (2, 1, "win")]);
@@ -5704,7 +7134,20 @@ mod opacity_tests {
     fn a_window_changes_between_both_layered_modes() {
         unsafe {
             let class = wide("STATIC");
-            let w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, class.as_ptr(), null(), WS_POPUP, 0, 0, 40, 20, null_mut(), null_mut(), null_mut(), null());
+            let w = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                40,
+                20,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
             assert!(!w.is_null());
             ShowWindow(w, SW_SHOWNOACTIVATE);
             for per_pixel in [true, false, true] {

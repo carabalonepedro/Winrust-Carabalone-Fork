@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     ptr::{null, null_mut},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
 };
 use winapi::um::{
     shellapi::ExtractIconExW,
@@ -35,7 +35,10 @@ unsafe fn version_string(buf: &[u8], lang: &str, key: &str) -> Option<String> {
     if ok == 0 || p.is_null() || len == 0 {
         return None;
     }
-    let s = String::from_utf16_lossy(&winrust_common::proc::units_in(buf, p.cast(), len)).trim_end_matches('\0').trim().to_string();
+    let s = String::from_utf16_lossy(&winrust_common::proc::units_in(buf, p.cast(), len))
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
     (!s.is_empty()).then_some(s)
 }
 

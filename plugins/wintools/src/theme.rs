@@ -246,12 +246,30 @@ fn draw_button(c: &NMCUSTOMDRAW) -> Option<LRESULT> {
             if active {
                 draw::round(c.hdc, &RECT { bottom: c.rc.bottom + radius, ..c.rc }, radius, p.bg, None);
             } else if level > 0.0 {
-                draw::round(c.hdc, &RECT { bottom: c.rc.bottom - px(4), ..c.rc }, radius, mix(s, p.bg, level * 0.8), None);
+                draw::round(
+                    c.hdc,
+                    &RECT { bottom: c.rc.bottom - px(4), ..c.rc },
+                    radius,
+                    mix(s, p.bg, level * 0.8),
+                    None,
+                );
             }
             let ink = if active { p.text } else { mix(p.dim, p.text, level) };
-            label(c.hdc, &caption, RECT { left: c.rc.left + px(12), right: c.rc.right - px(30), ..c.rc }, ink, DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+            label(
+                c.hdc,
+                &caption,
+                RECT { left: c.rc.left + px(12), right: c.rc.right - px(30), ..c.rc },
+                ink,
+                DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
             if active || level > 0.0 {
-                draw::glyph(c.hdc, "\u{E8BB}", RECT { left: c.rc.right - px(30), right: c.rc.right - px(8), ..c.rc }, p.dim, 7);
+                draw::glyph(
+                    c.hdc,
+                    "\u{E8BB}",
+                    RECT { left: c.rc.right - px(30), right: c.rc.right - px(8), ..c.rc },
+                    p.dim,
+                    7,
+                );
             }
         }
         KIND_FLAT | KIND_FLAT_STRIP => {
@@ -277,7 +295,16 @@ fn draw_button(c: &NMCUSTOMDRAW) -> Option<LRESULT> {
             draw::round(c.hdc, &c.rc, radius, back, Some(border));
             label(c.hdc, &caption, c.rc, p.text, DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             if active {
-                fill(c.hdc, &RECT { left: c.rc.left + px(8), right: c.rc.right - px(8), top: c.rc.bottom - px(3), bottom: c.rc.bottom - px(1) }, p.accent);
+                fill(
+                    c.hdc,
+                    &RECT {
+                        left: c.rc.left + px(8),
+                        right: c.rc.right - px(8),
+                        top: c.rc.bottom - px(3),
+                        bottom: c.rc.bottom - px(1),
+                    },
+                    p.accent,
+                );
             }
         }
     }

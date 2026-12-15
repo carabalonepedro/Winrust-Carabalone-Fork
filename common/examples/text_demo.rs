@@ -8,7 +8,14 @@ fn main() {
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
         let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: if std::env::var_os("BOTTOMUP").is_some() { h } else { -h }, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: if std::env::var_os("BOTTOMUP").is_some() { h } else { -h },
+            biPlanes: 1,
+            biBitCount: 32,
+            ..std::mem::zeroed()
+        };
         let mut bits = std::ptr::null_mut();
         let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
         SelectObject(dc, bmp);
@@ -16,7 +23,10 @@ fn main() {
         FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, bg);
         SetBkMode(dc, TRANSPARENT as i32);
         let face: Vec<u16> = winrust_common::style::sans_face().encode_utf16().chain([0]).collect();
-        let lines = ["Configurações do Windows   Gerenciador de Tarefas   Ctrl+Shift+Esc", "Fechar a janela minimiza para a bandeja"];
+        let lines = [
+            "Configurações do Windows   Gerenciador de Tarefas   Ctrl+Shift+Esc",
+            "Fechar a janela minimiza para a bandeja",
+        ];
         let mut y = 10;
         for (label, gdi) in [("GDI (hoje)", true), ("DirectWrite (novo)", false)] {
             for (px, weight) in [(12, 400), (13, 400), (14, 600), (20, 600)] {
@@ -26,7 +36,11 @@ fn main() {
                 let s: Vec<u16> = format!("{label} {px}px: {}", lines[(px == 13) as usize]).encode_utf16().collect();
                 let mut r = RECT { left: 16, top: y, right: w - 16, bottom: y + px + 14 };
                 let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-                if gdi { DrawTextW(dc, s.as_ptr(), s.len() as i32, &mut r, flags); } else { winrust_common::text::draw_text(dc, s.as_ptr(), s.len() as i32, &mut r, flags); }
+                if gdi {
+                    DrawTextW(dc, s.as_ptr(), s.len() as i32, &mut r, flags);
+                } else {
+                    winrust_common::text::draw_text(dc, s.as_ptr(), s.len() as i32, &mut r, flags);
+                }
                 SelectObject(dc, old);
                 DeleteObject(font);
                 y += px + 16;
@@ -43,7 +57,8 @@ fn main() {
         SelectObject(dc, op);
         {
             let all = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
-            let a: Vec<u32> = (40..90).flat_map(|y| (735..845).map(move |x| (y * w + x) as usize)).map(|i| all[i] >> 24).collect();
+            let a: Vec<u32> =
+                (40..90).flat_map(|y| (735..845).map(move |x| (y * w + x) as usize)).map(|i| all[i] >> 24).collect();
             println!("box alpha before text: min {} max {}", a.iter().min().unwrap(), a.iter().max().unwrap());
         }
         let t: Vec<u16> = "Sobre a caixa".encode_utf16().collect();
@@ -54,7 +69,9 @@ fn main() {
         println!("alpha inside the box under the text: min {}", inside.min().unwrap());
         let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
         let mut hist = std::collections::BTreeMap::new();
-        for p in px { *hist.entry(p >> 24).or_insert(0u32) += 1; }
+        for p in px {
+            *hist.entry(p >> 24).or_insert(0u32) += 1;
+        }
         println!("alpha histogram: {hist:?}");
         // BMP: file header + info header + the top-down pixels
         let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);

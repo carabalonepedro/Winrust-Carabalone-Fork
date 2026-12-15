@@ -31,7 +31,8 @@ unsafe fn real_window(h: HWND) -> bool {
     let mut cloaked = 0u32;
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, &mut pid);
-    let hidden = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as _, 4) == 0 && cloaked != 0; // DWMWA_CLOAKED
+    let hidden = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as _, 4) == 0
+        && cloaked != 0; // DWMWA_CLOAKED
     IsWindowVisible(h) != 0
         && !hidden
         && GetWindow(h, GW_OWNER).is_null()
@@ -72,7 +73,13 @@ fn send(keys: &[(u16, bool)]) {
         .map(|&(vk, up)| {
             let mut i: INPUT = unsafe { zeroed() };
             i.r#type = INPUT_KEYBOARD;
-            i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
+            i.Anonymous.ki = KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            };
             i
         })
         .collect();
@@ -85,7 +92,13 @@ pub fn type_unicode(text: &str) {
         for up in [false, true] {
             let mut i: INPUT = unsafe { zeroed() };
             i.r#type = INPUT_KEYBOARD;
-            i.Anonymous.ki = KEYBDINPUT { wVk: 0, wScan: u, dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
+            i.Anonymous.ki = KEYBDINPUT {
+                wVk: 0,
+                wScan: u,
+                dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            };
             inputs.push(i);
         }
     }
@@ -106,7 +119,14 @@ impl Host for WinHost {
         unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(t).as_ptr(), null(), null(), SW_SHOWNORMAL) };
     }
     fn say(&self, title: &str, text: &str) {
-        unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND) };
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(text).as_ptr(),
+                wide(title).as_ptr(),
+                MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        };
     }
     fn copy(&self, t: &str) {
         unsafe { set_clip(t) }
@@ -188,7 +208,11 @@ impl Host for WinHost {
     }
     fn battery(&self) -> i64 {
         let mut p: SYSTEM_POWER_STATUS = unsafe { zeroed() };
-        if unsafe { GetSystemPowerStatus(&mut p) } == 0 || p.BatteryLifePercent == 255 { -1 } else { p.BatteryLifePercent as i64 }
+        if unsafe { GetSystemPowerStatus(&mut p) } == 0 || p.BatteryLifePercent == 255 {
+            -1
+        } else {
+            p.BatteryLifePercent as i64
+        }
     }
     fn media(&self, op: &str) {
         let vk = match op {

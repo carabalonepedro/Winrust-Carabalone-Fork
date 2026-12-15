@@ -2,7 +2,13 @@
 //! Claude's limits is gone. It opens from the gauges on the bar. Everything here is read only while the panel is open, on its
 //! own thread, with one call to Windows per look (no process is opened to be measured).
 use super::*;
-use std::{collections::HashMap, sync::{Mutex, atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed}}};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed},
+    },
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Hit {
@@ -31,9 +37,9 @@ thread_local! {
 #[derive(Clone, Debug, PartialEq)]
 struct Prog {
     name: String,
-    val: f64, // bytes, or a share of the whole processor 0..1
-    n: u32,   // processes
-    top: f64, // the largest of them
+    val: f64,    // bytes, or a share of the whole processor 0..1
+    n: u32,      // processes
+    top: f64,    // the largest of them
     slot: usize, // its colour: kept for as long as it stays in the list
 }
 
@@ -55,10 +61,19 @@ static HELD: AtomicBool = AtomicBool::new(false); // the pointer is on a program
 /// The four to show. Whoever stays keeps its colour; while `held` the same four stay where they are and only their numbers change.
 fn pick(prev: &[Prog], mut all: Vec<Prog>, held: bool) -> Vec<Prog> {
     if held && !prev.is_empty() {
-        return prev.iter().map(|p| {
-            let now = all.iter().find(|a| a.name == p.name);
-            Prog { slot: p.slot, name: p.name.clone(), val: now.map_or(0.0, |a| a.val), n: now.map_or(0, |a| a.n), top: now.map_or(0.0, |a| a.top) }
-        }).collect();
+        return prev
+            .iter()
+            .map(|p| {
+                let now = all.iter().find(|a| a.name == p.name);
+                Prog {
+                    slot: p.slot,
+                    name: p.name.clone(),
+                    val: now.map_or(0.0, |a| a.val),
+                    n: now.map_or(0, |a| a.n),
+                    top: now.map_or(0.0, |a| a.top),
+                }
+            })
+            .collect();
     }
     all.sort_by(|a, b| b.val.total_cmp(&a.val).then_with(|| a.name.cmp(&b.name)));
     all.truncate(4);
@@ -91,10 +106,14 @@ fn processes() -> Vec<Raw> {
         // 5: SystemProcessInformation
         let st = unsafe { NtQuerySystemInformation(5, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need) };
         ok = st == 0;
-        if st != 0xC000_0004u32 as i32 { break; } // anything but "the buffer is too small"
+        if st != 0xC000_0004u32 as i32 {
+            break;
+        } // anything but "the buffer is too small"
         buf = vec![0; need as usize / 8 + 16 * 1024];
     }
-    if !ok { return Vec::new(); }
+    if !ok {
+        return Vec::new();
+    }
     let base = buf.as_ptr().cast::<u8>();
     let (mut at, mut out) = (0usize, Vec::with_capacity(400));
     unsafe {
@@ -103,10 +122,16 @@ fn processes() -> Vec<Raw> {
             let long = |o: usize| p.add(o).cast::<u64>().read_unaligned();
             let len = p.add(56).cast::<u16>().read_unaligned() as usize / 2;
             let name = long(64) as *const u16;
-            let exe = if name.is_null() { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(name, len)) };
+            let exe = if name.is_null() {
+                String::new()
+            } else {
+                String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
+            };
             out.push(Raw { pid: long(80) as u32, exe, mem: long(8), time: long(40) + long(48) });
             let next = p.cast::<u32>().read_unaligned() as usize;
-            if next == 0 || at + next + 256 > buf.len() * 8 { break; }
+            if next == 0 || at + next + 256 > buf.len() * 8 {
+                break;
+            }
             at += next;
         }
     }
@@ -118,15 +143,26 @@ fn friendly(exe: &str, pid: u32) -> String {
     let low = exe.to_lowercase();
     let fixed = match low.as_str() {
         "vmmem" | "vmmemwsl" => "Linux (WSL)",
-        "svchost.exe" | "services.exe" | "lsass.exe" | "csrss.exe" | "wininit.exe" | "smss.exe" | "winlogon.exe" | "fontdrvhost.exe" | "wmiprvse.exe" => t!("Службы Windows", "Windows services", pt: "Serviços do Windows", es: "Servicios de Windows", de: "Windows-Dienste", fr: "Services Windows"),
+        "svchost.exe" | "services.exe" | "lsass.exe" | "csrss.exe" | "wininit.exe" | "smss.exe" | "winlogon.exe"
+        | "fontdrvhost.exe" | "wmiprvse.exe" => {
+            t!("Службы Windows", "Windows services", pt: "Serviços do Windows", es: "Servicios de Windows", de: "Windows-Dienste", fr: "Services Windows")
+        }
         "system" | "registry" | "secure system" | "" => "Windows",
-        "memory compression" => t!("Сжатая память", "Compressed memory", pt: "Memória compactada", es: "Memoria comprimida", de: "Komprimierter Speicher", fr: "Mémoire compressée"),
-        "dwm.exe" => t!("Рисование экрана", "Screen drawing", pt: "Desenho da tela", es: "Dibujo de la pantalla", de: "Bildaufbau", fr: "Affichage"),
+        "memory compression" => {
+            t!("Сжатая память", "Compressed memory", pt: "Memória compactada", es: "Memoria comprimida", de: "Komprimierter Speicher", fr: "Mémoire compressée")
+        }
+        "dwm.exe" => {
+            t!("Рисование экрана", "Screen drawing", pt: "Desenho da tela", es: "Dibujo de la pantalla", de: "Bildaufbau", fr: "Affichage")
+        }
         "msmpeng.exe" => "Windows Defender",
         _ => "",
     };
-    if !fixed.is_empty() { return fixed.into(); }
-    if let Some(n) = described(pid) { return n; }
+    if !fixed.is_empty() {
+        return fixed.into();
+    }
+    if let Some(n) = described(pid) {
+        return n;
+    }
     let stem = exe.strip_suffix(".exe").or(exe.strip_suffix(".EXE")).unwrap_or(exe);
     let mut c = stem.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
@@ -137,21 +173,42 @@ fn described(pid: u32) -> Option<String> {
     use windows_sys::Win32::{Storage::FileSystem::*, System::Threading::*};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() { return None; }
+        if h.is_null() {
+            return None;
+        }
         let (mut path, mut n) = ([0u16; 1024], 1023u32);
         let ok = QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut n) != 0;
         CloseHandle(h);
-        if !ok { return None; }
+        if !ok {
+            return None;
+        }
         let len = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
-        if len == 0 { return None; }
+        if len == 0 {
+            return None;
+        }
         let mut data = vec![0u32; len as usize / 4 + 1];
-        if GetFileVersionInfoW(path.as_ptr(), 0, len, data.as_mut_ptr().cast()) == 0 { return None; }
+        if GetFileVersionInfoW(path.as_ptr(), 0, len, data.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
         let bytes = std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4);
         let units = winrust_common::proc::units_in;
         let (mut p, mut l): (*mut std::ffi::c_void, u32) = (null_mut(), 0);
-        if VerQueryValueW(data.as_ptr().cast(), wide(r"\VarFileInfo\Translation").as_ptr(), &mut p, &mut l) == 0 || l < 4 { return None; }
+        if VerQueryValueW(data.as_ptr().cast(), wide(r"\VarFileInfo\Translation").as_ptr(), &mut p, &mut l) == 0
+            || l < 4
+        {
+            return None;
+        }
         let [lang, page] = units(bytes, p, 2)[..] else { return None };
-        if VerQueryValueW(data.as_ptr().cast(), wide(&format!(r"\StringFileInfo\{lang:04x}{page:04x}\FileDescription")).as_ptr(), &mut p, &mut l) == 0 || l < 2 { return None; }
+        if VerQueryValueW(
+            data.as_ptr().cast(),
+            wide(&format!(r"\StringFileInfo\{lang:04x}{page:04x}\FileDescription")).as_ptr(),
+            &mut p,
+            &mut l,
+        ) == 0
+            || l < 2
+        {
+            return None;
+        }
         let s = String::from_utf16_lossy(&units(bytes, p, l));
         let s = s.split('\0').next().unwrap_or_default().trim().to_string();
         (!s.is_empty() && s.chars().count() <= 40).then_some(s)
@@ -197,7 +254,9 @@ fn reader(run: u32) {
         let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
         m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         unsafe { GlobalMemoryStatusEx(&mut m) };
-        if RUN.load(Relaxed) != run { break; }
+        if RUN.load(Relaxed) != run {
+            break;
+        }
         {
             let mut g = SNAP.lock().unwrap();
             let held = HELD.load(Relaxed);
@@ -216,7 +275,9 @@ fn reader(run: u32) {
         // the second look comes soon: the processor needs two
         for _ in 0..if round == 1 { 3 } else { 15 } {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if RUN.load(Relaxed) != run { return; }
+            if RUN.load(Relaxed) != run {
+                return;
+            }
         }
     }
 }
@@ -255,10 +316,18 @@ pub(crate) fn closed() {
 // ---------- the network's last minute (the quick panel draws it) ----------
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Traffic { pub down: f32, pub up: f32 } // megabits a second
+pub(crate) struct Traffic {
+    pub down: f32,
+    pub up: f32,
+} // megabits a second
 
 #[derive(Default)]
-struct Net { v: Vec<Traffic>, last: Option<(u64, u64, u64)>, card: u32, looks: u32 } // last: when, bytes in, bytes out
+struct Net {
+    v: Vec<Traffic>,
+    last: Option<(u64, u64, u64)>,
+    card: u32,
+    looks: u32,
+} // last: when, bytes in, bytes out
 
 thread_local! {
     static NET: RefCell<Net> = RefCell::new(Net::default());
@@ -269,12 +338,18 @@ pub(crate) fn net_tick() {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestInterface, GetIfEntry2, MIB_IF_ROW2};
     NET.with_borrow_mut(|n| unsafe {
         let now = motion::now();
-        if n.last.is_some_and(|l| now.saturating_sub(l.0) < 900) { return; }
+        if n.last.is_some_and(|l| now.saturating_sub(l.0) < 900) {
+            return;
+        }
         if n.looks % 10 == 0 {
             let mut i = 0;
             // the card the internet goes through (an address picks the route; nothing is sent)
-            if GetBestInterface(0x0808_0808, &mut i) != 0 { i = 0; }
-            if i != n.card { n.last = None; }
+            if GetBestInterface(0x0808_0808, &mut i) != 0 {
+                i = 0;
+            }
+            if i != n.card {
+                n.last = None;
+            }
             n.card = i;
         }
         n.looks = n.looks.wrapping_add(1);
@@ -292,7 +367,9 @@ pub(crate) fn net_tick() {
             n.last = None;
             Traffic::default()
         };
-        if n.v.len() >= 60 { n.v.remove(0); }
+        if n.v.len() >= 60 {
+            n.v.remove(0);
+        }
         n.v.push(t);
     });
 }
@@ -308,7 +385,14 @@ fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
 }
 
 fn tabs() -> Vec<(&'static str, i32, i32)> {
-    let mut v = vec![(t!("Память", "Memory", pt: "Memória", es: "Memoria", de: "Speicher", fr: "Mémoire"), 20, 88), (t!("Процессор", "Processor", pt: "Processador", es: "Procesador", de: "Prozessor", fr: "Processeur"), 112, 104)];
+    let mut v = vec![
+        (t!("Память", "Memory", pt: "Memória", es: "Memoria", de: "Speicher", fr: "Mémoire"), 20, 88),
+        (
+            t!("Процессор", "Processor", pt: "Processador", es: "Procesador", de: "Prozessor", fr: "Processeur"),
+            112,
+            104,
+        ),
+    ];
     if opt(Opt::ClaudeWidget) != 0 {
         v.push(("Claude", 220, 76));
     }
@@ -321,7 +405,11 @@ fn parts() -> usize {
 
 /// Claude's rings from the outside in: radius and width. Three when a model has a limit of its own.
 fn claude_rings() -> &'static [(f32, f32)] {
-    if crate::claude::usage().is_some_and(|u| u.model.is_some()) { &[(107.0, 14.0), (87.0, 14.0), (67.0, 14.0)] } else { &[(104.0, 18.0), (76.0, 18.0)] }
+    if crate::claude::usage().is_some_and(|u| u.model.is_some()) {
+        &[(107.0, 14.0), (87.0, 14.0), (67.0, 14.0)]
+    } else {
+        &[(104.0, 18.0), (76.0, 18.0)]
+    }
 }
 
 fn button() -> RECT {
@@ -329,8 +417,11 @@ fn button() -> RECT {
 }
 
 pub(crate) fn rects() -> Vec<(RECT, Hit)> {
-    let mut v: Vec<(RECT, Hit)> = tabs().iter().enumerate().map(|(i, &(_, x, w))| (r(x, 20, x + w, 52), Hit::Tab(i as u8))).collect();
-    v.extend((0..parts() as i32).map(|i| (r(12, ROWS_Y + ROW * i, 428, ROWS_Y + ROW * (i + 1) - 2), Hit::Part(i as u8))));
+    let mut v: Vec<(RECT, Hit)> =
+        tabs().iter().enumerate().map(|(i, &(_, x, w))| (r(x, 20, x + w, 52), Hit::Tab(i as u8))).collect();
+    v.extend(
+        (0..parts() as i32).map(|i| (r(12, ROWS_Y + ROW * i, 428, ROWS_Y + ROW * (i + 1) - 2), Hit::Part(i as u8))),
+    );
     if TAB.get() != 2 {
         v.push((button(), Hit::Open));
     }
@@ -342,7 +433,9 @@ fn shares() -> Vec<f64> {
     let g = SNAP.lock().unwrap();
     let Some(s) = g.as_ref() else { return vec![] };
     let (list, whole, used) = if TAB.get() == 0 { (&s.mem, s.total, s.used) } else { (&s.cpu, 1.0, s.busy) };
-    if list.is_empty() || whole <= 0.0 { return vec![]; }
+    if list.is_empty() || whole <= 0.0 {
+        return vec![];
+    }
     let mut v: Vec<f64> = list.iter().map(|p| p.val / whole).collect();
     v.push((used / whole - v.iter().sum::<f64>()).max(0.0));
     v
@@ -358,10 +451,18 @@ pub(crate) fn ring_at(x: i32, y: i32) -> Option<Hit> {
         let gap = (half[0].0 - half[1].0) / 2.0;
         return half.iter().position(|(rad, _)| (d - rad).abs() < gap).map(|i| Hit::Part(i as u8));
     }
-    if !(74.0..122.0).contains(&d) { return None; }
+    if !(74.0..122.0).contains(&d) {
+        return None;
+    }
     let turn = (dx.atan2(-dy) / std::f32::consts::TAU).rem_euclid(1.0) as f64; // 0 at the top, clockwise
     let mut at = 0.0;
-    shares().iter().position(|v| { at += v; turn < at }).map(|i| Hit::Part(i as u8))
+    shares()
+        .iter()
+        .position(|v| {
+            at += v;
+            turn < at
+        })
+        .map(|i| Hit::Part(i as u8))
 }
 
 /// True when the panel has done its part and closes.
@@ -439,9 +540,15 @@ enum Verdict {
 
 /// Will it last? `used` 0..1 with `passed` 0..1 of the window gone, which is `len` seconds long and ends at `reset`.
 fn verdict(used: f64, passed: f64, len: i64, reset: i64) -> Verdict {
-    if used >= 0.995 { return Verdict::Gone; }
-    if passed < 0.03 { return if used < 0.1 { Verdict::Lasts } else { Verdict::Early }; }
-    if used <= passed { return Verdict::Lasts; }
+    if used >= 0.995 {
+        return Verdict::Gone;
+    }
+    if passed < 0.03 {
+        return if used < 0.1 { Verdict::Lasts } else { Verdict::Early };
+    }
+    if used <= passed {
+        return Verdict::Lasts;
+    }
     Verdict::Ends(reset - len + (passed / used * len as f64) as i64)
 }
 
@@ -453,7 +560,9 @@ pub(crate) fn argb(c: u32) -> u32 {
 
 /// One arc: `from` and `len` in turns, clockwise from the top.
 unsafe fn arc(g: *mut GpGraphics, (cx, cy): (f32, f32), rad: f32, width: f32, from: f32, len: f32, color: u32) {
-    if len <= 0.0 { return; }
+    if len <= 0.0 {
+        return;
+    }
     let mut pen: *mut GpPen = null_mut();
     GdipCreatePen1(argb(color), width, UnitPixel, &mut pen);
     GdipDrawArc(g, pen, cx - rad, cy - rad, rad * 2.0, rad * 2.0, from * 360.0 - 90.0, (len * 360.0).min(360.0));
@@ -463,7 +572,9 @@ unsafe fn arc(g: *mut GpGraphics, (cx, cy): (f32, f32), rad: f32, width: f32, fr
 /// The small ring of a gauge on the bar.
 pub(crate) unsafe fn gauge(dc: HDC, cx: i32, cy: i32, share: f32, back: u32, ink: u32) {
     let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let (w, rad) = (sc(3) as f32, sc(15) as f32 / 2.0);
     let c = (cx as f32, cy as f32);
@@ -481,7 +592,12 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
     let (mx, mw) = (a.to(x as f32, motion::MEDIUM), b.to(w as f32, motion::MEDIUM));
     MARK.set((a, b));
     let s = sc(100) as f32 / 100.0;
-    fill(dc, RECT { left: (mx * s) as i32, top: sc(20), right: ((mx + mw) * s) as i32, bottom: sc(52) }, p.hover, sc(12));
+    fill(
+        dc,
+        RECT { left: (mx * s) as i32, top: sc(20), right: ((mx + mw) * s) as i32, bottom: sc(52) },
+        p.hover,
+        sc(12),
+    );
     for (i, (name, x, w)) in all.iter().enumerate() {
         let on = motion::level(700_150 + i as i32, i == tab as usize);
         let h = motion::hover(700_160 + i as i32, over == Some(Hit::Tab(i as u8)));
@@ -489,28 +605,50 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
         text(dc, name, r(*x, 20, x + w, 52), mix(p.dim, p.text, on.max(h)), DT_CENTER);
     }
 
-    let hot = match over { Some(Hit::Part(i)) => Some(i), _ => None }.or(PIN.get());
+    let hot = match over {
+        Some(Hit::Part(i)) => Some(i),
+        _ => None,
+    }
+    .or(PIN.get());
     HELD.store(hot.is_some(), Relaxed);
     let grow = motion::enter(motion::progress(SINCE.get(), 0.0, motion::LONG));
-    if grow < 1.0 { BUSY.set(true); }
+    if grow < 1.0 {
+        BUSY.set(true);
+    }
     let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let c = (CENTER.0 as f32 * s, CENTER.1 as f32 * s);
     let quiet = motion::level(700_100, hot.is_some()); // how far the rest steps back
-    if tab == 2 { claude_tab(dc, g, c, s, grow, hot, quiet) } else { programs_tab(dc, g, c, s, grow, hot, quiet, over) }
+    if tab == 2 {
+        claude_tab(dc, g, c, s, grow, hot, quiet)
+    } else {
+        programs_tab(dc, g, c, s, grow, hot, quiet, over)
+    }
     GdipDeleteGraphics(g);
 }
 
 /// The middle of the ring: a number and what it is of. A new one comes up 4 px.
 unsafe fn middle(dc: HDC, hot: Option<u8>, big: &str, small: &str) {
-    if SHOWN.get().0 != hot { SHOWN.set((hot, motion::now())); }
+    if SHOWN.get().0 != hot {
+        SHOWN.set((hot, motion::now()));
+    }
     let e = motion::enter(motion::progress(SHOWN.get().1, 0.0, motion::QUICK));
-    if e < 1.0 { BUSY.set(true); }
+    if e < 1.0 {
+        BUSY.set(true);
+    }
     let dy = ((1.0 - e) * sc(4) as f32).round() as i32;
     let put = |f: HFONT, s: &str, rc: RECT, c: u32| {
         SelectObject(dc, f);
-        text(dc, s, RECT { top: rc.top + dy, bottom: rc.bottom + dy, ..rc }, mix(pal().bg, c, e), DT_CENTER | DT_END_ELLIPSIS);
+        text(
+            dc,
+            s,
+            RECT { top: rc.top + dy, bottom: rc.bottom + dy, ..rc },
+            mix(pal().bg, c, e),
+            DT_CENTER | DT_END_ELLIPSIS,
+        );
     };
     let (cx, cy) = CENTER;
     put(fnt(32, 600, false), big, r(cx - 74, cy - 30, cx + 74, cy + 12), pal().text);
@@ -522,7 +660,9 @@ unsafe fn row(dc: HDC, i: usize, hot: bool, color: u32, name: &str, value: &str,
     let (p, y) = (pal(), ROWS_Y + ROW * i as i32);
     let h = motion::hover(700_120 + i as i32, hot);
     let rc = r(12, y, 428, y + ROW - 2);
-    if h > 0.0 { fill(dc, rc, mix(p.bg, p.hover, h), sc(12)); }
+    if h > 0.0 {
+        fill(dc, rc, mix(p.bg, p.hover, h), sc(12));
+    }
     fill(dc, r(24, y + 13, 36, y + 25), color, sc(6));
     SelectObject(dc, fnt(15, 600, false));
     text(dc, name, r(48, y, if value.is_empty() { 350 } else { 270 }, y + ROW - 2), p.text, DT_LEFT | DT_END_ELLIPSIS);
@@ -532,7 +672,16 @@ unsafe fn row(dc: HDC, i: usize, hot: bool, color: u32, name: &str, value: &str,
     text(dc, share, r(360, y, 416, y + ROW - 2), c, DT_RIGHT);
 }
 
-unsafe fn programs_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f32, hot: Option<u8>, quiet: f32, over: Option<Hit>) {
+unsafe fn programs_tab(
+    dc: HDC,
+    g: *mut GpGraphics,
+    c: (f32, f32),
+    s: f32,
+    grow: f32,
+    hot: Option<u8>,
+    quiet: f32,
+    over: Option<Hit>,
+) {
     let (p, t) = (pal(), tok());
     let mem = TAB.get() == 0;
     let Some(snap) = SNAP.lock().unwrap().clone() else { return arc(g, c, 97.0 * s, 26.0 * s, 0.0, 1.0, t.track) };
@@ -556,9 +705,22 @@ unsafe fn programs_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow:
     }
     // rows
     let whole = if mem { snap.total } else { 1.0 };
-    let name = |i: usize| list.get(i).map_or(t!("Остальное", "Others", pt: "Outros", es: "Otros", de: "Andere", fr: "Autres"), |x| x.name.as_str());
+    let name = |i: usize| {
+        list.get(i)
+            .map_or(t!("Остальное", "Others", pt: "Outros", es: "Otros", de: "Andere", fr: "Autres"), |x| {
+                x.name.as_str()
+            })
+    };
     for (i, v) in sh.iter().enumerate() {
-        row(dc, i, hot == Some(i as u8), color(i), name(i), &if mem { size(v * whole) } else { String::new() }, &percent(*v));
+        row(
+            dc,
+            i,
+            hot == Some(i as u8),
+            color(i),
+            name(i),
+            &if mem { size(v * whole) } else { String::new() },
+            &percent(*v),
+        );
     }
     // the middle
     match hot.map(|i| i as usize).filter(|i| *i < sh.len()) {
@@ -566,9 +728,19 @@ unsafe fn programs_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow:
         None if mem => {
             let gb = (1u64 << 30) as f64;
             let (used, total) = (decimal(snap.used / gb, 1), format!("{} GB", (snap.total / gb).ceil()));
-            middle(dc, None, &percent(snap.used / snap.total), &tf!("{used} из {total}", "{used} of {total}", pt: "{used} de {total}", es: "{used} de {total}", de: "{used} von {total}", fr: "{used} sur {total}"));
+            middle(
+                dc,
+                None,
+                &percent(snap.used / snap.total),
+                &tf!("{used} из {total}", "{used} of {total}", pt: "{used} de {total}", es: "{used} de {total}", de: "{used} von {total}", fr: "{used} sur {total}"),
+            );
         }
-        None if snap.cpu_ready => middle(dc, None, &percent(snap.busy), t!("в работе", "in use", pt: "em uso", es: "en uso", de: "in Benutzung", fr: "utilisé")),
+        None if snap.cpu_ready => middle(
+            dc,
+            None,
+            &percent(snap.busy),
+            t!("в работе", "in use", pt: "em uso", es: "en uso", de: "in Benutzung", fr: "utilisé"),
+        ),
         None => {}
     }
     // what the picked one is made of, else what the empty part means; the way to the task manager beside it
@@ -590,14 +762,27 @@ unsafe fn programs_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow:
         None => t!("Пустая часть — свободный процессор.", "The empty part is idle processor.", pt: "A parte vazia é o processador parado.", es: "La parte vacía es procesador libre.", de: "Der leere Teil ist freie Leistung.", fr: "La partie vide est le processeur au repos.").to_string(),
     };
     let e = motion::enter(motion::progress(PINNED.get(), 0.0, motion::MEDIUM));
-    if e < 1.0 { BUSY.set(true); }
+    if e < 1.0 {
+        BUSY.set(true);
+    }
     let dy = ((1.0 - e) * sc(8) as f32) as i32;
-    para(dc, &words, RECT { top: sc(528) + dy, bottom: sc(588) + dy, left: sc(32), right: sc(254) }, mix(card, p.text, e));
+    para(
+        dc,
+        &words,
+        RECT { top: sc(528) + dy, bottom: sc(588) + dy, left: sc(32), right: sc(254) },
+        mix(card, p.text, e),
+    );
     let b = button();
     let h = motion::hover(700_140, over == Some(Hit::Open));
     fill(dc, b, mix(mix(card, p.text, 0.07), p.active, h), sc(12));
     SelectObject(dc, fnt(14, 600, false));
-    text(dc, t!("Диспетчер задач", "Task Manager", pt: "Ver no Gerenciador", es: "Administrador", de: "Task-Manager", fr: "Gestionnaire"), b, p.text, DT_CENTER);
+    text(
+        dc,
+        t!("Диспетчер задач", "Task Manager", pt: "Ver no Gerenciador", es: "Administrador", de: "Task-Manager", fr: "Gestionnaire"),
+        b,
+        p.text,
+        DT_CENTER,
+    );
 }
 
 /// Up to two lines, centred in height.
@@ -623,7 +808,9 @@ unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f
         (u.as_ref().and_then(|u| u.five_hour), u.as_ref().and_then(|u| u.five_reset), HOURS),
         (u.as_ref().and_then(|u| u.weekly), u.as_ref().and_then(|u| u.weekly_reset), WEEK),
     ];
-    if let Some(m) = &model { wins.push((Some(m.used), m.reset, WEEK)); }
+    if let Some(m) = &model {
+        wins.push((Some(m.used), m.reset, WEEK));
+    }
     let passed = |reset: Option<i64>, len: i64| reset.map(|r| (1.0 - (r - now) as f64 / len as f64).clamp(0.0, 1.0));
     for (i, ((used, reset, len), (rad, thick))) in wins.iter().zip(rings).enumerate() {
         let l = motion::level(700_000 + i as i32, hot == Some(i as u8));
@@ -658,22 +845,42 @@ unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f
         row(dc, i, hot == Some(i as u8), t.chart[i], [five, week, &only][i], &when, &pct(*used));
     }
     let i = hot.unwrap_or(if wins[0].0.is_some() { 0 } else { 1 }).min(wins.len() as u8 - 1) as usize;
-    let of = [t!("за 5 часов", "of the 5 hours", pt: "nas 5 horas", es: "en las 5 horas", de: "in 5 Stunden", fr: "sur 5 heures"), t!("за неделю", "of the week", pt: "na semana", es: "en la semana", de: "in der Woche", fr: "sur la semaine"), &name][i];
+    let of = [
+        t!("за 5 часов", "of the 5 hours", pt: "nas 5 horas", es: "en las 5 horas", de: "in 5 Stunden", fr: "sur 5 heures"),
+        t!("за неделю", "of the week", pt: "na semana", es: "en la semana", de: "in der Woche", fr: "sur la semaine"),
+        &name,
+    ][i];
     middle(dc, hot, &pct(wins[i].0), of);
     if u.is_none() {
-        para(dc, t!("Данных пока нет. Они появятся, когда Claude Code войдёт в аккаунт.", "No numbers yet. They come once Claude Code is signed in.", pt: "Ainda sem números. Eles aparecem quando o Claude Code está conectado à sua conta.", es: "Aún sin datos. Aparecen cuando Claude Code ha iniciado sesión.", de: "Noch keine Zahlen. Sie kommen, sobald Claude Code angemeldet ist.", fr: "Pas encore de chiffres. Ils arrivent quand Claude Code est connecté."), r(20, 404, 420, 464), p.dim);
+        para(
+            dc,
+            t!("Данных пока нет. Они появятся, когда Claude Code войдёт в аккаунт.", "No numbers yet. They come once Claude Code is signed in.", pt: "Ainda sem números. Eles aparecem quando o Claude Code está conectado à sua conta.", es: "Aún sin datos. Aparecen cuando Claude Code ha iniciado sesión.", de: "Noch keine Zahlen. Sie kommen, sobald Claude Code angemeldet ist.", fr: "Pas encore de chiffres. Ils arrivent quand Claude Code est connecté."),
+            r(20, 404, 420, 464),
+            p.dim,
+        );
         return;
     }
     // room for two: of three, the one furthest from its limit is left to its row
-    let spare = if wins.len() > 2 { (0..wins.len()).rev().min_by(|a, b| wins[*a].0.unwrap_or(-1.0).total_cmp(&wins[*b].0.unwrap_or(-1.0))) } else { None };
+    let spare = if wins.len() > 2 {
+        (0..wins.len()).rev().min_by(|a, b| wins[*a].0.unwrap_or(-1.0).total_cmp(&wins[*b].0.unwrap_or(-1.0)))
+    } else {
+        None
+    };
     let top = if wins.len() > 2 { 460 } else { 434 };
     SelectObject(dc, fnt(14, 400, false));
-    text(dc, t!("Черта показывает, сколько времени прошло.", "The tick shows how much of the time has gone.", pt: "O risco mostra quanto do tempo já passou.", es: "La raya muestra cuánto tiempo ha pasado.", de: "Der Strich zeigt die vergangene Zeit.", fr: "Le trait montre le temps écoulé."), r(20, top - 32, 420, top - 8), p.dim, DT_LEFT);
+    text(
+        dc,
+        t!("Черта показывает, сколько времени прошло.", "The tick shows how much of the time has gone.", pt: "O risco mostra quanto do tempo já passou.", es: "La raya muestra cuánto tiempo ha pasado.", de: "Der Strich zeigt die vergangene Zeit.", fr: "Le trait montre le temps écoulé."),
+        r(20, top - 32, 420, top - 8),
+        p.dim,
+        DT_LEFT,
+    );
     let card = card();
     for (k, (i, (used, reset, len))) in wins.iter().enumerate().filter(|(i, _)| Some(*i) != spare).enumerate() {
         let y = top + 70 * k as i32;
         fill(dc, r(20, y, 420, y + 62), card, sc(12));
-        let name = [t!("5 часов", "5 hours", pt: "5 horas", es: "5 horas", de: "5 Stunden", fr: "5 heures"), week, &name][i];
+        let name =
+            [t!("5 часов", "5 hours", pt: "5 horas", es: "5 horas", de: "5 Stunden", fr: "5 heures"), week, &name][i];
         let (ok, head, sub) = match (used, passed(*reset, *len)) {
             (Some(u), Some(q)) => {
                 let v = verdict(u / 100.0, q, *len, reset.unwrap_or(0));
@@ -697,7 +904,13 @@ unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f
             _ => (true, format!("{name}: {}", t!("не началось", "not started", pt: "ainda não começou", es: "sin empezar", de: "nicht begonnen", fr: "pas commencé")), t!("Отсчёт начнётся с первого сообщения.", "It starts with your first message.", pt: "Começa a contar na primeira mensagem.", es: "Empieza con el primer mensaje.", de: "Beginnt mit der ersten Nachricht.", fr: "Commence au premier message.").to_string()),
         };
         SelectObject(dc, fnt(16, 400, true));
-        text(dc, if ok { "\u{E73E}" } else { "\u{E7BA}" }, r(30, y + 8, 54, y + 32), if ok { t.good } else { t.warn }, DT_CENTER);
+        text(
+            dc,
+            if ok { "\u{E73E}" } else { "\u{E7BA}" },
+            r(30, y + 8, 54, y + 32),
+            if ok { t.good } else { t.warn },
+            DT_CENTER,
+        );
         SelectObject(dc, fnt(14, 600, false));
         text(dc, &head, r(62, y + 9, 412, y + 31), p.text, DT_LEFT | DT_END_ELLIPSIS);
         SelectObject(dc, fnt(14, 400, false));
@@ -729,13 +942,22 @@ mod tests {
     #[test]
     fn a_program_keeps_its_colour() {
         let a = pick(&[], vec![p("a", 4.0), p("b", 3.0), p("c", 2.0), p("d", 1.0), p("e", 0.5)], false);
-        assert_eq!(a.iter().map(|x| (x.name.as_str(), x.slot)).collect::<Vec<_>>(), [("a", 0), ("b", 1), ("c", 2), ("d", 3)]);
+        assert_eq!(
+            a.iter().map(|x| (x.name.as_str(), x.slot)).collect::<Vec<_>>(),
+            [("a", 0), ("b", 1), ("c", 2), ("d", 3)]
+        );
         // c leads now and e took a's place: b, c, d keep their colours, e gets a's
         let b = pick(&a, vec![p("b", 3.0), p("c", 9.0), p("d", 1.0), p("e", 0.5)], false);
-        assert_eq!(b.iter().map(|x| (x.name.as_str(), x.slot)).collect::<Vec<_>>(), [("c", 2), ("b", 1), ("d", 3), ("e", 0)]);
+        assert_eq!(
+            b.iter().map(|x| (x.name.as_str(), x.slot)).collect::<Vec<_>>(),
+            [("c", 2), ("b", 1), ("d", 3), ("e", 0)]
+        );
         // held: nothing moves, a program that closed reads 0
         let c = pick(&b, vec![p("e", 50.0), p("b", 7.0)], true);
-        assert_eq!(c.iter().map(|x| (x.name.as_str(), x.val)).collect::<Vec<_>>(), [("c", 0.0), ("b", 7.0), ("d", 0.0), ("e", 50.0)]);
+        assert_eq!(
+            c.iter().map(|x| (x.name.as_str(), x.val)).collect::<Vec<_>>(),
+            [("c", 0.0), ("b", 7.0), ("d", 0.0), ("e", 50.0)]
+        );
     }
 
     #[test]

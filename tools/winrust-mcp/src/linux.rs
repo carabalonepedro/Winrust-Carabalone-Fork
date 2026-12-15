@@ -4,7 +4,10 @@ use crate::{
     policy::Policy,
     session::{Ask, Session},
 };
-use landlock::{ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope};
+use landlock::{
+    ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetStatus, Scope,
+};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use std::{
     collections::BTreeMap,
@@ -20,7 +23,8 @@ use std::{
 
 /// Top folders that belong to the system, hold other file systems, or are shared by every user.
 const SYSTEM: &[&str] = &[
-    "bin", "boot", "dev", "etc", "init", "lib", "lib32", "lib64", "libx32", "media", "mnt", "proc", "root", "run", "sbin", "snap", "sys", "tmp", "usr", "var",
+    "bin", "boot", "dev", "etc", "init", "lib", "lib32", "lib64", "libx32", "media", "mnt", "proc", "root", "run",
+    "sbin", "snap", "sys", "tmp", "usr", "var",
 ];
 
 pub fn fold(s: &str) -> String {
@@ -114,7 +118,13 @@ pub fn asker(exe: Option<&str>) -> Result<Option<Box<dyn Ask>>, String> {
     if !exe.starts_with('/') {
         return Err("--approver needs an absolute path".into());
     }
-    let mut c = Command::new(exe).arg("--approver-service").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("--approver {exe}: {e}"))?;
+    let mut c = Command::new(exe)
+        .arg("--approver-service")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("--approver {exe}: {e}"))?;
     Ok(Some(Box::new(Approver(c.stdin.take().unwrap(), BufReader::new(c.stdout.take().unwrap())))))
 }
 
@@ -182,7 +192,10 @@ pub fn lock_down(roots: &[PathBuf]) -> Result<String, String> {
 
 /// For the process that passes messages on: reading paths stays possible, changing or running any file does not.
 fn no_writing() -> Result<(), Box<dyn std::error::Error>> {
-    let set = Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_write(ABI::V3) | AccessFs::Execute)?.create()?;
+    let set = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_write(ABI::V3) | AccessFs::Execute)?
+        .create()?;
     if set.restrict_self()?.ruleset == RulesetStatus::NotEnforced {
         return Err("this kernel does not enforce it".into());
     }
@@ -210,13 +223,41 @@ fn landlock(roots: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
 fn seccomp() -> Result<(), Box<dyn std::error::Error>> {
     let calls = [
         // network; io_uring would open sockets behind the filter's back
-        libc::SYS_socket, libc::SYS_socketpair, libc::SYS_connect, libc::SYS_bind, libc::SYS_listen, libc::SYS_accept, libc::SYS_accept4,
-        libc::SYS_sendto, libc::SYS_sendmsg, libc::SYS_sendmmsg, libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register,
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_connect,
+        libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_accept,
+        libc::SYS_accept4,
+        libc::SYS_sendto,
+        libc::SYS_sendmsg,
+        libc::SYS_sendmmsg,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
         // programs and other processes
-        libc::SYS_execve, libc::SYS_execveat, libc::SYS_ptrace, libc::SYS_process_vm_readv, libc::SYS_process_vm_writev, libc::SYS_pidfd_getfd, libc::SYS_kill,
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_kill,
         // the system, and file attributes (which Landlock does not cover)
-        libc::SYS_bpf, libc::SYS_mount, libc::SYS_umount2, libc::SYS_unshare, libc::SYS_setns,
-        libc::SYS_fchmod, libc::SYS_fchmodat, libc::SYS_fchown, libc::SYS_fchownat, libc::SYS_utimensat, libc::SYS_setxattr, libc::SYS_lsetxattr, libc::SYS_fsetxattr,
+        libc::SYS_bpf,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_utimensat,
+        libc::SYS_setxattr,
+        libc::SYS_lsetxattr,
+        libc::SYS_fsetxattr,
         #[cfg(target_arch = "x86_64")]
         libc::SYS_chmod,
         #[cfg(target_arch = "x86_64")]
@@ -225,7 +266,13 @@ fn seccomp() -> Result<(), Box<dyn std::error::Error>> {
         libc::SYS_lchown,
     ];
     let rules: BTreeMap<_, _> = calls.into_iter().map(|c| (c, vec![])).collect();
-    let f: BpfProgram = SeccompFilter::new(rules, SeccompAction::Allow, SeccompAction::Errno(libc::EPERM as u32), std::env::consts::ARCH.try_into()?)?.try_into()?;
+    let f: BpfProgram = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        std::env::consts::ARCH.try_into()?,
+    )?
+    .try_into()?;
     seccompiler::apply_filter_all_threads(&f)?;
     Ok(())
 }

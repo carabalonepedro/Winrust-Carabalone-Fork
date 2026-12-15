@@ -12,7 +12,11 @@ const LXSS: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss";
 
 /// The installed distributions, from the registry: asking the \\wsl.localhost share would start them.
 pub fn distros() -> Vec<String> {
-    reg::subkeys(LXSS).iter().filter_map(|k| reg::get_text(&format!(r"{LXSS}\{k}"), "DistributionName")).filter(|d| !d.starts_with("docker-desktop")).collect()
+    reg::subkeys(LXSS)
+        .iter()
+        .filter_map(|k| reg::get_text(&format!(r"{LXSS}\{k}"), "DistributionName"))
+        .filter(|d| !d.starts_with("docker-desktop"))
+        .collect()
 }
 
 /// `\\wsl.localhost\Ubuntu\home\me` -> ("Ubuntu", "/home/me"). None for every other path.
@@ -30,7 +34,9 @@ pub fn split(p: &Path) -> Option<(String, String)> {
 fn exe() -> Option<PathBuf> {
     let mut b = [0u16; 260];
     let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), 260) } as usize;
-    (n > 0 && n < b.len()).then(|| PathBuf::from(String::from_utf16_lossy(&b[..n])).join("wsl.exe")).filter(|p| p.is_file())
+    (n > 0 && n < b.len())
+        .then(|| PathBuf::from(String::from_utf16_lossy(&b[..n])).join("wsl.exe"))
+        .filter(|p| p.is_file())
 }
 
 pub fn available() -> bool {
@@ -61,7 +67,17 @@ pub fn command(dir: &Path) -> Option<Command> {
 
 /// The address VS Code opens on the Linux side (its WSL extension), None for a Windows path.
 pub fn vscode_uri(p: &Path) -> Option<String> {
-    let enc = |s: &str, keep: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || keep.as_bytes().contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let enc = |s: &str, keep: &str| {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || keep.as_bytes().contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect::<String>()
+    };
     split(p).map(|(d, path)| format!("vscode-remote://wsl%2B{}{}", enc(&d, "-._"), enc(&path, "/-._~")))
 }
 
@@ -86,7 +102,10 @@ mod tests {
 
     #[test]
     fn vscode_addresses() {
-        assert_eq!(vscode_uri(Path::new(r"\\wsl.localhost\Ubuntu\home\a b#ç")).unwrap(), "vscode-remote://wsl%2BUbuntu/home/a%20b%23%C3%A7");
+        assert_eq!(
+            vscode_uri(Path::new(r"\\wsl.localhost\Ubuntu\home\a b#ç")).unwrap(),
+            "vscode-remote://wsl%2BUbuntu/home/a%20b%23%C3%A7"
+        );
         assert!(vscode_uri(Path::new(r"C:\x")).is_none());
     }
 }

@@ -8,9 +8,12 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     Security::{GetTokenInformation, LookupAccountNameW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser},
     System::{
-        Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        },
         RemoteDesktop::{
-            ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+            ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
+            WTSQuerySessionInformationW, WTSUserName,
         },
         Threading::{GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
     },
@@ -98,7 +101,9 @@ fn wts_user(session: u32) -> Option<String> {
     unsafe fn query(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
         let mut buf: *mut u16 = std::ptr::null_mut();
         let mut len = 0u32;
-        if unsafe { WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, class, &mut buf, &mut len) } == 0 || buf.is_null() {
+        if unsafe { WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, class, &mut buf, &mut len) } == 0
+            || buf.is_null()
+        {
             return None;
         }
         let units = unsafe { std::slice::from_raw_parts(buf, (len / 2) as usize) };
@@ -123,7 +128,15 @@ fn name_sid(account: &str) -> Option<String> {
         let mut domain = [0u16; 256];
         let mut dlen = domain.len() as u32;
         let mut kind: SID_NAME_USE = 0;
-        let ok = LookupAccountNameW(std::ptr::null(), name.as_ptr(), sid.as_mut_ptr().cast(), &mut len, domain.as_mut_ptr(), &mut dlen, &mut kind);
+        let ok = LookupAccountNameW(
+            std::ptr::null(),
+            name.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut len,
+            domain.as_mut_ptr(),
+            &mut dlen,
+            &mut kind,
+        );
         (ok != 0).then(|| sid_text(sid.as_mut_ptr().cast()))
     }
 }
@@ -197,14 +210,19 @@ pub(crate) fn init() -> Result<&'static Session, String> {
 /// account's own HKCU is used and the failure becomes a warning.
 pub(crate) fn init_soft() {
     if let Err(e) = init() {
-        soft(t!("пользователь сеанса не определён, настройки пользователя убираются у текущей учётной записи", "signed-in user unknown, per-user settings are removed from the current account", ja: "サインイン中のユーザーが不明なため、ユーザーごとの設定は現在のアカウントから削除されます", pt: "usuário conectado desconhecido; as configurações por usuário são removidas da conta atual", zh: "登录用户未知，将从当前账户移除用户设置", es: "usuario de la sesión desconocido; la configuración por usuario se quita de la cuenta actual", de: "Angemeldeter Benutzer unbekannt, die benutzerbezogenen Einstellungen werden aus dem aktuellen Konto entfernt", fr: "utilisateur connecté inconnu : les paramètres propres à l’utilisateur sont supprimés du compte actuel", tr: "Oturum açmış kullanıcı bilinmiyor; kullanıcıya özel ayarlar mevcut hesaptan kaldırılıyor", tw: "未知的登入使用者，將從目前帳戶移除個別使用者設定"), Err(e));
+        soft(
+            t!("пользователь сеанса не определён, настройки пользователя убираются у текущей учётной записи", "signed-in user unknown, per-user settings are removed from the current account", ja: "サインイン中のユーザーが不明なため、ユーザーごとの設定は現在のアカウントから削除されます", pt: "usuário conectado desconhecido; as configurações por usuário são removidas da conta atual", zh: "登录用户未知，将从当前账户移除用户设置", es: "usuario de la sesión desconocido; la configuración por usuario se quita de la cuenta actual", de: "Angemeldeter Benutzer unbekannt, die benutzerbezogenen Einstellungen werden aus dem aktuellen Konto entfernt", fr: "utilisateur connecté inconnu : les paramètres propres à l’utilisateur sont supprimés du compte actuel", tr: "Oturum açmış kullanıcı bilinmiyor; kullanıcıya özel ayarlar mevcut hesaptan kaldırılıyor", tw: "未知的登入使用者，將從目前帳戶移除個別使用者設定"),
+            Err(e),
+        );
     }
 }
 
 /// PowerShell: `$u` = the account scheduled tasks are registered for.
 pub(crate) fn task_user() -> String {
     match env::var(i18n::reg::SID_ENV).ok().filter(|s| i18n::reg::valid_sid(s)) {
-        Some(sid) => format!("$u=(New-Object Security.Principal.SecurityIdentifier '{sid}').Translate([Security.Principal.NTAccount]).Value;"),
+        Some(sid) => format!(
+            "$u=(New-Object Security.Principal.SecurityIdentifier '{sid}').Translate([Security.Principal.NTAccount]).Value;"
+        ),
         None => "$u=[Security.Principal.WindowsIdentity]::GetCurrent().Name;".into(),
     }
 }
@@ -213,7 +231,11 @@ pub(crate) fn task_user() -> String {
 /// User Shell Folders value of that user's hive says where).
 /// Logon task (Limited) for the signed-in user: unlike a HKCU Run value it cannot land in an MSIX package's private registry copy.
 pub(crate) fn logon_task(name: &str, exe: &Path) -> bool {
-    let task = format!("{} Register-ScheduledTask -TaskName {name} -Force -Action (New-ScheduledTaskAction -Execute '{}') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4) | Out-Null", task_user(), exe.display());
+    let task = format!(
+        "{} Register-ScheduledTask -TaskName {name} -Force -Action (New-ScheduledTaskAction -Execute '{}') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4) | Out-Null",
+        task_user(),
+        exe.display()
+    );
     ps(&task).is_ok()
 }
 

@@ -13,12 +13,8 @@ use winapi::{
         winerror::ERROR_ALREADY_EXISTS,
     },
     um::{
-        errhandlingapi::GetLastError,
-        handleapi::CloseHandle,
-        processthreadsapi::GetCurrentProcessId,
-        synchapi::CreateMutexW,
-        winnt::HANDLE,
-        winuser::*,
+        errhandlingapi::GetLastError, handleapi::CloseHandle, processthreadsapi::GetCurrentProcessId,
+        synchapi::CreateMutexW, winnt::HANDLE, winuser::*,
     },
 };
 

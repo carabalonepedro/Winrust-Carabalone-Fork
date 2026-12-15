@@ -14,7 +14,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     Storage::Xps::*,
     System::LibraryLoader::LoadLibraryW,
-    UI::{Controls::Dialogs::*, Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP}},
+    UI::{
+        Controls::Dialogs::*,
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
+    },
 };
 use winrust_common::{style::pal, t, tf};
 
@@ -49,7 +52,18 @@ fn string_to_ansi(s: &str) -> Option<Vec<u8>> {
     }
     let u: Vec<u16> = s.encode_utf16().collect();
     let mut b = vec![0u8; u.len() * 4];
-    let n = unsafe { WideCharToMultiByte(CP_ACP, 0, u.as_ptr(), u.len() as i32, b.as_mut_ptr(), b.len() as i32, std::ptr::null(), std::ptr::null_mut()) };
+    let n = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            u.as_ptr(),
+            u.len() as i32,
+            b.as_mut_ptr(),
+            b.len() as i32,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
     b.truncate(n.max(0) as usize);
     // a UTF-8 system code page forbids the used-default flag, so compare the way back instead
     (n > 0 && ansi_to_string(&b) == s).then_some(b)
@@ -58,7 +72,9 @@ fn string_to_ansi(s: &str) -> Option<Vec<u8>> {
 /// None = not a text file.
 pub fn decode(b: &[u8]) -> Option<(String, Enc)> {
     let utf16 = |b: &[u8], f: fn([u8; 2]) -> u16| {
-        (b.len() % 2 == 0).then(|| String::from_utf16(&b.chunks(2).map(|c| f([c[0], c[1]])).collect::<Vec<_>>()).ok()).flatten()
+        (b.len() % 2 == 0)
+            .then(|| String::from_utf16(&b.chunks(2).map(|c| f([c[0], c[1]])).collect::<Vec<_>>()).ok())
+            .flatten()
     };
     let r = match b {
         [0xEF, 0xBB, 0xBF, rest @ ..] => (String::from_utf8(rest.to_vec()).ok()?, Enc::Utf8Bom),
@@ -148,7 +164,10 @@ fn modified(e: HWND) -> bool {
 }
 
 fn name(d: &Doc) -> String {
-    d.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| t!("Без имени", "Untitled").into(), |n| n.to_string_lossy().into_owned())
+    d.path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map_or_else(|| t!("Без имени", "Untitled").into(), |n| n.to_string_lossy().into_owned())
 }
 
 fn titles() {
@@ -160,7 +179,8 @@ fn titles() {
         }
     }
     let d = doc();
-    let title = format!("{}{} — {}", if modified(d.edit as HWND) { "*" } else { "" }, name(&d), t!("Блокнот", "Notepad"));
+    let title =
+        format!("{}{} — {}", if modified(d.edit as HWND) { "*" } else { "" }, name(&d), t!("Блокнот", "Notepad"));
     set_text(main_h(), &title);
     status_redraw();
 }
@@ -193,7 +213,13 @@ fn layout() {
     }
     place(unsafe { GetDlgItem(h, 90) }, px(10) + docs.len() as i32 * width, px(10), plus - px(4), strip - px(14));
     for i in 0..3 {
-        place(unsafe { GetDlgItem(h, (MENUS + i) as i32) }, px(6) + i as i32 * px(72), strip + px(3), px(68), row - px(6));
+        place(
+            unsafe { GetDlgItem(h, (MENUS + i) as i32) },
+            px(6) + i as i32 * px(72),
+            strip + px(3),
+            px(68),
+            row - px(6),
+        );
     }
     unsafe { InvalidateRect(h, std::ptr::null(), 0) };
 }
@@ -228,7 +254,13 @@ fn status_parts() -> Option<[String; 5]> {
         Enc::Ansi => "ANSI",
     };
     let eol = if d.lf { "Unix (LF)" } else { "Windows (CRLF)" };
-    Some([tf!("Стр {}, стлб {}", "Ln {}, Col {}", line + 1, col + 1), tf!("Символов: {n}", "{n} characters"), format!("{}%", ZOOM.get()), eol.into(), enc.into()])
+    Some([
+        tf!("Стр {}, стлб {}", "Ln {}, Col {}", line + 1, col + 1),
+        tf!("Символов: {n}", "{n} characters"),
+        format!("{}%", ZOOM.get()),
+        eol.into(),
+        enc.into(),
+    ])
 }
 
 fn status_redraw() {
@@ -284,7 +316,14 @@ fn switch(i: usize) {
 
 fn new_tab() {
     let h = main_h();
-    let e = ctl(h, "RICHEDIT50W", "", WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32, 0, 1);
+    let e = ctl(
+        h,
+        "RICHEDIT50W",
+        "",
+        WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32,
+        0,
+        1,
+    );
     send(e, EM_SETTEXTMODE, TM_PLAINTEXT as usize, 0);
     send(e, EM_EXLIMITTEXT, 0, 0x7FFF_FFFE);
     send(e, EM_SETUNDOLIMIT, 1000, 0);
@@ -295,7 +334,9 @@ fn new_tab() {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(200);
     let tab = ctl(h, "BUTTON", "", BS_PUSHBUTTON as u32, 0, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     set_kind(tab, KIND_TAB);
-    DOCS.with_borrow_mut(|d| d.push(Doc { edit: e as isize, tab: tab as isize, path: None, enc: Enc::Utf8, lf: false }));
+    DOCS.with_borrow_mut(|d| {
+        d.push(Doc { edit: e as isize, tab: tab as isize, path: None, enc: Enc::Utf8, lf: false })
+    });
     layout();
     switch(DOCS.with_borrow(Vec::len) - 1);
 }
@@ -358,7 +399,13 @@ fn save(ask: bool) -> bool {
     let bytes = match encode(&s, d.enc) {
         Some(b) => b,
         None => {
-            if !confirm(main, t!("Часть символов не помещается в кодировку ANSI. Сохранить в UTF-8?", "Some characters do not fit the ANSI code page. Save as UTF-8?")) {
+            if !confirm(
+                main,
+                t!(
+                    "Часть символов не помещается в кодировку ANSI. Сохранить в UTF-8?",
+                    "Some characters do not fit the ANSI code page. Save as UTF-8?"
+                ),
+            ) {
                 return false;
             }
             d.enc = Enc::Utf8;
@@ -383,7 +430,8 @@ fn open(p: PathBuf) {
     if let Some(i) = DOCS.with_borrow(|d| d.iter().position(|d| d.path.as_ref() == Some(&p))) {
         return switch(i);
     }
-    let read = std::fs::metadata(&p).and_then(|m| if m.len() > MAX { Err(std::io::Error::other("> 50 MB")) } else { std::fs::read(&p) });
+    let read = std::fs::metadata(&p)
+        .and_then(|m| if m.len() > MAX { Err(std::io::Error::other("> 50 MB")) } else { std::fs::read(&p) });
     let bytes = match read {
         Ok(b) => b,
         Err(e) => return info(main, &format!("{}: {e}", p.display())),
@@ -461,7 +509,13 @@ fn replace() {
 fn choose_font() {
     let mut lf: LOGFONTW = FACE.with_borrow(|f| *f).unwrap_or_else(|| {
         let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-        unsafe { GetObjectW(crate::gui::font("Consolas", 11), size_of::<LOGFONTW>() as i32, (&mut lf as *mut LOGFONTW).cast()) };
+        unsafe {
+            GetObjectW(
+                crate::gui::font("Consolas", 11),
+                size_of::<LOGFONTW>() as i32,
+                (&mut lf as *mut LOGFONTW).cast(),
+            )
+        };
         lf
     });
     let mut c: CHOOSEFONTW = unsafe { std::mem::zeroed() };
@@ -501,7 +555,8 @@ fn print() {
         di.cbSize = size_of::<DOCINFOW>() as i32;
         di.lpszDocName = title.as_ptr();
         // rich edit measures pages in twips (1/1440 inch)
-        let twips = |index, dpi_index| GetDeviceCaps(dc, index as i32) * 1440 / GetDeviceCaps(dc, dpi_index as i32).max(1);
+        let twips =
+            |index, dpi_index| GetDeviceCaps(dc, index as i32) * 1440 / GetDeviceCaps(dc, dpi_index as i32).max(1);
         let (width, height, margin) = (twips(HORZRES, LOGPIXELSX), twips(VERTRES, LOGPIXELSY), 1134);
         let area = RECT { left: margin, top: margin, right: width - margin, bottom: height - margin };
         let mut len_q: GETTEXTLENGTHEX = std::mem::zeroed();
@@ -584,17 +639,52 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             MAIN_H.set(h as isize);
             set_kind(ctl(h, "BUTTON", "+", BS_PUSHBUTTON as u32, 0, 90), KIND_FLAT_STRIP);
             unsafe { SetPropW(h, w("wr-strip").as_ptr(), 1 as HANDLE) };
-            menu(h, &[
-                (t!("Файл", "File"), &[(1, t!("Новая вкладка\tCtrl+N", "New tab\tCtrl+N")), (2, t!("Открыть…\tCtrl+O", "Open…\tCtrl+O")), (3, t!("Сохранить\tCtrl+S", "Save\tCtrl+S")), (4, t!("Сохранить как…", "Save as…")), (9, t!("Печать…\tCtrl+P", "Print…\tCtrl+P")), (0, ""), (10, t!("Закрыть вкладку\tCtrl+W", "Close tab\tCtrl+W")), (5, t!("Выход", "Exit"))]),
-                (t!("Правка", "Edit"), &[(11, t!("Отменить\tCtrl+Z", "Undo\tCtrl+Z")), (12, t!("Повторить\tCtrl+Y", "Redo\tCtrl+Y")), (0, ""), (6, t!("Найти…\tCtrl+F", "Find…\tCtrl+F")), (7, t!("Найти далее\tF3", "Find next\tF3")), (13, t!("Заменить…\tCtrl+H", "Replace…\tCtrl+H")), (8, t!("Выделить всё\tCtrl+A", "Select all\tCtrl+A"))]),
-                (t!("Вид", "View"), &[(14, t!("Шрифт…", "Font…")), (15, t!("Крупнее\tCtrl++", "Zoom in\tCtrl++")), (16, t!("Мельче\tCtrl+-", "Zoom out\tCtrl+-")), (17, t!("Обычный размер\tCtrl+0", "Reset zoom\tCtrl+0"))]),
-            ]);
+            menu(
+                h,
+                &[
+                    (
+                        t!("Файл", "File"),
+                        &[
+                            (1, t!("Новая вкладка\tCtrl+N", "New tab\tCtrl+N")),
+                            (2, t!("Открыть…\tCtrl+O", "Open…\tCtrl+O")),
+                            (3, t!("Сохранить\tCtrl+S", "Save\tCtrl+S")),
+                            (4, t!("Сохранить как…", "Save as…")),
+                            (9, t!("Печать…\tCtrl+P", "Print…\tCtrl+P")),
+                            (0, ""),
+                            (10, t!("Закрыть вкладку\tCtrl+W", "Close tab\tCtrl+W")),
+                            (5, t!("Выход", "Exit")),
+                        ],
+                    ),
+                    (
+                        t!("Правка", "Edit"),
+                        &[
+                            (11, t!("Отменить\tCtrl+Z", "Undo\tCtrl+Z")),
+                            (12, t!("Повторить\tCtrl+Y", "Redo\tCtrl+Y")),
+                            (0, ""),
+                            (6, t!("Найти…\tCtrl+F", "Find…\tCtrl+F")),
+                            (7, t!("Найти далее\tF3", "Find next\tF3")),
+                            (13, t!("Заменить…\tCtrl+H", "Replace…\tCtrl+H")),
+                            (8, t!("Выделить всё\tCtrl+A", "Select all\tCtrl+A")),
+                        ],
+                    ),
+                    (
+                        t!("Вид", "View"),
+                        &[
+                            (14, t!("Шрифт…", "Font…")),
+                            (15, t!("Крупнее\tCtrl++", "Zoom in\tCtrl++")),
+                            (16, t!("Мельче\tCtrl+-", "Zoom out\tCtrl+-")),
+                            (17, t!("Обычный размер\tCtrl+0", "Reset zoom\tCtrl+0")),
+                        ],
+                    ),
+                ],
+            );
             // the menus open from buttons under the tabs, not from a bar above them
             unsafe {
                 BAR.set(GetMenu(h) as isize);
                 SetMenu(h, std::ptr::null_mut());
             }
-            for (i, name) in [t!("Файл", "File"), t!("Правка", "Edit"), t!("Вид", "View")].into_iter().enumerate() {
+            for (i, name) in [t!("Файл", "File"), t!("Правка", "Edit"), t!("Вид", "View")].into_iter().enumerate()
+            {
                 set_kind(ctl(h, "BUTTON", name, BS_PUSHBUTTON as u32, 0, MENUS + i), KIND_FLAT);
             }
             unsafe { DragAcceptFiles(h, 1) };
@@ -634,13 +724,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let drop = wp as HDROP;
             let count = unsafe { DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0) };
             let files: Vec<PathBuf> = (0..count)
-                .filter_map(|i| (unsafe { DragQueryFileW(drop, i, b.as_mut_ptr(), b.len() as u32) } > 0).then(|| from_w(&b).into()))
+                .filter_map(|i| {
+                    (unsafe { DragQueryFileW(drop, i, b.as_mut_ptr(), b.len() as u32) } > 0).then(|| from_w(&b).into())
+                })
                 .collect();
             unsafe { DragFinish(drop) };
             files.into_iter().for_each(open);
         }
         WM_CLOSE => close_all(),
-        WM_QUERYENDSESSION => return DOCS.with_borrow(|d| d.clone()).iter().all(|d| !modified(d.edit as HWND)) as LRESULT,
+        WM_QUERYENDSESSION => {
+            return DOCS.with_borrow(|d| d.clone()).iter().all(|d| !modified(d.edit as HWND)) as LRESULT;
+        }
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => return unsafe { DefWindowProcW(h, msg, wp, lp) },
     }
@@ -661,10 +755,25 @@ pub fn run(path: Option<PathBuf>) {
         }
     }
     let ctrl = |k: u16, id| (true, k, id);
-    crate::gui::run(h, &[
-        ctrl(b'N' as u16, 1), ctrl(b'O' as u16, 2), ctrl(b'S' as u16, 3), ctrl(b'F' as u16, 6), (false, VK_F3, 7), ctrl(b'A' as u16, 8), ctrl(b'P' as u16, 9),
-        ctrl(b'W' as u16, 10), ctrl(b'H' as u16, 13), ctrl(b'Y' as u16, 12), ctrl(VK_OEM_PLUS, 15), ctrl(VK_OEM_MINUS, 16), ctrl(b'0' as u16, 17), ctrl(VK_TAB, 18),
-    ]);
+    crate::gui::run(
+        h,
+        &[
+            ctrl(b'N' as u16, 1),
+            ctrl(b'O' as u16, 2),
+            ctrl(b'S' as u16, 3),
+            ctrl(b'F' as u16, 6),
+            (false, VK_F3, 7),
+            ctrl(b'A' as u16, 8),
+            ctrl(b'P' as u16, 9),
+            ctrl(b'W' as u16, 10),
+            ctrl(b'H' as u16, 13),
+            ctrl(b'Y' as u16, 12),
+            ctrl(VK_OEM_PLUS, 15),
+            ctrl(VK_OEM_MINUS, 16),
+            ctrl(b'0' as u16, 17),
+            ctrl(VK_TAB, 18),
+        ],
+    );
 }
 
 #[cfg(test)]

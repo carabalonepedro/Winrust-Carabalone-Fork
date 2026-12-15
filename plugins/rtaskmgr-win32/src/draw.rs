@@ -70,7 +70,13 @@ impl App {
         let y = ui.mark.to(cur.t as f32, winrust_common::motion::MEDIUM).round() as i32;
         g.round(R::new(cur.l, y, cur.r, y + cur.h()), g.px(6.0), Some(th.accent), None);
         g.clip(lay.nav);
-        button(&lay.nav_toggle, '\u{E90C}', t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire"), hv(1, ui.hit == Hit::NavToggle), false);
+        button(
+            &lay.nav_toggle,
+            '\u{E90C}',
+            t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire"),
+            hv(1, ui.hit == Hit::NavToggle),
+            false,
+        );
         for (i, r) in lay.nav_items.iter().enumerate() {
             let (page, icon, label) = NAV[i];
             // значок светлеет, когда метка уже под ним
@@ -87,7 +93,12 @@ impl App {
         g.text(lay.title, page_title(ui.page), Font::Title, th.text);
         if ui.page_has_search() {
             g.round(lay.search, g.px(8.0), Some(th.panel), None);
-            g.glyph(R::new(lay.search.l + g.px(8.0), lay.search.t, lay.search.l + g.px(36.0), lay.search.b), '\u{E721}', th.dim, false);
+            g.glyph(
+                R::new(lay.search.l + g.px(8.0), lay.search.t, lay.search.l + g.px(36.0), lay.search.b),
+                '\u{E721}',
+                th.dim,
+                false,
+            );
         }
         self.draw_buttons(g, ui, d, lay, false, 1.0);
     }
@@ -119,7 +130,8 @@ impl App {
             ui.strip_name = r.cells.first().cloned().unwrap_or_default();
         }
         let t = now();
-        ui.strip.0 = step(ui.strip.0, if on { 1.0 } else { 0.0 }, t.saturating_sub(ui.strip.1).min(50) as f32, MEDIUM, OUT);
+        ui.strip.0 =
+            step(ui.strip.0, if on { 1.0 } else { 0.0 }, t.saturating_sub(ui.strip.1).min(50) as f32, MEDIUM, OUT);
         ui.strip.1 = t;
         let k = enter(ui.strip.0);
         if ui.strip.0 != if on { 1.0 } else { 0.0 } {
@@ -134,7 +146,12 @@ impl App {
         let under = th.bg.lerp(th.sel, k);
         g.round(r, g.px(8.0), Some(under), None);
         let right = lay.buttons.iter().filter(|b| needs_row(b.1)).map(|b| b.0.l).min().unwrap_or(r.r);
-        g.text(R::new(r.l + g.px(16.0), r.t, right - g.px(12.0), r.b), &ui.strip_name, Font::Semibold, under.lerp(th.text, k));
+        g.text(
+            R::new(r.l + g.px(16.0), r.t, right - g.px(12.0), r.b),
+            &ui.strip_name,
+            Font::Semibold,
+            under.lerp(th.text, k),
+        );
         if on {
             self.draw_buttons(g, ui, d, lay, true, k);
         }
@@ -154,13 +171,19 @@ impl App {
             let cell = R::new(xs[i], lay.header.t, xs[i + 1], lay.header.b);
             let hov = hv(200 + i as i32, ui.hit == Hit::Header(i));
             if hov > 0.0 {
-                g.round(R::new(cell.l, cell.t, cell.r, cell.b - g.px(1.0)), g.px(4.0), Some(th.bg.lerp(th.hover, hov)), None);
+                g.round(
+                    R::new(cell.l, cell.t, cell.r, cell.b - g.px(1.0)),
+                    g.px(4.0),
+                    Some(th.bg.lerp(th.hover, hov)),
+                    None,
+                );
             }
             let on = sort.0 == i;
             let (tf, tc) = (if on { Font::Semibold } else { Font::Ui }, if on { th.text } else { th.dim });
             let pad = if on { g.px(18.0) } else { 0 }; // место для стрелки рядом с названием
             let inner = cell.inset(g.px(8.0));
-            let line = R::new(inner.l + if i == 0 { g.px(4.0) } else { 0 }, cell.b - g.px(28.0), inner.r, cell.b - g.px(4.0));
+            let line =
+                R::new(inner.l + if i == 0 { g.px(4.0) } else { 0 }, cell.b - g.px(28.0), inner.r, cell.b - g.px(4.0));
             if let Some(m) = c.metric.filter(|_| page == Page::Processes) {
                 g.text_right(R::new(cell.l, cell.t, inner.r, line.t + g.px(2.0)), &agg_text(d, m), Font::Big, th.text);
             }
@@ -173,15 +196,21 @@ impl App {
                 (line.l + w).min(line.r - pad)
             };
             if on {
-                g.glyph(R::new(end + g.px(4.0), line.t, end + g.px(18.0), line.b), if sort.1 { '\u{E70D}' } else { '\u{E70E}' }, th.text, true);
+                g.glyph(
+                    R::new(end + g.px(4.0), line.t, end + g.px(18.0), line.b),
+                    if sort.1 { '\u{E70D}' } else { '\u{E70E}' },
+                    th.text,
+                    true,
+                );
             }
         }
         g.hline(xs[0], xs[cols.len()].min(lay.header.r), lay.header.b - 1, th.border);
         // граница, под которой курсор (или которую тянут): тонкая линия акцентом
         if let Hit::ColResize(i) = ui.hit
-            && i < lay.col_x.len() {
-                g.vline(lay.col_x[i] - 1, lay.header.t, lay.header.b, th.accent);
-            }
+            && i < lay.col_x.len()
+        {
+            g.vline(lay.col_x[i] - 1, lay.header.t, lay.header.b, th.accent);
+        }
 
         // строки
         let row_h = g.px(ROW_H);
@@ -213,7 +242,12 @@ impl App {
                     let mut x = inner.l + g.px(4.0) + row.depth as i32 * g.px(22.0);
                     if matches!(page, Page::Processes | Page::Users) {
                         if row.expandable {
-                            g.glyph(R::new(x - g.px(4.0), y, x + g.px(14.0), y + row_h), if row.expanded { '\u{E70D}' } else { '\u{E76C}' }, th.dim, true);
+                            g.glyph(
+                                R::new(x - g.px(4.0), y, x + g.px(14.0), y + row_h),
+                                if row.expanded { '\u{E70D}' } else { '\u{E76C}' },
+                                th.dim,
+                                true,
+                            );
                         }
                         x += g.px(18.0);
                     }
@@ -223,7 +257,12 @@ impl App {
                         g.icon(if ico != 0 { ico } else { d.res.generic_icon }, x, y + (row_h - sz) / 2, sz);
                         x += sz + g.px(8.0);
                     }
-                    g.text(R::new(x, y, inner.r, y + row_h), text, if row.depth == 0 { Font::Semibold } else { Font::Ui }, th.text);
+                    g.text(
+                        R::new(x, y, inner.r, y + row_h),
+                        text,
+                        if row.depth == 0 { Font::Semibold } else { Font::Ui },
+                        th.text,
+                    );
                 } else if page == Page::Processes && ci == cols.len() - 1 && row.sev > 0 {
                     let col = match row.sev {
                         3 => th.bad,
@@ -241,7 +280,11 @@ impl App {
         g.unclip();
 
         if ui.rows.is_empty() {
-            let msg = if ui.search.is_empty() { t!("Нет данных", "No data", ja: "データなし", pt: "Sem dados", zh: "无数据", es: "Sin datos", de: "Keine Daten", fr: "Aucune donnée", tr: "Veri yok", tw: "無資料") } else { t!("Ничего не найдено", "Nothing found", ja: "見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다") };
+            let msg = if ui.search.is_empty() {
+                t!("Нет данных", "No data", ja: "データなし", pt: "Sem dados", zh: "无数据", es: "Sin datos", de: "Keine Daten", fr: "Aucune donnée", tr: "Veri yok", tw: "無資料")
+            } else {
+                t!("Ничего не найдено", "Nothing found", ja: "見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다")
+            };
             g.text_center(R::new(area.l, area.t + g.px(30.0), area.r, area.t + g.px(70.0)), msg, Font::Ui, th.dim);
         }
 
@@ -254,7 +297,12 @@ impl App {
             let ty = track.t as f64 + (ui.scroll / max_scroll) * (track.h() as f64 - thumb_h);
             let active = ui.drag.is_some() || ui.hit == Hit::VBar;
             let w = if active { g.px(6.0) } else { g.px(3.0) };
-            g.round(R::new(track.r - w - g.px(2.0), ty as i32, track.r - g.px(2.0), (ty + thumb_h) as i32), g.px(2.0), Some(th.dim.lerp(th.bg, if active { 0.0 } else { 0.35 })), None);
+            g.round(
+                R::new(track.r - w - g.px(2.0), ty as i32, track.r - g.px(2.0), (ty + thumb_h) as i32),
+                g.px(2.0),
+                Some(th.dim.lerp(th.bg, if active { 0.0 } else { 0.35 })),
+                None,
+            );
         }
     }
 
@@ -269,7 +317,12 @@ impl App {
             let r = R::new(lay.body.l + g.px(24.0), y, lay.body.l + g.px(24.0) + w, y + th_h);
             g.round(r, g.px(8.0), Some(th.panel), None);
             g.glyph(R::new(r.l + g.px(8.0), r.t, r.l + g.px(44.0), r.b), '\u{E946}', th.dim, false);
-            g.text_wrapped(R::new(r.l + g.px(52.0), r.t + g.px(12.0), r.r - g.px(16.0), r.b - g.px(12.0)), &h, Font::Ui, th.text);
+            g.text_wrapped(
+                R::new(r.l + g.px(52.0), r.t + g.px(12.0), r.r - g.px(16.0), r.b - g.px(12.0)),
+                &h,
+                Font::Ui,
+                th.text,
+            );
             y += th_h + g.px(10.0);
         }
         g.unclip();
@@ -282,15 +335,34 @@ impl App {
         for (r, id) in &lay.setting_cards {
             g.round(*r, g.px(8.0), Some(th.panel), None);
             let (title, desc) = setting_text(*id);
-            g.text(R::new(r.l + g.px(16.0), r.t + g.px(8.0), r.r - g.px(220.0), r.t + g.px(30.0)), title, Font::Semibold, th.text);
-            g.text(R::new(r.l + g.px(16.0), r.t + g.px(30.0), r.r - g.px(220.0), r.b - g.px(6.0)), desc, Font::Small, th.dim);
+            g.text(
+                R::new(r.l + g.px(16.0), r.t + g.px(8.0), r.r - g.px(220.0), r.t + g.px(30.0)),
+                title,
+                Font::Semibold,
+                th.text,
+            );
+            g.text(
+                R::new(r.l + g.px(16.0), r.t + g.px(30.0), r.r - g.px(220.0), r.b - g.px(6.0)),
+                desc,
+                Font::Small,
+                th.dim,
+            );
             let ctl = R::new(r.r - g.px(200.0), r.t, r.r - g.px(16.0), r.b);
             match id {
                 SettingId::Theme => {
-                    let seg = [t!("Светлая", "Light", ja: "ライト", pt: "Claro", zh: "浅色", es: "Claro", de: "Hell", fr: "Clair", tr: "Açık", tw: "淺色"), t!("Тёмная", "Dark", ja: "ダーク", pt: "Escuro", zh: "深色", es: "Oscuro", de: "Dunkel", fr: "Sombre", tr: "Koyu", tw: "深色"), t!("Системная", "System", ja: "システム", pt: "Sistema", zh: "系统", es: "Sistema", fr: "Système", tr: "Sistem", tw: "系統")];
+                    let seg = [
+                        t!("Светлая", "Light", ja: "ライト", pt: "Claro", zh: "浅色", es: "Claro", de: "Hell", fr: "Clair", tr: "Açık", tw: "淺色"),
+                        t!("Тёмная", "Dark", ja: "ダーク", pt: "Escuro", zh: "深色", es: "Oscuro", de: "Dunkel", fr: "Sombre", tr: "Koyu", tw: "深色"),
+                        t!("Системная", "System", ja: "システム", pt: "Sistema", zh: "系统", es: "Sistema", fr: "Système", tr: "Sistem", tw: "系統"),
+                    ];
                     let sw = ctl.w() / 3;
                     for (i, s) in seg.iter().enumerate() {
-                        let sr = R::new(ctl.l + i as i32 * sw, r.t + g.px(14.0), ctl.l + (i as i32 + 1) * sw, r.b - g.px(14.0));
+                        let sr = R::new(
+                            ctl.l + i as i32 * sw,
+                            r.t + g.px(14.0),
+                            ctl.l + (i as i32 + 1) * sw,
+                            r.b - g.px(14.0),
+                        );
                         let on = d.cfg.theme as usize == i;
                         g.round(sr, g.px(6.0), Some(if on { th.accent } else { th.bg }), None);
                         g.text_center(sr, s, Font::Small, if on { th.on_accent } else { th.text });
@@ -299,11 +371,22 @@ impl App {
                 _ => {
                     let on = setting_on(*id, d);
                     let enabled = !(*id == SettingId::Etw && !d.is_admin);
-                    let t = R::new(ctl.r - g.px(44.0), r.t + r.h() / 2 - g.px(10.0), ctl.r, r.t + r.h() / 2 + g.px(10.0));
-                    g.round(t, g.px(10.0), Some(if on { th.accent } else { th.bg }), Some(if on { th.accent } else { th.outline }));
+                    let t =
+                        R::new(ctl.r - g.px(44.0), r.t + r.h() / 2 - g.px(10.0), ctl.r, r.t + r.h() / 2 + g.px(10.0));
+                    g.round(
+                        t,
+                        g.px(10.0),
+                        Some(if on { th.accent } else { th.bg }),
+                        Some(if on { th.accent } else { th.outline }),
+                    );
                     let kn = g.px(7.0);
                     let cx = if on { t.r - g.px(11.0) } else { t.l + g.px(11.0) };
-                    g.round(R::new(cx - kn, t.t + g.px(10.0) - kn, cx + kn, t.t + g.px(10.0) + kn), kn, Some(if on { th.on_accent } else { th.outline }), None);
+                    g.round(
+                        R::new(cx - kn, t.t + g.px(10.0) - kn, cx + kn, t.t + g.px(10.0) + kn),
+                        kn,
+                        Some(if on { th.on_accent } else { th.outline }),
+                        None,
+                    );
                     if !enabled {
                         g.text_right(R::new(ctl.l, r.t, t.l - g.px(10.0), r.b), t!("нужен администратор", "administrator needed", ja: "管理者権限が必要です", pt: "requer administrador", zh: "需要管理员权限", es: "se necesita administrador", de: "Administrator erforderlich", fr: "droits d’administrateur requis", tr: "yönetici izni gerekiyor", tw: "需要系統管理員權限"), Font::Small, th.dim);
                     }
@@ -327,7 +410,12 @@ impl App {
             if sel || lit > 0.0 {
                 g.round(*r, g.px(8.0), Some(if sel { th.sel } else { th.bg.lerp(th.hover, lit) }), None);
             }
-            let thumb = R::new(r.l + g.px(10.0), r.t + (r.h() - g.px(36.0)) / 2, r.l + g.px(82.0), r.t + (r.h() + g.px(36.0)) / 2);
+            let thumb = R::new(
+                r.l + g.px(10.0),
+                r.t + (r.h() - g.px(36.0)) / 2,
+                r.l + g.px(82.0),
+                r.t + (r.h() + g.px(36.0)) / 2,
+            );
             draw_graph(g, thumb, &it.graphs[0].series, it.graphs[0].ymax, false);
             let tx = thumb.r + g.px(12.0);
             let mid = (r.t + r.b) / 2;
@@ -350,7 +438,12 @@ impl App {
         let block = R::new(m.l, m.t + g.px(36.0), m.r, m.t + g.px(36.0) + block_h);
         self.draw_graph_block(g, it, block);
         g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.px(22.0)), t!("60 секунд", "60 seconds", ja: "60 秒", pt: "60 segundos", zh: "60 秒", es: "60 segundos", de: "60 Sekunden", fr: "60 secondes", tr: "60 saniye", tw: "60 秒"), Font::Small, th.dim);
-        g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(22.0)), "0", Font::Small, th.dim);
+        g.text_right(
+            R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(22.0)),
+            "0",
+            Font::Small,
+            th.dim,
+        );
         let mut y = block.b + g.px(30.0);
         if let Some((cap, segs)) = &it.composition {
             g.text(R::new(m.l, y, m.r, y + g.px(18.0)), cap, Font::Small, th.dim);
@@ -359,7 +452,9 @@ impl App {
             let mut x = br.l;
             for (frac, color) in segs {
                 let w = (br.w() as f32 * frac) as i32;
-                if w > g.px(2.0) { g.round(R::new(x, br.t, (x + w).min(br.r) - g.px(2.0), br.b), g.px(3.0), Some(*color), None); }
+                if w > g.px(2.0) {
+                    g.round(R::new(x, br.t, (x + w).min(br.r) - g.px(2.0), br.b), g.px(3.0), Some(*color), None);
+                }
                 x += w;
             }
             y = br.b + g.px(18.0);
@@ -441,13 +536,28 @@ impl App {
         g.text(hint, t!("Имя программы, папки, документа или веб-адреса", "A program, folder, document or web address", ja: "プログラム、フォルダー、ドキュメント、または Web アドレス", pt: "Um programa, pasta, documento ou endereço web", zh: "程序、文件夹、文档或网址"), Font::Small, th.dim);
         let buttons = [
             (lay.run_ok, t!("ОК", "OK", ja: "OK", pt: "OK", zh: "确定"), Hit::RunOk, true),
-            (lay.run_cancel, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消"), Hit::RunCancel, false),
+            (
+                lay.run_cancel,
+                t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消"),
+                Hit::RunCancel,
+                false,
+            ),
             (lay.run_browse, t!("Обзор…", "Browse…", ja: "参照…", pt: "Procurar…", zh: "浏览…"), Hit::RunBrowse, false),
         ];
         for (r, label, hit, primary) in buttons {
             let hov = ui.hit == hit;
             if primary {
-                g.round(r, g.px(5.0), Some(th.accent.lerp(if th.dark { Rgb(255, 255, 255) } else { Rgb(0, 0, 0) }, if hov { 0.18 } else { 0.0 })), None);
+                g.round(
+                    r,
+                    g.px(5.0),
+                    Some(
+                        th.accent.lerp(
+                            if th.dark { Rgb(255, 255, 255) } else { Rgb(0, 0, 0) },
+                            if hov { 0.18 } else { 0.0 },
+                        ),
+                    ),
+                    None,
+                );
                 g.text_center(r, label, Font::Ui, th.on_accent);
             } else {
                 g.round(r, g.px(5.0), Some(if hov { th.hover } else { th.panel }), Some(th.border));
@@ -471,11 +581,21 @@ impl App {
             }
             let r = R::new(x, y, x + w, y + h);
             g.round(r, g.px(6.0), Some(th.panel), Some(th.dim.lerp(th.bg, 0.4)));
-            g.text_wrapped(R::new(r.l + g.px(12.0), r.t + g.px(8.0), r.r - g.px(12.0), r.b - g.px(8.0)), text, Font::Small, th.text);
+            g.text_wrapped(
+                R::new(r.l + g.px(12.0), r.t + g.px(8.0), r.r - g.px(12.0), r.b - g.px(8.0)),
+                text,
+                Font::Small,
+                th.text,
+            );
         }
         if let Some((msg, _)) = &ui.toast {
             let tw = g.text_w(msg, Font::Ui).min(client.w() - g.px(160.0)) + g.px(40.0);
-            let r = R::new(client.l + (client.w() - tw) / 2 + g.px(20.0), client.b - g.px(60.0), client.l + (client.w() + tw) / 2 + g.px(20.0), client.b - g.px(20.0));
+            let r = R::new(
+                client.l + (client.w() - tw) / 2 + g.px(20.0),
+                client.b - g.px(60.0),
+                client.l + (client.w() + tw) / 2 + g.px(20.0),
+                client.b - g.px(20.0),
+            );
             g.round(r, g.px(6.0), Some(th.panel), Some(th.dim.lerp(th.bg, 0.5)));
             g.text_center(r.inset(g.px(8.0)), msg, Font::Ui, th.text);
         }
@@ -507,11 +627,26 @@ pub enum SettingId {
 
 pub fn setting_text(id: SettingId) -> (&'static str, &'static str) {
     match id {
-        SettingId::Theme => (t!("Тема оформления", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", es: "Tema", de: "Design", fr: "Thème", tr: "Tema", tw: "佈景主題"), t!("Светлая, тёмная или как в системе", "Light, dark or follow the system", ja: "ライト、ダーク、またはシステムに従う", pt: "Claro, escuro ou seguir o sistema", zh: "浅色、深色或跟随系统", es: "Claro, oscuro o según el sistema", de: "Hell, dunkel oder wie das System", fr: "Clair, sombre ou selon le système", tr: "Açık, koyu veya sistemi izle", tw: "淺色、深色或跟隨系統")),
-        SettingId::Tray => (t!("Закрытие окна сворачивает в трей", "Closing the window minimizes to tray", ja: "ウィンドウを閉じるとトレイに最小化", pt: "Fechar a janela minimiza para a bandeja", zh: "关闭窗口时最小化到托盘", es: "Cerrar la ventana la minimiza a la bandeja", de: "Beim Schließen des Fensters in den Infobereich minimieren", fr: "La fermeture de la fenêtre réduit l’application dans la zone de notification", tr: "Pencereyi kapatınca tepsiye küçült", tw: "關閉視窗時最小化至系統匣"), t!("Программа продолжит собирать историю и применять правила; вернуть окно можно по Ctrl+Alt+T", "The program keeps collecting history and applying rules; bring the window back with Ctrl+Alt+T", ja: "プログラムは履歴の収集とルールの適用を続けます。ウィンドウは Ctrl+Alt+T で戻せます", pt: "O programa continua coletando o histórico e aplicando as regras; traga a janela de volta com Ctrl+Alt+T", zh: "程序会持续收集历史记录并应用规则；按 Ctrl+Alt+T 可将窗口调回来", es: "El programa sigue recopilando el historial y aplicando las reglas; vuelve a abrir la ventana con Ctrl+Alt+T", de: "Das Programm sammelt weiter den Verlauf und wendet Regeln an; das Fenster holen Sie mit Strg+Alt+T zurück", fr: "Le programme continue à collecter l’historique et à appliquer les règles ; affichez de nouveau la fenêtre avec Ctrl+Alt+T", tr: "Program geçmiş toplamaya ve kuralları uygulamaya devam eder; Ctrl+Alt+T ile pencereyi geri getir", tw: "程式會持續收集歷程記錄並套用規則；按 Ctrl+Alt+T 可重新喚出視窗")),
-        SettingId::Autostart => (t!("Запускать при входе в Windows", "Start with Windows", ja: "Windows と同時に起動", pt: "Iniciar com o Windows", zh: "随 Windows 启动", es: "Iniciar con Windows", de: "Mit Windows starten", fr: "Démarrer avec Windows", tr: "Windows ile başlat", tw: "隨 Windows 啟動"), t!("Сразу в трей, без окна", "Straight to the tray, no window", ja: "ウィンドウを表示せず、直接トレイへ", pt: "Direto na bandeja, sem janela", zh: "直接进托盘，不显示窗口", es: "Directo a la bandeja, sin ventana", de: "Direkt in den Infobereich, ohne Fenster", fr: "Directement dans la zone de notification, sans fenêtre", tr: "Doğrudan tepsiye, pencere açma", tw: "直接進入系統匣，不顯示視窗")),
-        SettingId::Etw => (t!("Сеть по процессам", "Per-process network", ja: "プロセスごとのネットワーク", pt: "Rede por processo", zh: "按进程统计网络", es: "Red por proceso", de: "Netzwerk pro Prozess", fr: "Réseau par processus", tr: "İşlem başına ağ", tw: "個別處理程序網路流量"), t!("Колонка «Сеть» в процессах (ETW). Требуются права администратора", "'Network' column in Processes (ETW). Needs administrator rights", ja: "「プロセス」の「ネットワーク」列 (ETW)。管理者権限が必要です", pt: "Coluna 'Rede' em Processos (ETW). Exige direitos de administrador", zh: "进程中的「网络」列（ETW）。需要管理员权限", es: "Columna «Red» en Procesos (ETW). Necesita permisos de administrador", de: "Spalte „Netzwerk“ in den Prozessen (ETW). Erfordert Administratorrechte", fr: "Colonne « Réseau » dans Processus (ETW). Nécessite les droits d’administrateur", tr: "İşlemler'deki 'Ağ' sütunu (ETW). Yönetici izni gerekiyor", tw: "處理程序中的「網路」欄（ETW）。需要系統管理員權限")),
-        SettingId::GpuTemp => (t!("Всегда читать температуру GPU", "Always read GPU temperature", ja: "GPU 温度を常に読み取る", pt: "Sempre ler a temperatura da GPU", zh: "始终读取 GPU 温度", es: "Leer siempre la temperatura de la GPU", de: "GPU-Temperatur immer lesen", fr: "Toujours lire la température du GPU", tr: "GPU sıcaklığını sürekli oku", tw: "一律讀取 GPU 溫度"), t!("Иначе температура читается только на странице GPU. Постоянный опрос может будить дискретную видеокарту ноутбука", "Otherwise the temperature is read only on the GPU page. Constant polling can wake a laptop's discrete GPU", ja: "オフの場合、温度は GPU ページでのみ読み取られます。常時ポーリングするとノート PC の外部 GPU が起動することがあります", pt: "Caso contrário, a temperatura é lida só na página da GPU. A leitura constante pode acordar a GPU dedicada de um notebook", zh: "否则温度仅在 GPU 页面读取。持续轮询可能唤醒笔记本的独立显卡", es: "Si no, la temperatura solo se lee en la página de la GPU. Consultarla todo el tiempo puede despertar la GPU dedicada de un portátil", de: "Sonst wird die Temperatur nur auf der GPU-Seite gelesen. Ständiges Abfragen kann die dedizierte GPU eines Laptops aufwecken", fr: "Sinon, la température n’est lue que dans la page GPU. Les interrogations constantes peuvent réveiller le GPU dédié d’un ordinateur portable.", tr: "Aksi hâlde sıcaklık yalnızca GPU sayfasında okunur. Sürekli ölçüm dizüstünün harici GPU'sunu uyandırabilir", tw: "否則僅在 GPU 頁面讀取溫度。持續輪詢可能會喚醒筆電的獨立顯示卡")),
+        SettingId::Theme => (
+            t!("Тема оформления", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", es: "Tema", de: "Design", fr: "Thème", tr: "Tema", tw: "佈景主題"),
+            t!("Светлая, тёмная или как в системе", "Light, dark or follow the system", ja: "ライト、ダーク、またはシステムに従う", pt: "Claro, escuro ou seguir o sistema", zh: "浅色、深色或跟随系统", es: "Claro, oscuro o según el sistema", de: "Hell, dunkel oder wie das System", fr: "Clair, sombre ou selon le système", tr: "Açık, koyu veya sistemi izle", tw: "淺色、深色或跟隨系統"),
+        ),
+        SettingId::Tray => (
+            t!("Закрытие окна сворачивает в трей", "Closing the window minimizes to tray", ja: "ウィンドウを閉じるとトレイに最小化", pt: "Fechar a janela minimiza para a bandeja", zh: "关闭窗口时最小化到托盘", es: "Cerrar la ventana la minimiza a la bandeja", de: "Beim Schließen des Fensters in den Infobereich minimieren", fr: "La fermeture de la fenêtre réduit l’application dans la zone de notification", tr: "Pencereyi kapatınca tepsiye küçült", tw: "關閉視窗時最小化至系統匣"),
+            t!("Программа продолжит собирать историю и применять правила; вернуть окно можно по Ctrl+Alt+T", "The program keeps collecting history and applying rules; bring the window back with Ctrl+Alt+T", ja: "プログラムは履歴の収集とルールの適用を続けます。ウィンドウは Ctrl+Alt+T で戻せます", pt: "O programa continua coletando o histórico e aplicando as regras; traga a janela de volta com Ctrl+Alt+T", zh: "程序会持续收集历史记录并应用规则；按 Ctrl+Alt+T 可将窗口调回来", es: "El programa sigue recopilando el historial y aplicando las reglas; vuelve a abrir la ventana con Ctrl+Alt+T", de: "Das Programm sammelt weiter den Verlauf und wendet Regeln an; das Fenster holen Sie mit Strg+Alt+T zurück", fr: "Le programme continue à collecter l’historique et à appliquer les règles ; affichez de nouveau la fenêtre avec Ctrl+Alt+T", tr: "Program geçmiş toplamaya ve kuralları uygulamaya devam eder; Ctrl+Alt+T ile pencereyi geri getir", tw: "程式會持續收集歷程記錄並套用規則；按 Ctrl+Alt+T 可重新喚出視窗"),
+        ),
+        SettingId::Autostart => (
+            t!("Запускать при входе в Windows", "Start with Windows", ja: "Windows と同時に起動", pt: "Iniciar com o Windows", zh: "随 Windows 启动", es: "Iniciar con Windows", de: "Mit Windows starten", fr: "Démarrer avec Windows", tr: "Windows ile başlat", tw: "隨 Windows 啟動"),
+            t!("Сразу в трей, без окна", "Straight to the tray, no window", ja: "ウィンドウを表示せず、直接トレイへ", pt: "Direto na bandeja, sem janela", zh: "直接进托盘，不显示窗口", es: "Directo a la bandeja, sin ventana", de: "Direkt in den Infobereich, ohne Fenster", fr: "Directement dans la zone de notification, sans fenêtre", tr: "Doğrudan tepsiye, pencere açma", tw: "直接進入系統匣，不顯示視窗"),
+        ),
+        SettingId::Etw => (
+            t!("Сеть по процессам", "Per-process network", ja: "プロセスごとのネットワーク", pt: "Rede por processo", zh: "按进程统计网络", es: "Red por proceso", de: "Netzwerk pro Prozess", fr: "Réseau par processus", tr: "İşlem başına ağ", tw: "個別處理程序網路流量"),
+            t!("Колонка «Сеть» в процессах (ETW). Требуются права администратора", "'Network' column in Processes (ETW). Needs administrator rights", ja: "「プロセス」の「ネットワーク」列 (ETW)。管理者権限が必要です", pt: "Coluna 'Rede' em Processos (ETW). Exige direitos de administrador", zh: "进程中的「网络」列（ETW）。需要管理员权限", es: "Columna «Red» en Procesos (ETW). Necesita permisos de administrador", de: "Spalte „Netzwerk“ in den Prozessen (ETW). Erfordert Administratorrechte", fr: "Colonne « Réseau » dans Processus (ETW). Nécessite les droits d’administrateur", tr: "İşlemler'deki 'Ağ' sütunu (ETW). Yönetici izni gerekiyor", tw: "處理程序中的「網路」欄（ETW）。需要系統管理員權限"),
+        ),
+        SettingId::GpuTemp => (
+            t!("Всегда читать температуру GPU", "Always read GPU temperature", ja: "GPU 温度を常に読み取る", pt: "Sempre ler a temperatura da GPU", zh: "始终读取 GPU 温度", es: "Leer siempre la temperatura de la GPU", de: "GPU-Temperatur immer lesen", fr: "Toujours lire la température du GPU", tr: "GPU sıcaklığını sürekli oku", tw: "一律讀取 GPU 溫度"),
+            t!("Иначе температура читается только на странице GPU. Постоянный опрос может будить дискретную видеокарту ноутбука", "Otherwise the temperature is read only on the GPU page. Constant polling can wake a laptop's discrete GPU", ja: "オフの場合、温度は GPU ページでのみ読み取られます。常時ポーリングするとノート PC の外部 GPU が起動することがあります", pt: "Caso contrário, a temperatura é lida só na página da GPU. A leitura constante pode acordar a GPU dedicada de um notebook", zh: "否则温度仅在 GPU 页面读取。持续轮询可能唤醒笔记本的独立显卡", es: "Si no, la temperatura solo se lee en la página de la GPU. Consultarla todo el tiempo puede despertar la GPU dedicada de un portátil", de: "Sonst wird die Temperatur nur auf der GPU-Seite gelesen. Ständiges Abfragen kann die dedizierte GPU eines Laptops aufwecken", fr: "Sinon, la température n’est lue que dans la page GPU. Les interrogations constantes peuvent réveiller le GPU dédié d’un ordinateur portable.", tr: "Aksi hâlde sıcaklık yalnızca GPU sayfasında okunur. Sürekli ölçüm dizüstünün harici GPU'sunu uyandırabilir", tw: "否則僅在 GPU 頁面讀取溫度。持續輪詢可能會喚醒筆電的獨立顯示卡"),
+        ),
     }
 }
 
@@ -579,18 +714,32 @@ fn gb(b: u64) -> String {
 }
 
 fn mb_cache(b: u64) -> String {
-    if b >= 1 << 20 { tf!("{} МБ", "{} MB", ja: "{} MB", pt: "{} MB", zh: "{} MB", fr: "{} Mo", dec(b as f64 / 1_048_576.0, 1)) } else { tf!("{} КБ", "{} KB", ja: "{} KB", pt: "{} KB", zh: "{} KB", fr: "{} Ko", b >> 10) }
+    if b >= 1 << 20 {
+        tf!("{} МБ", "{} MB", ja: "{} MB", pt: "{} MB", zh: "{} MB", fr: "{} Mo", dec(b as f64 / 1_048_576.0, 1))
+    } else {
+        tf!("{} КБ", "{} KB", ja: "{} KB", pt: "{} KB", zh: "{} KB", fr: "{} Ko", b >> 10)
+    }
 }
 
 /// A network rate as Windows' Task Manager writes it: Kbps below 1000, then Mbps, then Gbps. "530544 Kbps" on a gigabit
 /// link was hard to hold against its speed (#457).
 fn rate(kbps: f32) -> String {
-    let (v, k) = if kbps >= 1e6 { (kbps / 1e6, 2) } else if kbps >= 1e3 { (kbps / 1e3, 1) } else { (kbps, 0) };
+    let (v, k) = if kbps >= 1e6 {
+        (kbps / 1e6, 2)
+    } else if kbps >= 1e3 {
+        (kbps / 1e3, 1)
+    } else {
+        (kbps, 0)
+    };
     let n = if k == 0 && v < 1.0 { "0".to_string() } else { dec(v as f64, if v < 100.0 { 1 } else { 0 }) };
     match k {
         0 => tf!("{} Кбит/с", "{} Kbps", ja: "{} Kbps", pt: "{} Kbps", zh: "{} Kbps", de: "{} Kbit/s", n),
-        1 => tf!("{} Мбит/с", "{} Mbps", ja: "{} Mbps", pt: "{} Mbps", zh: "{} Mbps", de: "{} Mbit/s", fr: "{} Mbit/s", n),
-        _ => tf!("{} Гбит/с", "{} Gbps", ja: "{} Gbps", pt: "{} Gbps", zh: "{} Gbps", de: "{} Gbit/s", fr: "{} Gbit/s", n),
+        1 => {
+            tf!("{} Мбит/с", "{} Mbps", ja: "{} Mbps", pt: "{} Mbps", zh: "{} Mbps", de: "{} Mbit/s", fr: "{} Mbit/s", n)
+        }
+        _ => {
+            tf!("{} Гбит/с", "{} Gbps", ja: "{} Gbps", pt: "{} Gbps", zh: "{} Gbps", de: "{} Gbit/s", fr: "{} Gbit/s", n)
+        }
     }
 }
 
@@ -601,7 +750,13 @@ pub fn conn_name(adapter: &str) -> &'static str {
         "Wi-Fi"
     } else if l.contains("bluetooth") {
         "Bluetooth"
-    } else if l.contains("vmware") || l.contains("virtual") || l.contains("hyper-v") || l.contains("vethernet") || l.contains("vpn") || l.contains("tap-") {
+    } else if l.contains("vmware")
+        || l.contains("virtual")
+        || l.contains("hyper-v")
+        || l.contains("vethernet")
+        || l.contains("vpn")
+        || l.contains("tap-")
+    {
         t!("Виртуальный адаптер", "Virtual adapter", ja: "仮想アダプター", pt: "Adaptador virtual", zh: "虚拟适配器", es: "Adaptador virtual", de: "Virtueller Adapter", fr: "Adaptateur virtuel", tr: "Sanal bağdaştırıcı", tw: "虛擬介面卡")
     } else {
         "Ethernet"
@@ -620,7 +775,12 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
     let cpu_brand = d.sys.brand.clone();
     let m = &d.meminfo;
     let ms = |x: f64| tf!("{} МБ/с", "{} MB/s", ja: "{} MB/秒", pt: "{} MB/s", zh: "{} MB/s", fr: "{} Mo/s", tr: "{} MB/sn", dec(x / 1_048_576.0, 1));
-    let gspec = |label: &str, right: &str, q, color, ymax| GraphSpec { label: label.into(), right: right.into(), series: vec![(q, color)], ymax };
+    let gspec = |label: &str, right: &str, q, color, ymax| GraphSpec {
+        label: label.into(),
+        right: right.into(),
+        series: vec![(q, color)],
+        ymax,
+    };
     let kinds = perf_kinds(d);
     let mut v = vec![];
 
@@ -878,7 +1038,14 @@ mod tests {
         DiskState {
             number,
             letters: letters.into(),
-            info: crate::hw::DiskInfo { number, model: "TEST_DISK".into(), kind: "HDD".into(), bus: "SATA".into(), capacity: 2 << 40, formatted: 0 },
+            info: crate::hw::DiskInfo {
+                number,
+                model: "TEST_DISK".into(),
+                kind: "HDD".into(),
+                bus: "SATA".into(),
+                capacity: 2 << 40,
+                formatted: 0,
+            },
             formatted: 1 << 40,
             active: 0.0,
             rd: 0.0,
@@ -892,7 +1059,15 @@ mod tests {
 
     fn gpu(name: &str, vendor: u32) -> GpuState {
         GpuState {
-            adapter: crate::gpu::Adapter { name: name.into(), vendor, luid: (vendor, 0), dedicated: 4 << 30, shared: 8 << 30, dx: "DirectX 12 (FL 12_1)".into(), location: "PCI-шина 0, устройство 2, функция 0".into() },
+            adapter: crate::gpu::Adapter {
+                name: name.into(),
+                vendor,
+                luid: (vendor, 0),
+                dedicated: 4 << 30,
+                shared: 8 << 30,
+                dx: "DirectX 12 (FL 12_1)".into(),
+                location: "PCI-шина 0, устройство 2, функция 0".into(),
+            },
             reg: Default::default(),
             util: 0.0,
             ded_used: 0,
@@ -906,11 +1081,18 @@ mod tests {
     fn several_disks_adapters_and_gpus_get_their_own_items() {
         let mut d = Data::new(crate::store::Settings::default());
         d.disks = vec![disk(0, "C:"), disk(1, "D: E:")];
-        d.nics = vec![nic("Intel Wi-Fi 6 AX200"), nic("Realtek PCIe GbE Family Controller"), nic("Qualcomm Wireless 802.11ac")];
+        d.nics = vec![
+            nic("Intel Wi-Fi 6 AX200"),
+            nic("Realtek PCIe GbE Family Controller"),
+            nic("Qualcomm Wireless 802.11ac"),
+        ];
         d.gpus = vec![gpu("Intel UHD Graphics", 0x8086), gpu("AMD Radeon RX", 0x1002)];
         let items = perf_items(&d);
         let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(titles, ["ЦП", "Память", "Диск 0 (C:)", "Диск 1 (D: E:)", "Wi-Fi", "Ethernet", "Wi-Fi 2", "GPU 0", "GPU 1"]);
+        assert_eq!(
+            titles,
+            ["ЦП", "Память", "Диск 0 (C:)", "Диск 1 (D: E:)", "Wi-Fi", "Ethernet", "Wi-Fi 2", "GPU 0", "GPU 1"]
+        );
         assert_eq!(perf_kinds(&d).len(), items.len());
         // у каждого GPU — свои сведения: DirectX, расположение и температура (в том числе не NVIDIA)
         let g1 = items.last().unwrap();

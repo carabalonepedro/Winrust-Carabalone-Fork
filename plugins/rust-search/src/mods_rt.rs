@@ -3,11 +3,14 @@
 //! Hooks and timers exist only while a loaded mod needs them, so a setup without mods costs nothing.
 use super::*;
 use script::{Host, Script};
-use winrust_common::tf;
 use std::{
-    sync::{Arc, Mutex, atomic::{AtomicIsize, Ordering::Relaxed}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicIsize, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
+use winrust_common::tf;
 
 pub const T_MODS: usize = 4;
 pub const WM_EXPAND: u32 = WM_APP + 30; // wParam = index into EXPAND, from the keyboard hook
@@ -16,11 +19,11 @@ type Scripts = Vec<Option<Arc<Script>>>;
 
 #[derive(Default)]
 struct Rt {
-    every: Vec<(usize, usize, Instant)>,  // (script, block, next run)
-    at: Vec<(usize, usize, String)>,      // (script, block, the day it last ran)
+    every: Vec<(usize, usize, Instant)>, // (script, block, next run)
+    at: Vec<(usize, usize, String)>,     // (script, block, the day it last ran)
     widgets: Vec<(usize, usize, Instant)>,
-    battery: Option<(i64, Instant)>,      // last level, last look: only while a mod listens
-    clip_at: Option<Instant>,             // the last clipboard event: a mod that copies on it must not loop
+    battery: Option<(i64, Instant)>, // last level, last look: only while a mod listens
+    clip_at: Option<Instant>,        // the last clipboard event: a mod that copies on it must not loop
     hooks: Vec<isize>,
     clip: bool,
     kb: isize,
@@ -55,7 +58,11 @@ fn write_widgets() {
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut w = WIDGETS.lock().unwrap().clone();
     w.sort_by_key(|x| (x.0, x.1));
-    let body: String = w.iter().filter(|x| !x.2.trim().is_empty()).map(|x| format!("{}\n", x.2.lines().next().unwrap_or("").chars().take(40).collect::<String>())).collect();
+    let body: String = w
+        .iter()
+        .filter(|x| !x.2.trim().is_empty())
+        .map(|x| format!("{}\n", x.2.lines().next().unwrap_or("").chars().take(40).collect::<String>()))
+        .collect();
     let mut last = LAST.lock().unwrap();
     if *last != body {
         if let Some(f) = widgets_file() {
@@ -99,17 +106,37 @@ pub unsafe fn reset(h: HWND) {
         r.battery = battery.then(|| (script_host::WinHost.battery(), now));
         (std::mem::take(&mut r.hooks), r.clip, r.kb)
     });
-    if timers { SetTimer(h, T_MODS, 1000, None) } else { KillTimer(h, T_MODS) as usize };
+    if timers {
+        SetTimer(h, T_MODS, 1000, None)
+    } else {
+        KillTimer(h, T_MODS) as usize
+    };
     // window events: out of context, delivered in this thread's message loop
     old_hooks.into_iter().for_each(|x| _ = windows_sys::Win32::UI::Accessibility::UnhookWinEvent(x as _));
     if win_events {
         use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
-        let hooks = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW)].map(|(a, b)| SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) as isize);
+        let hooks = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW)].map(
+            |(a, b)| {
+                SetWinEventHook(
+                    a,
+                    b,
+                    null_mut(),
+                    Some(win_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                ) as isize
+            },
+        );
         rt(|r| r.hooks = hooks.to_vec());
     }
     if clip != old_clip {
         use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
-        if clip { AddClipboardFormatListener(h) } else { RemoveClipboardFormatListener(h) };
+        if clip {
+            AddClipboardFormatListener(h)
+        } else {
+            RemoveClipboardFormatListener(h)
+        };
         rt(|r| r.clip = clip);
     }
     if need_kb && old_kb == 0 {
@@ -201,7 +228,15 @@ fn event(name: &str, mut go: impl FnMut(Arc<Script>, rhai::FnPtr)) {
     }
 }
 
-unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+unsafe extern "system" fn win_event(
+    _: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+    ev: u32,
+    h: HWND,
+    obj: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
     if obj != 0 || child != 0 || !script_host::is_real_window(h) {
         return;
     }
@@ -229,7 +264,11 @@ pub fn search_rows(q: &str, all: &Scripts) -> Vec<String> {
             if let Ok(d) = sc.call(f, (q.to_string(),)) {
                 for (title, sub, act) in Script::rows(d) {
                     let act = act.strip_prefix("open:").map_or(act.clone(), |u| format!("sopen:{u}"));
-                    let sub = if sub.is_empty() { tf!("Мод {}", "Mod {}", ja: "MOD {}", pt: "Mod {}", zh: "模组 {}", tw: "模組 {}", sc.name) } else { sub };
+                    let sub = if sub.is_empty() {
+                        tf!("Мод {}", "Mod {}", ja: "MOD {}", pt: "Mod {}", zh: "模组 {}", tw: "模組 {}", sc.name)
+                    } else {
+                        sub
+                    };
                     v.push(quick::row(&title, &sub, "\u{EA86}", &act));
                 }
             }
@@ -248,7 +287,13 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         match k.vkCode as u16 {
             VK_BACK => _ = typed.pop(),
             VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CAPITAL => {}
-            _ if (down(VK_CONTROL) && !down(VK_MENU)) || (down(VK_MENU) && !down(VK_CONTROL)) || down(VK_LWIN) || down(VK_RWIN) => typed.clear(),
+            _ if (down(VK_CONTROL) && !down(VK_MENU))
+                || (down(VK_MENU) && !down(VK_CONTROL))
+                || down(VK_LWIN)
+                || down(VK_RWIN) =>
+            {
+                typed.clear()
+            }
             vk => {
                 let mut state = [0u8; 256];
                 if down(VK_SHIFT) {
@@ -260,7 +305,8 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut()));
                 let mut buf = [0u16; 8];
                 // flag 4: do not change the keyboard state (dead keys keep working in the app)
-                let r = ToUnicodeEx(vk as u32, k.scanCode, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 4, layout);
+                let r =
+                    ToUnicodeEx(vk as u32, k.scanCode, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 4, layout);
                 match String::from_utf16(&buf[..r.max(0) as usize]) {
                     Ok(s) if r > 0 && !s.chars().any(char::is_control) => {
                         typed.push_str(&s);
@@ -310,7 +356,10 @@ pub fn check_cli(path: &str) -> i32 {
     } else {
         unsafe { AttachConsole(u32::MAX) };
         winrust_common::utf8_console();
-        fs::OpenOptions::new().write(true).open("CONOUT$").map_or_else(|_| Box::new(std::io::sink()) as Box<dyn Write>, |f| Box::new(f))
+        fs::OpenOptions::new()
+            .write(true)
+            .open("CONOUT$")
+            .map_or_else(|_| Box::new(std::io::sink()) as Box<dyn Write>, |f| Box::new(f))
     };
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -322,7 +371,18 @@ pub fn check_cli(path: &str) -> i32 {
     match script::check(&src) {
         Ok(s) => {
             let _ = writeln!(out, "OK: {}", script::header(&src, "name").unwrap_or(path));
-            let _ = writeln!(out, "  hotkeys {}, commands {}, every {}, at {}, on {}, widgets {}, search {}, expand {}", s.hotkeys.len(), s.commands.len(), s.every.len(), s.at.len(), s.on.len(), s.widgets.len(), s.search.len(), s.expand.len());
+            let _ = writeln!(
+                out,
+                "  hotkeys {}, commands {}, every {}, at {}, on {}, widgets {}, search {}, expand {}",
+                s.hotkeys.len(),
+                s.commands.len(),
+                s.every.len(),
+                s.at.len(),
+                s.on.len(),
+                s.widgets.len(),
+                s.search.len(),
+                s.expand.len()
+            );
             for p in s.perms.describe() {
                 let _ = writeln!(out, "  permission: {p}");
             }

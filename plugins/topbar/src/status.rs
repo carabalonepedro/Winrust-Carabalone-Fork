@@ -33,7 +33,9 @@ pub(crate) unsafe fn endpoint() -> Option<IAudioEndpointVolume> {
 }
 
 pub(crate) unsafe fn read_volume() {
-    let v = endpoint().and_then(|e| Some(((e.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as i32, e.GetMute().ok()?.as_bool())));
+    let v = endpoint().and_then(|e| {
+        Some(((e.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as i32, e.GetMute().ok()?.as_bool()))
+    });
     if v.is_none() {
         EP.set(None); // device gone: look the endpoint up again next time
     }
@@ -94,8 +96,18 @@ pub(crate) unsafe fn read_wifi() {
                 if ifc.isState != wlan_interface_state_connected {
                     continue;
                 }
-                if WlanQueryInterface(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
-                    q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
+                if WlanQueryInterface(
+                    h,
+                    &ifc.InterfaceGuid,
+                    wlan_intf_opcode_current_connection,
+                    null(),
+                    &mut size,
+                    &mut data,
+                    null_mut(),
+                ) == 0
+                {
+                    q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality
+                        as i32;
                     WlanFreeMemory(data);
                 } else {
                     // the details need the location permission (Windows 11 24H2): still Wi-Fi, never "cable" (#174)
@@ -107,26 +119,37 @@ pub(crate) unsafe fn read_wifi() {
     }
     WIFI.set(q);
     // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"
-    use windows_sys::Win32::{Foundation::FARPROC, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
+    use windows_sys::Win32::{
+        Foundation::FARPROC,
+        Networking::WinSock::{
+            NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess,
+            NetworkConnectivityLevelHintInternetAccess,
+        },
+    };
     type Hint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
     // looked up at run time: before Windows 10 2004 a static import stops the whole bar from loading (#318)
     static HINT: std::sync::OnceLock<FARPROC> = std::sync::OnceLock::new();
-    let get = *HINT.get_or_init(|| GetProcAddress(LoadLibraryW(wide("iphlpapi.dll").as_ptr()), c"GetNetworkConnectivityHint".as_ptr().cast()));
+    let get = *HINT.get_or_init(|| {
+        GetProcAddress(LoadLibraryW(wide("iphlpapi.dll").as_ptr()), c"GetNetworkConnectivityHint".as_ptr().cast())
+    });
     let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
     // a failed call (old Windows) counts as online: never show "no internet" on a guess
-    INET.set(get.is_none_or(|f| std::mem::transmute::<_, Hint>(f)(&mut hint) != 0) || {
-        let lvl = hint.ConnectivityLevel;
-        lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
-    });
+    INET.set(
+        get.is_none_or(|f| std::mem::transmute::<_, Hint>(f)(&mut hint) != 0) || {
+            let lvl = hint.ConnectivityLevel;
+            lvl == NetworkConnectivityLevelHintInternetAccess
+                || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
+        },
+    );
 }
 
 /// What the network icon shows.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Link {
-    Wifi(i32),      // on wifi with internet, signal 0..100
+    Wifi(i32),       // on wifi with internet, signal 0..100
     NoInternet(i32), // on wifi, but no way out
-    Cable,          // internet over ethernet
-    Offline,        // no connection at all
+    Cable,           // internet over ethernet
+    Offline,         // no connection at all
 }
 
 pub(crate) fn net() -> Link {
@@ -140,7 +163,13 @@ pub(crate) fn net() -> Link {
 
 /// Wi-Fi arcs lit for a signal of `q` percent: 1..3.
 pub(crate) fn arcs_lit(q: i32) -> i32 {
-    if q >= 67 { 3 } else if q >= 34 { 2 } else { 1 }
+    if q >= 67 {
+        3
+    } else if q >= 34 {
+        2
+    } else {
+        1
+    }
 }
 
 /// The Wi-Fi symbol drawn with anti-aliased arcs: `lit` of the 3 arcs in `on`, the rest in `off`, centered on (cx, cy),
@@ -204,7 +233,12 @@ pub(crate) unsafe fn chevron(dc: HDC, cx: i32, cy: i32, s: i32, deg: f32, c: u32
     }
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let mut p: *mut GpPen = null_mut();
-    GdipCreatePen1(0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), (s as f32 * 0.32).max(1.4), UnitPixel, &mut p);
+    GdipCreatePen1(
+        0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255),
+        (s as f32 * 0.32).max(1.4),
+        UnitPixel,
+        &mut p,
+    );
     GdipSetPenStartCap(p, LineCapRound);
     GdipSetPenEndCap(p, LineCapRound);
     let (sn, cs) = deg.to_radians().sin_cos();

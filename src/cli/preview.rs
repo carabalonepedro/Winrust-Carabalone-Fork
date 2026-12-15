@@ -12,16 +12,19 @@ pub(crate) fn install_args(args: &[String]) -> Option<Result<Vec<&str>, ()>> {
     }
 
     let [command, rest @ ..] = args else { return Some(Err(())) };
-    let names: Vec<_> = rest.iter().map(String::as_str)
-        .filter(|arg| !matches!(*arg, "--dry-run" | "--json"))
-        .collect();
-    Some(if command == "install" && dry_run && json && !names.is_empty()
-        && names.iter().all(|name| !name.starts_with('-'))
-    {
-        Ok(names)
-    } else {
-        Err(())
-    })
+    let names: Vec<_> = rest.iter().map(String::as_str).filter(|arg| !matches!(*arg, "--dry-run" | "--json")).collect();
+    Some(
+        if command == "install"
+            && dry_run
+            && json
+            && !names.is_empty()
+            && names.iter().all(|name| !name.starts_with('-'))
+        {
+            Ok(names)
+        } else {
+            Err(())
+        },
+    )
 }
 
 pub(crate) fn json<'a>(components: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {

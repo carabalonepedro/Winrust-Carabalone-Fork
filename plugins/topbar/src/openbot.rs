@@ -18,13 +18,17 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
-        UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants, UIA_BoundingRectanglePropertyId},
+        UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants, UIA_BoundingRectanglePropertyId,
+        },
     },
     core::BSTR,
 };
 use windows_sys::Win32::{
     Foundation::CloseHandle,
-    System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+    System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    },
     UI::WindowsAndMessaging::*,
 };
 
@@ -162,11 +166,24 @@ unsafe fn read(ua: &IUIAutomation, window: isize, pill: &mut Option<(isize, IUIA
             if r.right <= r.left || r.bottom <= r.top {
                 continue;
             }
-            b = Some(b.map_or(r, |u| RECT { left: u.left.min(r.left), top: u.top.min(r.top), right: u.right.max(r.right), bottom: u.bottom.max(r.bottom) }));
+            b = Some(b.map_or(r, |u| RECT {
+                left: u.left.min(r.left),
+                top: u.top.min(r.top),
+                right: u.right.max(r.right),
+                bottom: u.bottom.max(r.bottom),
+            }));
         }
     }
-    let r = b.or_else(|| unsafe { e.CurrentBoundingRectangle() }.ok()).filter(|r| r.right > r.left && r.bottom > r.top)?;
-    Some(Peer { hwnd: window, left: r.left, top: r.top, right: r.right, bottom: r.bottom, idle: class.contains("dynamic-island-idle") })
+    let r =
+        b.or_else(|| unsafe { e.CurrentBoundingRectangle() }.ok()).filter(|r| r.right > r.left && r.bottom > r.top)?;
+    Some(Peer {
+        hwnd: window,
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        idle: class.contains("dynamic-island-idle"),
+    })
 }
 
 /// Chrome builds the page's accessibility tree on the first question, which can come back empty: the next poll asks again.
@@ -175,7 +192,9 @@ unsafe fn find_pill(ua: &IUIAutomation, window: isize) -> Option<IUIAutomationEl
         let root = ua.ElementFromHandle(HWND(window as _)).ok()?;
         let all = root.FindAll(TreeScope_Descendants, &ua.CreateTrueCondition().ok()?).ok()?;
         (0..all.Length().ok()?).filter_map(|i| all.GetElement(i).ok()).find(|e| {
-            e.CurrentClassName().ok().is_some_and(|c: BSTR| c.to_string().split_whitespace().any(|w| w == "openbot-dynamic-island"))
+            e.CurrentClassName()
+                .ok()
+                .is_some_and(|c: BSTR| c.to_string().split_whitespace().any(|w| w == "openbot-dynamic-island"))
         })
     }
 }
@@ -197,7 +216,9 @@ mod tests {
             let mut seen = None;
             for _ in 0..10 {
                 seen = read(&ua, w, &mut pill);
-                if seen.is_some() { break; }
+                if seen.is_some() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
             println!("{seen:?}");

@@ -78,7 +78,9 @@ fn find_pair(names: &WindowsLooks, themes: &[Theme]) -> Option<[Look; 2]> {
 }
 
 pub(super) fn windows_is_light() -> bool {
-    crate::reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme").unwrap_or(1) != 0
+    crate::reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme")
+        .unwrap_or(1)
+        != 0
 }
 
 pub(super) fn active() -> Option<Look> {

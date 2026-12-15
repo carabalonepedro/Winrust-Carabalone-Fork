@@ -1,4 +1,5 @@
 //! Windows side of the policy, and what the process gives up at start.
+use crate::session::{Ask, Session, clean};
 use std::{
     fs::{self, File, Metadata},
     io,
@@ -7,15 +8,17 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-use crate::session::{Ask, Session, clean};
 use windows_sys::Win32::{
     Globalization::GetUserDefaultUILanguage,
-    UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO, MessageBoxW},
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, GetDriveTypeW,
-        GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
     },
-    System::Threading::{ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessMitigationPolicy},
+    System::Threading::{
+        ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy,
+        ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessMitigationPolicy,
+    },
+    UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO, MessageBoxW},
 };
 
 pub fn fold(s: &str) -> String {
@@ -92,7 +95,11 @@ fn real(p: &Path, depth: u32) -> Option<PathBuf> {
         }
         let target = fs::read_link(&at).ok()?;
         // Windows resolves a relative target's `..` against the link's folder, by name: so is it resolved here
-        let next = if target.is_absolute() || target.has_root() { resolve(Path::new(""), &target) } else { resolve(at.parent()?, &target) };
+        let next = if target.is_absolute() || target.has_root() {
+            resolve(Path::new(""), &target)
+        } else {
+            resolve(at.parent()?, &target)
+        };
         let next = next.and_then(|n| plain(&n)).filter(|n| local_drive(n))?;
         at = real(&next, depth + 1)?;
     }
@@ -108,7 +115,9 @@ fn resolve(base: &Path, rel: &Path) -> Option<PathBuf> {
             Prefix(_) | RootDir => out.push(c),
             CurDir => {}
             ParentDir => {
-                if matches!(out.components().next_back(), None | Some(Prefix(_) | RootDir)) { return None; }
+                if matches!(out.components().next_back(), None | Some(Prefix(_) | RootDir)) {
+                    return None;
+                }
                 out.pop();
             }
             Normal(n) => out.push(n),
@@ -223,7 +232,9 @@ pub fn approver_service() -> io::Result<()> {
     for line in io::stdin().lines() {
         let q: serde_json::Value = serde_json::from_str(&line?).unwrap_or_default();
         std::thread::spawn(move || {
-            let yes = q["folder"].as_str().is_some_and(|f| ask(&format!("WSL: {}", clean(f, 1000)), &clean(q["reason"].as_str().unwrap_or(""), 300)));
+            let yes = q["folder"].as_str().is_some_and(|f| {
+                ask(&format!("WSL: {}", clean(f, 1000)), &clean(q["reason"].as_str().unwrap_or(""), 300))
+            });
             println!("{}", if yes { "yes" } else { "no" });
         });
     }
@@ -235,15 +246,32 @@ pub fn approver_service() -> io::Result<()> {
 fn ask(folder: &str, reason: &str) -> bool {
     let pt = unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x16;
     let (title, text) = if pt {
-        ("WinRust: pedido de acesso da IA", format!("A IA pede para LER esta pasta e tudo dentro dela:\n\n{folder}\n\nMotivo informado pela IA: {reason}\n\nO que ela ler será enviado ao modelo. A permissão vale até o fim desta sessão.\n\nPermitir?"))
+        (
+            "WinRust: pedido de acesso da IA",
+            format!(
+                "A IA pede para LER esta pasta e tudo dentro dela:\n\n{folder}\n\nMotivo informado pela IA: {reason}\n\nO que ela ler será enviado ao modelo. A permissão vale até o fim desta sessão.\n\nPermitir?"
+            ),
+        )
     } else {
-        ("WinRust: the AI asks for access", format!("The AI asks to READ this folder and everything in it:\n\n{folder}\n\nReason given by the AI: {reason}\n\nWhat it reads is sent to the model. The permission lasts until this session ends.\n\nAllow?"))
+        (
+            "WinRust: the AI asks for access",
+            format!(
+                "The AI asks to READ this folder and everything in it:\n\n{folder}\n\nReason given by the AI: {reason}\n\nWhat it reads is sent to the model. The permission lasts until this session ends.\n\nAllow?"
+            ),
+        )
     };
     let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (title, text) = (w(title), w(&text));
     loop {
         let t = Instant::now();
-        let r = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) };
+        let r = unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST,
+            )
+        };
         if r != IDYES || t.elapsed() > Duration::from_secs(1) {
             return r == IDYES;
         }
@@ -254,7 +282,8 @@ fn ask(folder: &str, reason: &str) -> bool {
 /// installed), or more hits than it tells. The caller filters: the index knows every file on the drive.
 pub fn index(dir: &Path, words: &str) -> Option<Vec<PathBuf>> {
     let s = winrust_common::search::ask(dir.to_str()?.chars().next()?, words)?.ok()?;
-    (!s.lines().any(|l| l.starts_with("... "))).then(|| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+    (!s.lines().any(|l| l.starts_with("... ")))
+        .then(|| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
 }
 
 #[cfg(test)]
@@ -276,7 +305,16 @@ mod tests {
         fs::create_dir_all(d.join("real")).unwrap();
         fs::write(d.join(r"real\f.txt"), "x").unwrap();
         let j = d.join("j");
-        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&j).arg(d.join("real")).output().unwrap().status.success());
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&j)
+                .arg(d.join("real"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         let was = std::env::current_dir().unwrap();
         std::env::set_current_dir(&j).unwrap();
         let got = real(&j.join("f.txt"), 0);
@@ -292,7 +330,14 @@ mod tests {
         let d = std::env::temp_dir().join(format!("wrmcp-chain-{}", std::process::id()));
         fs::create_dir_all(d.join(r"deep\inner")).unwrap();
         let mk = |link: &Path, to: &Path| {
-            let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(to).output().unwrap().status.success();
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .output()
+                .unwrap()
+                .status
+                .success();
             assert!(ok, "junction {link:?}");
         };
         // a -> deep\inner: a\.. is deep, not the folder a is written in
@@ -308,7 +353,9 @@ mod tests {
         let d = std::env::temp_dir().join(format!("wrmcp-links-{}", std::process::id()));
         fs::create_dir_all(d.join("real")).unwrap();
         // junctions need no privilege, unlike symbolic links
-        let junction = |name: &str, to: &str| std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join(name)).arg(to).output().unwrap();
+        let junction = |name: &str, to: &str| {
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join(name)).arg(to).output().unwrap()
+        };
         junction("ok", &d.join("real").to_string_lossy());
         junction("net", r"\\127.0.0.1\c$");
         let ok = local_links(&plain(&d.join(r"ok\x")).unwrap(), 0);
@@ -324,8 +371,21 @@ mod tests {
     #[test]
     fn unusual_path_forms_are_refused() {
         for p in [
-            r"\\server\share\a.txt", r"\\?\C:\work\a.txt", r"\\.\PhysicalDrive0", r"\\.\pipe\x", r"C:work\a.txt", r"work\a.txt", "", "C:",
-            r"C:\work\a.txt:stream", r"C:\work\a.txt::$DATA", r"C:\work\.ssh.\x", r"C:\work\AppData \x", "C:\\work\\a\0.txt", r"C:\work\*.txt", "//server/share",
+            r"\\server\share\a.txt",
+            r"\\?\C:\work\a.txt",
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\x",
+            r"C:work\a.txt",
+            r"work\a.txt",
+            "",
+            "C:",
+            r"C:\work\a.txt:stream",
+            r"C:\work\a.txt::$DATA",
+            r"C:\work\.ssh.\x",
+            r"C:\work\AppData \x",
+            "C:\\work\\a\0.txt",
+            r"C:\work\*.txt",
+            "//server/share",
             r"\\wsl.localhost\Ubuntu\etc\shadow",
         ] {
             assert!(well_formed(p).is_err(), "{p:?}");
@@ -335,6 +395,8 @@ mod tests {
 
     #[test]
     fn cloud_placeholders() {
-        assert!(cloud_attr(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) && cloud_attr(FILE_ATTRIBUTE_OFFLINE) && !cloud_attr(0x20));
+        assert!(
+            cloud_attr(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) && cloud_attr(FILE_ATTRIBUTE_OFFLINE) && !cloud_attr(0x20)
+        );
     }
 }

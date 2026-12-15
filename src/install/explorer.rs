@@ -1,8 +1,8 @@
 //! rust-explorer: the file manager that replaces Explorer as folder handler and (with rs-shell) as the shell.
 use crate::*;
 use windows_sys::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD,
-    RegCloseKey, RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD, RegCloseKey, RegDeleteValueW,
+    RegFlushKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 
 mod dword_snapshot;
@@ -38,7 +38,11 @@ const MISSING_AUTO_RESTART_BACKUP: Tr = Tr(
     "未备份 AutoRestartShell；已保留当前值",
 );
 pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
-pub(crate) const RX_FOLDERS: [&str; 3] = [r"HKCU\Software\Classes\Directory\shell\open", r"HKCU\Software\Classes\Folder\shell\open", r"HKCU\Software\Classes\Drive\shell\open"];
+pub(crate) const RX_FOLDERS: [&str; 3] = [
+    r"HKCU\Software\Classes\Directory\shell\open",
+    r"HKCU\Software\Classes\Folder\shell\open",
+    r"HKCU\Software\Classes\Drive\shell\open",
+];
 
 // The original DWORDs are saved in the installer's HKLM state key before changing them.
 const RX_SVCS: [(&str, u32); 5] = [("PcaSvc", 4), ("InventorySvc", 4), ("lfsvc", 4), ("cbdhsvc", 4), ("DoSvc", 3)];
@@ -59,8 +63,15 @@ fn trim_read((key, name): Dword<'_>) -> Result<Option<u32>, String> {
     let mut value = 0u32;
     let mut len = size_of::<u32>() as u32;
     let code = unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), value_name.as_ptr(), RRF_RT_REG_DWORD,
-            null_mut(), (&mut value as *mut u32).cast(), &mut len)
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut len,
+        )
     };
     match code {
         ERROR_SUCCESS if len == size_of::<u32>() as u32 => Ok(Some(value)),
@@ -75,14 +86,14 @@ fn trim_write((key, name): Dword<'_>, value: u32) -> Result<(), String> {
     let value_name = wide(name);
     let mut handle = null_mut();
     // Open an existing key so a removed service is not recreated during uninstall.
-    let code = unsafe {
-        RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut handle)
-    };
+    let code =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut handle) };
     if code != ERROR_SUCCESS {
         return Err(trim_registry_error(key, name, code));
     }
     let bytes = value.to_le_bytes();
-    let mut code = unsafe { RegSetValueExW(handle, value_name.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), bytes.len() as u32) };
+    let mut code =
+        unsafe { RegSetValueExW(handle, value_name.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), bytes.len() as u32) };
     if code == ERROR_SUCCESS && key == RX_STATE {
         // The backup and the service setting are in different hives. Persist the backup first.
         code = unsafe { RegFlushKey(handle) };
@@ -92,7 +103,9 @@ fn trim_write((key, name): Dword<'_>, value: u32) -> Result<(), String> {
         return Err(trim_registry_error(key, name, code));
     }
     if trim_read((key, name))? != Some(value) {
-        return Err(tf!("{key}: не удалось подтвердить запись {name}", "{key}: could not verify the write to {name}", ja: "{key}: {name} への書き込みを確認できませんでした", pt: "{key}: não foi possível verificar a gravação em {name}", zh: "{key}：无法确认对 {name} 的写入", es: "{key}: no se pudo verificar la escritura en {name}", de: "{key}: Schreibvorgang auf {name} konnte nicht überprüft werden", fr: "{key} : impossible de vérifier l’écriture de {name}", tr: "{key}: yazma işlemi tamamlanamadı {name}", tw: "{key}：無法驗證寫入至 {name} 的結果"));
+        return Err(
+            tf!("{key}: не удалось подтвердить запись {name}", "{key}: could not verify the write to {name}", ja: "{key}: {name} への書き込みを確認できませんでした", pt: "{key}: não foi possível verificar a gravação em {name}", zh: "{key}：无法确认对 {name} 的写入", es: "{key}: no se pudo verificar la escritura en {name}", de: "{key}: Schreibvorgang auf {name} konnte nicht überprüft werden", fr: "{key} : impossible de vérifier l’écriture de {name}", tr: "{key}: yazma işlemi tamamlanamadı {name}", tw: "{key}：無法驗證寫入至 {name} 的結果"),
+        );
     }
     Ok(())
 }
@@ -106,7 +119,9 @@ fn saved_service_state(name: &str) -> Result<Option<ServiceState>, String> {
 fn write_service_start(name: &str, start: u32) -> Result<(), String> {
     change_start(name, start)?;
     if trim_read((&svc_key(name), "Start"))? != Some(start) {
-        return Err(tf!("{name}: не удалось подтвердить тип запуска", "{name}: could not verify the startup mode", es: "{name}: no se pudo comprobar el tipo de inicio", de: "{name}: Starttyp konnte nicht überprüft werden", fr: "{name} : impossible de vérifier le mode de démarrage", tr: "{name}: başlangıç modu doğrulanamadı", tw: "{name}：無法驗證啟動模式"));
+        return Err(
+            tf!("{name}: не удалось подтвердить тип запуска", "{name}: could not verify the startup mode", es: "{name}: no se pudo comprobar el tipo de inicio", de: "{name}: Starttyp konnte nicht überprüft werden", fr: "{name} : impossible de vérifier le mode de démarrage", tr: "{name}: başlangıç modu doğrulanamadı", tw: "{name}：無法驗證啟動模式"),
+        );
     }
     Ok(())
 }
@@ -165,12 +180,18 @@ fn restore_service_setting(name: &str) -> Result<bool, String> {
         }
         Ok(false)
     };
-    restore_start_and_state(start, state, needs_temporary_enable, |start| {
-        if trim_read((&key, "Start"))? != Some(start) {
-            write_service_start(name, start)?;
-        }
-        Ok(())
-    }, |state| ensure_state(name, state))?;
+    restore_start_and_state(
+        start,
+        state,
+        needs_temporary_enable,
+        |start| {
+            if trim_read((&key, "Start"))? != Some(start) {
+                write_service_start(name, start)?;
+            }
+            Ok(())
+        },
+        |state| ensure_state(name, state),
+    )?;
     Ok(true)
 }
 
@@ -187,16 +208,18 @@ fn apply_service_trim() {
     for (name, start) in RX_SVCS.into_iter().filter(|(name, _)| !NO_LONGER_TRIMMED.contains(name)) {
         soft(name, apply_service_setting(name, start));
     }
-    soft(SPLIT_VALUE, backup_and_set((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE),
-        0x4000000, trim_read, trim_write).map(|_| ()));
+    soft(
+        SPLIT_VALUE,
+        backup_and_set((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE), 0x4000000, trim_read, trim_write).map(|_| ()),
+    );
 }
 
 fn restore_service_trim() -> Result<(), String> {
     let mut restored = false;
     let mut errors = Vec::new();
-    for result in RX_SVCS.into_iter().map(|(name, _)| restore_service_setting(name))
-        .chain(std::iter::once_with(|| restore((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE), trim_read, trim_write)))
-    {
+    for result in RX_SVCS.into_iter().map(|(name, _)| restore_service_setting(name)).chain(std::iter::once_with(|| {
+        restore((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE), trim_read, trim_write)
+    })) {
         match result {
             Ok(saved) => restored |= saved,
             Err(e) => errors.push(e),
@@ -249,8 +272,15 @@ fn folder_string(subkey: &str, name: &str) -> Result<folder_backup::RegistryStri
     let mut data = vec![0u16; 32_767];
     let mut bytes = (data.len() * size_of::<u16>()) as u32;
     let code = unsafe {
-        RegGetValueW(HKEY_USERS, wide(subkey).as_ptr(), value_name.as_ptr(), RRF_RT_REG_SZ, null_mut(),
-            data.as_mut_ptr().cast(), &mut bytes)
+        RegGetValueW(
+            HKEY_USERS,
+            wide(subkey).as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut bytes,
+        )
     };
     let key = format!(r"HKU\{subkey}");
     let label = if name.is_empty() { "(Default)" } else { name };
@@ -285,14 +315,16 @@ fn clear_folder_binding(sid: &str, verb: &str) -> Result<(), String> {
     let key = i18n::reg::for_user(verb, sid);
     run("reg", &["delete", &key, "/f"])?;
     if folder_verb_exists(sid, verb)? {
-        return Err(tf!("{key}: не удалось удалить текущую привязку", "{key}: could not remove the current binding", ja: "{key}: 現在の関連付けを削除できませんでした", pt: "{key}: não foi possível remover a associação atual", zh: "{key}：无法删除当前关联", es: "{key}: no se pudo quitar la asociación actual", de: "{key}: Die aktuelle Zuordnung konnte nicht entfernt werden", fr: "{key} : impossible de supprimer l’association actuelle", tr: "{key}: mevcut bağlamayı kaldıramadı", tw: "{key}：無法移除目前的關聯"));
+        return Err(
+            tf!("{key}: не удалось удалить текущую привязку", "{key}: could not remove the current binding", ja: "{key}: 現在の関連付けを削除できませんでした", pt: "{key}: não foi possível remover a associação atual", zh: "{key}：无法删除当前关联", es: "{key}: no se pudo quitar la asociación actual", de: "{key}: Die aktuelle Zuordnung konnte nicht entfernt werden", fr: "{key} : impossible de supprimer l’association actuelle", tr: "{key}: mevcut bağlamayı kaldıramadı", tw: "{key}：無法移除目前的關聯"),
+        );
     }
     Ok(())
 }
 
 fn staged_folder_backup(backup: &Path) -> Result<PathBuf, String> {
-    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?.as_nanos();
+    let timestamp =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
     Ok(backup.with_extension(format!("stage-{}-{timestamp}.reg", std::process::id())))
 }
 
@@ -300,8 +332,11 @@ fn export_folder_binding(verb: &str, backup: &Path) -> Result<(), String> {
     let staging = staged_folder_backup(backup)?;
     let result = (|| {
         run("reg", &["export", verb, &staging.display().to_string(), "/y"])?;
-        fs::OpenOptions::new().write(true).open(&staging)
-            .and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&staging)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| e.to_string())?;
         // Publish a complete export and never overwrite the first copy.
         match fs::hard_link(&staging, backup) {
             Ok(()) => Ok(()),
@@ -329,14 +364,17 @@ fn restore_folder_binding(sid: &str, verb: &str, backup: &Path) -> Result<(), St
         sid,
         verb.strip_prefix("HKCU\\").expect("per-user folder binding"),
         |data| {
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&staging).map_err(|e| e.to_string())?;
+            let mut f =
+                fs::OpenOptions::new().write(true).create_new(true).open(&staging).map_err(|e| e.to_string())?;
             f.write_all(&data).map_err(|e| e.to_string())
         },
         || clear_folder_binding(sid, verb),
         |()| {
             run("reg", &["import", &staging.display().to_string()])?;
             if !folder_verb_exists(sid, verb)? {
-                return Err(tf!("{verb}: привязка не найдена после импорта", "{verb}: binding missing after import", ja: "{verb}: インポート後に関連付けが見つかりませんでした", pt: "{verb}: associação ausente após a importação", zh: "{verb}：导入后未找到关联", es: "{verb}: falta la asociación después de importar", de: "{verb}: Zuordnung nach dem Import nicht gefunden", fr: "{verb} : association manquante après l’importation", tr: "{verb}: bağlamadan sonra içeri aktarma kayıp", tw: "{verb}：匯入後找不到關聯"));
+                return Err(
+                    tf!("{verb}: привязка не найдена после импорта", "{verb}: binding missing after import", ja: "{verb}: インポート後に関連付けが見つかりませんでした", pt: "{verb}: associação ausente após a importação", zh: "{verb}：导入后未找到关联", es: "{verb}: falta la asociación después de importar", de: "{verb}: Zuordnung nach dem Import nicht gefunden", fr: "{verb} : association manquante après l’importation", tr: "{verb}: bağlamadan sonra içeri aktarma kayıp", tw: "{verb}：匯入後找不到關聯"),
+                );
             }
             Ok(())
         },
@@ -347,8 +385,11 @@ fn restore_folder_binding(sid: &str, verb: &str, backup: &Path) -> Result<(), St
 
 fn restore_folder_bindings() -> Result<(), String> {
     let sid = &init()?.sid;
-    let errors: Vec<_> = RX_FOLDERS.iter().enumerate()
-        .filter_map(|(i, verb)| restore_folder_binding(sid, verb, &rx_folders_bak(i)).err()).collect();
+    let errors: Vec<_> = RX_FOLDERS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, verb)| restore_folder_binding(sid, verb, &rx_folders_bak(i)).err())
+        .collect();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
@@ -372,15 +413,16 @@ fn remove_dword((key, name): Dword<'_>) -> Result<(), String> {
         return Err(trim_registry_error(key, name, code));
     }
     if trim_read((key, name))?.is_some() {
-        return Err(tf!("{key}: не удалось подтвердить удаление {name}", "{key}: could not verify the deletion of {name}", es: "{key}: no se pudo comprobar la eliminación de {name}", de: "{key}: Löschen von {name} konnte nicht überprüft werden", fr: "{key} : impossible de vérifier la suppression de {name}", tr: "{key}: silme işlemi doğrulanamadı {name}", tw: "{key}：無法驗證 {name} 的刪除結果"));
+        return Err(
+            tf!("{key}: не удалось подтвердить удаление {name}", "{key}: could not verify the deletion of {name}", es: "{key}: no se pudo comprobar la eliminación de {name}", de: "{key}: Löschen von {name} konnte nicht überprüft werden", fr: "{key} : impossible de vérifier la suppression de {name}", tr: "{key}: silme işlemi doğrulanamadı {name}", tw: "{key}：無法驗證 {name} 的刪除結果"),
+        );
     }
     Ok(())
 }
 
 pub(crate) fn rx_installed() -> bool {
     // An interrupted or damaged installation can still have registry changes to undo.
-    rx_dir().join("rust-explorer.exe").is_file()
-        || !matches!(AUTO_RESTART_SHELL.load(trim_read), Ok(None))
+    rx_dir().join("rust-explorer.exe").is_file() || !matches!(AUTO_RESTART_SHELL.load(trim_read), Ok(None))
 }
 
 pub(crate) fn rx_install() -> Result<(), String> {
@@ -432,13 +474,30 @@ pub(crate) fn rx_install() -> Result<(), String> {
         }
         // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
         // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
-        let task = format!("{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4) | Out-Null", task_user(), sh.display());
+        let task = format!(
+            "{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4) | Out-Null",
+            task_user(),
+            sh.display()
+        );
         let task_ok = run("powershell", &["-NoProfile", "-Command", &task]).is_ok();
         if task_ok {
             let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
         } else {
             WARN.lock().unwrap().push(t!("задача rs-overlay не создана: запуск через Run, с задержкой Windows", "rs-overlay task was not created: it starts via Run, with a Windows startup delay", ja: "rs-overlay タスクを作成できませんでした: Windows の起動遅延付きで Run 経由で起動します", pt: "a tarefa rs-overlay não foi criada: ela inicia pelo Run, com o atraso de inicialização do Windows", zh: "rs-overlay 计划任务未创建：它将通过 Run 启动，会有 Windows 启动延迟", es: "no se creó la tarea rs-overlay: se inicia mediante Run, con el retraso de inicio de Windows", de: "Aufgabe rs-overlay wurde nicht erstellt: Sie startet über Run, mit Windows-Startverzögerung", fr: "la tâche rs-overlay n’a pas été créée : elle démarre via Run, avec un délai au démarrage de Windows", tr: "rs-overlay görevi oluşturulmadı: Bu görev, “Çalıştır” üzerinden başlatılıyor ve Windows’un açılışında bir gecikme yaşanıyor", tw: "未建立 rs-overlay 排程工作：它將透過 Run 機碼啟動，並會有 Windows 啟動延遲").into());
-            run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f"])?;
+            run(
+                "reg",
+                &[
+                    "add",
+                    RUN_KEY,
+                    "/v",
+                    "rs-overlay",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &format!("\"{}\" --overlay", sh.display()),
+                    "/f",
+                ],
+            )?;
         }
         // on by default, but an update keeps the user's choice: turning it off in the gear menu must survive a reinstall
         if first_setup || winrust_common::reg::get_dword(RX_SWITCH, "ReplaceExplorer").is_none() {
@@ -454,13 +513,19 @@ pub(crate) fn rx_install() -> Result<(), String> {
             remove_dword(RX_SETUP_PENDING)?;
         }
         // the bar's Start panel and the search list Start Menu shortcuts only: without one rust-explorer has no entry (and no icon) there
-        soft(t!("ярлык «Rust Explorer» в меню Пуск не создан", "Start menu shortcut 'Rust Explorer' was not created", ja: "スタート メニューのショートカット「Rust Explorer」を作成できませんでした", pt: "O atalho 'Rust Explorer' do menu Iniciar não foi criado", zh: "开始菜单快捷方式「Rust Explorer」未创建", es: "no se creó el acceso directo «Rust Explorer» del menú Inicio", de: "Die Startmenü-Verknüpfung „Rust Explorer“ wurde nicht erstellt", fr: "le raccourci « Rust Explorer » du menu Démarrer n’a pas été créé", tr: "Başlat menüsünde 'Rust Explorer' oluşturamadım", tw: "未建立「開始」功能表捷徑「Rust Explorer」"), shortcut(&start_lnk("Rust Explorer"), &fm, ""));
+        soft(
+            t!("ярлык «Rust Explorer» в меню Пуск не создан", "Start menu shortcut 'Rust Explorer' was not created", ja: "スタート メニューのショートカット「Rust Explorer」を作成できませんでした", pt: "O atalho 'Rust Explorer' do menu Iniciar não foi criado", zh: "开始菜单快捷方式「Rust Explorer」未创建", es: "no se creó el acceso directo «Rust Explorer» del menú Inicio", de: "Die Startmenü-Verknüpfung „Rust Explorer“ wurde nicht erstellt", fr: "le raccourci « Rust Explorer » du menu Démarrer n’a pas été créé", tr: "Başlat menüsünde 'Rust Explorer' oluşturamadım", tw: "未建立「開始」功能表捷徑「Rust Explorer」"),
+            shortcut(&start_lnk("Rust Explorer"), &fm, ""),
+        );
         // Start it now, with the user's normal token. The logon task does exactly that (the user's limited token, --overlay);
         // `explorer.exe <shortcut>` is only the fallback: with Explorer not the shell it shows "File system error
         // (-2147219195)" instead of opening the shortcut.
         let lnk = rx_lnk();
         let _ = fs::create_dir_all(lnk.parent().unwrap());
-        soft(t!("overlay не запущен сейчас: он стартует при следующем входе", "overlay is not running now: it starts at the next logon", ja: "オーバーレイは現在動作していません: 次回のログオン時に起動します", pt: "o overlay não está em execução agora: ele inicia no próximo logon", zh: "rs-overlay 当前未运行：它会在下次登录时启动", es: "el overlay no está en marcha ahora: se iniciará en el próximo inicio de sesión", de: "overlay läuft derzeit nicht: Es startet bei der nächsten Anmeldung", fr: "la surcouche n’est pas active pour le moment : elle démarrera à la prochaine ouverture de session", tr: "Arayüz şuan çalışmıyor:bir sonraki açışında belki gözükür", tw: "overlay 目前未執行：它將在下次登入時啟動"), shortcut(&lnk, &sh, "--overlay"));
+        soft(
+            t!("overlay не запущен сейчас: он стартует при следующем входе", "overlay is not running now: it starts at the next logon", ja: "オーバーレイは現在動作していません: 次回のログオン時に起動します", pt: "o overlay não está em execução agora: ele inicia no próximo logon", zh: "rs-overlay 当前未运行：它会在下次登录时启动", es: "el overlay no está en marcha ahora: se iniciará en el próximo inicio de sesión", de: "overlay läuft derzeit nicht: Es startet bei der nächsten Anmeldung", fr: "la surcouche n’est pas active pour le moment : elle démarrera à la prochaine ouverture de session", tr: "Arayüz şuan çalışmıyor:bir sonraki açışında belki gözükür", tw: "overlay 目前未執行：它將在下次登入時啟動"),
+            shortcut(&lnk, &sh, "--overlay"),
+        );
         if !(task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
             let _ = Command::new("explorer.exe").arg(&lnk).spawn();
         }
@@ -485,7 +550,8 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     }
     let service_restore = restore_service_trim();
     // Windows may restart its shell again; our hooks off; then the shell back, unelevated, only if none is running
-    if !AUTO_RESTART_SHELL.restore(trim_read, trim_write, remove_dword)? && rx_dir().join("rust-explorer.exe").is_file() {
+    if !AUTO_RESTART_SHELL.restore(trim_read, trim_write, remove_dword)? && rx_dir().join("rust-explorer.exe").is_file()
+    {
         WARN.lock().unwrap().push(MISSING_AUTO_RESTART_BACKUP.get().into());
     }
     let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);

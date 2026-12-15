@@ -22,15 +22,25 @@ fn default_rust_link(exe: &str, installed: &std::path::Path) -> bool {
         return true;
     }
     [("LOCALAPPDATA", r"plugin-launcher\bin\rust-explorer.exe"), ("ProgramFiles", r"topbar\rust-explorer.exe")]
-        .iter().any(|(base, path)| std::env::var_os(base).is_some_and(|base| key(&PathBuf::from(base).join(path).to_string_lossy()) == exe))
+        .iter()
+        .any(|(base, path)| {
+            std::env::var_os(base).is_some_and(|base| key(&PathBuf::from(base).join(path).to_string_lossy()) == exe)
+        })
 }
 
 /// The pin's icon can point at Explorer even for an unrelated namespace target. Read the actual
 /// target for explicit executable links; the stock namespace shortcut has a known AUMID.
-pub(super) unsafe fn is_alias(link: Option<&[u16]>, exe: &str, args: &str, id: &str, installed: &std::path::Path) -> bool {
-    args.trim().is_empty() && (default_rust_link(exe, installed)
-        || (id.eq_ignore_ascii_case(EXPLORER_AUMID) && (exe.is_empty() || windows_explorer(exe)))
-        || (windows_explorer(exe) && link.is_none_or(|lnk| link_path(lnk).is_some_and(|p| windows_explorer(&p)))))
+pub(super) unsafe fn is_alias(
+    link: Option<&[u16]>,
+    exe: &str,
+    args: &str,
+    id: &str,
+    installed: &std::path::Path,
+) -> bool {
+    args.trim().is_empty()
+        && (default_rust_link(exe, installed)
+            || (id.eq_ignore_ascii_case(EXPLORER_AUMID) && (exe.is_empty() || windows_explorer(exe)))
+            || (windows_explorer(exe) && link.is_none_or(|lnk| link_path(lnk).is_some_and(|p| windows_explorer(&p)))))
 }
 
 unsafe fn link_path(lnk: &[u16]) -> Option<String> {
@@ -108,9 +118,13 @@ mod tests {
             let disabled = load_pin_files(files.clone(), None, false);
             assert_eq!(disabled.len(), 3);
             assert!(disabled.iter().all(|p| !p.file_manager));
-            for p in enabled.into_iter().chain(unpinned).chain(disabled) { DestroyIcon(p.icon); }
+            for p in enabled.into_iter().chain(unpinned).chain(disabled) {
+                DestroyIcon(p.icon);
+            }
             windows::Win32::System::Com::CoUninitialize();
-            for f in files { std::fs::remove_file(f).unwrap(); }
+            for f in files {
+                std::fs::remove_file(f).unwrap();
+            }
         }
         std::fs::remove_dir(dir).unwrap();
     }

@@ -118,70 +118,91 @@ fn start(what: &str, done: impl FnOnce() + Send + 'static, job: impl FnOnce() ->
 
 /// Looks for updates.
 pub fn check(done: impl FnOnce() + Send + 'static) {
-    start(t!("Поиск обновлений…", "Checking for updates…", ja: "更新プログラムを確認しています…", pt: "Verificando atualizações…", zh: "正在检查更新…", es: "Buscando actualizaciones…", de: "Suche nach Updates …", fr: "Recherche de mises à jour…", tr: "Güncellemeler denetleniyor…", tw: "正在檢查更新…"), done, || match session().and_then(|s| search(&s)) {
-        Ok(c) => {
-            let t = list(&c);
-            let n = available(&t);
-            let note = if t.is_empty() {
-                t!("Обновлений нет: установлены все", "You're up to date", ja: "最新の状態です", pt: "Você está atualizado", zh: "已安装所有更新", es: "Estás al día", de: "Sie sind auf dem neuesten Stand", fr: "Votre système est à jour", tr: "Her şey güncel", tw: "您的裝置已是最新狀態").into()
-            } else {
-                tf!("Найдено обновлений: {}", "Updates found: {}", ja: "見つかった更新プログラム: {}", pt: "Atualizações encontradas: {}", zh: "找到更新：{}", es: "Actualizaciones encontradas: {}", de: "Gefundene Updates: {}", fr: "Mises à jour trouvées : {}", tr: "Bulunan güncellemeler: {}", tw: "找到更新：{}", n) + &if n < t.len() { tf!(", необязательных: {}", ", optional: {}", ja: "、オプション: {}", pt: ", opcionais: {}", zh: "，可选：{}", t.len() - n) } else { String::new() }
-            };
-            with(|s| {
-                s.picked.retain(|p| t.iter().any(|f| f.optional && &f.id == p)); // a pick survives a new search
-                s.found = Some(t);
-            });
-            note
-        }
-        Err(e) => tf!("Не удалось проверить: {}", "Could not check: {}", ja: "確認できませんでした: {}", pt: "Não foi possível verificar: {}", zh: "无法检查：{}", es: "No se pudo comprobar: {}", de: "Prüfung nicht möglich: {}", fr: "Impossible de rechercher les mises à jour : {}", tr: "Denetlenemedi: {}", tw: "無法檢查：{}", err_text(&e)),
-    });
+    start(
+        t!("Поиск обновлений…", "Checking for updates…", ja: "更新プログラムを確認しています…", pt: "Verificando atualizações…", zh: "正在检查更新…", es: "Buscando actualizaciones…", de: "Suche nach Updates …", fr: "Recherche de mises à jour…", tr: "Güncellemeler denetleniyor…", tw: "正在檢查更新…"),
+        done,
+        || match session().and_then(|s| search(&s)) {
+            Ok(c) => {
+                let t = list(&c);
+                let n = available(&t);
+                let note = if t.is_empty() {
+                    t!("Обновлений нет: установлены все", "You're up to date", ja: "最新の状態です", pt: "Você está atualizado", zh: "已安装所有更新", es: "Estás al día", de: "Sie sind auf dem neuesten Stand", fr: "Votre système est à jour", tr: "Her şey güncel", tw: "您的裝置已是最新狀態").into()
+                } else {
+                    tf!("Найдено обновлений: {}", "Updates found: {}", ja: "見つかった更新プログラム: {}", pt: "Atualizações encontradas: {}", zh: "找到更新：{}", es: "Actualizaciones encontradas: {}", de: "Gefundene Updates: {}", fr: "Mises à jour trouvées : {}", tr: "Bulunan güncellemeler: {}", tw: "找到更新：{}", n)
+                        + &if n < t.len() {
+                            tf!(", необязательных: {}", ", optional: {}", ja: "、オプション: {}", pt: ", opcionais: {}", zh: "，可选：{}", t.len() - n)
+                        } else {
+                            String::new()
+                        }
+                };
+                with(|s| {
+                    s.picked.retain(|p| t.iter().any(|f| f.optional && &f.id == p)); // a pick survives a new search
+                    s.found = Some(t);
+                });
+                note
+            }
+            Err(e) => {
+                tf!("Не удалось проверить: {}", "Could not check: {}", ja: "確認できませんでした: {}", pt: "Não foi possível verificar: {}", zh: "无法检查：{}", es: "No se pudo comprobar: {}", de: "Prüfung nicht möglich: {}", fr: "Impossible de rechercher les mises à jour : {}", tr: "Denetlenemedi: {}", tw: "無法檢查：{}", err_text(&e))
+            }
+        },
+    );
 }
 
 /// Downloads and installs the updates Windows would install by itself (`picked` false), or the optional ones picked.
 pub fn install(picked: bool, done: impl FnOnce() + Send + 'static) {
     let ids = state().picked;
-    start(t!("Загрузка и установка обновлений…", "Downloading and installing updates…", ja: "更新プログラムをダウンロードしてインストールしています…", pt: "Baixando e instalando atualizações…", zh: "正在下载并安装更新…", es: "Descargando e instalando actualizaciones…", de: "Updates werden heruntergeladen und installiert …", fr: "Téléchargement et installation des mises à jour…", tr: "Güncellemeler indiriliyor ve yükleniyor…", tw: "正在下載並安裝更新…"), done, move || {
-        let wanted = |f: &Found| if picked { f.optional && ids.contains(&f.id) } else { !f.optional };
-        let mut done_ids = Vec::new();
-        let mut run = || -> windows::core::Result<String> {
-            unsafe {
-                let s = session()?;
-                let all = search(&s)?;
-                let found: IUpdateCollection = CoCreateInstance(&UpdateCollection, None, CLSCTX_INPROC_SERVER)?;
-                for i in 0..all.Count()? {
-                    let u = all.get_Item(i)?;
-                    if let Some(f) = describe(&u).filter(|f| wanted(f)) {
-                        if !u.EulaAccepted()?.as_bool() {
-                            u.AcceptEula()?;
+    start(
+        t!("Загрузка и установка обновлений…", "Downloading and installing updates…", ja: "更新プログラムをダウンロードしてインストールしています…", pt: "Baixando e instalando atualizações…", zh: "正在下载并安装更新…", es: "Descargando e instalando actualizaciones…", de: "Updates werden heruntergeladen und installiert …", fr: "Téléchargement et installation des mises à jour…", tr: "Güncellemeler indiriliyor ve yükleniyor…", tw: "正在下載並安裝更新…"),
+        done,
+        move || {
+            let wanted = |f: &Found| if picked { f.optional && ids.contains(&f.id) } else { !f.optional };
+            let mut done_ids = Vec::new();
+            let mut run = || -> windows::core::Result<String> {
+                unsafe {
+                    let s = session()?;
+                    let all = search(&s)?;
+                    let found: IUpdateCollection = CoCreateInstance(&UpdateCollection, None, CLSCTX_INPROC_SERVER)?;
+                    for i in 0..all.Count()? {
+                        let u = all.get_Item(i)?;
+                        if let Some(f) = describe(&u).filter(|f| wanted(f)) {
+                            if !u.EulaAccepted()?.as_bool() {
+                                u.AcceptEula()?;
+                            }
+                            found.Add(&u)?;
+                            done_ids.push(f.id);
                         }
-                        found.Add(&u)?;
-                        done_ids.push(f.id);
                     }
-                }
-                if found.Count()? == 0 {
-                    return Ok(t!("Нечего устанавливать", "Nothing to install", ja: "インストールするものはありません", pt: "Nada para instalar", zh: "没有要安装的内容").into());
-                }
-                let d = s.CreateUpdateDownloader()?;
-                d.SetUpdates(&found)?;
-                d.Download()?;
-                let inst = s.CreateUpdateInstaller()?;
-                inst.SetUpdates(&found)?;
-                let r = inst.Install()?;
-                Ok(if r.RebootRequired()?.as_bool() { t!("Установлено. Нужна перезагрузка", "Installed. Restart to finish", ja: "インストールしました。完了するには再起動してください", pt: "Instalado. Reinicie para concluir", zh: "安装完成，需要重启", es: "Instaladas. Reinicia para terminar", de: "Installiert. Neustart zum Abschließen", fr: "Installation terminée. Redémarrez pour terminer", tr: "Yüklendi. Tamamlamak için yeniden başlat", tw: "已安裝。請重新啟動以完成更新").into() } else { t!("Обновления установлены", "Updates installed", ja: "更新プログラムをインストールしました", pt: "Atualizações instaladas", zh: "更新已安装", es: "Actualizaciones instaladas", de: "Updates installiert", fr: "Mises à jour installées", tr: "Güncellemeler yüklendi", tw: "更新已安裝").into() })
-            }
-        };
-        let r = run();
-        match r {
-            Ok(m) => {
-                with(|s| {
-                    if let Some(f) = s.found.as_mut() {
-                        f.retain(|f| !done_ids.contains(&f.id));
+                    if found.Count()? == 0 {
+                        return Ok(t!("Нечего устанавливать", "Nothing to install", ja: "インストールするものはありません", pt: "Nada para instalar", zh: "没有要安装的内容").into());
                     }
-                    s.picked.retain(|p| !done_ids.contains(p));
-                });
-                m
+                    let d = s.CreateUpdateDownloader()?;
+                    d.SetUpdates(&found)?;
+                    d.Download()?;
+                    let inst = s.CreateUpdateInstaller()?;
+                    inst.SetUpdates(&found)?;
+                    let r = inst.Install()?;
+                    Ok(if r.RebootRequired()?.as_bool() {
+                        t!("Установлено. Нужна перезагрузка", "Installed. Restart to finish", ja: "インストールしました。完了するには再起動してください", pt: "Instalado. Reinicie para concluir", zh: "安装完成，需要重启", es: "Instaladas. Reinicia para terminar", de: "Installiert. Neustart zum Abschließen", fr: "Installation terminée. Redémarrez pour terminer", tr: "Yüklendi. Tamamlamak için yeniden başlat", tw: "已安裝。請重新啟動以完成更新").into()
+                    } else {
+                        t!("Обновления установлены", "Updates installed", ja: "更新プログラムをインストールしました", pt: "Atualizações instaladas", zh: "更新已安装", es: "Actualizaciones instaladas", de: "Updates installiert", fr: "Mises à jour installées", tr: "Güncellemeler yüklendi", tw: "更新已安裝").into()
+                    })
+                }
+            };
+            let r = run();
+            match r {
+                Ok(m) => {
+                    with(|s| {
+                        if let Some(f) = s.found.as_mut() {
+                            f.retain(|f| !done_ids.contains(&f.id));
+                        }
+                        s.picked.retain(|p| !done_ids.contains(p));
+                    });
+                    m
+                }
+                Err(e) => {
+                    tf!("Не удалось установить: {}", "Could not install: {}", ja: "インストールできませんでした: {}", pt: "Não foi possível instalar: {}", zh: "无法安装：{}", es: "No se pudo instalar: {}", de: "Installation nicht möglich: {}", fr: "Impossible d’installer les mises à jour : {}", tr: "Yüklenemedi: {}", tw: "無法安裝：{}", err_text(&e))
+                }
             }
-            Err(e) => tf!("Не удалось установить: {}", "Could not install: {}", ja: "インストールできませんでした: {}", pt: "Não foi possível instalar: {}", zh: "无法安装：{}", es: "No se pudo instalar: {}", de: "Installation nicht möglich: {}", fr: "Impossible d’installer les mises à jour : {}", tr: "Yüklenemedi: {}", tw: "無法安裝：{}", err_text(&e)),
-        }
-    });
+        },
+    );
 }

@@ -13,8 +13,10 @@ use windows::{
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use winrust_common::{t, tf};
 
-const EXTS: [&str; 16] = ["mp3", "wav", "wma", "m4a", "aac", "flac", "ogg", "opus", "mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "3gp"];
-const FILTER: &str = "Media|*.mp3;*.wav;*.wma;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.mp4;*.m4v;*.mkv;*.avi;*.wmv;*.mov;*.webm;*.3gp|*.*|*.*|";
+const EXTS: [&str; 16] =
+    ["mp3", "wav", "wma", "m4a", "aac", "flac", "ogg", "opus", "mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "3gp"];
+const FILTER: &str =
+    "Media|*.mp3;*.wav;*.wma;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.mp4;*.m4v;*.mkv;*.avi;*.wmv;*.mov;*.webm;*.3gp|*.*|*.*|";
 const TBM_GETPOS: u32 = WM_USER;
 const TBM_SETPOS: u32 = WM_USER + 5;
 const TBM_SETRANGEMAX: u32 = WM_USER + 8;
@@ -49,24 +51,33 @@ pub fn srt(text: &str) -> Vec<Cue> {
     };
     let plain = |l: &str| {
         let mut tag = false;
-        l.chars().filter(|&c| {
-            tag |= c == '<' || c == '{';
-            let keep = !tag;
-            tag &= c != '>' && c != '}';
-            keep
-        }).collect::<String>()
+        l.chars()
+            .filter(|&c| {
+                tag |= c == '<' || c == '{';
+                let keep = !tag;
+                tag &= c != '>' && c != '}';
+                keep
+            })
+            .collect::<String>()
     };
-    text.replace('\r', "").split("\n\n").filter_map(|block| {
-        let mut lines = block.lines().skip_while(|l| !l.contains("-->"));
-        let (a, b) = lines.next()?.split_once("-->")?;
-        let body = lines.map(plain).collect::<Vec<_>>().join("\r\n");
-        Some((time(a)?, time(b.split_whitespace().next()?)?, body))
-    }).collect()
+    text.replace('\r', "")
+        .split("\n\n")
+        .filter_map(|block| {
+            let mut lines = block.lines().skip_while(|l| !l.contains("-->"));
+            let (a, b) = lines.next()?.split_once("-->")?;
+            let body = lines.map(plain).collect::<Vec<_>>().join("\r\n");
+            Some((time(a)?, time(b.split_whitespace().next()?)?, body))
+        })
+        .collect()
 }
 
 /// The entries of an .m3u list; relative ones start at the list's folder.
 pub fn m3u(text: &str, dir: &Path) -> Vec<PathBuf> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://")).map(|l| dir.join(l)).collect()
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://"))
+        .map(|l| dir.join(l))
+        .collect()
 }
 
 fn ctl_h(i: usize) -> HWND {
@@ -83,7 +94,11 @@ fn is_media(p: &Path) -> bool {
 
 /// The media files of a folder, sorted.
 fn folder_of(file: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = file.parent().and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    let mut files: Vec<PathBuf> = file
+        .parent()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .map(|r| r.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
     files.retain(|f| is_media(f));
     files.sort_by_key(|f| f.to_string_lossy().to_lowercase());
     files
@@ -108,7 +123,16 @@ fn open(h: HWND, p: PathBuf) {
     }
     let url = w(&p.display().to_string());
     let mut new = None;
-    let r = unsafe { MFPCreateMediaPlayer(PCWSTR(url.as_ptr()), true, MFP_OPTION_NONE, None, Some(windows::Win32::Foundation::HWND(ctl_h(0).cast())), Some(&mut new)) };
+    let r = unsafe {
+        MFPCreateMediaPlayer(
+            PCWSTR(url.as_ptr()),
+            true,
+            MFP_OPTION_NONE,
+            None,
+            Some(windows::Win32::Foundation::HWND(ctl_h(0).cast())),
+            Some(&mut new),
+        )
+    };
     if let Err(e) = r {
         return info(h, &format!("{}: {e}", p.display()));
     }
@@ -147,7 +171,12 @@ fn item(id: usize) -> HWND {
 fn set_list(files: Vec<PathBuf>) {
     send(item(PLAYLIST), LB_RESETCONTENT, 0, 0);
     for f in &files {
-        send(item(PLAYLIST), LB_ADDSTRING, 0, w(&f.file_name().unwrap_or_default().to_string_lossy()).as_ptr() as isize);
+        send(
+            item(PLAYLIST),
+            LB_ADDSTRING,
+            0,
+            w(&f.file_name().unwrap_or_default().to_string_lossy()).as_ptr() as isize,
+        );
     }
     LIST.set(files);
 }
@@ -166,7 +195,9 @@ fn load_subs(p: &Path) {
 
 /// Several files make a playlist of their own; one .m3u is read as a list; one file brings its folder.
 fn open_all(h: HWND, mut files: Vec<PathBuf>) {
-    if files.len() == 1 && files[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8")) {
+    if files.len() == 1
+        && files[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+    {
         let dir = files[0].parent().map(Path::to_path_buf).unwrap_or_default();
         files = read_text(&files[0]).map(|t| m3u(&t, &dir)).unwrap_or_default();
         files.retain(|f| is_media(f));
@@ -225,7 +256,15 @@ fn fullscreen(h: HWND, on: bool) {
         } else if let Some((r, menu)) = FULL.take() {
             SetWindowLongPtrW(h, GWL_STYLE, style | WS_OVERLAPPEDWINDOW as isize);
             SetMenu(h, menu as HMENU);
-            SetWindowPos(h, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOZORDER);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER,
+            );
         }
     }
     for i in 1..8 {
@@ -280,7 +319,11 @@ fn position_and_duration(p: &IMFPMediaPlayer) -> (i64, i64) {
 
 pub fn clock(ticks: i64) -> String {
     let s = ticks / TICKS;
-    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 fn tick(h: HWND) {
@@ -290,7 +333,8 @@ fn tick(h: HWND) {
     if len > 0 && !DRAG.get() {
         send(ctl_h(1), TBM_SETPOS, 1, (pos * 1000 / len) as isize);
     }
-    let line = SUBS.with_borrow(|s| s.iter().find(|c| c.0 <= pos && pos < c.1).map(|c| c.2.clone())).unwrap_or_default();
+    let line =
+        SUBS.with_borrow(|s| s.iter().find(|c| c.0 <= pos && pos < c.1).map(|c| c.2.clone())).unwrap_or_default();
     if text(item(SUBTITLE)) != line {
         set_text(item(SUBTITLE), &line);
     }
@@ -303,7 +347,13 @@ fn tick(h: HWND) {
             WAIT.set(WAIT.get() + 1);
             if WAIT.get() > 20 {
                 WAIT.set(0);
-                info(h, &tf!("Не получается воспроизвести этот файл (нет кодека?)", "This file cannot be played (missing codec?)"));
+                info(
+                    h,
+                    &tf!(
+                        "Не получается воспроизвести этот файл (нет кодека?)",
+                        "This file cannot be played (missing codec?)"
+                    ),
+                );
             }
         }
     } else if len > 0 && pos >= len - TICKS / 4 && state(&p) == MFP_MEDIAPLAYER_STATE_STOPPED {
@@ -340,12 +390,33 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             ctl(h, "LISTBOX", "", WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32, 0, PLAYLIST);
             let sub = ctl(h, "STATIC", "", 1 /* SS_CENTER */ | 0x80 /* SS_NOPREFIX */, 0, SUBTITLE);
             send(sub, WM_SETFONT, font("Segoe UI", 16) as usize, 1);
-            menu(h, &[
-                (t!("Файл", "File"), &[(3, t!("Открыть…\tCtrl+O", "Open…\tCtrl+O")), (20, t!("Сохранить список…", "Save playlist…"))]),
-                (t!("Вид", "View"), &[(21, t!("Во весь экран\tF11", "Full screen\tF11")), (22, t!("Список воспроизведения\tL", "Playlist\tL"))]),
-                (t!("Скорость", "Speed"), &[(30, "0.5×"), (31, "0.75×"), (32, "1×"), (33, "1.25×"), (34, "1.5×"), (35, "2×")]),
-                (t!("Субтитры", "Subtitles"), &[(23, t!("Загрузить .srt…", "Load .srt…")), (24, t!("Выключить", "Off"))]),
-            ]);
+            menu(
+                h,
+                &[
+                    (
+                        t!("Файл", "File"),
+                        &[
+                            (3, t!("Открыть…\tCtrl+O", "Open…\tCtrl+O")),
+                            (20, t!("Сохранить список…", "Save playlist…")),
+                        ],
+                    ),
+                    (
+                        t!("Вид", "View"),
+                        &[
+                            (21, t!("Во весь экран\tF11", "Full screen\tF11")),
+                            (22, t!("Список воспроизведения\tL", "Playlist\tL")),
+                        ],
+                    ),
+                    (
+                        t!("Скорость", "Speed"),
+                        &[(30, "0.5×"), (31, "0.75×"), (32, "1×"), (33, "1.25×"), (34, "1.5×"), (35, "2×")],
+                    ),
+                    (
+                        t!("Субтитры", "Subtitles"),
+                        &[(23, t!("Загрузить .srt…", "Load .srt…")), (24, t!("Выключить", "Off"))],
+                    ),
+                ],
+            );
             unsafe {
                 DragAcceptFiles(h, 1);
                 SetTimer(h, 1, 250, None);
@@ -412,7 +483,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let mut b = vec![0u16; 32768];
             let count = unsafe { DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0) };
             let files = (0..count)
-                .filter_map(|i| (unsafe { DragQueryFileW(drop, i, b.as_mut_ptr(), b.len() as u32) } > 0).then(|| from_w(&b).into()))
+                .filter_map(|i| {
+                    (unsafe { DragQueryFileW(drop, i, b.as_mut_ptr(), b.len() as u32) } > 0).then(|| from_w(&b).into())
+                })
                 .collect();
             unsafe { DragFinish(drop) };
             open_all(h, files);
@@ -436,7 +509,19 @@ pub fn run(path: Option<PathBuf>) {
     if let Some(p) = path {
         open_all(h, vec![p]);
     }
-    crate::gui::run(h, &[(false, VK_SPACE, 5), (true, b'O' as u16, 3), (false, VK_PRIOR, 4), (false, VK_NEXT, 6), (false, VK_F11, 21), (false, b'F' as u16, 21), (false, VK_ESCAPE, 25), (false, b'L' as u16, 22)]);
+    crate::gui::run(
+        h,
+        &[
+            (false, VK_SPACE, 5),
+            (true, b'O' as u16, 3),
+            (false, VK_PRIOR, 4),
+            (false, VK_NEXT, 6),
+            (false, VK_F11, 21),
+            (false, b'F' as u16, 21),
+            (false, VK_ESCAPE, 25),
+            (false, b'L' as u16, 22),
+        ],
+    );
 }
 
 #[cfg(test)]
@@ -445,8 +530,13 @@ mod tests {
 
     #[test]
     fn reads_subrip() {
-        let cues = srt("1\r\n00:00:01,500 --> 00:00:02,000\r\n<i>Привет</i>\r\n{\\an8}мир\r\n\r\nbroken\r\n\r\n2\r\n01:00:00.000 --> 01:00:01.000 X1:10\r\nb");
-        assert_eq!(cues, [(15 * TICKS / 10, 2 * TICKS, "Привет\r\nмир".to_string()), (3600 * TICKS, 3601 * TICKS, "b".to_string())]);
+        let cues = srt(
+            "1\r\n00:00:01,500 --> 00:00:02,000\r\n<i>Привет</i>\r\n{\\an8}мир\r\n\r\nbroken\r\n\r\n2\r\n01:00:00.000 --> 01:00:01.000 X1:10\r\nb",
+        );
+        assert_eq!(
+            cues,
+            [(15 * TICKS / 10, 2 * TICKS, "Привет\r\nмир".to_string()), (3600 * TICKS, 3601 * TICKS, "b".to_string())]
+        );
         assert!(srt("9999999999999999999:00:00,000 --> 1,0").is_empty());
     }
 

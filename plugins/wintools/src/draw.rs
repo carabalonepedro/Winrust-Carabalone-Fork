@@ -12,7 +12,24 @@ pub struct Font(pub HFONT);
 impl Font {
     pub fn new(face: &str, pt: i32, weight: i32) -> Self {
         let height = -px(pt) * 4 / 3;
-        Font(unsafe { CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, w(face).as_ptr()) })
+        Font(unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                w(face).as_ptr(),
+            )
+        })
     }
 }
 
@@ -94,7 +111,9 @@ pub fn icon(dc: HDC, x: i32, y: i32, size: i32) {
 
 /// What is drawn on `c`: the style's own ink on the accent, else black or white, whichever reads.
 pub fn on(c: u32) -> u32 {
-    if c == pal().accent { return winrust_common::style::on_accent(); }
+    if c == pal().accent {
+        return winrust_common::style::on_accent();
+    }
     let (r, g, b) = (c & 255, (c >> 8) & 255, (c >> 16) & 255);
     if r * 299 + g * 587 + b * 114 > 150_000 { 0 } else { 0xFF_FFFF }
 }
@@ -143,7 +162,12 @@ pub fn inside(r: &RECT, (x, y): (i32, i32)) -> bool {
 
 /// Asks for WM_MOUSELEAVE once the pointer leaves `h`.
 pub fn track_leave(h: HWND) {
-    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+    let mut t = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: h,
+        dwHoverTime: 0,
+    };
     unsafe { TrackMouseEvent(&mut t) };
 }
 

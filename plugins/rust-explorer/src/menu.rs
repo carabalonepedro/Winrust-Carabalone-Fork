@@ -2,8 +2,15 @@
 //! without replacing Shell command IDs or taking over extension-owned items and submenus.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::ui::{fill, font, pal, sc, text, ui_face};
-use std::{cell::{Cell, RefCell}, ptr};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
+use std::{
+    cell::{Cell, RefCell},
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    UI::{Controls::*, WindowsAndMessaging::*},
+};
 
 #[repr(C)]
 struct Entry {
@@ -32,9 +39,32 @@ unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked:
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn insert_as(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU, off: bool) {
+unsafe fn insert_as(
+    m: HMENU,
+    id: usize,
+    label: &str,
+    glyph: &'static str,
+    checked: bool,
+    sep: bool,
+    sub: HMENU,
+    off: bool,
+) {
     let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
-    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, shell: false, default: false, bitmap: ptr::null_mut(), checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null(), off });
+    let mut e = Box::new(Entry {
+        msaa_sig: 0xAA0D_F00D,
+        msaa_len: label.len() as u32 - 1,
+        msaa_text: ptr::null(),
+        label,
+        glyph,
+        checked,
+        shell: false,
+        default: false,
+        bitmap: ptr::null_mut(),
+        checkmarks: [ptr::null_mut(); 2],
+        sep,
+        sub: !sub.is_null(),
+        off,
+    });
     e.msaa_text = e.label.as_ptr();
     let mut mi: MENUITEMINFOW = std::mem::zeroed();
     mi.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -96,17 +126,17 @@ pub struct Popup {
 }
 
 impl Popup {
-    pub fn new(menu: HMENU) -> Self { Self { menu, brush: None } }
+    pub fn new(menu: HMENU) -> Self {
+        Self { menu, brush: None }
+    }
 
     pub unsafe fn apply_shell_theme(&mut self) {
         let bg = CreateSolidBrush(pal().bg);
-        if bg.is_null() { return; }
-        let info = MENUINFO {
-            cbSize: size_of::<MENUINFO>() as u32,
-            fMask: MIM_BACKGROUND,
-            hbrBack: bg,
-            ..Default::default()
-        };
+        if bg.is_null() {
+            return;
+        }
+        let info =
+            MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND, hbrBack: bg, ..Default::default() };
         if SetMenuInfo(self.menu, &info) != 0 {
             self.brush = Some(bg);
             SHELL_ROOT.set(self.menu);
@@ -116,7 +146,9 @@ impl Popup {
     }
 }
 
-pub fn themed_shell_active() -> bool { !SHELL_ROOT.get().is_null() }
+pub fn themed_shell_active() -> bool {
+    !SHELL_ROOT.get().is_null()
+}
 
 impl Drop for Popup {
     fn drop(&mut self) {
@@ -127,30 +159,55 @@ impl Drop for Popup {
                 ITEMS.with_borrow_mut(Vec::clear);
             }
         }
-        if SHELL_ROOT.get() == self.menu { SHELL_ROOT.set(ptr::null_mut()); }
+        if SHELL_ROOT.get() == self.menu {
+            SHELL_ROOT.set(ptr::null_mut());
+        }
     }
 }
 
 /// Called after the Shell's WM_INITMENUPOPUP so it can finish the menu before we restyle its ordinary rows.
 pub unsafe fn init_shell_popup(m: HMENU) {
-    if m.is_null() || m != SHELL_ROOT.get() { return; }
+    if m.is_null() || m != SHELL_ROOT.get() {
+        return;
+    }
     for pos in 0..GetMenuItemCount(m).max(0) as u32 {
         let mut mi = MENUITEMINFOW {
             cbSize: size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING | MIIM_BITMAP | MIIM_CHECKMARKS,
+            fMask: MIIM_FTYPE
+                | MIIM_ID
+                | MIIM_DATA
+                | MIIM_STATE
+                | MIIM_SUBMENU
+                | MIIM_STRING
+                | MIIM_BITMAP
+                | MIIM_CHECKMARKS,
             ..Default::default()
         };
-        if GetMenuItemInfoW(m, pos, 1, &mut mi) == 0 { continue; }
+        if GetMenuItemInfoW(m, pos, 1, &mut mi) == 0 {
+            continue;
+        }
         // Only restyle standard rows. Owner-draw, extension data, and callback bitmaps stay with their owner.
-        if mi.fType & (MFT_OWNERDRAW | MFT_BITMAP) != 0 || mi.dwItemData != 0 { continue; }
+        if mi.fType & (MFT_OWNERDRAW | MFT_BITMAP) != 0 || mi.dwItemData != 0 {
+            continue;
+        }
         let bitmaps = [mi.hbmpItem, mi.hbmpChecked, mi.hbmpUnchecked];
-        if bitmaps.into_iter().any(|b| !b.is_null() && bitmap_info(b).is_none()) { continue; }
+        if bitmaps.into_iter().any(|b| !b.is_null() && bitmap_info(b).is_none()) {
+            continue;
+        }
         let sep = mi.fType & MFT_SEPARATOR != 0;
-        if !sep && mi.cch == 0 { continue; }
+        if !sep && mi.cch == 0 {
+            continue;
+        }
         let mut label = vec![0; mi.cch as usize + 1];
-        if !sep && GetMenuStringW(m, pos, label.as_mut_ptr(), label.len() as i32, MF_BYPOSITION) == 0 { continue; }
-        let e = Box::new(Entry { off: false,
-            msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: label.as_ptr(), label,
+        if !sep && GetMenuStringW(m, pos, label.as_mut_ptr(), label.len() as i32, MF_BYPOSITION) == 0 {
+            continue;
+        }
+        let e = Box::new(Entry {
+            off: false,
+            msaa_sig: 0xAA0D_F00D,
+            msaa_len: label.len() as u32 - 1,
+            msaa_text: label.as_ptr(),
+            label,
             glyph: match mi.wID {
                 crate::MENU_ZIP => "\u{E8B7}",
                 crate::MENU_EXTRACT => "\u{E896}",
@@ -160,10 +217,13 @@ pub unsafe fn init_shell_popup(m: HMENU) {
                 crate::MENU_CODE => "\u{E943}",
                 _ => "",
             },
-            checked: false, shell: true, default: mi.fState & MFS_DEFAULT != 0,
+            checked: false,
+            shell: true,
+            default: mi.fState & MFS_DEFAULT != 0,
             bitmap: mi.hbmpItem,
             checkmarks: [mi.hbmpUnchecked, mi.hbmpChecked],
-            sep, sub: !mi.hSubMenu.is_null(),
+            sep,
+            sub: !mi.hSubMenu.is_null(),
         });
         mi.fMask = MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP;
         mi.fType |= MFT_OWNERDRAW;
@@ -198,7 +258,9 @@ fn accelerator(label: &[u16]) -> Option<u16> {
     while let Some(c) = chars.next() {
         if c == b'&' as u16 {
             let key = chars.next()?;
-            if key != b'&' as u16 { return Some(key); }
+            if key != b'&' as u16 {
+                return Some(key);
+            }
         }
     }
     None
@@ -210,19 +272,35 @@ pub unsafe fn menu_char(m: HMENU, pressed: u16) -> Option<LRESULT> {
     let mut hi = None;
     let mut hits = Vec::new();
     for pos in 0..GetMenuItemCount(m).max(0) as u32 {
-        let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_DATA | MIIM_STATE, ..Default::default() };
-        if GetMenuItemInfoW(m, pos, 1, &mut mi) == 0 { continue; }
-        if mi.fState & MFS_HILITE != 0 { hi = Some(pos); }
-        if mi.fState & MFS_DISABLED != 0 { continue; }
+        let mut mi = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA | MIIM_STATE,
+            ..Default::default()
+        };
+        if GetMenuItemInfoW(m, pos, 1, &mut mi) == 0 {
+            continue;
+        }
+        if mi.fState & MFS_HILITE != 0 {
+            hi = Some(pos);
+        }
+        if mi.fState & MFS_DISABLED != 0 {
+            continue;
+        }
         let Some(e) = ours(ODT_MENU, mi.dwItemData) else { continue };
-        if e.shell && accelerator(parts(e).0).and_then(|c| char::from_u32(c as u32)).and_then(|c| c.to_lowercase().next()) == Some(key) {
+        if e.shell
+            && accelerator(parts(e).0).and_then(|c| char::from_u32(c as u32)).and_then(|c| c.to_lowercase().next())
+                == Some(key)
+        {
             hits.push(pos);
         }
     }
     match hits.as_slice() {
         [] => None,
         [pos] => Some((pos | MNC_EXECUTE << 16) as LRESULT),
-        _ => { let p = hits.iter().find(|&&p| hi.is_none_or(|hi| p > hi)).unwrap_or(&hits[0]); Some((p | MNC_SELECT << 16) as LRESULT) }
+        _ => {
+            let p = hits.iter().find(|&&p| hi.is_none_or(|hi| p > hi)).unwrap_or(&hits[0]);
+            Some((p | MNC_SELECT << 16) as LRESULT)
+        }
     }
 }
 
@@ -238,9 +316,24 @@ unsafe fn bitmap_icon(dc: HDC, bitmap: HBITMAP, r: RECT) {
     let (w, h) = (b.bmWidth.min(sc(18)), b.bmHeight.min(sc(18)));
     let (x, y) = ((r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
     if b.bmBitsPixel == 32 {
-        AlphaBlend(dc, x, y, w, h, src, 0, 0, b.bmWidth, b.bmHeight, BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8,
-        });
+        AlphaBlend(
+            dc,
+            x,
+            y,
+            w,
+            h,
+            src,
+            0,
+            0,
+            b.bmWidth,
+            b.bmHeight,
+            BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            },
+        );
     } else {
         StretchBlt(dc, x, y, w, h, src, 0, 0, b.bmWidth, b.bmHeight, SRCCOPY);
     }
@@ -290,17 +383,28 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
         return true;
     }
     if di.itemState & ODS_SELECTED != 0 && !e.off {
-        fill(dc, RECT { left: r.left + sc(4), top: r.top + sc(1), right: r.right - sc(4), bottom: r.bottom - sc(1) }, pal().hover, sc(8));
+        fill(
+            dc,
+            RECT { left: r.left + sc(4), top: r.top + sc(1), right: r.right - sc(4), bottom: r.bottom - sc(1) },
+            pal().hover,
+            sc(8),
+        );
     }
     let disabled = di.itemState & (ODS_GRAYED | ODS_DISABLED) != 0;
     let (label, shortcut) = parts(e);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (f_txt, f_glyph) = (font(14, if e.default { 600 } else { 400 }, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT);
+    let (f_txt, f_glyph) = (
+        font(14, if e.default { 600 } else { 400 }, ui_face()) as HFONT,
+        font(15, 400, winrust_common::style::icon_face()) as HFONT,
+    );
     let old = SelectObject(dc, f_glyph);
     let ink = if e.off { winrust_common::style::mix(pal().bg, pal().dim, 0.55) } else { pal().text };
     let icon = RECT { left: r.left + sc(12), right: r.left + sc(36), ..r };
-    if !e.bitmap.is_null() { bitmap_icon(dc, e.bitmap, icon); }
-    else { text(dc, e.glyph, icon, if e.off { ink } else { pal().dim }, DT_CENTER); }
+    if !e.bitmap.is_null() {
+        bitmap_icon(dc, e.bitmap, icon);
+    } else {
+        text(dc, e.glyph, icon, if e.off { ink } else { pal().dim }, DT_CENTER);
+    }
     let right = RECT { left: r.right - sc(32), right: r.right - sc(8), ..r };
     let checked = e.checked || di.itemState & ODS_CHECKED != 0;
     let checkmark = e.checkmarks[checked as usize];
@@ -310,19 +414,48 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     } else if checked {
         text(dc, "\u{E73E}", if e.sub || !shortcut.is_empty() { icon } else { right }, pal().accent, DT_CENTER);
     }
-    if e.sub { text(dc, "\u{E76C}", right, pal().dim, DT_CENTER); }
+    if e.sub {
+        text(dc, "\u{E76C}", right, pal().dim, DT_CENTER);
+    }
 
     SelectObject(dc, f_txt);
     let mut bounds = RECT { left: r.left + sc(44), right: r.right - sc(30), ..r };
     if !shortcut.is_empty() {
         let mut sr = bounds;
         SetTextColor(dc, pal().dim);
-        winrust_common::text::draw_text(dc, shortcut.as_ptr(), shortcut.len() as i32, &mut sr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        winrust_common::text::draw_text(
+            dc,
+            shortcut.as_ptr(),
+            shortcut.len() as i32,
+            &mut sr,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
         bounds.right -= label_width(dc, shortcut) + sc(12);
     }
-    SetTextColor(dc, if e.off { ink } else if disabled { pal().dim } else { pal().text });
-    let prefix = if !e.shell { DT_NOPREFIX } else if di.itemState & ODS_NOACCEL != 0 { DT_HIDEPREFIX } else { 0 };
-    winrust_common::text::draw_text(dc, label.as_ptr(), label.len() as i32, &mut bounds, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix);
+    SetTextColor(
+        dc,
+        if e.off {
+            ink
+        } else if disabled {
+            pal().dim
+        } else {
+            pal().text
+        },
+    );
+    let prefix = if !e.shell {
+        DT_NOPREFIX
+    } else if di.itemState & ODS_NOACCEL != 0 {
+        DT_HIDEPREFIX
+    } else {
+        0
+    };
+    winrust_common::text::draw_text(
+        dc,
+        label.as_ptr(),
+        label.len() as i32,
+        &mut bounds,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix,
+    );
     SelectObject(dc, old);
     DeleteObject(f_txt);
     DeleteObject(f_glyph);
@@ -331,7 +464,6 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     }
     true
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -348,7 +480,9 @@ mod tests {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_STRING,
                 fState: MFS_DEFAULT | MFS_CHECKED,
-                wID: 12, dwTypeData: label.as_mut_ptr(), ..Default::default()
+                wID: 12,
+                dwTypeData: label.as_mut_ptr(),
+                ..Default::default()
             };
             assert_ne!(InsertMenuItemW(m, 0, 1, &flags), 0);
 
@@ -363,7 +497,9 @@ mod tests {
             let callback = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_FTYPE | MIIM_ID | MIIM_BITMAP | MIIM_STRING,
-                wID: 16, hbmpItem: HBMMENU_CALLBACK, dwTypeData: label.as_mut_ptr(),
+                wID: 16,
+                hbmpItem: HBMMENU_CALLBACK,
+                dwTypeData: label.as_mut_ptr(),
                 ..Default::default()
             };
             assert_ne!(InsertMenuItemW(m, 2, 1, &callback), 0);

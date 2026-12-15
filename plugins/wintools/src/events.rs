@@ -76,15 +76,26 @@ fn show() {
     set_text(ctl_h(2), "");
     send(ctl_h(1), WM_SETREDRAW, 0, 0);
     let rows: Vec<usize> = EVENTS.with_borrow(|v| {
-        v.iter().enumerate().filter(|(_, e)| needle.is_empty() || e.xml.to_lowercase().contains(&needle)).map(|(i, _)| i).collect()
+        v.iter()
+            .enumerate()
+            .filter(|(_, e)| needle.is_empty() || e.xml.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
     });
     for &i in &rows {
         let Some(cells) = EVENTS.with_borrow(|v| {
             v.get(i).map(|e| {
                 let field = |tag, attr| field(&e.xml, tag, attr).unwrap_or("").to_string();
-                [level(&field("Level", None)).to_string(), local_time(&field("TimeCreated", Some("SystemTime"))), e.provider.clone(), field("EventID", None)]
+                [
+                    level(&field("Level", None)).to_string(),
+                    local_time(&field("TimeCreated", Some("SystemTime"))),
+                    e.provider.clone(),
+                    field("EventID", None),
+                ]
             })
-        }) else { continue };
+        }) else {
+            continue;
+        };
         row(ctl_h(1), &cells.each_ref().map(String::as_str));
     }
     send(ctl_h(1), WM_SETREDRAW, 1, 0);
@@ -101,7 +112,15 @@ fn export(h: HWND, query: &str) -> bool {
     let mut tmp = to.clone().into_os_string();
     tmp.push(format!(".{}.evtx", std::process::id()));
     let log = channel();
-    let ok = unsafe { EvtExportLog(0, w(&log).as_ptr(), w(query).as_ptr(), w(&tmp.to_string_lossy()).as_ptr(), EvtExportLogChannelPath) } != 0
+    let ok = unsafe {
+        EvtExportLog(
+            0,
+            w(&log).as_ptr(),
+            w(query).as_ptr(),
+            w(&tmp.to_string_lossy()).as_ptr(),
+            EvtExportLogChannelPath,
+        )
+    } != 0
         && std::fs::rename(&tmp, &to).is_ok();
     if !ok {
         let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
@@ -113,7 +132,10 @@ fn export(h: HWND, query: &str) -> bool {
 
 fn clear_log(h: HWND) {
     let log = channel();
-    let ask = tf!("Очистить журнал «{log}»? Сначала сохраните его копию: без неё журнал не очищается.", "Clear the '{log}' log? Save a copy first: without one it is not cleared.");
+    let ask = tf!(
+        "Очистить журнал «{log}»? Сначала сохраните его копию: без неё журнал не очищается.",
+        "Clear the '{log}' log? Save a copy first: without one it is not cleared."
+    );
     // the copy holds everything, whatever the level filter says
     if !confirm(h, &ask) || !export(h, "*") {
         return;
@@ -132,7 +154,10 @@ fn ctl_h(i: usize) -> HWND {
 /// The first `<tag ...>` element: its attribute `attr`, or its text when `attr` is None.
 pub fn field<'a>(xml: &'a str, tag: &str, attr: Option<&str>) -> Option<&'a str> {
     let open = format!("<{tag}");
-    let at = xml.match_indices(&open).map(|m| m.0 + open.len()).find(|&i| matches!(xml.as_bytes().get(i), Some(b' ' | b'>' | b'/')))?;
+    let at = xml
+        .match_indices(&open)
+        .map(|m| m.0 + open.len())
+        .find(|&i| matches!(xml.as_bytes().get(i), Some(b' ' | b'>' | b'/')))?;
     let rest = &xml[at..];
     let end = rest.find('>')?;
     match attr {
@@ -149,7 +174,16 @@ pub fn field<'a>(xml: &'a str, tag: &str, attr: Option<&str>) -> Option<&'a str>
 fn local_time(s: &str) -> String {
     let n: Vec<u16> = s.split(['-', 'T', ':', '.', 'Z']).filter_map(|p| p.parse().ok()).take(6).collect();
     let [y, mo, d, h, mi, sec] = n[..] else { return s.to_string() };
-    let utc = SYSTEMTIME { wYear: y, wMonth: mo, wDayOfWeek: 0, wDay: d, wHour: h, wMinute: mi, wSecond: sec, wMilliseconds: 0 };
+    let utc = SYSTEMTIME {
+        wYear: y,
+        wMonth: mo,
+        wDayOfWeek: 0,
+        wDay: d,
+        wHour: h,
+        wMinute: mi,
+        wSecond: sec,
+        wMilliseconds: 0,
+    };
     let (mut ft, mut l): (FILETIME, SYSTEMTIME) = unsafe { std::mem::zeroed() };
     unsafe {
         if SystemTimeToFileTime(&utc, &mut ft) == 0 || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut l) == 0 {
@@ -189,7 +223,18 @@ fn message(e: &Evt) -> String {
             let mut used = 0;
             EvtFormatMessage(meta, e.h, 0, 0, null(), EvtFormatMessageEvent, 0, null_mut(), &mut used);
             let mut b = vec![0u16; used as usize + 1];
-            let ok = used > 0 && EvtFormatMessage(meta, e.h, 0, 0, null(), EvtFormatMessageEvent, b.len() as u32, b.as_mut_ptr(), &mut used) != 0;
+            let ok = used > 0
+                && EvtFormatMessage(
+                    meta,
+                    e.h,
+                    0,
+                    0,
+                    null(),
+                    EvtFormatMessageEvent,
+                    b.len() as u32,
+                    b.as_mut_ptr(),
+                    &mut used,
+                ) != 0;
             EvtClose(meta);
             if ok {
                 return format!("{}\n\n{}", from_w(&b), e.xml);
@@ -205,7 +250,8 @@ fn load(h: HWND) {
     clear(ctl_h(1));
     set_text(ctl_h(2), "");
     EVENTS.set(Vec::new());
-    let q = unsafe { EvtQuery(0, w(log).as_ptr(), w(query()).as_ptr(), EvtQueryChannelPath | EvtQueryReverseDirection) };
+    let q =
+        unsafe { EvtQuery(0, w(log).as_ptr(), w(query()).as_ptr(), EvtQueryChannelPath | EvtQueryReverseDirection) };
     if q == 0 {
         let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
         return os_error(h, log, code); // Security needs administrator
@@ -238,12 +284,37 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             send(level, CB_SETCURSEL, 0, 0);
             let search = ctl(h, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 5);
-            send(search, EM_SETCUEBANNER, 1, w(t!("Поиск: источник, код, текст", "Search: source, id, text")).as_ptr() as isize);
+            send(
+                search,
+                EM_SETCUEBANNER,
+                1,
+                w(t!("Поиск: источник, код, текст", "Search: source, id, text")).as_ptr() as isize,
+            );
             send(combo, CB_SETCURSEL, 0, 0);
-            let list = list(h, 2, &[(t!("Уровень", "Level"), 130), (t!("Время", "Time"), 150), (t!("Источник", "Source"), 340), (t!("Код", "ID"), 70)]);
+            let list = list(
+                h,
+                2,
+                &[
+                    (t!("Уровень", "Level"), 130),
+                    (t!("Время", "Time"), 150),
+                    (t!("Источник", "Source"), 340),
+                    (t!("Код", "ID"), 70),
+                ],
+            );
             let text = ctl(h, "EDIT", "", WS_VSCROLL | (ES_MULTILINE | ES_READONLY) as u32, WS_EX_CLIENTEDGE, 3);
             CTL.set([combo as isize, list as isize, text as isize, level as isize, search as isize]);
-            menu(h, &[(t!("Действие", "Action"), &[(2, t!("Обновить\tF5", "Refresh\tF5")), (6, t!("Экспорт в .evtx…", "Export as .evtx…")), (7, t!("Очистить журнал…", "Clear log…")), (3, t!("Перезапустить от администратора", "Restart as administrator"))])]);
+            menu(
+                h,
+                &[(
+                    t!("Действие", "Action"),
+                    &[
+                        (2, t!("Обновить\tF5", "Refresh\tF5")),
+                        (6, t!("Экспорт в .evtx…", "Export as .evtx…")),
+                        (7, t!("Очистить журнал…", "Clear log…")),
+                        (3, t!("Перезапустить от администратора", "Restart as administrator")),
+                    ],
+                )],
+            );
         }
         WM_SIZE => {
             let (cx, cy) = client(h);

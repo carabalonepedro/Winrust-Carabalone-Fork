@@ -1,10 +1,10 @@
 //! Keys on the left, values on the right. Every change asks or takes explicit input; every delete is backed up to .reg first.
 //! HKLM needs "run as administrator" (the File menu restarts elevated).
 use crate::{gui::*, regsearch::Search};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::cell::{Cell, RefCell};
 use std::os::windows::process::CommandExt;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::System::Registry::*;
 use winrust_common::{reg, t, tf};
 
@@ -86,7 +86,23 @@ fn readable(path: &str) -> String {
 }
 
 fn kind(ty: u32) -> &'static str {
-    ["REG_NONE", "REG_SZ", "REG_EXPAND_SZ", "REG_BINARY", "REG_DWORD", "REG_DWORD_BIG_ENDIAN", "REG_LINK", "REG_MULTI_SZ", "REG_RESOURCE_LIST", "REG_FULL_RESOURCE_DESCRIPTOR", "REG_RESOURCE_REQUIREMENTS_LIST", "REG_QWORD"].get(ty as usize).copied().unwrap_or("?")
+    [
+        "REG_NONE",
+        "REG_SZ",
+        "REG_EXPAND_SZ",
+        "REG_BINARY",
+        "REG_DWORD",
+        "REG_DWORD_BIG_ENDIAN",
+        "REG_LINK",
+        "REG_MULTI_SZ",
+        "REG_RESOURCE_LIST",
+        "REG_FULL_RESOURCE_DESCRIPTOR",
+        "REG_RESOURCE_REQUIREMENTS_LIST",
+        "REG_QWORD",
+    ]
+    .get(ty as usize)
+    .copied()
+    .unwrap_or("?")
 }
 
 fn units(b: &[u8]) -> Vec<u16> {
@@ -183,7 +199,10 @@ fn find(h: HWND, ask: bool) {
     }
     if ask || SEARCH.with_borrow(Option::is_none) {
         let last = NEEDLE.with_borrow(Clone::clone);
-        let Some(needle) = prompt(h, t!("Найти в реестре", "Find in the registry"), &last).filter(|s| !s.is_empty()) else { return };
+        let Some(needle) = prompt(h, t!("Найти в реестре", "Find in the registry"), &last).filter(|s| !s.is_empty())
+        else {
+            return;
+        };
         NEEDLE.set(needle.clone());
         SEARCH.set(Some(Search::new(&needle, rest_of_registry())));
     }
@@ -232,7 +251,11 @@ fn go_to(path: &str, value: Option<&str>) {
 }
 
 fn reg_exe(args: &[&std::ffi::OsStr]) -> bool {
-    std::process::Command::new("reg.exe").args(args).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success())
+    std::process::Command::new("reg.exe")
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn export(h: HWND) {
@@ -251,7 +274,11 @@ fn export(h: HWND) {
 
 fn import(h: HWND) {
     let Some(file) = open_file(h, "*.reg|*.reg|") else { return };
-    let ask = tf!("Добавить в реестр содержимое файла? Он может изменить что угодно.\n{}", "Add this file to the registry? It can change anything.\n{}", file.display());
+    let ask = tf!(
+        "Добавить в реестр содержимое файла? Он может изменить что угодно.\n{}",
+        "Add this file to the registry? It can change anything.\n{}",
+        file.display()
+    );
     if !confirm(h, &ask) {
         return;
     }
@@ -259,7 +286,10 @@ fn import(h: HWND) {
         info(h, t!("Импортировано", "Imported"));
         show_values();
     } else {
-        info(h, t!("Не удалось импортировать (для HKLM нужен администратор)", "Import failed (HKLM needs administrator)"));
+        info(
+            h,
+            t!("Не удалось импортировать (для HKLM нужен администратор)", "Import failed (HKLM needs administrator)"),
+        );
     }
 }
 
@@ -269,8 +299,14 @@ fn rename(h: HWND) {
         return;
     }
     if unsafe { GetFocus() } == list_h() {
-        let Some((old, ty, data)) = selected(list_h()).and_then(|i| SHOWN.with_borrow(|v| v.get(i).cloned())) else { return };
-        let Some(new) = prompt(h, t!("Новое имя значения", "New value name"), &old).filter(|n| !n.eq_ignore_ascii_case(&old)) else { return };
+        let Some((old, ty, data)) = selected(list_h()).and_then(|i| SHOWN.with_borrow(|v| v.get(i).cloned())) else {
+            return;
+        };
+        let Some(new) =
+            prompt(h, t!("Новое имя значения", "New value name"), &old).filter(|n| !n.eq_ignore_ascii_case(&old))
+        else {
+            return;
+        };
         if SHOWN.with_borrow(|v| v.iter().any(|v| v.0.eq_ignore_ascii_case(&new))) {
             return info(h, t!("Такое значение уже есть", "That value already exists"));
         }
@@ -293,7 +329,11 @@ fn rename(h: HWND) {
     let Some((parent, old)) = path.rsplit_once('\\').filter(|_| path.matches('\\').count() >= 2) else {
         return info(h, t!("Этот раздел переименовывать нельзя", "This key cannot be renamed"));
     };
-    let Some(new) = prompt(h, t!("Новое имя раздела", "New key name"), old).filter(|n| !n.is_empty() && !n.contains('\\') && n != old) else { return };
+    let Some(new) = prompt(h, t!("Новое имя раздела", "New key name"), old)
+        .filter(|n| !n.is_empty() && !n.contains('\\') && n != old)
+    else {
+        return;
+    };
     if !backup(h, &path) {
         return;
     }
@@ -310,7 +350,8 @@ fn rename(h: HWND) {
 }
 
 fn set_value(h: HWND, path: &str, name: &str, ty: u32, data: &[u8]) {
-    let r = open(path, KEY_SET_VALUE).map(|k| unsafe { RegSetValueExW(k.0, w(name).as_ptr(), 0, ty, data.as_ptr(), data.len() as u32) });
+    let r = open(path, KEY_SET_VALUE)
+        .map(|k| unsafe { RegSetValueExW(k.0, w(name).as_ptr(), 0, ty, data.as_ptr(), data.len() as u32) });
     match r {
         Ok(0) => show_values(),
         Ok(e) | Err(e) => os_error(h, path, e),
@@ -319,7 +360,9 @@ fn set_value(h: HWND, path: &str, name: &str, ty: u32, data: &[u8]) {
 
 fn edit_value(h: HWND) {
     let (_, path) = current();
-    let Some((name, ty, data)) = selected(list_h()).and_then(|i| SHOWN.with_borrow(|v| v.get(i).cloned())) else { return };
+    let Some((name, ty, data)) = selected(list_h()).and_then(|i| SHOWN.with_borrow(|v| v.get(i).cloned())) else {
+        return;
+    };
     let title = format!("{} ({})", if name.is_empty() { "@" } else { &name }, kind(ty));
     let Some(s) = prompt(h, &title, &show(ty, &data)) else { return };
     match parse(ty, &s) {
@@ -349,7 +392,11 @@ fn new_value(h: HWND, ty: u32) {
 
 /// `reg export` of the key before anything in it is deleted. false = no backup, so do not delete.
 fn backup(h: HWND, path: &str) -> bool {
-    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join(r"WinRust\regedit-backups")) else { return false };
+    let Some(dir) =
+        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join(r"WinRust\regedit-backups"))
+    else {
+        return false;
+    };
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let file = dir.join(format!("{stamp}.reg"));
     let ok = std::fs::create_dir_all(&dir).is_ok()
@@ -372,8 +419,11 @@ fn delete(h: HWND) {
         return;
     }
     if unsafe { GetFocus() } == list_h() {
-        let Some(name) = selected(list_h()).and_then(|i| SHOWN.with_borrow(|v| v.get(i).map(|v| v.0.clone()))) else { return };
-        if confirm(h, &tf!("Удалить значение «{name}»?", "Delete the value '{name}'?")) && backup(h, &path) {
+        let Some(name) = selected(list_h()).and_then(|i| SHOWN.with_borrow(|v| v.get(i).map(|v| v.0.clone()))) else {
+            return;
+        };
+        if confirm(h, &tf!("Удалить значение «{name}»?", "Delete the value '{name}'?")) && backup(h, &path)
+        {
             match open(&path, KEY_SET_VALUE).map(|k| unsafe { RegDeleteValueW(k.0, w(&name).as_ptr()) }) {
                 Ok(0) => show_values(),
                 Ok(e) | Err(e) => os_error(h, &path, e),
@@ -385,7 +435,9 @@ fn delete(h: HWND) {
     if path.matches('\\').count() < 2 {
         return info(h, t!("Этот раздел удалять нельзя", "This key cannot be deleted"));
     }
-    if confirm(h, &tf!("Удалить раздел со всем содержимым?\n{path}", "Delete the key and everything in it?\n{path}")) && backup(h, &path) {
+    if confirm(h, &tf!("Удалить раздел со всем содержимым?\n{path}", "Delete the key and everything in it?\n{path}"))
+        && backup(h, &path)
+    {
         let Some((root, sub)) = split(&path) else { return };
         match unsafe { RegDeleteTreeW(root, sub.as_ptr()) } {
             // RegDeleteTreeW leaves the key itself on some builds
@@ -439,14 +491,45 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_CREATE => {
             PATH.set(ctl(h, "EDIT", "", (ES_READONLY | ES_AUTOHSCROLL) as u32, WS_EX_CLIENTEDGE, 1) as isize);
             TREE.set(tree(h, 2) as isize);
-            LIST.set(list(h, 3, &[(t!("Имя", "Name"), 200), (t!("Тип", "Type"), 130), (t!("Значение", "Data"), 420)]) as isize);
+            LIST.set(list(h, 3, &[(t!("Имя", "Name"), 200), (t!("Тип", "Type"), 130), (t!("Значение", "Data"), 420)])
+                as isize);
             for (name, _) in ROOTS {
                 node(tree_h(), 0, name, 0, true);
             }
-            menu(h, &[
-                (t!("Файл", "File"), &[(1, t!("Перезапустить от администратора", "Restart as administrator")), (2, t!("Обновить\tF5", "Refresh\tF5")), (3, t!("Импорт .reg…", "Import .reg…")), (4, t!("Экспорт раздела…", "Export key…"))]),
-                (t!("Правка", "Edit"), &[(10, t!("Изменить…\tEnter", "Modify…\tEnter")), (11, t!("Удалить\tDel", "Delete\tDel")), (19, t!("Переименовать…\tF2", "Rename…\tF2")), (20, t!("Разрешения…", "Permissions…")), (0, ""), (21, t!("Найти…\tCtrl+F", "Find…\tCtrl+F")), (22, t!("Найти далее\tF3", "Find next\tF3")), (0, ""), (12, t!("Новый раздел…", "New key…")), (13, t!("Новая строка…", "New string…")), (14, "DWORD…"), (15, "QWORD…"), (16, t!("Новая многострочная…", "New multi-string…")), (17, t!("Новая раскрываемая…", "New expandable string…")), (18, t!("Новое двоичное…", "New binary…"))]),
-            ]);
+            menu(
+                h,
+                &[
+                    (
+                        t!("Файл", "File"),
+                        &[
+                            (1, t!("Перезапустить от администратора", "Restart as administrator")),
+                            (2, t!("Обновить\tF5", "Refresh\tF5")),
+                            (3, t!("Импорт .reg…", "Import .reg…")),
+                            (4, t!("Экспорт раздела…", "Export key…")),
+                        ],
+                    ),
+                    (
+                        t!("Правка", "Edit"),
+                        &[
+                            (10, t!("Изменить…\tEnter", "Modify…\tEnter")),
+                            (11, t!("Удалить\tDel", "Delete\tDel")),
+                            (19, t!("Переименовать…\tF2", "Rename…\tF2")),
+                            (20, t!("Разрешения…", "Permissions…")),
+                            (0, ""),
+                            (21, t!("Найти…\tCtrl+F", "Find…\tCtrl+F")),
+                            (22, t!("Найти далее\tF3", "Find next\tF3")),
+                            (0, ""),
+                            (12, t!("Новый раздел…", "New key…")),
+                            (13, t!("Новая строка…", "New string…")),
+                            (14, "DWORD…"),
+                            (15, "QWORD…"),
+                            (16, t!("Новая многострочная…", "New multi-string…")),
+                            (17, t!("Новая раскрываемая…", "New expandable string…")),
+                            (18, t!("Новое двоичное…", "New binary…")),
+                        ],
+                    ),
+                ],
+            );
         }
         WM_SIZE => {
             let (cx, cy) = client(h);
@@ -542,7 +625,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 pub fn run() {
     let h = window("wintools-regedit", t!("Редактор реестра", "Registry Editor"), 960, 600, proc, MAIN, 0);
-    crate::gui::run(h, &[(false, VK_F5, 2), (true, b'F' as u16, 21), (false, VK_F3, 22), (false, VK_ESCAPE, 23), (false, VK_F2, 19)]);
+    crate::gui::run(
+        h,
+        &[(false, VK_F5, 2), (true, b'F' as u16, 21), (false, VK_F3, 22), (false, VK_ESCAPE, 23), (false, VK_F2, 19)],
+    );
 }
 
 #[cfg(test)]
@@ -551,7 +637,9 @@ mod tests {
 
     #[test]
     fn typed_values_round_trip() {
-        for (ty, s) in [(1, "a b"), (2, "%TEMP%\\x"), (7, "a|b"), (7, ""), (4, "0x1f"), (11, "0xffffffffff"), (3, "00 ff 10")] {
+        for (ty, s) in
+            [(1, "a b"), (2, "%TEMP%\\x"), (7, "a|b"), (7, ""), (4, "0x1f"), (11, "0xffffffffff"), (3, "00 ff 10")]
+        {
             assert_eq!(show(ty, &parse(ty, s).unwrap()), s);
         }
         assert_eq!(parse(4, "10"), Some(vec![10, 0, 0, 0]));

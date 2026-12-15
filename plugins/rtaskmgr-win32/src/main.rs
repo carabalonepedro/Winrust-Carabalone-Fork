@@ -60,7 +60,9 @@ fn net_selftest(out: &str) {
         let all = net::drain();
         net::stop(ses);
         let (rx, tx) = all.get(&me).copied().unwrap_or((0, 0));
-        Ok(tf!("pid={me} принято={rx} отправлено={tx} процессов_в_данных={}", "pid={me} received={rx} sent={tx} processes_in_data={}", ja: "pid={me} 受信={rx} 送信={tx} データ内のプロセス={}", pt: "pid={me} recebido={rx} enviado={tx} processos_nos_dados={}", zh: "pid={me} received={rx} sent={tx} processes_in_data={}", es: "pid={me} recibido={rx} enviado={tx} procesos_en_datos={}", de: "pid={me} empfangen={rx} gesendet={tx} Prozesse_in_Daten={}", tr: "pid={me} alınan={rx} gönderilen={tx} veri_işlemleri={}", all.len()))
+        Ok(
+            tf!("pid={me} принято={rx} отправлено={tx} процессов_в_данных={}", "pid={me} received={rx} sent={tx} processes_in_data={}", ja: "pid={me} 受信={rx} 送信={tx} データ内のプロセス={}", pt: "pid={me} recebido={rx} enviado={tx} processos_nos_dados={}", zh: "pid={me} received={rx} sent={tx} processes_in_data={}", es: "pid={me} recibido={rx} enviado={tx} procesos_en_datos={}", de: "pid={me} empfangen={rx} gesendet={tx} Prozesse_in_Daten={}", tr: "pid={me} alınan={rx} gönderilen={tx} veri_işlemleri={}", all.len()),
+        )
     })();
     let _ = std::fs::write(out, report.unwrap_or_else(|e| tf!("ОШИБКА: {e}", "ERROR: {e}", ja: "エラー: {e}", pt: "ERRO: {e}", zh: "错误：{e}", de: "FEHLER: {e}", fr: "ERREUR : {e}", tr: "HATA: {e}", tw: "錯誤：{e}")));
 }
@@ -82,7 +84,9 @@ fn bring_running_forward(hidden: bool) -> bool {
         if hidden {
             return true; // автозагрузка, а диспетчер уже открыт: второй значок в трее не нужен
         }
-        let title = w(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員"));
+        let title = w(
+            t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員"),
+        );
         let h = FindWindowW(w("NativeWindowsGuiWindow").as_ptr(), title.as_ptr());
         if h.is_null() {
             return false; // окна не нашли (у первой копии другой язык): лучше второе окно, чем никакого
@@ -95,9 +99,10 @@ fn bring_running_forward(hidden: bool) -> bool {
 
 fn main() {
     if let Some(i) = std::env::args().position(|a| a == "--net-selftest")
-        && let Some(out) = std::env::args().nth(i + 1) {
-            return net_selftest(&out);
-        }
+        && let Some(out) = std::env::args().nth(i + 1)
+    {
+        return net_selftest(&out);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // установщик при удалении: вернуть всё, что включили на странице «Ускорение» (код выхода 1 = что-то не вернулось)
     if args.first().is_some_and(|a| a == "--undo-speed") {
@@ -152,12 +157,17 @@ fn main() {
     // Мы подменяем системный диспетчер: если упадём, Ctrl+Shift+Esc не должен остаться без ответа.
     // (panic = "abort" всё равно сначала вызывает этот хук.)
     let fallback_args = ifeo.clone().unwrap_or_default();
-    if !preview { std::panic::set_hook(Box::new(move |info| {
-        let dir = store::dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("crash.log"), format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
-        sys::start_real_taskmgr(&fallback_args, true);
-    })); }
+    if !preview {
+        std::panic::set_hook(Box::new(move |info| {
+            let dir = store::dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                dir.join("crash.log"),
+                format!("{info}\n{}", std::backtrace::Backtrace::force_capture()),
+            );
+            sys::start_real_taskmgr(&fallback_args, true);
+        }));
+    }
     let hidden = args.iter().any(|a| a == "--tray") || (sys::is_admin() && std::fs::remove_file(&tray_flag).is_ok()); // запуск из автозагрузки: сразу в трей
     if !preview && bring_running_forward(hidden) {
         return; // одно окно, как у системного диспетчера: каждый Ctrl+Shift+Esc не плодит копии (#172)
@@ -173,12 +183,20 @@ fn main() {
     let cfg = store::load();
     // `taskmgr /0 /startup` (так «Параметры» открывают автозагрузку) — сразу на эту страницу
     let startup_asked = ifeo.as_deref().is_some_and(|a| a.to_lowercase().contains("/startup"));
-    let page = if startup_asked { Page::Startup } else if preview { args.get(1).and_then(|a| a.parse().ok()).and_then(|i: usize| NAV.get(i)).map_or(Page::Processes, |n| n.0) } else { NAV.get(cfg.view).map_or(Page::Processes, |n| n.0) };
+    let page = if startup_asked {
+        Page::Startup
+    } else if preview {
+        args.get(1).and_then(|a| a.parse().ok()).and_then(|i: usize| NAV.get(i)).map_or(Page::Processes, |n| n.0)
+    } else {
+        NAV.get(cfg.view).map_or(Page::Processes, |n| n.0)
+    };
 
     // иконки из ресурса exe (id 1); если ресурса нет — системная
     let embed = nwg::EmbedResource::load(None).ok();
     let load_icon = |out: &mut nwg::Icon, size: (u32, u32)| {
-        let ok = embed.as_ref().is_some_and(|e| nwg::Icon::builder().source_embed(Some(e)).source_embed_id(1).size(Some(size)).build(out).is_ok());
+        let ok = embed.as_ref().is_some_and(|e| {
+            nwg::Icon::builder().source_embed(Some(e)).source_embed_id(1).size(Some(size)).build(out).is_ok()
+        });
         if !ok {
             nwg::Icon::builder().source_system(Some(nwg::OemIcon::Information)).build(out).unwrap();
         }
@@ -189,7 +207,11 @@ fn main() {
 
     let mut win = nwg::Window::default();
     nwg::Window::builder()
-        .flags(if hidden { nwg::WindowFlags::MAIN_WINDOW } else { nwg::WindowFlags::MAIN_WINDOW | nwg::WindowFlags::VISIBLE })
+        .flags(if hidden {
+            nwg::WindowFlags::MAIN_WINDOW
+        } else {
+            nwg::WindowFlags::MAIN_WINDOW | nwg::WindowFlags::VISIBLE
+        })
         .icon(Some(&icon_big))
         .size((cfg.size.0 as i32, cfg.size.1 as i32))
         .position(cfg.pos)
@@ -284,7 +306,9 @@ fn main() {
 
     // горячая клавиша Ctrl+Alt+T
     let hwnd = app.win.handle.hwnd().unwrap();
-    if !preview { unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) }; }
+    if !preview {
+        unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
+    }
 
     // второй запуск присылает это сообщение: показать окно вместо второго диспетчера задач
     let activate_msg = single::activate_message();
@@ -312,7 +336,8 @@ fn main() {
             WM_ERASEBKGND => Some(1),
             WM_GETMINMAXINFO => unsafe {
                 let mmi = &mut *(l as *mut MINMAXINFO);
-                mmi.ptMinTrackSize = winapi::shared::windef::POINT { x: (860.0 * a.scale) as i32, y: (600.0 * a.scale) as i32 };
+                mmi.ptMinTrackSize =
+                    winapi::shared::windef::POINT { x: (860.0 * a.scale) as i32, y: (600.0 * a.scale) as i32 };
                 Some(0)
             },
             WM_SIZE => {
@@ -399,7 +424,10 @@ fn main() {
         match evt {
             E::OnWindowClose => {
                 if let nwg::EventData::OnWindowClose(d) = data {
-                    let (asked, to_tray) = { let c = &a.data.borrow().cfg; (c.tray_asked, c.to_tray) };
+                    let (asked, to_tray) = {
+                        let c = &a.data.borrow().cfg;
+                        (c.tray_asked, c.to_tray)
+                    };
                     let to_tray = if asked { Some(to_tray) } else { a.ask_tray() };
                     if to_tray.is_none() {
                         d.close(false); // "Cancel": the window stays
@@ -428,28 +456,32 @@ fn main() {
         }
     });
     // started by a hotkey or another process: Windows may keep it behind the app in front (#272)
-    if !preview && app.win.visible() && let Some(h) = app.win.handle.hwnd() {
+    if !preview
+        && app.win.visible()
+        && let Some(h) = app.win.handle.hwnd()
+    {
         winrust_common::fg::force(h as _);
     }
 
     // Enter — запустить, Esc — закрыть: клавиши приходят в поле ввода, до окна они не доходят
     let a = app.clone();
-    let _run_keys = nwg::bind_raw_event_handler(&app.run_input.handle, 0x10001, move |_hwnd, msg, w, _l| -> Option<isize> {
-        if msg != WM_KEYDOWN {
-            return None;
-        }
-        match w as u32 {
-            13 => {
-                a.run_command();
-                Some(0)
+    let _run_keys =
+        nwg::bind_raw_event_handler(&app.run_input.handle, 0x10001, move |_hwnd, msg, w, _l| -> Option<isize> {
+            if msg != WM_KEYDOWN {
+                return None;
             }
-            27 => {
-                a.close_run_dialog();
-                Some(0)
+            match w as u32 {
+                13 => {
+                    a.run_command();
+                    Some(0)
+                }
+                27 => {
+                    a.close_run_dialog();
+                    Some(0)
+                }
+                _ => None,
             }
-            _ => None,
-        }
-    })
-    .unwrap();
+        })
+        .unwrap();
     nwg::dispatch_thread_events();
 }

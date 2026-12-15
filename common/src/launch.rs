@@ -42,7 +42,9 @@ fn is_uri(t: &str) -> bool {
         return true;
     }
     match t.find(':') {
-        Some(i) if (1..8).contains(&i) && !(i == 1 && (t[i + 1..].starts_with('\\') || t[i + 1..].starts_with('/'))) => {
+        Some(i)
+            if (1..8).contains(&i) && !(i == 1 && (t[i + 1..].starts_with('\\') || t[i + 1..].starts_with('/'))) =>
+        {
             t[..i].chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
         }
         _ => false,
@@ -114,11 +116,18 @@ fn elevated() -> bool {
 fn as_session_user(cmdline: &str) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
-        Security::{DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary},
+        Security::{
+            DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+        },
         System::{
-            Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+            },
             RemoteDesktop::ProcessIdToSessionId,
-            Threading::{CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW},
+            Threading::{
+                CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, OpenProcess, OpenProcessToken,
+                PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+            },
         },
     };
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
@@ -136,7 +145,9 @@ fn as_session_user(cmdline: &str) -> bool {
         let mut donors: Vec<(u8, u32)> = vec![];
         let mut more = Process32FirstW(snap, &mut pe) != 0;
         while more {
-            let name = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]).to_lowercase();
+            let name =
+                String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)])
+                    .to_lowercase();
             let rank = match name.as_str() {
                 "sihost.exe" => Some(0),
                 "explorer.exe" => Some(1),
@@ -165,7 +176,14 @@ fn as_session_user(cmdline: &str) -> bool {
             if !got {
                 continue;
             }
-            let dup = DuplicateTokenEx(tok, MAXIMUM_ALLOWED, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut prim) != 0;
+            let dup = DuplicateTokenEx(
+                tok,
+                MAXIMUM_ALLOWED,
+                std::ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut prim,
+            ) != 0;
             CloseHandle(tok);
             if !dup {
                 continue;
@@ -174,7 +192,17 @@ fn as_session_user(cmdline: &str) -> bool {
             si.cb = size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(cmdline);
-            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, std::ptr::null(), dir.as_ptr(), &si, &mut pi) != 0;
+            let ok = CreateProcessWithTokenW(
+                prim,
+                0,
+                std::ptr::null(),
+                cmd.as_mut_ptr(),
+                CREATE_UNICODE_ENVIRONMENT,
+                std::ptr::null(),
+                dir.as_ptr(),
+                &si,
+                &mut pi,
+            ) != 0;
             CloseHandle(prim);
             if ok {
                 CloseHandle(pi.hProcess);

@@ -18,7 +18,8 @@ pub fn exists(path: &str, name: Option<&str>) -> bool {
 
 /// A REG_DWORD read natively; None when missing or of another type.
 pub fn get_dword(path: &str, name: &str) -> Option<u32> {
-    raw(path, Some(name)).and_then(|(ty, b)| (ty == 4 && b.len() >= 4).then(|| u32::from_le_bytes(b[..4].try_into().unwrap())))
+    raw(path, Some(name))
+        .and_then(|(ty, b)| (ty == 4 && b.len() >= 4).then(|| u32::from_le_bytes(b[..4].try_into().unwrap())))
 }
 
 fn w(s: &str) -> Vec<u16> {
@@ -38,7 +39,17 @@ pub fn subkeys(path: &str) -> Vec<String> {
         }
         for i in 0.. {
             let mut len = name.len() as u32;
-            if RegEnumKeyExW(k, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+            if RegEnumKeyExW(
+                k,
+                i,
+                name.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
                 break;
             }
             out.push(String::from_utf16_lossy(&name[..len as usize]));
@@ -72,7 +83,10 @@ pub fn set_dword(path: &str, name: &str, v: u32) -> bool {
 
 /// Deletes a value natively. true when it is gone (also when it never existed).
 pub fn delete_value(path: &str, name: &str) -> bool {
-    use windows_sys::Win32::{Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND}, System::Registry::*};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
+        System::Registry::*,
+    };
     let Some((root, sub)) = split(path) else { return false };
     let rc = unsafe { RegDeleteKeyValueW(root, sub.as_ptr(), w(name).as_ptr()) };
     rc == 0 || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND
@@ -92,7 +106,8 @@ pub fn values(path: &str) -> Vec<(String, u32, Vec<u8>)> {
         let mut i = 0;
         loop {
             let (mut nl, mut dl, mut ty) = (name.len() as u32, data.len() as u32, 0u32);
-            let rc = RegEnumValueW(k, i, name.as_mut_ptr(), &mut nl, std::ptr::null(), &mut ty, data.as_mut_ptr(), &mut dl);
+            let rc =
+                RegEnumValueW(k, i, name.as_mut_ptr(), &mut nl, std::ptr::null(), &mut ty, data.as_mut_ptr(), &mut dl);
             if rc == ERROR_MORE_DATA {
                 data.resize(dl as usize + 2, 0); // a big value: grow and read this index again
                 continue;
@@ -172,7 +187,9 @@ pub fn valid_sid(s: &str) -> bool {
 
 /// A reg.exe key argument aimed at the user `sid`: `HKCU\x` becomes `HKU\<sid>\x`. Anything else (HKLM, values, flags) is unchanged.
 pub fn for_user(arg: &str, sid: &str) -> String {
-    let rest = ["HKCU", "HKEY_CURRENT_USER"].iter().find_map(|p| arg.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with('\\')));
+    let rest = ["HKCU", "HKEY_CURRENT_USER"]
+        .iter()
+        .find_map(|p| arg.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with('\\')));
     rest.map_or_else(|| arg.to_string(), |r| format!("HKU\\{sid}{r}"))
 }
 
@@ -200,7 +217,10 @@ mod tests {
     fn reads_reg_query_output() {
         let key = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\REG_X\r\n";
         assert_eq!(dword(&format!("{key}    AllowTelemetry    REG_DWORD    0x1a\r\n\r\n")), Some(26));
-        assert_eq!(value(&format!("{key}    Debugger    REG_SZ    \"C:\\Program Files\\x.exe\" /e\r\n")), Some(("REG_SZ", "\"C:\\Program Files\\x.exe\" /e")));
+        assert_eq!(
+            value(&format!("{key}    Debugger    REG_SZ    \"C:\\Program Files\\x.exe\" /e\r\n")),
+            Some(("REG_SZ", "\"C:\\Program Files\\x.exe\" /e"))
+        );
         assert_eq!(value("    (Default)    REG_SZ    \r\n"), Some(("REG_SZ", "")));
         assert_eq!(dword("    V    REG_SZ    0x1\r\n"), None);
         assert_eq!(value("ERROR: The system was unable to find the specified registry key or value."), None);
@@ -214,12 +234,21 @@ mod tests {
         assert_eq!(values(k), [("a".to_string(), 4, 0x8000_0001u32.to_le_bytes().to_vec())]);
         assert!(delete_value(k, "a") && get_dword(k, "a").is_none());
         assert!(delete_value(k, "a"), "already gone counts as done");
-        unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, w(r"Software\winrust-reg-test-5c1d").as_ptr()) };
+        unsafe {
+            windows_sys::Win32::System::Registry::RegDeleteTreeW(
+                windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+                w(r"Software\winrust-reg-test-5c1d").as_ptr(),
+            )
+        };
         assert!(values(r"HKCU\Software\no-such-key-winrust").is_empty());
         let sz: Vec<u8> = w(r"C:\x.exe /s").iter().flat_map(|c| c.to_le_bytes()).collect();
         assert_eq!(text(1, &sz).as_deref(), Some(r"C:\x.exe /s"));
         assert_eq!(text(3, &[1, 2]), None);
-        assert!(values(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion").iter().any(|(n, t, _)| n == "ProductName" && *t == 1));
+        assert!(
+            values(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+                .iter()
+                .any(|(n, t, _)| n == "ProductName" && *t == 1)
+        );
     }
 
     #[test]
@@ -228,8 +257,15 @@ mod tests {
         assert!(exists(r"HKLM\SOFTWARE\Microsoft", None));
         assert!(!exists(r"HKLM\SOFTWARE\no-such-key-winrust", None));
         assert!(!exists(r"BAD\x", None));
-        assert!(get_dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentMajorVersionNumber").is_some_and(|v| v >= 10));
-        assert_eq!(get_dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName"), None, "REG_SZ is not a DWORD");
+        assert!(
+            get_dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentMajorVersionNumber")
+                .is_some_and(|v| v >= 10)
+        );
+        assert_eq!(
+            get_dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName"),
+            None,
+            "REG_SZ is not a DWORD"
+        );
         assert!(subkeys(r"HKLM\SOFTWARE").iter().any(|k| k == "Microsoft"));
         assert!(subkeys(r"HKLM\SOFTWARE\no-such-key-winrust").is_empty());
     }

@@ -8,7 +8,19 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use winrust_common::{t, tf};
 
 /// Disabling one of these can leave no screen, disk or input to undo it with.
-const PROTECTED: [&str; 11] = ["system", "computer", "diskdrive", "display", "keyboard", "mouse", "hidclass", "hdc", "scsiadapter", "volume", "processor"];
+const PROTECTED: [&str; 11] = [
+    "system",
+    "computer",
+    "diskdrive",
+    "display",
+    "keyboard",
+    "mouse",
+    "hidclass",
+    "hdc",
+    "scsiadapter",
+    "volume",
+    "processor",
+];
 
 #[derive(Clone)]
 struct Dev {
@@ -34,7 +46,9 @@ fn ctl_h(i: usize) -> HWND {
 
 fn property(set: HDEVINFO, d: &SP_DEVINFO_DATA, what: u32) -> String {
     let mut b = [0u16; 512];
-    let ok = unsafe { SetupDiGetDeviceRegistryPropertyW(set, d, what, null_mut(), b.as_mut_ptr().cast(), 1022, null_mut()) } != 0;
+    let ok =
+        unsafe { SetupDiGetDeviceRegistryPropertyW(set, d, what, null_mut(), b.as_mut_ptr().cast(), 1022, null_mut()) }
+            != 0;
     if ok { from_w(&b) } else { String::new() } // a multi-string gives its first line
 }
 
@@ -62,7 +76,15 @@ fn load() {
         if absent || status & DN_HAS_PROBLEM == 0 {
             problem = 0;
         }
-        devs.push(Dev { data: d, name, class: property(set, &d, SPDRP_CLASS), maker: property(set, &d, SPDRP_MFG), hwid: property(set, &d, SPDRP_HARDWAREID), problem, absent });
+        devs.push(Dev {
+            data: d,
+            name,
+            class: property(set, &d, SPDRP_CLASS),
+            maker: property(set, &d, SPDRP_MFG),
+            hwid: property(set, &d, SPDRP_HARDWAREID),
+            problem,
+            absent,
+        });
     }
     let tree = ctl_h(0);
     send(tree, TVM_DELETEITEM, 0, TVI_ROOT as isize);
@@ -70,7 +92,10 @@ fn load() {
     for (i, d) in devs.iter().enumerate() {
         let mut b = [0u16; 256];
         let ok = unsafe { SetupDiGetClassDescriptionW(&d.data.ClassGuid, b.as_mut_ptr(), 256, null_mut()) } != 0;
-        groups.entry(if ok { from_w(&b) } else { t!("Другие устройства", "Other devices").into() }).or_default().push(i);
+        groups
+            .entry(if ok { from_w(&b) } else { t!("Другие устройства", "Other devices").into() })
+            .or_default()
+            .push(i);
     }
     DEVS.set(devs.clone());
     for (class, mut ids) in groups {
@@ -111,8 +136,19 @@ fn problem_text(code: u32) -> String {
 
 fn describe() {
     let s = selected_dev().map_or(String::new(), |d| {
-        let status = if d.absent { t!("Не подключено", "Not connected").into() } else { problem_text(d.problem) };
-        format!("{}\r\n\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\nID: {}", d.name, t!("Состояние", "Status"), status, t!("Изготовитель", "Manufacturer"), d.maker, t!("Класс", "Class"), d.class, d.hwid)
+        let status =
+            if d.absent { t!("Не подключено", "Not connected").into() } else { problem_text(d.problem) };
+        format!(
+            "{}\r\n\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\nID: {}",
+            d.name,
+            t!("Состояние", "Status"),
+            status,
+            t!("Изготовитель", "Manufacturer"),
+            d.maker,
+            t!("Класс", "Class"),
+            d.class,
+            d.hwid
+        )
     });
     set_text(ctl_h(1), &s);
 }
@@ -121,24 +157,48 @@ fn change(h: HWND, enable: bool) {
     let Some(mut d) = selected_dev() else { return };
     if !enable {
         if PROTECTED.contains(&d.class.to_lowercase().as_str()) {
-            return info(h, t!("Это устройство нужно самой системе, отключать его здесь нельзя", "Windows needs this device; it cannot be disabled here"));
+            return info(
+                h,
+                t!(
+                    "Это устройство нужно самой системе, отключать его здесь нельзя",
+                    "Windows needs this device; it cannot be disabled here"
+                ),
+            );
         }
         if !confirm(h, &tf!("Отключить «{}»?", "Disable '{}'?", d.name)) {
             return;
         }
     }
     let mut p: SP_PROPCHANGE_PARAMS = unsafe { std::mem::zeroed() };
-    p.ClassInstallHeader = SP_CLASSINSTALL_HEADER { cbSize: size_of::<SP_CLASSINSTALL_HEADER>() as u32, InstallFunction: DIF_PROPERTYCHANGE };
+    p.ClassInstallHeader = SP_CLASSINSTALL_HEADER {
+        cbSize: size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+        InstallFunction: DIF_PROPERTYCHANGE,
+    };
     p.StateChange = if enable { DICS_ENABLE } else { DICS_DISABLE };
     p.Scope = DICS_FLAG_GLOBAL;
     let ok = unsafe {
-        SetupDiSetClassInstallParamsW(SET.get(), &d.data, &p.ClassInstallHeader, size_of::<SP_PROPCHANGE_PARAMS>() as u32) != 0 && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, SET.get(), &mut d.data) != 0
+        SetupDiSetClassInstallParamsW(
+            SET.get(),
+            &d.data,
+            &p.ClassInstallHeader,
+            size_of::<SP_PROPCHANGE_PARAMS>() as u32,
+        ) != 0
+            && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, SET.get(), &mut d.data) != 0
     };
     if ok {
         load();
     } else {
         let code = std::io::Error::last_os_error();
-        info(h, &format!("{code}\n\n{}", t!("Нужны права администратора: меню «Действие».", "Administrator rights are needed: see the Action menu.")));
+        info(
+            h,
+            &format!(
+                "{code}\n\n{}",
+                t!(
+                    "Нужны права администратора: меню «Действие».",
+                    "Administrator rights are needed: see the Action menu."
+                )
+            ),
+        );
     }
 }
 
@@ -154,11 +214,19 @@ fn driver(h: HWND, what: Driver) {
     let Some(d) = selected_dev() else { return };
     let protected = PROTECTED.contains(&d.class.to_lowercase().as_str()) && !d.absent;
     if what == Driver::Uninstall && protected {
-        return info(h, t!("Это устройство нужно самой системе, удалять его здесь нельзя", "Windows needs this device; it cannot be removed here"));
+        return info(
+            h,
+            t!(
+                "Это устройство нужно самой системе, удалять его здесь нельзя",
+                "Windows needs this device; it cannot be removed here"
+            ),
+        );
     }
     let ask = match what {
         Driver::Update => None,
-        Driver::Rollback => Some(tf!("Откатить драйвер «{}» к предыдущему?", "Roll '{}' back to its previous driver?", d.name)),
+        Driver::Rollback => {
+            Some(tf!("Откатить драйвер «{}» к предыдущему?", "Roll '{}' back to its previous driver?", d.name))
+        }
         Driver::Uninstall => Some(tf!("Удалить устройство «{}»?", "Remove the device '{}'?", d.name)),
     };
     if ask.is_some_and(|q| !confirm(h, &q)) {
@@ -176,7 +244,16 @@ fn driver(h: HWND, what: Driver) {
         let code = std::io::Error::last_os_error();
         // the wizard reports "cancelled" when it is just closed
         if code.raw_os_error() != Some(ERROR_CANCELLED as i32) {
-            info(h, &format!("{code}\n\n{}", t!("Нужны права администратора: меню «Действие».", "Administrator rights are needed: see the Action menu.")));
+            info(
+                h,
+                &format!(
+                    "{code}\n\n{}",
+                    t!(
+                        "Нужны права администратора: меню «Действие».",
+                        "Administrator rights are needed: see the Action menu."
+                    )
+                ),
+            );
         }
         return;
     }
@@ -202,19 +279,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let tree = tree(h, 1);
             let info = ctl(h, "EDIT", "", (ES_MULTILINE | ES_READONLY) as u32, WS_EX_CLIENTEDGE, 2);
             CTL.set([tree as isize, info as isize]);
-            menu(h, &[(t!("Действие", "Action"), &[
-                (1, t!("Включить", "Enable")),
-                (2, t!("Отключить…", "Disable…")),
-                (0, ""),
-                (6, t!("Обновить драйвер…", "Update driver…")),
-                (7, t!("Откатить драйвер…", "Roll back driver…")),
-                (8, t!("Удалить устройство…", "Uninstall device…")),
-                (0, ""),
-                (9, t!("Показать или скрыть отсутствующие", "Show or hide absent devices")),
-                (3, t!("Искать новое оборудование", "Scan for hardware changes")),
-                (4, t!("Обновить\tF5", "Refresh\tF5")),
-                (5, t!("Перезапустить от администратора", "Restart as administrator")),
-            ])]);
+            menu(
+                h,
+                &[(
+                    t!("Действие", "Action"),
+                    &[
+                        (1, t!("Включить", "Enable")),
+                        (2, t!("Отключить…", "Disable…")),
+                        (0, ""),
+                        (6, t!("Обновить драйвер…", "Update driver…")),
+                        (7, t!("Откатить драйвер…", "Roll back driver…")),
+                        (8, t!("Удалить устройство…", "Uninstall device…")),
+                        (0, ""),
+                        (9, t!("Показать или скрыть отсутствующие", "Show or hide absent devices")),
+                        (3, t!("Искать новое оборудование", "Scan for hardware changes")),
+                        (4, t!("Обновить\tF5", "Refresh\tF5")),
+                        (5, t!("Перезапустить от администратора", "Restart as administrator")),
+                    ],
+                )],
+            );
             load();
         }
         WM_SIZE => {

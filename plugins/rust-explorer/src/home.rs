@@ -1,16 +1,32 @@
 //! The window's first page: the pinned folders as four plates and the files opened last, as Windows remembers them.
 #![allow(unsafe_op_in_unsafe_fn)]
-use super::{*, ui::{faded, font, fill, pal, sc, text, ui_face}};
+use super::{
+    ui::{faded, fill, font, pal, sc, text, ui_face},
+    *,
+};
 use std::cell::Cell;
-use windows_sys::Win32::{Graphics::Gdi::*, UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent}};
+use windows_sys::Win32::{
+    Graphics::Gdi::*,
+    UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+};
 use winrust_common::motion;
 
 const ROW: i32 = 40;
 const PLATE: i32 = 104;
 const HEAD: i32 = 44;
 
-struct Card { name: String, note: String, glyph: &'static str, path: PathBuf }
-struct Recent { name: String, place: String, when: String, path: PathBuf }
+struct Card {
+    name: String,
+    note: String,
+    glyph: &'static str,
+    path: PathBuf,
+}
+struct Recent {
+    name: String,
+    place: String,
+    when: String,
+    path: PathBuf,
+}
 
 thread_local! {
     static WND: Cell<isize> = const { Cell::new(0) };
@@ -22,10 +38,25 @@ thread_local! {
     static SHOWN: Cell<u64> = const { Cell::new(0) };
 }
 
-pub fn window() -> HWND { WND.get() as HWND }
+pub fn window() -> HWND {
+    WND.get() as HWND
+}
 
 pub unsafe fn create(h: HWND) {
-    WND.set(CreateWindowExW(0, w("RxHome").as_ptr(), ptr::null(), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, h, 0 as _, GetModuleHandleW(ptr::null()), ptr::null()) as isize);
+    WND.set(CreateWindowExW(
+        0,
+        w("RxHome").as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0,
+        0,
+        0,
+        0,
+        h,
+        0 as _,
+        GetModuleHandleW(ptr::null()),
+        ptr::null(),
+    ) as isize);
 }
 
 pub fn show(on: bool) {
@@ -45,34 +76,65 @@ pub fn show(on: bool) {
 fn refresh() {
     LAST.set(unsafe { recent_files(12) });
     let room = if LAST.with_borrow(Vec::is_empty) { 8 } else { 4 };
-    let cards = ui::pinned().into_iter().filter(|(p, ..)| recents::far(p) || p.is_dir()).take(room).map(|(path, name, glyph)| {
-        // a folder of another computer is not counted: one that is off would hold up the window
-        let note = if recents::far(&path) { path.to_string_lossy().into_owned() } else { ui::items(fs::read_dir(&path).map_or(0, |d| d.take(10_000).count())) };
-        Card { note, name, glyph, path }
-    }).collect();
+    let cards = ui::pinned()
+        .into_iter()
+        .filter(|(p, ..)| recents::far(p) || p.is_dir())
+        .take(room)
+        .map(|(path, name, glyph)| {
+            // a folder of another computer is not counted: one that is off would hold up the window
+            let note = if recents::far(&path) {
+                path.to_string_lossy().into_owned()
+            } else {
+                ui::items(fs::read_dir(&path).map_or(0, |d| d.take(10_000).count()))
+            };
+            Card { note, name, glyph, path }
+        })
+        .collect();
     CARDS.set(cards);
 }
 
 /// The files opened last: Windows keeps a shortcut to each one, the newest ones are read.
 unsafe fn recent_files(n: usize) -> Vec<Recent> {
-    if !recents::allowed() { return vec![]; }
+    if !recents::allowed() {
+        return vec![];
+    }
     let dir = PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Recent");
-    let mut links: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir).into_iter().flatten().flatten()
+    let mut links: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
     links.sort_by_key(|l| std::cmp::Reverse(l.0));
     let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
     for (when, link) in links.into_iter().take(60) {
         let Some(path) = sh::link_target(&link) else { continue };
         // a network file is listed without being looked for: a computer that is off would hold up the window
-        if !recents::far(&path) && !path.is_file() || !seen.insert(path.to_string_lossy().to_lowercase()) { continue; }
+        if !recents::far(&path) && !path.is_file() || !seen.insert(path.to_string_lossy().to_lowercase()) {
+            continue;
+        }
         let place = path.parent().map_or(String::new(), |p| {
-            let v: Vec<_> = p.components().filter_map(|c| match c { std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()), std::path::Component::Prefix(s) => Some(s.as_os_str().to_string_lossy().into_owned()), _ => None }).collect();
+            let v: Vec<_> = p
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    std::path::Component::Prefix(s) => Some(s.as_os_str().to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
             v[v.len().saturating_sub(2)..].join(" \u{203A} ")
         });
-        out.push(Recent { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), place, when: ago(when), path });
-        if out.len() == n { break; }
+        out.push(Recent {
+            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            place,
+            when: ago(when),
+            path,
+        });
+        if out.len() == n {
+            break;
+        }
     }
     out
 }
@@ -82,9 +144,16 @@ fn ago(t: std::time::SystemTime) -> String {
     let s = t.elapsed().map_or(0, |d| d.as_secs());
     match s {
         0..60 => t!("только что", "just now", pt: "agora", es: "ahora", de: "gerade eben", fr: "à l’instant").into(),
-        60..3600 => tf!("{} мин назад", "{} min ago", pt: "há {} min", es: "hace {} min", de: "vor {} Min.", fr: "il y a {} min", s / 60),
-        3600..21600 => tf!("{} ч назад", "{} h ago", pt: "há {} h", es: "hace {} h", de: "vor {} Std.", fr: "il y a {} h", s / 3600),
-        _ => ui::friendly_date(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)),
+        60..3600 => {
+            tf!("{} мин назад", "{} min ago", pt: "há {} min", es: "hace {} min", de: "vor {} Min.", fr: "il y a {} min", s / 60)
+        }
+        3600..21600 => {
+            tf!("{} ч назад", "{} h ago", pt: "há {} h", es: "hace {} h", de: "vor {} Std.", fr: "il y a {} h", s / 3600)
+        }
+        _ => ui::friendly_date(
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000),
+        ),
     }
 }
 
@@ -92,19 +161,50 @@ fn ago(t: std::time::SystemTime) -> String {
 pub unsafe fn disk(dc: HDC, r: RECT, bold: HFONT, plain: HFONT) {
     let root = format!("{}\\", env::var("SystemDrive").unwrap_or("C:".into()));
     let (mut free, mut total) = (0u64, 0u64);
-    if windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w(&root).as_ptr(), &mut free, &mut total, ptr::null_mut()) == 0 || total == 0 { return; }
+    if windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+        w(&root).as_ptr(),
+        &mut free,
+        &mut total,
+        ptr::null_mut(),
+    ) == 0
+        || total == 0
+    {
+        return;
+    }
     let line = RECT { bottom: r.top + sc(34), ..r };
     SelectObject(dc, bold);
-    text(dc, &tf!("Диск {}", "Disk {}", pt: "Disco {}", es: "Disco {}", de: "Datenträger {}", fr: "Disque {}", root.trim_end_matches('\\')), line, pal().text, DT_LEFT);
+    text(
+        dc,
+        &tf!("Диск {}", "Disk {}", pt: "Disco {}", es: "Disco {}", de: "Datenträger {}", fr: "Disque {}", root.trim_end_matches('\\')),
+        line,
+        pal().text,
+        DT_LEFT,
+    );
     SelectObject(dc, plain);
-    text(dc, &tf!("{} ГБ свободно", "{} GB free", pt: "{} GB livres", es: "{} GB libres", de: "{} GB frei", fr: "{} Go libres", free >> 30), line, pal().dim, DT_RIGHT);
+    text(
+        dc,
+        &tf!("{} ГБ свободно", "{} GB free", pt: "{} GB livres", es: "{} GB libres", de: "{} GB frei", fr: "{} Go libres", free >> 30),
+        line,
+        pal().dim,
+        DT_RIGHT,
+    );
     let used = 1.0 - free as f32 / total as f32;
     let bar = RECT { left: r.left, top: r.top + sc(35), right: r.right, bottom: r.top + sc(41) };
     fill(dc, bar, winrust_common::style::tok().track, sc(6));
-    fill(dc, RECT { right: bar.left + ((bar.right - bar.left) as f32 * used) as i32, ..bar }, if used > 0.9 { winrust_common::style::bad() } else { pal().accent }, sc(6));
+    fill(
+        dc,
+        RECT { right: bar.left + ((bar.right - bar.left) as f32 * used) as i32, ..bar },
+        if used > 0.9 { winrust_common::style::bad() } else { pal().accent },
+        sc(6),
+    );
 }
 
-struct Places { cards: Vec<RECT>, heads: [RECT; 2], rows: Vec<RECT>, height: i32 }
+struct Places {
+    cards: Vec<RECT>,
+    heads: [RECT; 2],
+    rows: Vec<RECT>,
+    height: i32,
+}
 
 fn places(cw: i32) -> Places {
     let (l, r) = (sc(ui::PAD).min(cw / 20), cw - sc(ui::PAD).min(cw / 20));
@@ -115,11 +215,17 @@ fn places(cw: i32) -> Places {
     let cwid = (r - l - gap * (cols - 1)) / cols;
     let h0 = RECT { left: l, top: y, right: r, bottom: y + sc(HEAD) };
     y += sc(HEAD);
-    let cards: Vec<RECT> = (0..nc).map(|i| { let (x, t) = (l + (i % cols) * (cwid + gap), y + (i / cols) * (sc(PLATE) + gap)); RECT { left: x, top: t, right: x + cwid, bottom: t + sc(PLATE) } }).collect();
+    let cards: Vec<RECT> = (0..nc)
+        .map(|i| {
+            let (x, t) = (l + (i % cols) * (cwid + gap), y + (i / cols) * (sc(PLATE) + gap));
+            RECT { left: x, top: t, right: x + cwid, bottom: t + sc(PLATE) }
+        })
+        .collect();
     y = cards.last().map_or(y, |c| c.bottom) + sc(16);
     let h1 = RECT { left: l, top: y, right: r, bottom: y + sc(HEAD) };
     y += sc(HEAD);
-    let rows: Vec<RECT> = (0..nr).map(|i| RECT { left: l, top: y + i * sc(ROW), right: r, bottom: y + (i + 1) * sc(ROW) }).collect();
+    let rows: Vec<RECT> =
+        (0..nr).map(|i| RECT { left: l, top: y + i * sc(ROW), right: r, bottom: y + (i + 1) * sc(ROW) }).collect();
     let height = rows.last().map_or(y, |c| c.bottom) + SCROLL.get() + sc(24);
     Places { cards, heads: [h0, h1], rows, height }
 }
@@ -132,23 +238,48 @@ unsafe fn client(h: HWND) -> RECT {
 
 fn hit(p: &Places, x: i32, y: i32) -> i32 {
     let on = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-    p.cards.iter().position(on).map(|i| i as i32).or_else(|| p.rows.iter().position(on).map(|i| 100 + i as i32)).unwrap_or(-1)
+    p.cards
+        .iter()
+        .position(on)
+        .map(|i| i as i32)
+        .or_else(|| p.rows.iter().position(on).map(|i| 100 + i as i32))
+        .unwrap_or(-1)
 }
 
 fn fade(k: i32) -> f32 {
     let (now, on) = (motion::now(), HOT.get() == k);
     FADE.with_borrow_mut(|f| {
-        let i = match f.iter().position(|e| e.0 == k) { Some(i) => i, None if on => { f.push((k, 0.0, now)); f.len() - 1 } None => return 0.0 };
-        f[i].1 = motion::step(f[i].1, if on { 1.0 } else { 0.0 }, now.saturating_sub(f[i].2).min(50) as f32, motion::TOUCH, motion::RELEASE);
+        let i = match f.iter().position(|e| e.0 == k) {
+            Some(i) => i,
+            None if on => {
+                f.push((k, 0.0, now));
+                f.len() - 1
+            }
+            None => return 0.0,
+        };
+        f[i].1 = motion::step(
+            f[i].1,
+            if on { 1.0 } else { 0.0 },
+            now.saturating_sub(f[i].2).min(50) as f32,
+            motion::TOUCH,
+            motion::RELEASE,
+        );
         f[i].2 = now;
         let v = f[i].1;
-        if v != if on { 1.0 } else { 0.0 } { motion::frame(window(), 4); } else if !on { f.swap_remove(i); }
+        if v != if on { 1.0 } else { 0.0 } {
+            motion::frame(window(), 4);
+        } else if !on {
+            f.swap_remove(i);
+        }
         motion::blade(v)
     })
 }
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
-    [0, 8, 16].into_iter().fold(0, |v, k| { let (x, y) = (((a >> k) & 255) as f32, ((b >> k) & 255) as f32); v | ((x + (y - x) * t).round() as u32) << k })
+    [0, 8, 16].into_iter().fold(0, |v, k| {
+        let (x, y) = (((a >> k) & 255) as f32, ((b >> k) & 255) as f32);
+        v | ((x + (y - x) * t).round() as u32) << k
+    })
 }
 
 unsafe fn paint(h: HWND) {
@@ -159,25 +290,63 @@ unsafe fn paint(h: HWND) {
     let old = SelectObject(dc, bmp);
     let t = if motion::enabled() { motion::progress(SHOWN.get(), 0.0, motion::QUICK) } else { 1.0 };
     let k = motion::enter(t);
-    if t < 1.0 { motion::frame(h, 4); }
+    if t < 1.0 {
+        motion::frame(h, 4);
+    }
     fill(dc, cr, pal().bg, 0);
     SetBkMode(dc, TRANSPARENT as i32);
     let (p, dx) = (places(cr.right), ((1.0 - k) * sc(12) as f32) as i32);
-    let (f_head, f_name, f_note, f_glyph, f_small) = (font(20, 600, ui_face()) as HFONT, font(15, 600, ui_face()) as HFONT, font(14, 400, ui_face()) as HFONT, font(24, 400, winrust_common::style::icon_face()) as HFONT, font(17, 400, winrust_common::style::icon_face()) as HFONT);
+    let (f_head, f_name, f_note, f_glyph, f_small) = (
+        font(20, 600, ui_face()) as HFONT,
+        font(15, 600, ui_face()) as HFONT,
+        font(14, 400, ui_face()) as HFONT,
+        font(24, 400, winrust_common::style::icon_face()) as HFONT,
+        font(17, 400, winrust_common::style::icon_face()) as HFONT,
+    );
     let of = SelectObject(dc, f_head);
     let mv = |r: RECT| RECT { left: r.left + dx, right: r.right + dx, ..r };
     let (bg, txt, dim) = (pal().bg, pal().text, pal().dim);
-    faded(dc, t!("Закреплённые", "Pinned", pt: "Fixados", es: "Anclados", de: "Angeheftet", fr: "Épinglés"), mv(p.heads[0]), txt, DT_LEFT, k);
-    CARDS.with_borrow(|cards| for (i, (c, r)) in cards.iter().zip(&p.cards).enumerate() {
-        let r = mv(*r);
-        let under = mix(bg, mix(pal().hover, pal().active, fade(i as i32)), k);
-        fill(dc, r, under, sc(8));
-        SelectObject(dc, f_glyph);
-        faded(dc, c.glyph, RECT { left: r.left + sc(14), top: r.top + sc(12), right: r.right, bottom: r.top + sc(42) }, txt, DT_LEFT, k);
-        SelectObject(dc, f_name);
-        faded(dc, &c.name, RECT { left: r.left + sc(14), top: r.top + sc(48), right: r.right - sc(10), bottom: r.top + sc(70) }, txt, DT_LEFT, k);
-        SelectObject(dc, f_note);
-        faded(dc, &c.note, RECT { left: r.left + sc(14), top: r.top + sc(70), right: r.right - sc(10), bottom: r.top + sc(90) }, dim, DT_LEFT, k);
+    faded(
+        dc,
+        t!("Закреплённые", "Pinned", pt: "Fixados", es: "Anclados", de: "Angeheftet", fr: "Épinglés"),
+        mv(p.heads[0]),
+        txt,
+        DT_LEFT,
+        k,
+    );
+    CARDS.with_borrow(|cards| {
+        for (i, (c, r)) in cards.iter().zip(&p.cards).enumerate() {
+            let r = mv(*r);
+            let under = mix(bg, mix(pal().hover, pal().active, fade(i as i32)), k);
+            fill(dc, r, under, sc(8));
+            SelectObject(dc, f_glyph);
+            faded(
+                dc,
+                c.glyph,
+                RECT { left: r.left + sc(14), top: r.top + sc(12), right: r.right, bottom: r.top + sc(42) },
+                txt,
+                DT_LEFT,
+                k,
+            );
+            SelectObject(dc, f_name);
+            faded(
+                dc,
+                &c.name,
+                RECT { left: r.left + sc(14), top: r.top + sc(48), right: r.right - sc(10), bottom: r.top + sc(70) },
+                txt,
+                DT_LEFT,
+                k,
+            );
+            SelectObject(dc, f_note);
+            faded(
+                dc,
+                &c.note,
+                RECT { left: r.left + sc(14), top: r.top + sc(70), right: r.right - sc(10), bottom: r.top + sc(90) },
+                dim,
+                DT_LEFT,
+                k,
+            );
+        }
     });
     LAST.with_borrow(|last| {
         SelectObject(dc, f_head);
@@ -221,7 +390,9 @@ unsafe fn paint(h: HWND) {
     });
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_head, f_name, f_note, f_glyph, f_small] { DeleteObject(f); }
+    for f in [f_head, f_name, f_note, f_glyph, f_small] {
+        DeleteObject(f);
+    }
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -234,14 +405,26 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     match m {
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
-        WM_SIZE | WM_TIMER => { InvalidateRect(h, ptr::null(), 0); }
+        WM_SIZE | WM_TIMER => {
+            InvalidateRect(h, ptr::null(), 0);
+        }
         WM_MOUSEMOVE => {
-            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut t);
             let k = now_hot();
-            if HOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
+            if HOT.replace(k) != k {
+                InvalidateRect(h, ptr::null(), 0);
+            }
         }
-        0x02A3 => { HOT.set(-1); InvalidateRect(h, ptr::null(), 0); } // WM_MOUSELEAVE
+        0x02A3 => {
+            HOT.set(-1);
+            InvalidateRect(h, ptr::null(), 0);
+        } // WM_MOUSELEAVE
         WM_MOUSEWHEEL => {
             let cr = client(h);
             let most = (places(cr.right).height - cr.bottom).max(0);
@@ -252,13 +435,28 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_LBUTTONUP => {
             let k = now_hot();
             let root = GetParent(h);
-            if (0..100).contains(&k) && let Some(p) = CARDS.with_borrow(|c| c.get(k as usize).map(|c| c.path.clone())) { load(root, p); }
-            else if k >= 100 && let Some(p) = LAST.with_borrow(|c| c.get(k as usize - 100).map(|c| c.path.clone())) { activate(root, p, false); }
+            if (0..100).contains(&k)
+                && let Some(p) = CARDS.with_borrow(|c| c.get(k as usize).map(|c| c.path.clone()))
+            {
+                load(root, p);
+            } else if k >= 100
+                && let Some(p) = LAST.with_borrow(|c| c.get(k as usize - 100).map(|c| c.path.clone()))
+            {
+                activate(root, p, false);
+            }
         }
         WM_RBUTTONUP => {
             let k = now_hot();
-            let path = if (0..100).contains(&k) { CARDS.with_borrow(|c| c.get(k as usize).map(|c| c.path.clone())) } else if k >= 100 { LAST.with_borrow(|c| c.get(k as usize - 100).map(|c| c.path.clone())) } else { None };
-            if let Some(dir) = path.as_deref().and_then(|p| if k < 100 { Some(p) } else { p.parent() }).map(Path::to_path_buf) {
+            let path = if (0..100).contains(&k) {
+                CARDS.with_borrow(|c| c.get(k as usize).map(|c| c.path.clone()))
+            } else if k >= 100 {
+                LAST.with_borrow(|c| c.get(k as usize - 100).map(|c| c.path.clone()))
+            } else {
+                None
+            };
+            if let Some(dir) =
+                path.as_deref().and_then(|p| if k < 100 { Some(p) } else { p.parent() }).map(Path::to_path_buf)
+            {
                 let mut at = POINT { x, y };
                 ClientToScreen(h, &mut at);
                 nav_menu(GetParent(h), dir, false, at);

@@ -3,13 +3,16 @@
 //! is always running, so it does the closing. This replaces the old IFEO "Debugger" trick, which antivirus flags.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-const SHELL_EXES: [&str; 4] = ["StartMenuExperienceHost.exe", "Widgets.exe", "WidgetService.exe", "PhoneExperienceHost.exe"];
+const SHELL_EXES: [&str; 4] =
+    ["StartMenuExperienceHost.exe", "Widgets.exe", "WidgetService.exe", "PhoneExperienceHost.exe"];
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Called every few seconds: one registry read, and a process list only when the block is on.
 pub(crate) fn poll() {
-    if winrust_common::reg::get_dword(r"HKLM\SOFTWARE\WinRust\rtaskmgr", "ShellBlock") != Some(1) || BUSY.swap(true, Relaxed) {
+    if winrust_common::reg::get_dword(r"HKLM\SOFTWARE\WinRust\rtaskmgr", "ShellBlock") != Some(1)
+        || BUSY.swap(true, Relaxed)
+    {
         return;
     }
     std::thread::spawn(|| {

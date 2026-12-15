@@ -93,11 +93,11 @@ pub struct Lay {
 pub struct Ui {
     pub page: Page,
     pub nav_open: bool,
-    pub mark: Slide,          // метка страницы на панели
-    pub rail: Slide,          // ширина панели
-    pub strip: (f32, u64),    // полоса действий: насколько видна, когда считали
+    pub mark: Slide,       // метка страницы на панели
+    pub rail: Slide,       // ширина панели
+    pub strip: (f32, u64), // полоса действий: насколько видна, когда считали
     pub strip_name: String,
-    pub entered: u64,         // когда открыли страницу
+    pub entered: u64, // когда открыли страницу
     pub th: Theme,
     pub rows: Vec<Row>,
     pub sel: Option<String>,
@@ -124,7 +124,16 @@ impl Ui {
         self.sorts.get(&p).copied().unwrap_or_else(|| default_sort(p))
     }
     pub fn page_has_search(&self) -> bool {
-        matches!(self.page, Page::Processes | Page::Users | Page::Details | Page::Services | Page::Startup | Page::History | Page::Rules)
+        matches!(
+            self.page,
+            Page::Processes
+                | Page::Users
+                | Page::Details
+                | Page::Services
+                | Page::Startup
+                | Page::History
+                | Page::Rules
+        )
     }
     pub fn has_table(&self) -> bool {
         self.page_has_search() || self.page == Page::Boost
@@ -207,19 +216,102 @@ pub fn col_width(cfg: &store::Settings, page: Page, i: usize, default: f64) -> f
     if default == 0.0 {
         return 0.0; // гибкая колонка всегда занимает остаток — её ширину не запоминаем
     }
-    cfg.colw.get(&(page as usize)).and_then(|v| v.get(i)).copied().filter(|w| *w > 0.0).map_or(default, |w| w.clamp(COL_MIN, COL_MAX))
+    cfg.colw
+        .get(&(page as usize))
+        .and_then(|v| v.get(i))
+        .copied()
+        .filter(|w| *w > 0.0)
+        .map_or(default, |w| w.clamp(COL_MIN, COL_MAX))
 }
 
 fn page_buttons(p: Page) -> Vec<(Btn, &'static str, char)> {
     match p {
-        Page::Processes => vec![(Btn::RunTask, t!("Запустить новую задачу", "Run new task", ja: "新しいタスクの実行", pt: "Executar nova tarefa", zh: "运行新任务", es: "Ejecutar nueva tarea", de: "Neuen Task ausführen", fr: "Exécuter une nouvelle tâche", tr: "Yeni görev çalıştır", tw: "執行新工作"), '\u{E710}'), (Btn::EndTask, t!("Снять задачу", "End task", ja: "タスクの終了", pt: "Finalizar tarefa", zh: "结束任务", es: "Finalizar tarea", de: "Task beenden", fr: "Terminer la tâche", tr: "Görevi sonlandır", tw: "結束工作"), '\u{E711}'), (Btn::Efficiency, t!("Режим эффективности", "Efficiency mode", ja: "効率モード", pt: "Modo de eficiência", zh: "能效模式", es: "Modo de eficiencia", de: "Effizienzmodus", fr: "Mode d’efficacité", tr: "Verimlilik modu", tw: "效率模式"), '\u{E945}'), (Btn::More, "", '\u{E712}')],
-        Page::Users => vec![(Btn::EndTask, t!("Снять задачу", "End task", ja: "タスクの終了", pt: "Finalizar tarefa", zh: "结束任务", es: "Finalizar tarea", de: "Task beenden", fr: "Terminer la tâche", tr: "Görevi sonlandır", tw: "結束工作"), '\u{E711}'), (Btn::More, "", '\u{E712}')],
-        Page::Details => vec![(Btn::RunTask, t!("Запустить новую задачу", "Run new task", ja: "新しいタスクの実行", pt: "Executar nova tarefa", zh: "运行新任务", es: "Ejecutar nueva tarea", de: "Neuen Task ausführen", fr: "Exécuter une nouvelle tâche", tr: "Yeni görev çalıştır", tw: "執行新工作"), '\u{E710}'), (Btn::EndTask, t!("Снять задачу", "End task", ja: "タスクの終了", pt: "Finalizar tarefa", zh: "结束任务", es: "Finalizar tarea", de: "Task beenden", fr: "Terminer la tâche", tr: "Görevi sonlandır", tw: "結束工作"), '\u{E711}'), (Btn::More, "", '\u{E712}')],
-        Page::Services => vec![(Btn::SvcStart, t!("Запустить", "Start", ja: "開始", pt: "Iniciar", zh: "启动", es: "Iniciar", de: "Starten", fr: "Démarrer", tr: "Başlat", tw: "啟動"), '\u{E768}'), (Btn::SvcStop, t!("Остановить", "Stop", ja: "停止", pt: "Parar", zh: "停止", es: "Detener", de: "Beenden", fr: "Arrêter", tr: "Durdur", tw: "停止"), '\u{E71A}'), (Btn::More, "", '\u{E712}')],
-        Page::Startup => vec![(Btn::StartEnable, t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"), '\u{E73E}'), (Btn::StartDisable, t!("Отключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"), '\u{E711}'), (Btn::More, "", '\u{E712}')],
-        Page::Rules => vec![(Btn::RuleDelete, t!("Удалить правило", "Delete rule", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則"), '\u{E74D}'), (Btn::More, "", '\u{E712}')],
+        Page::Processes => vec![
+            (
+                Btn::RunTask,
+                t!("Запустить новую задачу", "Run new task", ja: "新しいタスクの実行", pt: "Executar nova tarefa", zh: "运行新任务", es: "Ejecutar nueva tarea", de: "Neuen Task ausführen", fr: "Exécuter une nouvelle tâche", tr: "Yeni görev çalıştır", tw: "執行新工作"),
+                '\u{E710}',
+            ),
+            (
+                Btn::EndTask,
+                t!("Снять задачу", "End task", ja: "タスクの終了", pt: "Finalizar tarefa", zh: "结束任务", es: "Finalizar tarea", de: "Task beenden", fr: "Terminer la tâche", tr: "Görevi sonlandır", tw: "結束工作"),
+                '\u{E711}',
+            ),
+            (
+                Btn::Efficiency,
+                t!("Режим эффективности", "Efficiency mode", ja: "効率モード", pt: "Modo de eficiência", zh: "能效模式", es: "Modo de eficiencia", de: "Effizienzmodus", fr: "Mode d’efficacité", tr: "Verimlilik modu", tw: "效率模式"),
+                '\u{E945}',
+            ),
+            (Btn::More, "", '\u{E712}'),
+        ],
+        Page::Users => vec![
+            (
+                Btn::EndTask,
+                t!("Снять задачу", "End task", ja: "タスクの終了", pt: "Finalizar tarefa", zh: "结束任务", es: "Finalizar tarea", de: "Task beenden", fr: "Terminer la tâche", tr: "Görevi sonlandır", tw: "結束工作"),
+                '\u{E711}',
+            ),
+            (Btn::More, "", '\u{E712}'),
+        ],
+        Page::Details => vec![
+            (
+                Btn::RunTask,
+                t!("Запустить новую задачу", "Run new task", ja: "新しいタスクの実行", pt: "Executar nova tarefa", zh: "运行新任务", es: "Ejecutar nueva tarea", de: "Neuen Task ausführen", fr: "Exécuter une nouvelle tâche", tr: "Yeni görev çalıştır", tw: "執行新工作"),
+                '\u{E710}',
+            ),
+            (
+                Btn::EndTask,
+                t!("Снять задачу", "End task", ja: "タスクの終了", pt: "Finalizar tarefa", zh: "结束任务", es: "Finalizar tarea", de: "Task beenden", fr: "Terminer la tâche", tr: "Görevi sonlandır", tw: "結束工作"),
+                '\u{E711}',
+            ),
+            (Btn::More, "", '\u{E712}'),
+        ],
+        Page::Services => vec![
+            (
+                Btn::SvcStart,
+                t!("Запустить", "Start", ja: "開始", pt: "Iniciar", zh: "启动", es: "Iniciar", de: "Starten", fr: "Démarrer", tr: "Başlat", tw: "啟動"),
+                '\u{E768}',
+            ),
+            (
+                Btn::SvcStop,
+                t!("Остановить", "Stop", ja: "停止", pt: "Parar", zh: "停止", es: "Detener", de: "Beenden", fr: "Arrêter", tr: "Durdur", tw: "停止"),
+                '\u{E71A}',
+            ),
+            (Btn::More, "", '\u{E712}'),
+        ],
+        Page::Startup => vec![
+            (
+                Btn::StartEnable,
+                t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"),
+                '\u{E73E}',
+            ),
+            (
+                Btn::StartDisable,
+                t!("Отключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"),
+                '\u{E711}',
+            ),
+            (Btn::More, "", '\u{E712}'),
+        ],
+        Page::Rules => vec![
+            (
+                Btn::RuleDelete,
+                t!("Удалить правило", "Delete rule", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則"),
+                '\u{E74D}',
+            ),
+            (Btn::More, "", '\u{E712}'),
+        ],
         Page::History => vec![(Btn::More, "", '\u{E712}')],
-        Page::Boost => vec![(Btn::BoostOn, t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"), '\u{E73E}'), (Btn::BoostOff, t!("Выключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"), '\u{E711}')],
+        Page::Boost => vec![
+            (
+                Btn::BoostOn,
+                t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"),
+                '\u{E73E}',
+            ),
+            (
+                Btn::BoostOff,
+                t!("Выключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"),
+                '\u{E711}',
+            ),
+        ],
         _ => vec![],
     }
 }
@@ -229,19 +321,39 @@ impl App {
     pub fn compute_layout(&self, g: &G, ui: &mut Ui, d: &Data, w: i32, h: i32) -> Lay {
         let s = g.s;
         let px = |v: f64| (v * s).round() as i32;
-        let nav_w = ui.rail.to(px(if ui.nav_open && w >= px(1000.0) { NAV_W_OPEN } else { NAV_W }) as f32, winrust_common::motion::MEDIUM).round() as i32;
+        let nav_w = ui
+            .rail
+            .to(
+                px(if ui.nav_open && w >= px(1000.0) { NAV_W_OPEN } else { NAV_W }) as f32,
+                winrust_common::motion::MEDIUM,
+            )
+            .round() as i32;
         let ui = &*ui;
         let nav = R::new(0, 0, nav_w, h);
         let item = |y: i32| R::new(px(10.0), y, nav_w - px(10.0), y + px(40.0));
         let nav_toggle = item(px(12.0));
         // «Параметры» отдельно внизу, остальные подряд
         let mut k = 0;
-        let nav_items: Vec<R> = NAV.iter().map(|n| if n.0 == Page::Settings { item(h - px(52.0)) } else { k += 1; item(px(12.0 + k as f64 * 44.0)) }).collect();
+        let nav_items: Vec<R> = NAV
+            .iter()
+            .map(|n| {
+                if n.0 == Page::Settings {
+                    item(h - px(52.0))
+                } else {
+                    k += 1;
+                    item(px(12.0 + k as f64 * 44.0))
+                }
+            })
+            .collect();
         let band = R::new(nav_w, 0, w, px(BAND_H));
         let pad = px(PAD);
         let title = R::new(band.l + pad, px(12.0), band.l + px(264.0), px(52.0));
         // кнопки справа налево: в шапке — до кнопок окна, остальные — в полосе над выбранной строкой
-        let strip = if page_buttons(ui.page).iter().any(|b| needs_row(b.0)) { R::new(nav_w + pad, h - px(68.0), w - pad, h - px(16.0)) } else { R::new(0, 0, 0, 0) };
+        let strip = if page_buttons(ui.page).iter().any(|b| needs_row(b.0)) {
+            R::new(nav_w + pad, h - px(68.0), w - pad, h - px(16.0))
+        } else {
+            R::new(0, 0, 0, 0)
+        };
         let mut buttons = vec![];
         let mut right = band.r - px(winrust_common::frame::BTN_W as f64) * 3 - px(16.0);
         let mut right_s = strip.r - px(8.0);
@@ -305,13 +417,37 @@ impl App {
                 lay.perf_list = R::new(body.l + pad, body.t, body.l + pad + px(232.0), body.b);
                 let n = perf_kinds(d).len().max(1) as i32;
                 let item_h = px(60.0).min((body.h() - px(16.0)) / n); // при множестве устройств пункты сжимаются
-                lay.perf_items = (0..n).map(|i| R::new(lay.perf_list.l, body.t + px(8.0) + i * item_h, lay.perf_list.r, body.t + px(8.0) + (i + 1) * item_h)).collect();
-                lay.perf_main = R::new(lay.perf_list.r + px(24.0), body.t + px(8.0), body.r - px(24.0), body.b - px(12.0));
+                lay.perf_items = (0..n)
+                    .map(|i| {
+                        R::new(
+                            lay.perf_list.l,
+                            body.t + px(8.0) + i * item_h,
+                            lay.perf_list.r,
+                            body.t + px(8.0) + (i + 1) * item_h,
+                        )
+                    })
+                    .collect();
+                lay.perf_main =
+                    R::new(lay.perf_list.r + px(24.0), body.t + px(8.0), body.r - px(24.0), body.b - px(12.0));
             }
             Page::Settings => {
                 let ids = [SettingId::Theme, SettingId::Tray, SettingId::Autostart, SettingId::Etw, SettingId::GpuTemp];
                 let cw = (body.w() - px(48.0)).min(px(900.0));
-                lay.setting_cards = ids.iter().enumerate().map(|(i, id)| (R::new(body.l + px(24.0), body.t + px(16.0) + i as i32 * px(76.0), body.l + px(24.0) + cw, body.t + px(16.0) + i as i32 * px(76.0) + px(66.0)), *id)).collect();
+                lay.setting_cards = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        (
+                            R::new(
+                                body.l + px(24.0),
+                                body.t + px(16.0) + i as i32 * px(76.0),
+                                body.l + px(24.0) + cw,
+                                body.t + px(16.0) + i as i32 * px(76.0) + px(66.0),
+                            ),
+                            *id,
+                        )
+                    })
+                    .collect();
             }
             _ => {}
         }
@@ -338,10 +474,14 @@ impl App {
         match ui.page {
             Page::Insights => {
                 let w = (lay.body.w() - g.px(48.0)).min(g.px(900.0));
-                d.hints().iter().map(|h| (g.wrap_h(h, Font::Ui, w - g.px(68.0)) + g.px(34.0)) as f64).sum::<f64>() + g.px(32.0) as f64
+                d.hints().iter().map(|h| (g.wrap_h(h, Font::Ui, w - g.px(68.0)) + g.px(34.0)) as f64).sum::<f64>()
+                    + g.px(32.0) as f64
             }
             // под полосой действий остаётся место, чтобы докрутить до последней строки
-            _ => (ui.rows.len() as f64 * g.px(ROW_H) as f64) + if ui.sel.is_some() && lay.strip.w() > 0 { g.px(84.0) as f64 } else { 0.0 },
+            _ => {
+                (ui.rows.len() as f64 * g.px(ROW_H) as f64)
+                    + if ui.sel.is_some() && lay.strip.w() > 0 { g.px(84.0) as f64 } else { 0.0 }
+            }
         }
     }
 
@@ -394,15 +534,33 @@ impl App {
                 winapi::um::wingdi::DeleteDC(mem);
                 if let Some(path) = layout_log_path() {
                     // только для автотестов: где лежат кнопки, шапка и первая строка (физические пиксели клиентской области)
-                    let mut t = format!("scale={}\nrow0={:?}\nheader={:?}\n", self.scale, (lay.rows_area.l, lay.rows_area.t, lay.rows_area.r, lay.rows_area.b), (lay.header.l, lay.header.t, lay.header.r, lay.header.b));
+                    let mut t = format!(
+                        "scale={}\nrow0={:?}\nheader={:?}\n",
+                        self.scale,
+                        (lay.rows_area.l, lay.rows_area.t, lay.rows_area.r, lay.rows_area.b),
+                        (lay.header.l, lay.header.t, lay.header.r, lay.header.b)
+                    );
                     for (r, b, _, _) in &lay.buttons {
                         t += &format!("{:?}={},{},{},{}\n", b, r.l, r.t, r.r, r.b);
                     }
                     for (i, r) in lay.nav_items.iter().enumerate() {
                         t += &format!("nav{i}={},{},{},{}\n", r.l, r.t, r.r, r.b);
                     }
-                    t += &format!("toggle={},{},{},{}\ncols={:?}\n", lay.nav_toggle.l, lay.nav_toggle.t, lay.nav_toggle.r, lay.nav_toggle.b, lay.col_x);
-                    t += &format!("run={},{},{},{}\nrunok={},{},{},{}\n", lay.run_panel.l, lay.run_panel.t, lay.run_panel.r, lay.run_panel.b, lay.run_ok.l, lay.run_ok.t, lay.run_ok.r, lay.run_ok.b);
+                    t += &format!(
+                        "toggle={},{},{},{}\ncols={:?}\n",
+                        lay.nav_toggle.l, lay.nav_toggle.t, lay.nav_toggle.r, lay.nav_toggle.b, lay.col_x
+                    );
+                    t += &format!(
+                        "run={},{},{},{}\nrunok={},{},{},{}\n",
+                        lay.run_panel.l,
+                        lay.run_panel.t,
+                        lay.run_panel.r,
+                        lay.run_panel.b,
+                        lay.run_ok.l,
+                        lay.run_ok.t,
+                        lay.run_ok.r,
+                        lay.run_ok.b
+                    );
                     let _ = std::fs::write(path, t);
                 }
                 ui.lay = Some(lay);
@@ -536,7 +694,11 @@ impl App {
         }
         let strip = ui.sel.is_some() && lay.strip.contains(x, y);
         if strip || lay.band.contains(x, y) {
-            return lay.buttons.iter().find(|b| needs_row(b.1) == strip && b.0.contains(x, y)).map_or(Hit::None, |b| Hit::Button(b.1));
+            return lay
+                .buttons
+                .iter()
+                .find(|b| needs_row(b.1) == strip && b.0.contains(x, y))
+                .map_or(Hit::None, |b| Hit::Button(b.1));
         }
         match ui.page {
             Page::Performance => lay.perf_items.iter().position(|r| r.contains(x, y)).map_or(Hit::None, Hit::PerfItem),
@@ -554,7 +716,9 @@ impl App {
                             return Hit::ColResize(i);
                         }
                     }
-                    return (0..cols.len()).find(|&i| x >= lay.col_x[i] && x < lay.col_x[i + 1]).map_or(Hit::None, Hit::Header);
+                    return (0..cols.len())
+                        .find(|&i| x >= lay.col_x[i] && x < lay.col_x[i + 1])
+                        .map_or(Hit::None, Hit::Header);
                 }
                 if lay.rows_area.contains(x, y) {
                     let content = ui.rows.len() as f64 * (ROW_H * self.scale).round();
@@ -565,8 +729,13 @@ impl App {
                     let i = i.floor() as usize;
                     if i < ui.rows.len() {
                         let r = &ui.rows[i];
-                        let chev_x = lay.col_x[0] + (12.0 * self.scale) as i32 + r.depth as i32 * (22.0 * self.scale) as i32;
-                        if matches!(ui.page, Page::Processes | Page::Users) && r.expandable && x >= chev_x - (4.0 * self.scale) as i32 && x < chev_x + (22.0 * self.scale) as i32 {
+                        let chev_x =
+                            lay.col_x[0] + (12.0 * self.scale) as i32 + r.depth as i32 * (22.0 * self.scale) as i32;
+                        if matches!(ui.page, Page::Processes | Page::Users)
+                            && r.expandable
+                            && x >= chev_x - (4.0 * self.scale) as i32
+                            && x < chev_x + (22.0 * self.scale) as i32
+                        {
                             return Hit::Chevron(i);
                         }
                         return Hit::Row(i);
@@ -587,7 +756,15 @@ impl App {
         let has_sel = ui.sel.is_some();
         match b {
             Btn::RunTask | Btn::More => true,
-            Btn::EndTask | Btn::Efficiency | Btn::SvcStart | Btn::SvcStop | Btn::StartEnable | Btn::StartDisable | Btn::RuleDelete | Btn::BoostOn | Btn::BoostOff => {
+            Btn::EndTask
+            | Btn::Efficiency
+            | Btn::SvcStart
+            | Btn::SvcStop
+            | Btn::StartEnable
+            | Btn::StartDisable
+            | Btn::RuleDelete
+            | Btn::BoostOn
+            | Btn::BoostOff => {
                 let _ = d;
                 has_sel
             }
@@ -600,50 +777,55 @@ impl App {
         ui.mouse = (x, y);
         // тянем границу колонки: ширина = начальная + сдвиг мыши
         if let Some((i, x0, w0)) = ui.col_drag
-            && let Some(lay) = ui.lay.clone() {
-                let s = self.scale as f64;
-                let j = i - 1;
-                // не даём колонке уехать за правый край таблицы
-                let max_w = (((lay.body.r - lay.col_x[j]) as f64) / s - 8.0).clamp(COL_MIN, COL_MAX);
-                let w = (w0 + (x - x0) as f64 / s).clamp(COL_MIN, max_w);
-                ui.hit = Hit::ColResize(i);
-                let page = ui.page;
-                drop(ui);
-                {
-                    let mut d = self.data.borrow_mut();
-                    let v = d.cfg.colw.entry(page as usize).or_insert_with(|| columns(page).iter().map(|c| c.w).collect());
-                    if v.len() < j + 1 {
-                        v.resize(j + 1, 0.0);
-                    }
-                    v[j] = w;
+            && let Some(lay) = ui.lay.clone()
+        {
+            let s = self.scale as f64;
+            let j = i - 1;
+            // не даём колонке уехать за правый край таблицы
+            let max_w = (((lay.body.r - lay.col_x[j]) as f64) / s - 8.0).clamp(COL_MIN, COL_MAX);
+            let w = (w0 + (x - x0) as f64 / s).clamp(COL_MIN, max_w);
+            ui.hit = Hit::ColResize(i);
+            let page = ui.page;
+            drop(ui);
+            {
+                let mut d = self.data.borrow_mut();
+                let v = d.cfg.colw.entry(page as usize).or_insert_with(|| columns(page).iter().map(|c| c.w).collect());
+                if v.len() < j + 1 {
+                    v.resize(j + 1, 0.0);
                 }
-                self.invalidate();
-                return;
+                v[j] = w;
             }
+            self.invalidate();
+            return;
+        }
         let hit = self.hit_test(&ui, x, y);
         let mut redraw = hit != ui.hit;
         ui.hit = hit;
         if let Some((sy, s0)) = ui.drag
-            && let Some(lay) = ui.lay.clone() {
-                let content = ui.rows.len() as f64 * (ROW_H * self.scale).round();
-                let area = lay.rows_area.h() as f64;
-                if content > area {
-                    let thumb = ((area / content) * area).max(24.0 * self.scale);
-                    ui.scroll = (s0 + (y - sy) as f64 * (content - area) / (area - thumb)).clamp(0.0, content - area);
-                    redraw = true;
-                }
+            && let Some(lay) = ui.lay.clone()
+        {
+            let content = ui.rows.len() as f64 * (ROW_H * self.scale).round();
+            let area = lay.rows_area.h() as f64;
+            if content > area {
+                let thumb = ((area / content) * area).max(24.0 * self.scale);
+                ui.scroll = (s0 + (y - sy) as f64 * (content - area) / (area - thumb)).clamp(0.0, content - area);
+                redraw = true;
             }
+        }
         // подсказка над ячейкой «Подозрительное»: появляется после короткой паузы
         let mut want_tip: Option<(String, (i32, i32))> = None;
         if let (Hit::Row(i), Some(lay)) = (hit, &ui.lay)
-            && ui.page == Page::Processes {
-                let last = lay.col_x.len() - 2;
-                if x >= lay.col_x[last] && x < lay.col_x[last + 1]
-                    && let Some(r) = ui.rows.get(i)
-                        && !r.tip.is_empty() {
-                            want_tip = Some((r.tip.clone(), (x, y)));
-                        }
+            && ui.page == Page::Processes
+        {
+            let last = lay.col_x.len() - 2;
+            if x >= lay.col_x[last]
+                && x < lay.col_x[last + 1]
+                && let Some(r) = ui.rows.get(i)
+                && !r.tip.is_empty()
+            {
+                want_tip = Some((r.tip.clone(), (x, y)));
             }
+        }
         if want_tip.is_none() && ui.tip.is_some() {
             ui.tip = None;
             redraw = true;
@@ -657,7 +839,12 @@ impl App {
             } else {
                 KillTimer(hwnd, 77);
             }
-            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut t);
         }
         if redraw {
@@ -704,7 +891,11 @@ impl App {
                 let mut ui = self.ui.borrow_mut();
                 ui.nav_open = !ui.nav_open;
                 let mark = store::dir().join("rail-open");
-                let _ = if ui.nav_open { std::fs::create_dir_all(store::dir()).and_then(|_| std::fs::write(mark, "")) } else { std::fs::remove_file(mark) };
+                let _ = if ui.nav_open {
+                    std::fs::create_dir_all(store::dir()).and_then(|_| std::fs::write(mark, ""))
+                } else {
+                    std::fs::remove_file(mark)
+                };
             }
             Hit::Nav(i) => self.go_page(NAV[i].0),
             Hit::Button(b) => self.on_button(hwnd, b),
@@ -744,9 +935,11 @@ impl App {
                         let key = r.key.clone();
                         let now = Instant::now();
                         if let Some((t, k)) = &ui.last_click
-                            && *k == key && now.duration_since(*t) < Duration::from_millis(450) {
-                                dbl = Some(key.clone());
-                            }
+                            && *k == key
+                            && now.duration_since(*t) < Duration::from_millis(450)
+                        {
+                            dbl = Some(key.clone());
+                        }
                         ui.last_click = Some((now, key.clone()));
                         ui.sel = Some(key);
                     }
@@ -837,7 +1030,9 @@ impl App {
             let ui = self.ui.borrow();
             ui.sel.as_ref().and_then(|k| ui.rows.iter().position(|r| &r.key == k))
         };
-        let step = ((self.ui.borrow().lay.as_ref().map_or(10, |l| l.rows_area.h()) as f64 / (ROW_H * self.scale).round()) as usize).max(1);
+        let step = ((self.ui.borrow().lay.as_ref().map_or(10, |l| l.rows_area.h()) as f64
+            / (ROW_H * self.scale).round()) as usize)
+            .max(1);
         let target = match vk as i32 {
             VK_DOWN => Some(cur.map_or(0, |c| (c + 1).min(n - 1))),
             VK_UP => Some(cur.map_or(0, |c| c.saturating_sub(1))),
@@ -923,9 +1118,10 @@ impl App {
             build_rows(&d, &ctx)
         };
         if let Some(k) = ui.sel.clone()
-            && !rows.iter().any(|r| r.key == k) {
-                ui.sel = None;
-            }
+            && !rows.iter().any(|r| r.key == k)
+        {
+            ui.sel = None;
+        }
         ui.rows = rows;
     }
 
@@ -978,7 +1174,8 @@ impl App {
     fn show_numbers(&self, r: crate::gather::Reading) {
         {
             let ui = self.ui.borrow();
-            self.data.borrow_mut().want_gpu_temp = ui.page == Page::Performance && matches!(ui.perf_sel, PerfKind::Gpu(_));
+            self.data.borrow_mut().want_gpu_temp =
+                ui.page == Page::Performance && matches!(ui.perf_sel, PerfKind::Gpu(_));
         }
         let mut notes = self.data.borrow_mut().apply(r);
         notes.extend(crate::boost::take_done()); // фоновые действия страницы «Ускорение»
@@ -1045,7 +1242,12 @@ impl App {
             Btn::BoostOff => self.do_act(Act::BoostOff),
             Btn::More => {
                 let items = self.more_menu();
-                let r = self.ui.borrow().lay.as_ref().and_then(|l| l.buttons.iter().find(|x| x.1 == Btn::More).map(|x| x.0));
+                let r = self
+                    .ui
+                    .borrow()
+                    .lay
+                    .as_ref()
+                    .and_then(|l| l.buttons.iter().find(|x| x.1 == Btn::More).map(|x| x.0));
                 if let Some(r) = r {
                     let (x, y) = self.to_screen(hwnd, r.r - (220.0 * self.scale) as i32, r.b + 2);
                     if let Some(a) = self.show_menu(hwnd, &items, x, y) {
@@ -1062,7 +1264,8 @@ impl App {
         match id {
             SettingId::Theme => {
                 let ctl_l = r.r - (200.0 * self.scale) as i32;
-                let seg = ((x - ctl_l) / (((200.0 * self.scale) as i32 - (16.0 * self.scale) as i32) / 3).max(1)).clamp(0, 2);
+                let seg =
+                    ((x - ctl_l) / (((200.0 * self.scale) as i32 - (16.0 * self.scale) as i32) / 3).max(1)).clamp(0, 2);
                 self.do_act(Act::SetTheme(seg as u8));
             }
             SettingId::Tray => self.do_act(Act::ToggleTray),
@@ -1084,10 +1287,11 @@ impl App {
             Page::Processes | Page::Users | Page::Details => {
                 let mut v = vec![];
                 if let Some(r) = self.selected_row()
-                    && r.expandable {
-                        v.push(MI::Item(if r.expanded { t!("Свернуть", "Collapse", ja: "折りたたむ", pt: "Recolher", zh: "折叠", es: "Contraer", de: "Zuklappen", fr: "Réduire", tr: "Daralt", tw: "摺疊") } else { t!("Развернуть", "Expand", ja: "展開", pt: "Expandir", zh: "展开", es: "Expandir", de: "Aufklappen", fr: "Développer", tr: "Genişlet", tw: "展開") }, Act::Toggle));
-                        v.push(MI::Sep);
-                    }
+                    && r.expandable
+                {
+                    v.push(MI::Item(if r.expanded { t!("Свернуть", "Collapse", ja: "折りたたむ", pt: "Recolher", zh: "折叠", es: "Contraer", de: "Zuklappen", fr: "Réduire", tr: "Daralt", tw: "摺疊") } else { t!("Развернуть", "Expand", ja: "展開", pt: "Expandir", zh: "展开", es: "Expandir", de: "Aufklappen", fr: "Développer", tr: "Genişlet", tw: "展開") }, Act::Toggle));
+                    v.push(MI::Sep);
+                }
                 v.extend([
                     MI::Item(t!("Снять задачу", "End task", ja: "タスクの終了", pt: "Finalizar tarefa", zh: "结束任务", es: "Finalizar tarea", de: "Task beenden", fr: "Terminer la tâche", tr: "Görevi sonlandır", tw: "結束工作"), Act::EndTask),
                     MI::Item(t!("Завершить дерево процессов", "End process tree", ja: "プロセス ツリーの終了", pt: "Finalizar árvore de processos", zh: "结束进程树", es: "Finalizar árbol de procesos", de: "Prozessstruktur beenden", fr: "Terminer l’arborescence des processus", tr: "İşlem ağacını sonlandır", tw: "結束處理程序樹狀目錄"), Act::EndTree),
@@ -1106,10 +1310,45 @@ impl App {
                 ]);
                 v
             }
-            Page::Services => vec![MI::Item(t!("Запустить службу", "Start service", ja: "サービスを開始", pt: "Iniciar serviço", zh: "启动服务", es: "Iniciar servicio", de: "Dienst starten", fr: "Démarrer le service", tr: "Hizmeti başlat", tw: "啟動服務"), Act::SvcStart), MI::Item(t!("Остановить службу", "Stop service", ja: "サービスを停止", pt: "Parar serviço", zh: "停止服务", es: "Detener servicio", de: "Dienst beenden", fr: "Arrêter le service", tr: "Hizmeti durdur", tw: "停止服務"), Act::SvcStop)],
-            Page::Startup => vec![MI::Item(t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"), Act::StartEnable), MI::Item(t!("Отключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"), Act::StartDisable), MI::Sep, MI::Item(t!("Открыть расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier", tr: "Dosya konumunu aç", tw: "開啟檔案位置"), Act::OpenDir)],
-            Page::Rules => vec![MI::Item(t!("Удалить правило", "Delete rule", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則"), Act::RuleDelete)],
-            Page::Boost => vec![MI::Item(t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"), Act::BoostOn), MI::Item(t!("Выключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"), Act::BoostOff)],
+            Page::Services => vec![
+                MI::Item(
+                    t!("Запустить службу", "Start service", ja: "サービスを開始", pt: "Iniciar serviço", zh: "启动服务", es: "Iniciar servicio", de: "Dienst starten", fr: "Démarrer le service", tr: "Hizmeti başlat", tw: "啟動服務"),
+                    Act::SvcStart,
+                ),
+                MI::Item(
+                    t!("Остановить службу", "Stop service", ja: "サービスを停止", pt: "Parar serviço", zh: "停止服务", es: "Detener servicio", de: "Dienst beenden", fr: "Arrêter le service", tr: "Hizmeti durdur", tw: "停止服務"),
+                    Act::SvcStop,
+                ),
+            ],
+            Page::Startup => vec![
+                MI::Item(
+                    t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"),
+                    Act::StartEnable,
+                ),
+                MI::Item(
+                    t!("Отключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"),
+                    Act::StartDisable,
+                ),
+                MI::Sep,
+                MI::Item(
+                    t!("Открыть расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier", tr: "Dosya konumunu aç", tw: "開啟檔案位置"),
+                    Act::OpenDir,
+                ),
+            ],
+            Page::Rules => vec![MI::Item(
+                t!("Удалить правило", "Delete rule", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則"),
+                Act::RuleDelete,
+            )],
+            Page::Boost => vec![
+                MI::Item(
+                    t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"),
+                    Act::BoostOn,
+                ),
+                MI::Item(
+                    t!("Выключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"),
+                    Act::BoostOff,
+                ),
+            ],
             _ => vec![],
         }
     }
@@ -1219,7 +1458,11 @@ impl App {
                     } else {
                         d.etw = crate::net::start();
                         d.cfg.etw = d.etw.is_some();
-                        if d.etw.is_some() { t!("Сеть по процессам включена (колонка «Сеть»)", "Per-process network is on ('Network' column)", ja: "プロセスごとのネットワークはオンです (「ネットワーク」列)", pt: "A rede por processo está ligada (coluna 'Rede')", zh: "按进程统计网络已开启（「网络」列）", es: "La red por proceso está activada (columna «Red»)", de: "Netzwerk pro Prozess ist an (Spalte „Netzwerk“)", fr: "Le réseau par processus est activé (colonne « Réseau »)", tr: "İşlem başına ağ açık ('Ağ' sütunu)", tw: "已開啟個別處理程序網路流量（「網路」欄）").into() } else { t!("Не удалось запустить ETW", "Could not start ETW", ja: "ETW を開始できませんでした", pt: "Não foi possível iniciar o ETW", zh: "无法启动 ETW", es: "No se pudo iniciar ETW", de: "ETW konnte nicht gestartet werden", fr: "Impossible de démarrer ETW", tr: "ETW başlatılamadı", tw: "無法啟動 ETW").into() }
+                        if d.etw.is_some() {
+                            t!("Сеть по процессам включена (колонка «Сеть»)", "Per-process network is on ('Network' column)", ja: "プロセスごとのネットワークはオンです (「ネットワーク」列)", pt: "A rede por processo está ligada (coluna 'Rede')", zh: "按进程统计网络已开启（「网络」列）", es: "La red por proceso está activada (columna «Red»)", de: "Netzwerk pro Prozess ist an (Spalte „Netzwerk“)", fr: "Le réseau par processus est activé (colonne « Réseau »)", tr: "İşlem başına ağ açık ('Ağ' sütunu)", tw: "已開啟個別處理程序網路流量（「網路」欄）").into()
+                        } else {
+                            t!("Не удалось запустить ETW", "Could not start ETW", ja: "ETW を開始できませんでした", pt: "Não foi possível iniciar o ETW", zh: "无法启动 ETW", es: "No se pudo iniciar ETW", de: "ETW konnte nicht gestartet werden", fr: "Impossible de démarrer ETW", tr: "ETW başlatılamadı", tw: "無法啟動 ETW").into()
+                        }
                     }
                 };
                 self.toast(&msg);
@@ -1298,27 +1541,45 @@ impl App {
                 let d = self.data.borrow();
                 let ok = pids.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::kill(p)).count();
                 drop(d);
-                report(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束"), ok);
+                report(
+                    t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束"),
+                    ok,
+                );
             }
             Act::EndTree => {
                 let d = self.data.borrow();
                 let parents: HashMap<u32, u32> = d.procs.iter().map(|p| (p.pid, p.ppid)).collect();
-                let safe = |p: u32| d.sys.procs.get(&p).is_some_and(|x| !CRITICAL.contains(&x.name.to_lowercase().as_str()));
+                let safe =
+                    |p: u32| d.sys.procs.get(&p).is_some_and(|x| !CRITICAL.contains(&x.name.to_lowercase().as_str()));
                 let all = descendants(&parents, &pids, |child, parent| safe(child) && sys::is_child(child, parent));
                 let ok = all.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::kill(p)).count();
                 drop(d);
                 self.toast(&tf!("Завершено {ok} из {} (с потомками)", "Ended {ok} of {} (with children)", ja: "{} 件中 {ok} 件を終了しました (子プロセス含む)", pt: "Finalizados {ok} de {} (com os filhos)", zh: "已结束 {ok} 个，共 {} 个（含子进程）", es: "Finalizados {ok} de {} (con sus hijos)", de: "{ok} von {} beendet (mit untergeordneten Prozessen)", fr: "{ok} sur {} terminés (avec les enfants)", tr: "{ok} / {} işlem sonlandırıldı (alt işlemleriyle)", tw: "已結束 {ok}/{} 個（含子處理程序）", all.len()));
             }
-            Act::Prio(c) => report(t!("Приоритет", "Priority", ja: "優先度", pt: "Prioridade", zh: "优先级", es: "Prioridad", de: "Priorität", fr: "Priorité", tr: "Öncelik", tw: "優先順序"), pids.iter().filter(|&&p| sys::set_priority(p, c)).count()),
+            Act::Prio(c) => report(
+                t!("Приоритет", "Priority", ja: "優先度", pt: "Prioridade", zh: "优先级", es: "Prioridad", de: "Priorität", fr: "Priorité", tr: "Öncelik", tw: "優先順序"),
+                pids.iter().filter(|&&p| sys::set_priority(p, c)).count(),
+            ),
             Act::Suspend(on) => {
                 let ok: Vec<u32> = pids.iter().copied().filter(|&p| sys::suspend(p, on)).collect();
                 {
                     let mut d = self.data.borrow_mut();
                     for p in &ok {
-                        if on { d.suspended.insert(*p) } else { d.suspended.remove(p) };
+                        if on {
+                            d.suspended.insert(*p)
+                        } else {
+                            d.suspended.remove(p)
+                        };
                     }
                 }
-                report(if on { t!("Приостановка", "Suspending", ja: "中断中", pt: "Suspendendo", zh: "正在挂起", es: "Suspendiendo", de: "Anhalten", fr: "Suspension en cours", tr: "Askıya alınıyor", tw: "正在暫停") } else { t!("Возобновление", "Resuming", ja: "再開中", pt: "Retomando", zh: "正在继续", es: "Reanudando", de: "Fortsetzen", fr: "Reprise en cours", tr: "Devam ettiriliyor", tw: "正在繼續") }, ok.len());
+                report(
+                    if on {
+                        t!("Приостановка", "Suspending", ja: "中断中", pt: "Suspendendo", zh: "正在挂起", es: "Suspendiendo", de: "Anhalten", fr: "Suspension en cours", tr: "Askıya alınıyor", tw: "正在暫停")
+                    } else {
+                        t!("Возобновление", "Resuming", ja: "再開中", pt: "Retomando", zh: "正在继续", es: "Reanudando", de: "Fortsetzen", fr: "Reprise en cours", tr: "Devam ettiriliyor", tw: "正在繼續")
+                    },
+                    ok.len(),
+                );
             }
             Act::Efficiency => {
                 let on = !pids.iter().all(|p| self.data.borrow().efficiency.contains(p));
@@ -1326,12 +1587,26 @@ impl App {
                 {
                     let mut d = self.data.borrow_mut();
                     for p in &ok {
-                        if on { d.efficiency.insert(*p) } else { d.efficiency.remove(p) };
+                        if on {
+                            d.efficiency.insert(*p)
+                        } else {
+                            d.efficiency.remove(p)
+                        };
                     }
                 }
-                report(if on { t!("Режим эффективности включён", "Efficiency mode on", ja: "効率モードをオンにしました", pt: "Modo de eficiência ligado", zh: "能效模式已开启", es: "Modo de eficiencia activado", de: "Effizienzmodus an", fr: "Mode d’efficacité activé", tr: "Verimlilik modu açık", tw: "已開啟效率模式") } else { t!("Режим эффективности выключен", "Efficiency mode off", ja: "効率モードをオフにしました", pt: "Modo de eficiência desligado", zh: "能效模式已关闭", es: "Modo de eficiencia desactivado", de: "Effizienzmodus aus", fr: "Mode d’efficacité désactivé", tr: "Verimlilik modu kapalı", tw: "已關閉效率模式") }, ok.len());
+                report(
+                    if on {
+                        t!("Режим эффективности включён", "Efficiency mode on", ja: "効率モードをオンにしました", pt: "Modo de eficiência ligado", zh: "能效模式已开启", es: "Modo de eficiencia activado", de: "Effizienzmodus an", fr: "Mode d’efficacité activé", tr: "Verimlilik modu açık", tw: "已開啟效率模式")
+                    } else {
+                        t!("Режим эффективности выключен", "Efficiency mode off", ja: "効率モードをオフにしました", pt: "Modo de eficiência desligado", zh: "能效模式已关闭", es: "Modo de eficiencia desactivado", de: "Effizienzmodus aus", fr: "Mode d’efficacité désactivé", tr: "Verimlilik modu kapalı", tw: "已關閉效率模式")
+                    },
+                    ok.len(),
+                );
             }
-            Act::Affinity(half) => report(t!("Привязка к ядрам", "Core affinity", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性"), pids.iter().filter(|&&p| sys::set_affinity(p, half)).count()),
+            Act::Affinity(half) => report(
+                t!("Привязка к ядрам", "Core affinity", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性"),
+                pids.iter().filter(|&&p| sys::set_affinity(p, half)).count(),
+            ),
             Act::OpenDir => {
                 let d = self.data.borrow();
                 let path = pids.iter().find_map(|&p| d.procs.iter().find(|x| x.pid == p).and_then(|x| x.exe.clone()));
@@ -1394,7 +1669,9 @@ impl App {
             Act::StartEnable => true,
             Act::StartDisable => false,
             Act::OpenDir => {
-                if let Some(p) = &row.icon_path { winrust_common::reveal(p); }
+                if let Some(p) = &row.icon_path {
+                    winrust_common::reveal(p);
+                }
                 return;
             }
             _ => return,
@@ -1403,9 +1680,21 @@ impl App {
             let d = self.data.borrow();
             match d.startup.iter().find(|s| s.key() == row.key) {
                 Some(it) => match startup::set_enabled(it, on) {
-                    Ok(()) => format!("«{}»: {}", it.name, if on { t!("включено", "enabled", ja: "有効", pt: "ativado", zh: "已启用", es: "habilitado", de: "aktiviert", fr: "activé", tr: "etkin", tw: "已啟用") } else { t!("отключено — не будет запускаться при входе в Windows", "disabled - will not start with Windows", ja: "無効 - Windows と同時に起動しません", pt: "desativado - não vai iniciar com o Windows", zh: "已禁用——不会随 Windows 启动", es: "deshabilitado: no se iniciará con Windows", de: "deaktiviert - startet nicht mit Windows", fr: "désactivé — ne démarrera pas avec Windows", tr: "devre dışı; Windows ile başlamayacak", tw: "已停用——不會隨 Windows 啟動") }),
-                    Err(5) => tf!("«{}»: нужны права администратора", "'{}': administrator rights needed", ja: "'{}': 管理者権限が必要です", pt: "'{}': direitos de administrador necessários", zh: "「{}」：需要管理员权限", es: "«{}»: se necesitan permisos de administrador", de: "„{}“: Administratorrechte erforderlich", fr: "« {} » : droits d’administrateur requis", tr: "'{}': yönetici izni gerekiyor", tw: "「{}」：需要系統管理員權限", it.name),
-                    Err(e) => tf!("«{}»: ошибка Win32 {e}", "'{}': Win32 error {e}", ja: "'{}': Win32 エラー {e}", pt: "'{}': erro Win32 {e}", zh: "「{}」：Win32 错误 {e}", es: "«{}»: error de Win32 {e}", de: "„{}“: Win32-Fehler {e}", fr: "« {} » : erreur Win32 {e}", tr: "'{}': Win32 hatası {e}", tw: "「{}」：Win32 錯誤 {e}", it.name),
+                    Ok(()) => format!(
+                        "«{}»: {}",
+                        it.name,
+                        if on {
+                            t!("включено", "enabled", ja: "有効", pt: "ativado", zh: "已启用", es: "habilitado", de: "aktiviert", fr: "activé", tr: "etkin", tw: "已啟用")
+                        } else {
+                            t!("отключено — не будет запускаться при входе в Windows", "disabled - will not start with Windows", ja: "無効 - Windows と同時に起動しません", pt: "desativado - não vai iniciar com o Windows", zh: "已禁用——不会随 Windows 启动", es: "deshabilitado: no se iniciará con Windows", de: "deaktiviert - startet nicht mit Windows", fr: "désactivé — ne démarrera pas avec Windows", tr: "devre dışı; Windows ile başlamayacak", tw: "已停用——不會隨 Windows 啟動")
+                        }
+                    ),
+                    Err(5) => {
+                        tf!("«{}»: нужны права администратора", "'{}': administrator rights needed", ja: "'{}': 管理者権限が必要です", pt: "'{}': direitos de administrador necessários", zh: "「{}」：需要管理员权限", es: "«{}»: se necesitan permisos de administrador", de: "„{}“: Administratorrechte erforderlich", fr: "« {} » : droits d’administrateur requis", tr: "'{}': yönetici izni gerekiyor", tw: "「{}」：需要系統管理員權限", it.name)
+                    }
+                    Err(e) => {
+                        tf!("«{}»: ошибка Win32 {e}", "'{}': Win32 error {e}", ja: "'{}': Win32 エラー {e}", pt: "'{}': erro Win32 {e}", zh: "「{}」：Win32 错误 {e}", es: "«{}»: error de Win32 {e}", de: "„{}“: Win32-Fehler {e}", fr: "« {} » : erreur Win32 {e}", tr: "'{}': Win32 hatası {e}", tw: "「{}」：Win32 錯誤 {e}", it.name)
+                    }
                 },
                 None => return,
             }
@@ -1429,7 +1718,14 @@ impl App {
             return;
         }
         // донор токена для программ, которые профиль запустит обратно: sihost.exe работает в каждом сеансе без повышения
-        let donors: Vec<u32> = self.data.borrow().procs.iter().filter(|p| p.name.eq_ignore_ascii_case("sihost.exe")).map(|p| p.pid).collect();
+        let donors: Vec<u32> = self
+            .data
+            .borrow()
+            .procs
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case("sihost.exe"))
+            .map(|p| p.pid)
+            .collect();
         match crate::boost::start(id, on, donors) {
             Ok(()) => self.toast(&tf!("{}: выполняется…", "{}: running…", ja: "{}: 実行中…", pt: "{}: executando…", zh: "{}：正在运行…", es: "{}: en curso…", de: "{}: wird ausgeführt …", fr: "{} : en cours d’exécution…", tr: "{}: çalışıyor…", tw: "{}：正在執行…", id.title())),
             Err(e) => self.toast(&format!("{}: {e}", id.title())),
@@ -1438,7 +1734,12 @@ impl App {
     }
 
     fn confirm(&self, text: &str) -> bool {
-        let p = nwg::MessageParams { title: t!("Подтверждение", "Confirmation", ja: "確認", pt: "Confirmação", zh: "确认", es: "Confirmación", de: "Bestätigung", tr: "Onay", tw: "確認"), content: text, buttons: nwg::MessageButtons::YesNo, icons: nwg::MessageIcons::Warning };
+        let p = nwg::MessageParams {
+            title: t!("Подтверждение", "Confirmation", ja: "確認", pt: "Confirmação", zh: "确认", es: "Confirmación", de: "Bestätigung", tr: "Onay", tw: "確認"),
+            content: text,
+            buttons: nwg::MessageButtons::YesNo,
+            icons: nwg::MessageIcons::Warning,
+        };
         nwg::modal_message(&self.win, &p) == nwg::MessageChoice::Yes
     }
 
@@ -1528,11 +1829,12 @@ impl App {
         let title = t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員");
         let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let h = self.win.handle.hwnd().unwrap_or(std::ptr::null_mut());
-        let to_tray = match unsafe { MessageBoxW(h, w(text).as_ptr(), w(title).as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
-            IDYES => true,
-            IDNO => false,
-            _ => return None,
-        };
+        let to_tray =
+            match unsafe { MessageBoxW(h, w(text).as_ptr(), w(title).as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
+                IDYES => true,
+                IDNO => false,
+                _ => return None,
+            };
         {
             let mut d = self.data.borrow_mut();
             d.cfg.to_tray = to_tray;
@@ -1604,7 +1906,8 @@ pub fn bare(edit: &nwg::TextInput) {
                 let dc = GetWindowDC(h);
                 let mut r = std::mem::zeroed();
                 GetWindowRect(h, &mut r);
-                let r = winapi::shared::windef::RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
+                let r =
+                    winapi::shared::windef::RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
                 FrameRect(dc, &r, SendMessageW(GetParent(h), WM_CTLCOLOREDIT, dc as usize, h as isize) as _);
                 ReleaseDC(h, dc);
                 return 0;
@@ -1666,7 +1969,11 @@ mod tests {
 
     #[test]
     fn only_a_real_child_is_one() {
-        let mut c = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut c = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let me = std::process::id();
         let (down, up) = (sys::is_child(c.id(), me), sys::is_child(me, c.id()));
         let killed = sys::kill(c.id());
@@ -1674,4 +1981,3 @@ mod tests {
         assert!(down && !up && killed);
     }
 }
-

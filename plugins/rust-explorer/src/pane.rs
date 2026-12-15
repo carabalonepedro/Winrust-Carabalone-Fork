@@ -14,11 +14,19 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     ptr,
-    sync::{atomic::{AtomicUsize, Ordering::Relaxed}, mpsc},
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use windows::core::GUID;
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
 use winrust_common::{t, tf};
 
 pub const TIMER: usize = 12; // on the explorer window: the selection settled
@@ -64,7 +72,15 @@ enum Loaded {
     Nothing,
 }
 
-struct Ask { id: usize, to: usize, path: PathBuf, dir: bool, px: i32, allow: bool, handler: bool }
+struct Ask {
+    id: usize,
+    to: usize,
+    path: PathBuf,
+    dir: bool,
+    px: i32,
+    allow: bool,
+    handler: bool,
+}
 
 enum Job {
     Show { id: usize, to: usize, host: usize, clsid: GUID, path: PathBuf, size: (i32, i32), bg: u32, fg: u32 },
@@ -88,23 +104,69 @@ thread_local! {
     static HANDLERS: RefCell<Option<mpsc::Sender<Job>>> = const { RefCell::new(None) };
 }
 
-fn config(name: &str) -> PathBuf { PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join(name) }
+fn config(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join(name)
+}
 /// The marker's presence turns the pane off.
-fn off_marker() -> PathBuf { config("no-preview-pane") }
-pub fn on() -> bool { !off_marker().exists() }
+fn off_marker() -> PathBuf {
+    config("no-preview-pane")
+}
+pub fn on() -> bool {
+    !off_marker().exists()
+}
 
 /// The pane takes room in this window now (the hover preview stays away then).
-pub fn shown() -> bool { WND.get() != 0 && unsafe { IsWindowVisible(WND.get() as HWND) != 0 } }
+pub fn shown() -> bool {
+    WND.get() != 0 && unsafe { IsWindowVisible(WND.get() as HWND) != 0 }
+}
 
 pub unsafe fn init(parent: HWND) {
     let inst = GetModuleHandleW(ptr::null());
     let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: super::w("RxPane").as_ptr(), hCursor: cursor, ..std::mem::zeroed() });
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: inst, lpszClassName: super::w("RxPaneHost").as_ptr(), hCursor: cursor, ..std::mem::zeroed() });
-    let h = CreateWindowExW(0, super::w("RxPane").as_ptr(), ptr::null(), WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, parent, ptr::null_mut(), inst, ptr::null());
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: inst,
+        lpszClassName: super::w("RxPane").as_ptr(),
+        hCursor: cursor,
+        ..std::mem::zeroed()
+    });
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(DefWindowProcW),
+        hInstance: inst,
+        lpszClassName: super::w("RxPaneHost").as_ptr(),
+        hCursor: cursor,
+        ..std::mem::zeroed()
+    });
+    let h = CreateWindowExW(
+        0,
+        super::w("RxPane").as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_CLIPCHILDREN,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        ptr::null_mut(),
+        inst,
+        ptr::null(),
+    );
     WND.set(h as isize);
     let style = WS_CHILD | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
-    EDIT.set(CreateWindowExW(0, super::w("EDIT").as_ptr(), ptr::null(), style, 0, 0, 0, 0, h, ptr::null_mut(), inst, ptr::null()) as isize);
+    EDIT.set(CreateWindowExW(
+        0,
+        super::w("EDIT").as_ptr(),
+        ptr::null(),
+        style,
+        0,
+        0,
+        0,
+        0,
+        h,
+        ptr::null_mut(),
+        inst,
+        ptr::null(),
+    ) as isize);
 }
 
 /// Alt+P, the pane's X, the folder menu.
@@ -147,7 +209,14 @@ fn selection() -> Sel {
         return if paths.is_empty() { Sel::None } else { Sel::Many(paths.len()) };
     }
     let path = paths.remove(0);
-    super::ST.with_borrow(|st| st.rows.iter().find(|r| !r.hdr && st.dir.join(&r.name) == path).map_or(Sel::None, |r| Sel::One { path: path.clone(), dir: r.dir, size: r.size, time: r.time }))
+    super::ST.with_borrow(|st| {
+        st.rows.iter().find(|r| !r.hdr && st.dir.join(&r.name) == path).map_or(Sel::None, |r| Sel::One {
+            path: path.clone(),
+            dir: r.dir,
+            size: r.size,
+            time: r.time,
+        })
+    })
 }
 
 /// Room for the pane in `avail` px (what the list and the pane share); 0: no pane.
@@ -156,7 +225,13 @@ pub fn width(avail: i32) -> i32 {
         return 0;
     }
     if WIDTH.get() == 0 {
-        WIDTH.set(fs::read_to_string(config("preview-pane-width")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(360).clamp(MIN_W, 4000));
+        WIDTH.set(
+            fs::read_to_string(config("preview-pane-width"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(360)
+                .clamp(MIN_W, 4000),
+        );
     }
     fit(sc(WIDTH.get()), avail, sc(MIN_W), sc(MIN_LIST))
 }
@@ -267,11 +342,17 @@ fn load(a: &Ask) -> Loaded {
     if super::preview::is_media(&a.path) && !super::preview::is_code(&a.path) {
         return thumb(true);
     }
-    if a.handler && m.len() <= MAX_HANDLER && let Some(clsid) = handler_of(&a.path) {
+    if a.handler
+        && m.len() <= MAX_HANDLER
+        && let Some(clsid) = handler_of(&a.path)
+    {
         return if !a.allow && super::zone::untrusted(&a.path) { Loaded::Blocked } else { Loaded::Handler(clsid) };
     }
     let mut head = vec![];
-    if let Ok(f) = fs::File::open(&a.path) && f.take(MAX_TEXT).read_to_end(&mut head).is_ok() && let Some(s) = as_text(&head) {
+    if let Ok(f) = fs::File::open(&a.path)
+        && f.take(MAX_TEXT).read_to_end(&mut head).is_ok()
+        && let Some(s) = as_text(&head)
+    {
         return Loaded::Text(s);
     }
     thumb(false)
@@ -282,7 +363,16 @@ fn handler_of(p: &Path) -> Option<GUID> {
     use windows_sys::Win32::UI::Shell::{ASSOCSTR_SHELLEXTENSION, AssocQueryStringW};
     let ext = super::w(&format!(".{}", p.extension()?.to_str()?));
     let (mut buf, mut n) = ([0u16; 64], 64u32);
-    let hr = unsafe { AssocQueryStringW(0, ASSOCSTR_SHELLEXTENSION, ext.as_ptr(), super::w("{8895b1c6-b41f-4c1c-a562-0d564250836f}").as_ptr(), buf.as_mut_ptr(), &mut n) };
+    let hr = unsafe {
+        AssocQueryStringW(
+            0,
+            ASSOCSTR_SHELLEXTENSION,
+            ext.as_ptr(),
+            super::w("{8895b1c6-b41f-4c1c-a562-0d564250836f}").as_ptr(),
+            buf.as_mut_ptr(),
+            &mut n,
+        )
+    };
     if hr != 0 {
         return None;
     }
@@ -291,7 +381,13 @@ fn handler_of(p: &Path) -> Option<GUID> {
 
 /// The text in the first bytes of a file, with the line ends an edit box needs; None: not text.
 fn as_text(b: &[u8]) -> Option<String> {
-    let wide = |b: &[u8], le: bool| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect::<Vec<_>>());
+    let wide = |b: &[u8], le: bool| {
+        String::from_utf16_lossy(
+            &b.chunks_exact(2)
+                .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+                .collect::<Vec<_>>(),
+        )
+    };
     let s = match b {
         [] => return None,
         [0xFF, 0xFE, r @ ..] => wide(r, true),
@@ -366,12 +462,23 @@ unsafe fn handlers(rx: mpsc::Receiver<Job>) {
     unload(&mut cur);
 }
 
-unsafe fn start(host: usize, clsid: GUID, path: &Path, (w, h): (i32, i32), bg: u32, fg: u32) -> windows::core::Result<windows::Win32::UI::Shell::IPreviewHandler> {
+unsafe fn start(
+    host: usize,
+    clsid: GUID,
+    path: &Path,
+    (w, h): (i32, i32),
+    bg: u32,
+    fg: u32,
+) -> windows::core::Result<windows::Win32::UI::Shell::IPreviewHandler> {
     use windows::{
         Win32::{
             Foundation::{COLORREF, E_FAIL, HWND, RECT},
             System::Com::*,
-            UI::Shell::{IInitializeWithItem, IPreviewHandler, IPreviewHandlerVisuals, IShellItem, PropertiesSystem::{IInitializeWithFile, IInitializeWithStream}, SHCreateItemFromParsingName, SHCreateMemStream},
+            UI::Shell::{
+                IInitializeWithItem, IPreviewHandler, IPreviewHandlerVisuals, IShellItem,
+                PropertiesSystem::{IInitializeWithFile, IInitializeWithStream},
+                SHCreateItemFromParsingName, SHCreateMemStream,
+            },
         },
         core::{Interface, PCWSTR},
     };
@@ -417,7 +524,9 @@ pub fn hold() -> Hold {
             if send(Job::Unload(tx)) {
                 let t0 = Instant::now();
                 // the handler's window is a child of ours: it may need an answer from this thread to go away
-                while rx.recv_timeout(Duration::from_millis(5)) == Err(mpsc::RecvTimeoutError::Timeout) && t0.elapsed() < Duration::from_secs(1) {
+                while rx.recv_timeout(Duration::from_millis(5)) == Err(mpsc::RecvTimeoutError::Timeout)
+                    && t0.elapsed() < Duration::from_secs(1)
+                {
                     let mut m: MSG = std::mem::zeroed();
                     PeekMessageW(&mut m, ptr::null_mut(), 0, 0, PM_NOREMOVE);
                 }
@@ -429,7 +538,9 @@ pub fn hold() -> Hold {
     Hold
 }
 /// The window is going away: the handler is let go first, or its process (a hidden Word, say) would outlive this one for minutes.
-pub fn close() { std::mem::forget(hold()); }
+pub fn close() {
+    std::mem::forget(hold());
+}
 impl Drop for Hold {
     fn drop(&mut self) {
         HELD.set(HELD.get() - 1);
@@ -470,7 +581,20 @@ unsafe fn loaded(h: HWND, id: usize, l: Loaded) {
             let r = body_now();
             let (w, hh) = (r.right - r.left, r.bottom - r.top);
             if HOST.get() == 0 {
-                HOST.set(CreateWindowExW(0, super::w("RxPaneHost").as_ptr(), ptr::null(), WS_CHILD | WS_CLIPCHILDREN, r.left, r.top, w, hh, h, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null()) as isize);
+                HOST.set(CreateWindowExW(
+                    0,
+                    super::w("RxPaneHost").as_ptr(),
+                    ptr::null(),
+                    WS_CHILD | WS_CLIPCHILDREN,
+                    r.left,
+                    r.top,
+                    w,
+                    hh,
+                    h,
+                    ptr::null_mut(),
+                    GetModuleHandleW(ptr::null()),
+                    ptr::null(),
+                ) as isize);
             }
             let one = SEL.with_borrow(|s| match s {
                 Sel::One { path, .. } => Some(path.clone()),
@@ -478,7 +602,16 @@ unsafe fn loaded(h: HWND, id: usize, l: Loaded) {
             });
             let Some(path) = one else { return };
             SetTimer(h, HANDLER_TIMER, HANDLER_MS, None);
-            send(Job::Show { id, to: h as usize, host: HOST.get() as usize, clsid, path, size: (w, hh), bg: pal().bg, fg: pal().text });
+            send(Job::Show {
+                id,
+                to: h as usize,
+                host: HOST.get() as usize,
+                clsid,
+                path,
+                size: (w, hh),
+                bg: pal().bg,
+                fg: pal().text,
+            });
         }
     }
 }
@@ -503,8 +636,12 @@ unsafe fn handled(h: HWND, id: usize, ok: bool) {
 
 // ---------- the window ----------
 
-fn x_rect(cw: i32) -> RECT { RECT { left: cw - sc(40), top: sc(8), right: cw - sc(10), bottom: sc(38) } }
-fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
+fn x_rect(cw: i32) -> RECT {
+    RECT { left: cw - sc(40), top: sc(8), right: cw - sc(10), bottom: sc(38) }
+}
+fn inside(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
 
 /// `w` x `h` in the middle of `r`, made smaller to fit but never bigger.
 fn centered(w: i32, h: i32, r: RECT) -> RECT {
@@ -526,13 +663,32 @@ unsafe fn draw_picture(dc: HDC, bmp: isize, r: RECT) {
     let alpha = n as usize == size_of::<DIBSECTION>()
         && d.dsBm.bmBitsPixel == 32
         && !d.dsBm.bmBits.is_null()
-        && std::slice::from_raw_parts(d.dsBm.bmBits as *const u8, (w * h * 4) as usize).chunks_exact(4).any(|p| p[3] != 0);
+        && std::slice::from_raw_parts(d.dsBm.bmBits as *const u8, (w * h * 4) as usize)
+            .chunks_exact(4)
+            .any(|p| p[3] != 0);
     let to = centered(w, h, r);
     let src = CreateCompatibleDC(dc);
     let old = SelectObject(src, bmp as _);
     let (tw, th) = (to.right - to.left, to.bottom - to.top);
     if alpha {
-        AlphaBlend(dc, to.left, to.top, tw, th, src, 0, 0, w, h, BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 });
+        AlphaBlend(
+            dc,
+            to.left,
+            to.top,
+            tw,
+            th,
+            src,
+            0,
+            0,
+            w,
+            h,
+            BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            },
+        );
     } else {
         SetStretchBltMode(dc, HALFTONE);
         StretchBlt(dc, to.left, to.top, tw, th, src, 0, 0, w, h, SRCCOPY);
@@ -547,7 +703,11 @@ unsafe fn draw(dc: HDC, cw: i32, ch: i32) {
     winrust_common::style::backdrop(dc, all, sc(100) as f32 / 100.0);
     ui::fill(dc, RECT { right: 1, ..all }, pal().line, 0); // hairline between the list and the pane
     SetBkMode(dc, TRANSPARENT as i32);
-    let (f_txt, f_name, f_glyph) = (ui::font(12, 400, ui::ui_face()) as HFONT, ui::font(13, 600, ui::ui_face()) as HFONT, ui::font(12, 400, winrust_common::style::icon_face()) as HFONT);
+    let (f_txt, f_name, f_glyph) = (
+        ui::font(12, 400, ui::ui_face()) as HFONT,
+        ui::font(13, 600, ui::ui_face()) as HFONT,
+        ui::font(12, 400, winrust_common::style::icon_face()) as HFONT,
+    );
     let of = SelectObject(dc, f_name);
     let m = sc(16);
     let x = x_rect(cw);
@@ -576,13 +736,32 @@ unsafe fn draw(dc: HDC, cw: i32, ch: i32) {
     let b = body(cw, ch);
     let one = SEL.with_borrow(|s| matches!(s, Sel::One { .. }));
     let mid = (b.top + b.bottom) / 2;
-    let line = |i: i32| RECT { left: b.left, top: mid + sc(22) * i - sc(11), right: b.right, bottom: mid + sc(22) * i + sc(11) };
+    let line = |i: i32| RECT {
+        left: b.left,
+        top: mid + sc(22) * i - sc(11),
+        right: b.right,
+        bottom: mid + sc(22) * i + sc(11),
+    };
     match VIEW.get() {
         View::Picture(p) => draw_picture(dc, p, b),
-        View::Loading => ui::text(dc, t!("Загрузка…", "Loading…", pt: "Carregando…", es: "Cargando…"), line(0), pal().dim, DT_CENTER),
+        View::Loading => {
+            ui::text(dc, t!("Загрузка…", "Loading…", pt: "Carregando…", es: "Cargando…"), line(0), pal().dim, DT_CENTER)
+        }
         View::Blocked => {
-            ui::text(dc, t!("Файл из интернета", "This file came from the internet", pt: "Este arquivo veio da internet", es: "Este archivo viene de internet"), line(0), pal().text, DT_CENTER);
-            ui::text(dc, t!("Нажмите для просмотра", "Click to preview it", pt: "Clique para visualizar", es: "Haz clic para verlo"), line(1), pal().accent, DT_CENTER);
+            ui::text(
+                dc,
+                t!("Файл из интернета", "This file came from the internet", pt: "Este arquivo veio da internet", es: "Este archivo viene de internet"),
+                line(0),
+                pal().text,
+                DT_CENTER,
+            );
+            ui::text(
+                dc,
+                t!("Нажмите для просмотра", "Click to preview it", pt: "Clique para visualizar", es: "Haz clic para verlo"),
+                line(1),
+                pal().accent,
+                DT_CENTER,
+            );
         }
         View::Nothing => {
             let s = if one {
@@ -648,7 +827,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             GetCursorPos(&mut p);
             ScreenToClient(h, &mut p);
             let hand = VIEW.get() == View::Blocked && inside(&body_now(), p.x, p.y);
-            SetCursor(LoadCursorW(ptr::null_mut(), if p.x < sc(GRIP) { IDC_SIZEWE } else if hand { IDC_HAND } else { IDC_ARROW }));
+            SetCursor(LoadCursorW(
+                ptr::null_mut(),
+                if p.x < sc(GRIP) {
+                    IDC_SIZEWE
+                } else if hand {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                },
+            ));
             return 1;
         }
         WM_MOUSEMOVE => {
@@ -657,7 +845,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 WIDTH.set(((cr.right - x) * 96 / sc(96)).clamp(MIN_W, 4000));
                 relayout(GetParent(h));
             }
-            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
             TrackMouseEvent(&mut t);
             let hot = inside(&x_rect(cr.right), x, y);
             if HOT.replace(hot) != hot {
@@ -747,22 +940,43 @@ mod tests {
     #[test]
     #[ignore]
     fn the_real_preview() {
-        let (file, out) = (PathBuf::from(std::env::var_os("RX_PREVIEW_FILE").unwrap()), std::env::var("RX_PREVIEW_OUT").unwrap());
+        let (file, out) =
+            (PathBuf::from(std::env::var_os("RX_PREVIEW_FILE").unwrap()), std::env::var("RX_PREVIEW_OUT").unwrap());
         unsafe {
             crate::sh::init();
             ui::gdiplus_start();
             let inst = GetModuleHandleW(ptr::null());
-            let top = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, crate::w("STATIC").as_ptr(), ptr::null(), WS_POPUP | WS_CLIPCHILDREN, -20000, -20000, 500, 700, ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
+            let top = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                crate::w("STATIC").as_ptr(),
+                ptr::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                -20000,
+                -20000,
+                500,
+                700,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                inst,
+                ptr::null(),
+            );
             SetLayeredWindowAttributes(top, 0, 0, LWA_ALPHA);
             init(top);
             ShowWindow(top, SW_SHOWNOACTIVATE);
             OPEN.set(true);
             place(0, 0, 500, 700);
             let m = fs::metadata(&file).unwrap();
-            SEL.set(Sel::One { path: file, dir: false, size: m.len(), time: std::os::windows::fs::MetadataExt::last_write_time(&m) });
+            SEL.set(Sel::One {
+                path: file,
+                dir: false,
+                size: m.len(),
+                time: std::os::windows::fs::MetadataExt::last_write_time(&m),
+            });
             ask(true, true);
             let (t0, mut done) = (Instant::now(), None);
-            while t0.elapsed() < Duration::from_secs(40) && done.is_none_or(|d: Instant| d.elapsed() < Duration::from_secs(4)) {
+            while t0.elapsed() < Duration::from_secs(40)
+                && done.is_none_or(|d: Instant| d.elapsed() < Duration::from_secs(4))
+            {
                 let mut m: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut m, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     DispatchMessageW(&m);
@@ -775,9 +989,17 @@ mod tests {
             println!("{:?} after {:?}", VIEW.get(), done.map(|d| d - t0));
             let scr = GetDC(ptr::null_mut());
             let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: 500, biHeight: -700, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: 40,
+                biWidth: 500,
+                biHeight: -700,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
             let mut bits = ptr::null_mut();
-            let (dc, bmp) = (CreateCompatibleDC(scr), CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0));
+            let (dc, bmp) =
+                (CreateCompatibleDC(scr), CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0));
             SelectObject(dc, bmp);
             windows_sys::Win32::Storage::Xps::PrintWindow(top, dc, 2); // PW_RENDERFULLCONTENT
             GdiFlush();

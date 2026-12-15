@@ -21,9 +21,6 @@ fn shell_tasks_use_normal_scheduler_priority() {
                 "{task} must explicitly use normal Task Scheduler priority 4"
             );
         }
-        assert!(
-            found,
-            "{task} must configure Task Scheduler settings"
-        );
+        assert!(found, "{task} must configure Task Scheduler settings");
     }
 }

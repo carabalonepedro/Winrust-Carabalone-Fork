@@ -45,7 +45,15 @@ unsafe fn open_step(h: HWND) {
     let t = ease(start.elapsed().as_secs_f32() * 1000.0 / motion::MEDIUM);
     alpha(h, (t * 255.0) as u8);
     unsafe {
-        SetWindowPos(h, std::ptr::null_mut(), x, y + ((1.0 - t) * px(12) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(
+            h,
+            std::ptr::null_mut(),
+            x,
+            y + ((1.0 - t) * px(12) as f32) as i32,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         if t >= 1.0 {
             // video and caret draw faster on a plain window
             SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED as isize));
@@ -60,7 +68,14 @@ unsafe fn open_step(h: HWND) {
 #[allow(non_snake_case)]
 unsafe fn RedrawWindow_(h: HWND) {
     use windows_sys::Win32::Graphics::Gdi::*;
-    unsafe { RedrawWindow(h, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME) };
+    unsafe {
+        RedrawWindow(
+            h,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
+        )
+    };
 }
 
 /// Call just before the window is shown.

@@ -5,7 +5,6 @@
 // shortcuts: files sorted by plain case-insensitive name (no "2 before 10" ordering), only the shown picture is decoded
 // (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per size.
 mod decode;
-use winrust_common::{frame, motion};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -14,14 +13,21 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute}, Gdi::*},
+    Graphics::{
+        Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        Gdi::*,
+    },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::*,
-        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, FOF_ALLOWUNDO, FO_DELETE, HDROP, SHFileOperationW, SHFILEOPSTRUCTW},
+        Shell::{
+            DragAcceptFiles, DragFinish, DragQueryFileW, FO_DELETE, FOF_ALLOWUNDO, HDROP, SHFILEOPSTRUCTW,
+            SHFileOperationW,
+        },
         WindowsAndMessaging::*,
     },
 };
+use winrust_common::{frame, motion};
 
 pub const EXTS: [&str; 11] = ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "avif"];
 const WM_IMG: u32 = WM_APP + 1; // lparam = Box<(u32, Result<Img, String>)>
@@ -49,7 +55,7 @@ struct App {
     bold: isize,
     dpi: i32,
     head: String, // what the strip says
-    way: f64, // the next picture comes from the right (1), the one before from the left (-1)
+    way: f64,     // the next picture comes from the right (1), the one before from the left (-1)
     since: u64,
     small: Option<(i32, i32, Vec<u8>)>, // the picture scaled down to the size it is shown at, kept until that changes
 }
@@ -65,12 +71,16 @@ fn is_pic(p: &Path) -> bool {
 
 fn open(hwnd: HWND, path: &Path) {
     let Some(dir) = path.parent() else { return };
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_pic(p)).collect();
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_pic(p)).collect();
     files.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    let idx = files.iter().position(|p| p.file_name().zip(path.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))).unwrap_or_else(|| {
-        files.insert(0, path.to_path_buf());
-        0
-    });
+    let idx = files
+        .iter()
+        .position(|p| p.file_name().zip(path.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+        .unwrap_or_else(|| {
+            files.insert(0, path.to_path_buf());
+            0
+        });
     APP.with_borrow_mut(|a| (a.files, a.idx) = (files, idx));
     load(hwnd);
 }
@@ -226,7 +236,9 @@ fn delete_current(hwnd: HWND) {
 /// The writing at a screen's scale.
 unsafe fn fonts(dpi: i32) {
     let face = wide(winrust_common::style::sans_face());
-    let f = |px: i32, weight| unsafe { CreateFontW(-(px * dpi / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) } as isize;
+    let f = |px: i32, weight| unsafe {
+        CreateFontW(-(px * dpi / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
+    } as isize;
     let new = (dpi, f(16, 400), f(14, 600));
     let old = APP.with_borrow_mut(|a| {
         let old = (a.font, a.bold);
@@ -320,7 +332,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         // keep the image point under the cursor where it is
                         let (u, v) = ((p.x as f64 - x) / z, (p.y as f64 - y) / z);
                         let top = cap(a) as f64;
-                        a.off = (p.x as f64 - u * z2 - (cw - i.w as f64 * z2) / 2.0, p.y as f64 - v * z2 - top - (ch - top - i.h as f64 * z2) / 2.0);
+                        a.off = (
+                            p.x as f64 - u * z2 - (cw - i.w as f64 * z2) / 2.0,
+                            p.y as f64 - v * z2 - top - (ch - top - i.h as f64 * z2) / 2.0,
+                        );
                         a.zoom = Some(z2);
                     }
                 });
@@ -380,7 +395,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         title(hwnd);
                     }
                     k if k == b'1' as u16 || k == b'F' as u16 || k == b'0' as u16 => {
-                        APP.with_borrow_mut(|a| (a.zoom, a.off) = (if k == b'1' as u16 { Some(1.0) } else { None }, (0.0, 0.0)));
+                        APP.with_borrow_mut(|a| {
+                            (a.zoom, a.off) = (if k == b'1' as u16 { Some(1.0) } else { None }, (0.0, 0.0))
+                        });
                         InvalidateRect(hwnd, null(), 0);
                         title(hwnd);
                     }
@@ -402,7 +419,18 @@ fn main() {
         decode::com_init();
         winrust_common::dpi_per_monitor();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustPhoto"));
-        let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
+        let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: LoadIconW(inst, 1 as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+        };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
         frame::init(hwnd);

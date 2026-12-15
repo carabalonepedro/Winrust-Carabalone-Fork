@@ -1,7 +1,10 @@
 //! Where a file came from, as Windows keeps it: a Zone.Identifier stream next to the data (the "mark of the web").
 //! Unpacking an archive hands its mark to everything that was in it; without that a downloaded document loses its mark on
 //! the way and is trusted like one written here.
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 fn stream(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
@@ -10,10 +13,14 @@ fn stream(p: &Path) -> PathBuf {
 }
 
 /// The zone a mark names. None: it is there but says nothing readable.
-fn parse(s: &str) -> Option<u32> { s.lines().find_map(|l| l.trim().strip_prefix("ZoneId=")).and_then(|z| z.trim().parse().ok()) }
+fn parse(s: &str) -> Option<u32> {
+    s.lines().find_map(|l| l.trim().strip_prefix("ZoneId=")).and_then(|z| z.trim().parse().ok())
+}
 
 /// No mark at all: no such stream, or a disk that has none (FAT, exFAT: "the name is not valid").
-fn absent(e: &io::Error) -> bool { e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(123) }
+fn absent(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(123)
+}
 
 /// The file's own mark. An unreadable one counts as the internet's.
 fn marked(p: &Path) -> Option<u32> {
@@ -27,9 +34,18 @@ fn marked(p: &Path) -> Option<u32> {
 /// Not to be handed to a program without being asked for: marked, or on a computer Windows does not count as its own
 /// network. Worker threads only (COM).
 pub fn untrusted(p: &Path) -> bool {
-    if marked(p).is_some_and(|z| z >= 3) { return true; }
-    if winrust_common::wsl::split(p).is_some() { return false; } // this PC's own Linux, whatever its address looks like
-    use windows::{Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, Urlmon::CoInternetCreateSecurityManager}, core::PCWSTR};
+    if marked(p).is_some_and(|z| z >= 3) {
+        return true;
+    }
+    if winrust_common::wsl::split(p).is_some() {
+        return false;
+    } // this PC's own Linux, whatever its address looks like
+    use windows::{
+        Win32::System::Com::{
+            COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, Urlmon::CoInternetCreateSecurityManager,
+        },
+        core::PCWSTR,
+    };
     let url = super::w(&p.to_string_lossy());
     unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -38,7 +54,9 @@ pub fn untrusted(p: &Path) -> bool {
         let made = CoInternetCreateSecurityManager(None, &mut m, 0).is_ok();
         let ok = made && m.as_ref().is_some_and(|m| m.MapUrlToZone(PCWSTR(url.as_ptr()), &mut zone, 0).is_ok());
         drop(m);
-        if com { CoUninitialize(); }
+        if com {
+            CoUninitialize();
+        }
         !ok || zone >= 3
     }
 }
@@ -53,21 +71,33 @@ pub fn carry(archive: &Path, out: &Path) -> Result<(), String> {
 #[allow(clippy::permissions_set_readonly_false)] // Windows only: the attribute is put back
 fn give(p: &Path, text: &str) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
-    if m.is_symlink() { return Ok(()); }
+    if m.is_symlink() {
+        return Ok(());
+    }
     if m.is_dir() {
         // one that cannot be marked must not leave the others without: the first error comes after all of them
         let mut done = Ok(());
-        for e in fs::read_dir(p)? { done = done.and(e.and_then(|e| give(&e.path(), text))); }
+        for e in fs::read_dir(p)? {
+            done = done.and(e.and_then(|e| give(&e.path(), text)));
+        }
         return done;
     }
     let (perm, locked) = (m.permissions(), m.permissions().readonly());
-    if locked { let mut w = perm.clone(); w.set_readonly(false); fs::set_permissions(p, w)?; }
+    if locked {
+        let mut w = perm.clone();
+        w.set_readonly(false);
+        fs::set_permissions(p, w)?;
+    }
     let done = match fs::write(stream(p), text) {
         Err(e) if absent(&e) => Ok(()), // the disk keeps no marks: Windows' own unpacker loses it there too
         r => r,
     };
-    if let Ok(t) = m.modified() { let _ = fs::File::options().write(true).open(p).and_then(|f| f.set_modified(t)); }
-    if locked { fs::set_permissions(p, perm)?; }
+    if let Ok(t) = m.modified() {
+        let _ = fs::File::options().write(true).open(p).and_then(|f| f.set_modified(t));
+    }
+    if locked {
+        fs::set_permissions(p, perm)?;
+    }
     done
 }
 
@@ -84,7 +114,9 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("out/sub")).unwrap();
         let (arc, f, ro) = (d.join("a.zip"), d.join("out/sub/x.txt"), d.join("out/ro.txt"));
-        for p in [&arc, &f, &ro] { fs::write(p, "x").unwrap(); }
+        for p in [&arc, &f, &ro] {
+            fs::write(p, "x").unwrap();
+        }
         assert!(!untrusted(&f));
         carry(&arc, &d.join("out")).unwrap();
         assert!(!untrusted(&f)); // an archive made here marks nothing

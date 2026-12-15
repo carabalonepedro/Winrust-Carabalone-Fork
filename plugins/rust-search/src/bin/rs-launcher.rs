@@ -9,22 +9,22 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #[path = "../common.rs"]
 mod common;
+#[path = "../mods_rt.rs"]
+mod mods_rt;
+#[path = "../quick.rs"]
+mod quick;
 #[path = "../regsweep.rs"]
 mod regsweep;
 #[path = "../run.rs"]
 mod run;
-#[path = "../quick.rs"]
-mod quick;
 #[path = "../script.rs"]
 mod script;
+#[path = "../script_host.rs"]
+mod script_host;
 #[path = "../signed.rs"]
 mod signed;
 #[path = "../store_win.rs"]
 mod store_win;
-#[path = "../script_host.rs"]
-mod script_host;
-#[path = "../mods_rt.rs"]
-mod mods_rt;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -39,8 +39,10 @@ use windows_sys::Win32::{
         Dwm::DwmSetWindowAttribute,
         Gdi::*,
         GdiPlus::{
-            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath,
-            GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, SmoothingModeAntiAlias,
+            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
+            GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath,
+            GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill,
+            SmoothingModeAntiAlias,
         },
     },
     Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT},
@@ -48,8 +50,8 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::*,
         Shell::{
-            FO_DELETE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
-            ShellExecuteW,
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+            SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, ShellExecuteW,
         },
         WindowsAndMessaging::*,
     },
@@ -139,11 +141,11 @@ struct St {
     busy: bool,             // a dialog is up: losing focus must not close the card
     menu: Option<MenuSt>,
     purge: Option<Purge>,
-    run: bool,              // Run mode (Win+R through the topbar): rows are commands, Enter starts the selected one
+    run: bool, // Run mode (Win+R through the topbar): rows are commands, Enter starts the selected one
     run_src: Vec<run::Src>, // where each row of `results` comes from, in Run mode
-    programs: Vec<String>,  // what Run can start by name (PATH, App Paths): read when Run mode opens
+    programs: Vec<String>, // what Run can start by name (PATH, App Paths): read when Run mode opens
     mods: Vec<winrust_common::mods::Mod>, // the user's mods, re-read on every open
-    mod_keys: Vec<String>,  // command of each registered mod hotkey (hotkey id = MOD_KEY0 + index)
+    mod_keys: Vec<String>, // command of each registered mod hotkey (hotkey id = MOD_KEY0 + index)
     scripts: Vec<(std::path::PathBuf, std::time::SystemTime, Option<std::sync::Arc<script::Script>>)>, // loaded script mods (None: failed)
     ime: Option<(i32, i32, i32)>, // (caret x, composition y, candidate y) for the TSF fallback, see `place_ime`
 }
@@ -195,7 +197,10 @@ fn labels(path: &str) -> (String, String) {
 fn run_labels(line: &str, src: Option<run::Src>) -> (String, String) {
     use winrust_common::t;
     let desc = |i: usize| {
-        winrust_common::tables::extra(run::KNOWN[i].2, t!(run::KNOWN[i].1, run::KNOWN[i].2, ja: run::KNOWN[i].3, pt: run::KNOWN[i].4, zh: run::KNOWN[i].5))
+        winrust_common::tables::extra(
+            run::KNOWN[i].2,
+            t!(run::KNOWN[i].1, run::KNOWN[i].2, ja: run::KNOWN[i].3, pt: run::KNOWN[i].4, zh: run::KNOWN[i].5),
+        )
     };
     let known = run::describe(line).map(desc); // a typed or recent command we know gets its description too
     match src {
@@ -213,7 +218,11 @@ fn run_labels(line: &str, src: Option<run::Src>) -> (String, String) {
 fn target_height(s: &St) -> f32 {
     let p = |v: i32| v as f32 * s.scale;
     let rows = s.results.len().min(MAX_ROWS).max(1) as i32;
-    let base = if s.text.is_empty() && s.results.is_empty() { p(INPUT_H) } else { p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
+    let base = if s.text.is_empty() && s.results.is_empty() {
+        p(INPUT_H)
+    } else {
+        p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H })
+    };
     if s.purge.is_some() {
         p(INPUT_H + PAD + PANEL_H)
     } else if s.menu.is_some() {
@@ -241,21 +250,26 @@ unsafe fn show(h: HWND, run: bool) {
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(mon, &mut mi);
         let w = st(|s| (W as f32 * s.scale) as i32);
-        (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5)
+        (
+            mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2,
+            mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5,
+        )
     };
     st(|s| {
         s.text.clear();
         s.all = false;
         s.run = run;
         // Run mode opens on the recent history; search starts empty
-        (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (vec![], vec![]) };
+        (s.results, s.run_src) =
+            if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (vec![], vec![]) };
         (s.rename, s.menu) = (None, None);
         if matches!(s.purge, Some(Purge::Confirm { .. })) {
             s.purge = None;
         }
         (s.top, s.sel, s.sel_f, s.caret) = (0, 0, 0.0, true);
         s.th = target_height(s);
-        (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.glides) = (s.th, 0.0, 1.0, -12.0 * s.scale, x, y, Default::default());
+        (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.glides) =
+            (s.th, 0.0, 1.0, -12.0 * s.scale, x, y, Default::default());
     });
     let (w, hgt, slide) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32));
     SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
@@ -285,7 +299,9 @@ impl Glide {
         if self.to != target || self.t0 == 0 {
             *self = Glide { from: *v, to: target, t0: motion::now() };
         }
-        if *v == target { return; }
+        if *v == target {
+            return;
+        }
         let t = motion::progress(self.t0, 0.0, ms);
         *v = self.from + (target - self.from) * curve(t);
         if t >= 1.0 { *v = target } else { *moving = true }
@@ -304,7 +320,16 @@ unsafe fn step(h: HWND) {
         gs.run(&mut s.slide, 0.0, QUICK, enter, &mut moving);
         gr.run(&mut s.sel_f, want_row, TOUCH, blade, &mut moving);
         let gone = s.ta == 0.0 && s.alpha == 0.0;
-        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
+        (
+            s.alpha,
+            s.x,
+            s.y + s.slide as i32,
+            (W as f32 * s.scale) as i32,
+            s.height.round() as i32,
+            moving,
+            gone,
+            s.round_with_region,
+        )
     });
     SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
     // no z-order change: show() put the card on top, and raising it every frame covered the IME candidate list (#138)
@@ -379,7 +404,10 @@ unsafe fn open(h: HWND, reveal: bool) {
 /// Opens a search result. Without Explorer as the shell its folder verb hung for 30 s and ended in "class not registered"
 /// (#255): folders go to rust-explorer, the rest off the UI thread.
 fn open_path(p: String) {
-    use windows_sys::Win32::{System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx}, UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW}};
+    use windows_sys::Win32::{
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
+        UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+    };
     std::thread::spawn(move || unsafe {
         if let Some(rx) = winrust_common::file_manager().filter(|_| std::path::Path::new(&p).is_dir())
             && std::process::Command::new(rx).arg(&p).spawn().is_ok()
@@ -422,14 +450,23 @@ unsafe fn start_cmd(line: &str, admin: bool) -> bool {
     if !admin && let Some(rx) = winrust_common::replacement_file_manager() {
         use winrust_common::files::{Target, windows_explorer};
         // A bare Explorer command is still available for starting the Windows shell.
-        let target = if windows_explorer(&file) && !args.is_empty() { Target::explorer_args(&args) }
-            else if args.is_empty() { Target::directory(&file) }
-            else { None };
+        let target = if windows_explorer(&file) && !args.is_empty() {
+            Target::explorer_args(&args)
+        } else if args.is_empty() {
+            Target::directory(&file)
+        } else {
+            None
+        };
         if let Some(target) = target {
             return target.launch(&rx, false);
         }
     }
-    let (verb, file_w, args_w, dir_w) = (wide(if admin { "runas" } else { "open" }), wide(&file), wide(&args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
+    let (verb, file_w, args_w, dir_w) = (
+        wide(if admin { "runas" } else { "open" }),
+        wide(&file),
+        wide(&args),
+        wide(&std::env::var("USERPROFILE").unwrap_or_default()),
+    );
     let mut ei: SHELLEXECUTEINFOW = zeroed();
     ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     ei.fMask = SEE_MASK_FLAG_NO_UI;
@@ -442,7 +479,10 @@ unsafe fn start_cmd(line: &str, admin: bool) -> bool {
         return true;
     }
     if GetLastError() != ERROR_CANCELLED {
-        note(&winrust_common::tf!("Не удалось найти «{}». Проверьте имя и попробуйте ещё раз.", "Windows cannot find '{}'. Make sure you typed the name correctly, and then try again.", ja: "Windows が '{}' を見つけられません。名前が正しいか確認して、もう一度お試しください。", pt: "O Windows não encontrou '{}'. Verifique se digitou o nome corretamente e tente novamente.", zh: "Windows 找不到“{}”。请检查名称拼写是否正确，然后重试。", es: "Windows no encuentra «{}». Asegúrate de que escribiste bien el nombre y vuelve a intentarlo.", de: "Windows kann „{}“ nicht finden. Stellen Sie sicher, dass Sie den Namen richtig eingegeben haben, und versuchen Sie es erneut.", fr: "Windows ne trouve pas « {} ». Vérifiez que le nom est correct, puis réessayez.", tr: "Windows '{}' öğesini bulamıyor. Adı doğru yazdığından emin olup tekrar dene.", tw: "Windows 找不到「{}」。請確定您輸入的名稱正確，然後再試一次。", file), MB_ICONERROR);
+        note(
+            &winrust_common::tf!("Не удалось найти «{}». Проверьте имя и попробуйте ещё раз.", "Windows cannot find '{}'. Make sure you typed the name correctly, and then try again.", ja: "Windows が '{}' を見つけられません。名前が正しいか確認して、もう一度お試しください。", pt: "O Windows não encontrou '{}'. Verifique se digitou o nome corretamente e tente novamente.", zh: "Windows 找不到“{}”。请检查名称拼写是否正确，然后重试。", es: "Windows no encuentra «{}». Asegúrate de que escribiste bien el nombre y vuelve a intentarlo.", de: "Windows kann „{}“ nicht finden. Stellen Sie sicher, dass Sie den Namen richtig eingegeben haben, und versuchen Sie es erneut.", fr: "Windows ne trouve pas « {} ». Vérifiez que le nom est correct, puis réessayez.", tr: "Windows '{}' öğesini bulamıyor. Adı doğru yazdığından emin olup tekrar dene.", tw: "Windows 找不到「{}」。請確定您輸入的名稱正確，然後再試一次。", file),
+            MB_ICONERROR,
+        );
     }
     false
 }
@@ -470,7 +510,14 @@ fn store_catalog() -> Option<Vec<(winrust_common::mods::Entry, bool)>> {
         }
     };
     let checked = CHECKED.lock().unwrap().clone().unwrap_or_default();
-    Some(list.into_iter().map(|e| { let ok = checked.contains_key(&e.file); (e, ok) }).collect())
+    Some(
+        list.into_iter()
+            .map(|e| {
+                let ok = checked.contains_key(&e.file);
+                (e, ok)
+            })
+            .collect(),
+    )
 }
 
 // A mod file downloaded by a worker thread: lParam = Box<(file name, checked mark of its row, text or None)>.
@@ -479,13 +526,25 @@ const WM_MODGOT: u32 = WM_APP + 10;
 /// Store: shows what the downloaded mod is and does and saves it when the user agrees. A mod marked as checked must be
 /// byte for byte the copy the moderator signed; scripts must compile. Startup programs and the script's top level run at once.
 unsafe fn mod_got(h: HWND, file: &str, checked: bool, text: Option<String>) {
-    use winrust_common::{mods::{self, Mod}, t, tf};
+    use winrust_common::{
+        mods::{self, Mod},
+        t, tf,
+    };
     store_win::refresh(); // the download is over: the store's button stops saying "Downloading"
     let Some(text) = text else {
-        return note(&tf!("Не удалось скачать мод {file}. Проверьте подключение к интернету.", "Could not download the mod {file}. Check the internet connection.", ja: "MOD {file} をダウンロードできませんでした。インターネット接続を確認してください。", pt: "Não foi possível baixar o mod {file}. Verifique a conexão com a internet.", zh: "无法下载模组 {file}。请检查网络连接。", es: "No se pudo descargar el mod {file}. Revisa la conexión a internet.", de: "Der Mod {file} konnte nicht heruntergeladen werden. Prüfen Sie die Internetverbindung.", fr: "Impossible de télécharger le mod {file}. Vérifiez votre connexion Internet.", tr: "{file} modu indirilemedi. İnternet bağlantını kontrol et.", tw: "無法下載模組 {file}。請檢查網路連線。"), MB_ICONERROR);
+        return note(
+            &tf!("Не удалось скачать мод {file}. Проверьте подключение к интернету.", "Could not download the mod {file}. Check the internet connection.", ja: "MOD {file} をダウンロードできませんでした。インターネット接続を確認してください。", pt: "Não foi possível baixar o mod {file}. Verifique a conexão com a internet.", zh: "无法下载模组 {file}。请检查网络连接。", es: "No se pudo descargar el mod {file}. Revisa la conexión a internet.", de: "Der Mod {file} konnte nicht heruntergeladen werden. Prüfen Sie die Internetverbindung.", fr: "Impossible de télécharger le mod {file}. Vérifiez votre connexion Internet.", tr: "{file} modu indirilemedi. İnternet bağlantını kontrol et.", tw: "無法下載模組 {file}。請檢查網路連線。"),
+            MB_ICONERROR,
+        );
     };
-    if checked && CHECKED.lock().unwrap().as_ref().and_then(|c| c.get(file).cloned()) != Some(signed::sha256_hex(text.as_bytes())) {
-        return note(&tf!("Мод {file} изменён после проверки модератором и не будет установлен.", "The mod {file} changed after the moderator checked it and will not be installed.", ja: "MOD {file} はモデレーターの確認後に変更されているため、インストールしません。", pt: "O mod {file} mudou depois da verificação do moderador e não será instalado.", zh: "模组 {file} 在审核后被修改过，不会安装。", es: "El mod {file} cambió después de que el moderador lo revisara y no se instalará.", de: "Der Mod {file} wurde nach der Prüfung durch den Moderator geändert und wird nicht installiert.", fr: "Le mod {file} a été modifié après sa vérification par un modérateur et ne sera pas installé.", tr: "{file} modu, moderatörün incelemesinden sonra değişmiş; yüklenmeyecek.", tw: "模組 {file} 在審核人員檢查後已遭修改，因此不會安裝。"), MB_ICONERROR);
+    if checked
+        && CHECKED.lock().unwrap().as_ref().and_then(|c| c.get(file).cloned())
+            != Some(signed::sha256_hex(text.as_bytes()))
+    {
+        return note(
+            &tf!("Мод {file} изменён после проверки модератором и не будет установлен.", "The mod {file} changed after the moderator checked it and will not be installed.", ja: "MOD {file} はモデレーターの確認後に変更されているため、インストールしません。", pt: "O mod {file} mudou depois da verificação do moderador e não será instalado.", zh: "模组 {file} 在审核后被修改过，不会安装。", es: "El mod {file} cambió después de que el moderador lo revisara y no se instalará.", de: "Der Mod {file} wurde nach der Prüfung durch den Moderator geändert und wird nicht installiert.", fr: "Le mod {file} a été modifié après sa vérification par un modérateur et ne sera pas installé.", tr: "{file} modu, moderatörün incelemesinden sonra değişmiş; yüklenmeyecek.", tw: "模組 {file} 在審核人員檢查後已遭修改，因此不會安裝。"),
+            MB_ICONERROR,
+        );
     }
     let mark = if checked {
         t!("✓ Проверено модератором WinRust", "✓ Checked by a WinRust moderator", ja: "✓ WinRust モデレーターが確認済み", pt: "✓ Verificado por um moderador da WinRust", zh: "✓ 已由 WinRust 审核员审核", es: "✓ Revisado por un moderador de WinRust", de: "✓ Von einem WinRust-Moderator geprüft", fr: "✓ Vérifié par un modérateur WinRust", tr: "✓ WinRust moderatörü tarafından kontrol edildi", tw: "✓ 已由 WinRust 審核人員檢查")
@@ -495,7 +554,12 @@ unsafe fn mod_got(h: HWND, file: &str, checked: bool, text: Option<String>) {
     let body = if file.ends_with(".rhai") {
         let perms = match script::check(&text) {
             Ok(sc) => sc.perms.describe(),
-            Err(e) => return note(&tf!("Мод {file} содержит ошибку:\n{e}", "The mod {file} has an error:\n{e}", ja: "MOD {file} にエラーがあります:\n{e}", pt: "O mod {file} tem um erro:\n{e}", zh: "模组 {file} 有错误：\n{e}", es: "El mod {file} tiene un error:\n{e}", de: "Der Mod {file} enthält einen Fehler:\n{e}", fr: "Le mod {file} contient une erreur :\n{e}", tr: "{file} modunda hata var:\n{e}", tw: "模組 {file} 發生錯誤：\n{e}"), MB_ICONERROR),
+            Err(e) => {
+                return note(
+                    &tf!("Мод {file} содержит ошибку:\n{e}", "The mod {file} has an error:\n{e}", ja: "MOD {file} にエラーがあります:\n{e}", pt: "O mod {file} tem um erro:\n{e}", zh: "模组 {file} 有错误：\n{e}", es: "El mod {file} tiene un error:\n{e}", de: "Der Mod {file} enthält einen Fehler:\n{e}", fr: "Le mod {file} contient une erreur :\n{e}", tr: "{file} modunda hata var:\n{e}", tw: "模組 {file} 發生錯誤：\n{e}"),
+                    MB_ICONERROR,
+                );
+            }
         };
         let head = |k| script::header(&text, k).unwrap_or("").to_string();
         let can = if perms.is_empty() {
@@ -542,12 +606,17 @@ unsafe fn run_mod_cmd(cmd: &str) {
         return;
     };
     let Some((si, which)) = rest.split_once(':') else { return };
-    let Some(sc) = si.parse::<usize>().ok().and_then(|i| st(|s| s.scripts.get(i).and_then(|x| x.2.clone()))) else { return };
+    let Some(sc) = si.parse::<usize>().ok().and_then(|i| st(|s| s.scripts.get(i).and_then(|x| x.2.clone()))) else {
+        return;
+    };
     let (hot, idx) = (which.starts_with('h'), which[1..].parse::<usize>().unwrap_or(usize::MAX));
     std::thread::spawn(move || {
         let f = if hot { sc.hotkeys.get(idx).map(|x| &x.1) } else { sc.commands.get(idx).map(|x| &x.1) };
         if let Some(Err(e)) = f.map(|f| sc.call(f, ())) {
-            note(&winrust_common::tf!("Ошибка в моде: {e}", "Mod error: {e}", ja: "MOD のエラー: {e}", pt: "Erro no mod: {e}", zh: "模组错误：{e}", es: "Error del mod: {e}", de: "Mod-Fehler: {e}", fr: "Erreur du mod : {e}", tr: "Mod hatası: {e}", tw: "模組錯誤：{e}"), MB_ICONERROR);
+            note(
+                &winrust_common::tf!("Ошибка в моде: {e}", "Mod error: {e}", ja: "MOD のエラー: {e}", pt: "Erro no mod: {e}", zh: "模组错误：{e}", es: "Error del mod: {e}", de: "Mod-Fehler: {e}", fr: "Erreur du mod : {e}", tr: "Mod hatası: {e}", tw: "模組錯誤：{e}"),
+                MB_ICONERROR,
+            );
         }
     });
 }
@@ -560,7 +629,9 @@ unsafe fn quick_act(h: HWND, act: &str) {
             let hw = h as isize;
             std::thread::spawn(move || {
                 let text = winrust_common::mods::fetch(&format!("{}{file}", winrust_common::mods::STORE));
-                unsafe { PostMessageW(hw as HWND, WM_MODGOT, 0, Box::into_raw(Box::new((file, checked, text))) as isize) };
+                unsafe {
+                    PostMessageW(hw as HWND, WM_MODGOT, 0, Box::into_raw(Box::new((file, checked, text))) as isize)
+                };
             });
         } else {
             let ask = winrust_common::tf!("Удалить мод {file}?", "Remove the mod {file}?", ja: "MOD {file} を削除しますか?", pt: "Remover o mod {file}?", zh: "移除模组 {file}？", es: "¿Quitar el mod {file}?", de: "Mod {file} entfernen?", fr: "Supprimer le mod {file} ?", tr: "{file} modu kaldırılsın mı?", tw: "移除模組 {file}？");
@@ -674,7 +745,10 @@ unsafe fn load_mods(h: HWND) {
 /// fails to load says why once, and stays out until it is edited.
 unsafe fn load_scripts() {
     let Some(d) = winrust_common::mods::dir() else { return };
-    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = fs::read_dir(&d).into_iter().flatten().flatten()
+    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = fs::read_dir(&d)
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("rhai")))
         .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
         .collect();
@@ -686,12 +760,18 @@ unsafe fn load_scripts() {
             out.push(keep.clone());
             continue;
         }
-        let ctx = script::Ctx { name: p.file_stem().unwrap_or_default().to_string_lossy().into_owned(), dir: d.clone() };
-        let loaded = fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|src| script::load(&src, std::sync::Arc::new(script_host::WinHost), ctx));
+        let ctx =
+            script::Ctx { name: p.file_stem().unwrap_or_default().to_string_lossy().into_owned(), dir: d.clone() };
+        let loaded = fs::read_to_string(&p)
+            .map_err(|e| e.to_string())
+            .and_then(|src| script::load(&src, std::sync::Arc::new(script_host::WinHost), ctx));
         match loaded {
             Ok(sc) => out.push((p, t, Some(std::sync::Arc::new(sc)))),
             Err(e) => {
-                note(&winrust_common::tf!("Мод {} не загружен:\n{e}", "The mod {} did not load:\n{e}", ja: "MOD {} を読み込めませんでした:\n{e}", pt: "O mod {} não carregou:\n{e}", zh: "模组 {} 加载失败：\n{e}", es: "El mod {} no se cargó:\n{e}", de: "Der Mod {} wurde nicht geladen:\n{e}", fr: "Le mod {} ne s’est pas chargé :\n{e}", tr: "{} modu yüklenemedi:\n{e}", tw: "模組 {} 載入失敗：\n{e}", p.display()), MB_ICONERROR);
+                note(
+                    &winrust_common::tf!("Мод {} не загружен:\n{e}", "The mod {} did not load:\n{e}", ja: "MOD {} を読み込めませんでした:\n{e}", pt: "O mod {} não carregou:\n{e}", zh: "模组 {} 加载失败：\n{e}", es: "El mod {} no se cargó:\n{e}", de: "Der Mod {} wurde nicht geladen:\n{e}", fr: "Le mod {} ne s’est pas chargé :\n{e}", tr: "{} modu yüklenemedi:\n{e}", tw: "模組 {} 載入失敗：\n{e}", p.display()),
+                    MB_ICONERROR,
+                );
                 out.push((p, t, None));
             }
         }
@@ -718,7 +798,8 @@ fn row_at(y: i32) -> Option<usize> {
     st(|s| {
         let rel = y as f32 - (INPUT_H + PAD) as f32 * s.scale;
         let row = (rel / (ROW_H as f32 * s.scale)).floor();
-        (s.purge.is_none() && rel >= 0.0 && (row as usize) < MAX_ROWS && s.top + (row as usize) < s.results.len()).then(|| s.top + row as usize)
+        (s.purge.is_none() && rel >= 0.0 && (row as usize) < MAX_ROWS && s.top + (row as usize) < s.results.len())
+            .then(|| s.top + row as usize)
     })
 }
 
@@ -767,7 +848,8 @@ unsafe fn text_changed(h: HWND) {
         // editing a file name: the results must stay put
     } else if st(|s| s.run) {
         // Run mode: history and folder entries are local and quick, no service to ask
-        let (res, src): (Vec<_>, Vec<_>) = st(|s| run::suggest(&String::from_utf16_lossy(&s.text), &run::history(), &s.programs)).into_iter().unzip();
+        let (res, src): (Vec<_>, Vec<_>) =
+            st(|s| run::suggest(&String::from_utf16_lossy(&s.text), &run::history(), &s.programs)).into_iter().unzip();
         apply_results(h, res);
         st(|s| s.run_src = src);
     } else if st(|s| s.text.is_empty()) {
@@ -789,10 +871,31 @@ unsafe fn text_changed(h: HWND) {
 unsafe fn apply_style(main: HWND) {
     let scale = st(|s| s.scale);
     let font = |px: i32, weight: i32, face: &str| {
-        CreateFontW(-((px as f32 * scale).round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, wide(face).as_ptr()) as isize
+        CreateFontW(
+            -((px as f32 * scale).round() as i32),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as _,
+            0,
+            0,
+            CLEARTYPE_QUALITY as _,
+            0,
+            wide(face).as_ptr(),
+        ) as isize
     };
     let face = ui_face();
-    let fonts = [font(22, 400, face), font(16, 600, face), font(13, 400, face), font(20, 400, winrust_common::style::icon_face()), font(12, 400, face)];
+    let fonts = [
+        font(22, 400, face),
+        font(16, 600, face),
+        font(13, 400, face),
+        font(20, 400, winrust_common::style::icon_face()),
+        font(12, 400, face),
+    ];
     for f in st(|s| std::mem::replace(&mut s.fonts, fonts)) {
         if f != 0 {
             DeleteObject(f as _);
@@ -831,11 +934,17 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_HOTKEY => {
             // id 1: our Alt+Space; 2: the topbar asks for Run mode (Win+R). The same key again closes, the other switches.
             let run = wp == 2;
-            if IsWindowVisible(h) != 0 && st(|s| s.ta > 0.0 && s.run == run) { hide(h) } else { show(h, run) }
+            if IsWindowVisible(h) != 0 && st(|s| s.ta > 0.0 && s.run == run) {
+                hide(h)
+            } else {
+                show(h, run)
+            }
             0
         }
         WM_ACTIVATE => {
-            if (wp & 0xffff) as u32 == WA_INACTIVE && st(|s| s.ta > 0.0 && !s.busy && !matches!(s.purge, Some(Purge::Scanning(_) | Purge::Working(_)))) {
+            if (wp & 0xffff) as u32 == WA_INACTIVE
+                && st(|s| s.ta > 0.0 && !s.busy && !matches!(s.purge, Some(Purge::Scanning(_) | Purge::Working(_))))
+            {
                 hide(h);
             }
             0
@@ -884,10 +993,13 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 match wp as u16 {
                     VK_ESCAPE if idle => close_purge(h),
                     VK_ESCAPE => hide(h), // the work goes on; its result is shown on the next open
-                    VK_RETURN => purge_press(h, st(|s| match &s.purge {
-                        Some(Purge::Confirm { hot, .. } | Purge::Done { hot, .. }) => *hot,
-                        _ => 0,
-                    })),
+                    VK_RETURN => purge_press(
+                        h,
+                        st(|s| match &s.purge {
+                            Some(Purge::Confirm { hot, .. } | Purge::Done { hot, .. }) => *hot,
+                            _ => 0,
+                        }),
+                    ),
                     VK_LEFT | VK_RIGHT | VK_TAB => {
                         let n = st(|s| purge_buttons(s).len());
                         st(|s| {
@@ -908,7 +1020,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     k @ (VK_UP | VK_DOWN) => {
                         st(|s| {
                             if let Some(m) = s.menu.as_mut() {
-                                m.hot = if k == VK_DOWN { (m.hot + 1) % menu_len() } else { (m.hot + menu_len() - 1) % menu_len() };
+                                m.hot = if k == VK_DOWN {
+                                    (m.hot + 1) % menu_len()
+                                } else {
+                                    (m.hot + menu_len() - 1) % menu_len()
+                                };
                             }
                         });
                         InvalidateRect(h, null(), 0);
@@ -920,10 +1036,18 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             match wp as u16 {
                 VK_ESCAPE => {
-                    if st(|s| s.rename.is_some()) { end_rename(h, None) } else { hide(h) }
+                    if st(|s| s.rename.is_some()) {
+                        end_rename(h, None)
+                    } else {
+                        hide(h)
+                    }
                 }
                 VK_RETURN => {
-                    if st(|s| s.rename.is_some()) { finish_rename(h) } else { open(h, ctrl) }
+                    if st(|s| s.rename.is_some()) {
+                        finish_rename(h)
+                    } else {
+                        open(h, ctrl)
+                    }
                 }
                 VK_DOWN => move_sel(1),
                 VK_UP => move_sel(-1),
@@ -1009,8 +1133,18 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 return 0;
             }
             match menu_hit((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32) {
-                Some(Some(i)) => return { run_menu(h, i); 0 },
-                Some(None) => return { close_menu(h); 0 },
+                Some(Some(i)) => {
+                    return {
+                        run_menu(h, i);
+                        0
+                    };
+                }
+                Some(None) => {
+                    return {
+                        close_menu(h);
+                        0
+                    };
+                }
                 None => {}
             }
             if let Some(i) = row_at(((lp >> 16) & 0xffff) as i16 as i32) {
@@ -1022,7 +1156,16 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RBUTTONUP => {
             let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
             match row_at(y) {
-                Some(i) if st(|s| s.rename.is_none() && s.purge.is_none() && !s.run && s.results.get(i).is_some_and(|r| quick::split(r).is_none())) => open_menu(h, i, x, y),
+                Some(i)
+                    if st(|s| {
+                        s.rename.is_none()
+                            && s.purge.is_none()
+                            && !s.run
+                            && s.results.get(i).is_some_and(|r| quick::split(r).is_none())
+                    }) =>
+                {
+                    open_menu(h, i, x, y)
+                }
                 _ => close_menu(h),
             }
             0
@@ -1031,7 +1174,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let a = ANSWER.lock().unwrap().take();
             // drop answers to queries the user has typed past, or that arrive after the card closed
             if let Some((seq, res)) = a {
-                if seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst) && st(|s| s.ta > 0.0 && s.rename.is_none()) {
+                if seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+                    && st(|s| s.ta > 0.0 && s.rename.is_none())
+                {
                     apply_results(h, res);
                 }
             }
@@ -1103,7 +1248,9 @@ fn start_file() -> std::path::PathBuf {
 }
 
 fn start_pins() -> Vec<String> {
-    fs::read_to_string(start_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(String::from).collect()).unwrap_or_default()
+    fs::read_to_string(start_file())
+        .map(|s| s.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
 }
 
 fn start_pinned(p: &str) -> bool {
@@ -1151,7 +1298,12 @@ fn protected(p: &str) -> bool {
     }
     let profile = var("USERPROFILE");
     let users = profile.as_ref().and_then(|p| p.rsplit_once('\\').map(|(d, _)| d.to_string()));
-    ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"].iter().filter_map(|k| var(k)).chain(profile).chain(users).any(|x| l == x)
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
+        .iter()
+        .filter_map(|k| var(k))
+        .chain(profile)
+        .chain(users)
+        .any(|x| l == x)
 }
 
 // The menu is drawn inside the card (no system popup: that one is light-themed and its modal loop
@@ -1170,7 +1322,10 @@ fn menu_hit(x: i32, y: i32) -> Option<Option<usize>> {
         let m = s.menu.as_ref()?;
         let (l, t, r, b) = menu_rect(s, m);
         let p = |v: i32| (v as f32 * s.scale).round() as i32;
-        Some((x >= l && x < r && y >= t && y < b).then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(menu_len() - 1)))
+        Some(
+            (x >= l && x < r && y >= t && y < b)
+                .then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(menu_len() - 1)),
+        )
     })
 }
 
@@ -1214,7 +1369,11 @@ unsafe fn run_menu(h: HWND, i: usize) {
 /// Rename happens in the input box itself: it shows the current name, Enter applies, Esc cancels.
 unsafe fn begin_rename(h: HWND, p: &str) {
     if protected(p) {
-        ask_box(h, winrust_common::t!("Это защищённое системное расположение.", "This is a protected system location.", ja: "これは保護されたシステムの場所です。", pt: "Este é um local protegido do sistema.", zh: "这是受保护的系统位置。", es: "Esta es una ubicación protegida del sistema.", de: "Dies ist ein geschützter Systemspeicherort.", fr: "Cet emplacement système est protégé.", tr: "Burası korumalı bir sistem konumu.", tw: "這是受保護的系統位置。"), MB_OK | MB_ICONWARNING);
+        ask_box(
+            h,
+            winrust_common::t!("Это защищённое системное расположение.", "This is a protected system location.", ja: "これは保護されたシステムの場所です。", pt: "Este é um local protegido do sistema.", zh: "这是受保护的系统位置。", es: "Esta es una ubicación protegida del sistema.", de: "Dies ist ein geschützter Systemspeicherort.", fr: "Cet emplacement système est protégé.", tr: "Burası korumalı bir sistem konumu.", tw: "這是受保護的系統位置。"),
+            MB_OK | MB_ICONWARNING,
+        );
         return;
     }
     KillTimer(h, T_DEBOUNCE);
@@ -1272,13 +1431,24 @@ fn recycle(p: &str) -> Result<(), String> {
 }
 
 fn note(text: &str, flags: u32) {
-    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("rs launcher").as_ptr(), flags | MB_TOPMOST | MB_SETFOREGROUND) };
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(text).as_ptr(),
+            wide("rs launcher").as_ptr(),
+            flags | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
 }
 
 /// Recycle Bin: reversible, no question asked. "Delete forever" opens the purge panel instead.
 unsafe fn remove(h: HWND, p: &str, purge: bool) {
     if protected(p) {
-        ask_box(h, winrust_common::t!("Это защищённое системное расположение.", "This is a protected system location.", ja: "これは保護されたシステムの場所です。", pt: "Este é um local protegido do sistema.", zh: "这是受保护的系统位置。", es: "Esta es una ubicación protegida del sistema.", de: "Dies ist ein geschützter Systemspeicherort.", fr: "Cet emplacement système est protégé.", tr: "Burası korumalı bir sistem konumu.", tw: "這是受保護的系統位置。"), MB_OK | MB_ICONWARNING);
+        ask_box(
+            h,
+            winrust_common::t!("Это защищённое системное расположение.", "This is a protected system location.", ja: "これは保護されたシステムの場所です。", pt: "Este é um local protegido do sistema.", zh: "这是受保护的系统位置。", es: "Esta es una ubicación protegida del sistema.", de: "Dies ist ein geschützter Systemspeicherort.", fr: "Cet emplacement système est protégé.", tr: "Burası korumalı bir sistem konumu.", tw: "這是受保護的系統位置。"),
+            MB_OK | MB_ICONWARNING,
+        );
         return;
     }
     if purge {
@@ -1323,7 +1493,8 @@ fn measure(p: &std::path::Path) -> (u64, u64) {
     if m.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != FILE_ATTRIBUTE_DIRECTORY {
         return (1, m.len());
     }
-    fs::read_dir(p).map_or((0, 0), |rd| rd.flatten().map(|e| measure(&e.path())).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)))
+    fs::read_dir(p)
+        .map_or((0, 0), |rd| rd.flatten().map(|e| measure(&e.path())).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)))
 }
 
 /// Deletes `p` bottom-up, carrying on past failures. Read-only files are unlocked first; junctions and
@@ -1367,67 +1538,88 @@ fn size_text(b: u64) -> String {
 /// "3 файла", "3 files", "3 ファイル", "3 arquivos", "3 个文件": Russian needs three forms, the others one.
 fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh: &str) -> String {
     match winrust_common::lang!() {
-        winrust_common::Lang::Ru => format!("{n} {}", match (n % 10, n % 100) {
-            (1, x) if x != 11 => ru.0,
-            (2..=4, x) if !(12..=14).contains(&x) => ru.1,
-            _ => ru.2,
-        }),
-        winrust_common::Lang::Es => format!("{n} {}", match (en, n == 1) {
-            ("file", true) => "archivo",
-            ("file", false) => "archivos",
-            ("item", true) => "elemento",
-            ("item", false) => "elementos",
-            ("registry entry", true) => "entrada del registro",
-            ("registry entry", false) => "entradas del registro",
-            (_, true) => "resultado",
-            _ => "resultados",
-        }),
-        winrust_common::Lang::De => format!("{n} {}", match (en, n == 1) {
-            ("file", true) => "Datei",
-            ("file", false) => "Dateien",
-            ("item", true) => "Element",
-            ("item", false) => "Elemente",
-            ("registry entry", true) => "Registrierungseintrag",
-            ("registry entry", false) => "Registrierungseinträge",
-            (_, true) => "Ergebnis",
-            _ => "Ergebnisse",
-        }),
-        winrust_common::Lang::Fr => format!("{n} {}", match (en, n == 1) {
-            ("file", true) => "fichier",
-            ("file", false) => "fichiers",
-            ("item", true) => "élément",
-            ("item", false) => "éléments",
-            ("registry entry", true) => "entrée du registre",
-            ("registry entry", false) => "entrées du registre",
-            (_, true) => "résultat",
-            _ => "résultats",
-        }),
-        winrust_common::Lang::Tr => format!("{n} {}", match (en, n == 1) {
-            ("file", true) => "dosya",
-            ("file", false) => "dosya",
-            ("item", true) => "öğe",
-            ("item", false) => "öğe",
-            ("registry entry", true) => "kayıt defteri girdisi",
-            ("registry entry", false) => "kayıt defteri girdisi",
-            (_, true) => "sonuç",
-            _ => "sonuç",
-        }),
-        winrust_common::Lang::ZhTw => format!("{n} {}", match (en, n == 1) {
-            ("file", true) => "個檔案",
-            ("file", false) => "個檔案",
-            ("item", true) => "個項目",
-            ("item", false) => "個項目",
-            ("registry entry", true) => "個登錄檔項目",
-            ("registry entry", false) => "個登錄檔項目",
-            (_, true) => "筆結果",
-            _ => "筆結果",
-        }),
-        winrust_common::Lang::Ko => format!("{n}{}", match en {
-            "file" => "개 파일",
-            "item" => "개 항목",
-            "registry entry" => "개 레지스트리 항목",
-            _ => "개 결과",
-        }),
+        winrust_common::Lang::Ru => format!(
+            "{n} {}",
+            match (n % 10, n % 100) {
+                (1, x) if x != 11 => ru.0,
+                (2..=4, x) if !(12..=14).contains(&x) => ru.1,
+                _ => ru.2,
+            }
+        ),
+        winrust_common::Lang::Es => format!(
+            "{n} {}",
+            match (en, n == 1) {
+                ("file", true) => "archivo",
+                ("file", false) => "archivos",
+                ("item", true) => "elemento",
+                ("item", false) => "elementos",
+                ("registry entry", true) => "entrada del registro",
+                ("registry entry", false) => "entradas del registro",
+                (_, true) => "resultado",
+                _ => "resultados",
+            }
+        ),
+        winrust_common::Lang::De => format!(
+            "{n} {}",
+            match (en, n == 1) {
+                ("file", true) => "Datei",
+                ("file", false) => "Dateien",
+                ("item", true) => "Element",
+                ("item", false) => "Elemente",
+                ("registry entry", true) => "Registrierungseintrag",
+                ("registry entry", false) => "Registrierungseinträge",
+                (_, true) => "Ergebnis",
+                _ => "Ergebnisse",
+            }
+        ),
+        winrust_common::Lang::Fr => format!(
+            "{n} {}",
+            match (en, n == 1) {
+                ("file", true) => "fichier",
+                ("file", false) => "fichiers",
+                ("item", true) => "élément",
+                ("item", false) => "éléments",
+                ("registry entry", true) => "entrée du registre",
+                ("registry entry", false) => "entrées du registre",
+                (_, true) => "résultat",
+                _ => "résultats",
+            }
+        ),
+        winrust_common::Lang::Tr => format!(
+            "{n} {}",
+            match (en, n == 1) {
+                ("file", true) => "dosya",
+                ("file", false) => "dosya",
+                ("item", true) => "öğe",
+                ("item", false) => "öğe",
+                ("registry entry", true) => "kayıt defteri girdisi",
+                ("registry entry", false) => "kayıt defteri girdisi",
+                (_, true) => "sonuç",
+                _ => "sonuç",
+            }
+        ),
+        winrust_common::Lang::ZhTw => format!(
+            "{n} {}",
+            match (en, n == 1) {
+                ("file", true) => "個檔案",
+                ("file", false) => "個檔案",
+                ("item", true) => "個項目",
+                ("item", false) => "個項目",
+                ("registry entry", true) => "個登錄檔項目",
+                ("registry entry", false) => "個登錄檔項目",
+                (_, true) => "筆結果",
+                _ => "筆結果",
+            }
+        ),
+        winrust_common::Lang::Ko => format!(
+            "{n}{}",
+            match en {
+                "file" => "개 파일",
+                "item" => "개 항목",
+                "registry entry" => "개 레지스트리 항목",
+                _ => "개 결과",
+            }
+        ),
         winrust_common::Lang::Ja => format!("{n} {ja}"),
         winrust_common::Lang::Pt => format!("{n} {pt}"),
         winrust_common::Lang::Zh => format!("{n} {zh}"),
@@ -1456,11 +1648,19 @@ fn backup_path(p: &str) -> std::path::PathBuf {
     let mut t = unsafe { zeroed() };
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
     let t: windows_sys::Win32::Foundation::SYSTEMTIME = t;
-    let name: String = p.rsplit('\\').next().unwrap_or("item").chars().map(|c| if c.is_alphanumeric() || " .-_".contains(c) { c } else { '_' }).take(60).collect();
+    let name: String = p
+        .rsplit('\\')
+        .next()
+        .unwrap_or("item")
+        .chars()
+        .map(|c| if c.is_alphanumeric() || " .-_".contains(c) { c } else { '_' })
+        .take(60)
+        .collect();
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
-    std::path::Path::new(&base)
-        .join(r"rs-search\registry-backups")
-        .join(format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}  {name}.reg", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond))
+    std::path::Path::new(&base).join(r"rs-search\registry-backups").join(format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}  {name}.reg",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    ))
 }
 
 unsafe fn set_purge(h: HWND, p: Option<Purge>) {
@@ -1499,32 +1699,75 @@ unsafe fn run_purge(h: HWND) {
         let (files, bytes) = measure(std::path::Path::new(&path));
         let mut failed = Vec::new();
         wipe(std::path::Path::new(&path), &mut failed);
-        let done = |title: &str, lines: Vec<String>, ok: bool, backup: Option<String>| Purge::Done { path: path.clone(), title: title.into(), lines, ok, backup, hot: 0 };
+        let done = |title: &str, lines: Vec<String>, ok: bool, backup: Option<String>| Purge::Done {
+            path: path.clone(),
+            title: title.into(),
+            lines,
+            ok,
+            backup,
+            hot: 0,
+        };
         if !failed.is_empty() {
-            let mut lines = vec![winrust_common::tf!("{} не удалось удалить (используется или нет доступа):", "{} could not be removed (in use or access denied):", ja: "{} を削除できませんでした（使用中またはアクセス拒否）:", pt: "{} não puderam ser removidos (em uso ou acesso negado):", zh: "{} 无法删除（正在使用或拒绝访问）：", es: "No se pudieron quitar {} (en uso o acceso denegado):", de: "Nicht entfernbar: {} (in Verwendung oder Zugriff verweigert):", fr: "{} n’a pas pu être supprimé (utilisé ou accès refusé) :", tr: "{} kaldırılamadı (kullanımda veya erişim reddedildi):", tw: "無法移除 {}（使用中或存取被拒）：", items_text(failed.len()))];
+            let mut lines = vec![
+                winrust_common::tf!("{} не удалось удалить (используется или нет доступа):", "{} could not be removed (in use or access denied):", ja: "{} を削除できませんでした（使用中またはアクセス拒否）:", pt: "{} não puderam ser removidos (em uso ou acesso negado):", zh: "{} 无法删除（正在使用或拒绝访问）：", es: "No se pudieron quitar {} (en uso o acceso denegado):", de: "Nicht entfernbar: {} (in Verwendung oder Zugriff verweigert):", fr: "{} n’a pas pu être supprimé (utilisé ou accès refusé) :", tr: "{} kaldırılamadı (kullanımda veya erişim reddedildi):", tw: "無法移除 {}（使用中或存取被拒）：", items_text(failed.len())),
+            ];
             lines.extend(failed.iter().take(3).cloned());
             if failed.len() > 3 {
                 lines.push(winrust_common::tf!("… и ещё {}", "... and {} more", ja: "…ほか {} 件", pt: "... e mais {}", zh: "……另有 {} 项", es: "... y {} más", de: "… und {} weitere", fr: "… et {} de plus", tr: "... ve {} tane daha", tw: "……另有 {} 項", failed.len() - 3));
             }
             lines.push(winrust_common::t!("Реестр не тронут. Закройте использующую их программу и попробуйте снова.", "The registry was not touched. Close the program using them and try again.", ja: "レジストリは変更していません。使用中のプログラムを閉じて、もう一度お試しください。", pt: "O registro não foi alterado. Feche o programa que os usa e tente de novo.", zh: "未改动注册表。请关闭正在使用它们的程序后重试。", es: "No se tocó el registro. Cierra el programa que los usa y vuelve a intentarlo.", de: "Die Registrierung wurde nicht angetastet. Schließen Sie das Programm, das sie verwendet, und versuchen Sie es erneut.", fr: "Le registre n’a pas été modifié. Fermez le programme qui les utilise, puis réessayez.", tr: "Kayıt defterine dokunulmadı. Bunları kullanan programı kapatıp tekrar dene.", tw: "登錄檔未被更動。請關閉正在使用它們的程式後再試一次。").into());
-            return post(hw, done(winrust_common::t!("Часть файлов осталась", "Some files are still there", ja: "一部のファイルが残っています", pt: "Alguns arquivos ainda estão lá", zh: "仍有部分文件未删除", es: "Algunos archivos siguen ahí", de: "Einige Dateien sind noch vorhanden", fr: "Certains fichiers sont toujours présents", tr: "Bazı dosyalar hâlâ duruyor", tw: "仍有部分檔案存在"), lines, false, None));
+            return post(
+                hw,
+                done(
+                    winrust_common::t!("Часть файлов осталась", "Some files are still there", ja: "一部のファイルが残っています", pt: "Alguns arquivos ainda estão lá", zh: "仍有部分文件未删除", es: "Algunos archivos siguen ahí", de: "Einige Dateien sind noch vorhanden", fr: "Certains fichiers sont toujours présents", tr: "Bazı dosyalar hâlâ duruyor", tw: "仍有部分檔案存在"),
+                    lines,
+                    false,
+                    None,
+                ),
+            );
         }
-        let mut lines = vec![winrust_common::tf!("{} удалено ({})", "{} removed ({})", ja: "{} 削除しました ({})", pt: "{} removidos ({})", zh: "已删除 {}（{}）", es: "Eliminación completa: {} ({})", de: "{} entfernt ({})", fr: "{} supprimé ({})", tr: "{} kaldırıldı ({})", tw: "已移除 {}（{}）", files_text(files as usize), size_text(bytes))];
+        let mut lines = vec![
+            winrust_common::tf!("{} удалено ({})", "{} removed ({})", ja: "{} 削除しました ({})", pt: "{} removidos ({})", zh: "已删除 {}（{}）", es: "Eliminación completa: {} ({})", de: "{} entfernt ({})", fr: "{} supprimé ({})", tr: "{} kaldırıldı ({})", tw: "已移除 {}（{}）", files_text(files as usize), size_text(bytes)),
+        ];
         if hits.is_empty() {
             lines.push(winrust_common::t!("В реестре нет записей, указывающих на него.", "No registry entries pointed to it.", ja: "これを指すレジストリ エントリはありません。", pt: "Nenhuma entrada do registro apontava para ele.", zh: "没有指向它的注册表项。", es: "Ninguna entrada del registro apuntaba a él.", de: "Keine Registrierungseinträge verwiesen darauf.", fr: "Aucune entrée du registre ne pointait vers cet élément.", tr: "Buna işaret eden kayıt defteri girdisi yok.", tw: "沒有指向它的登錄項目。").into());
-            return post(hw, done(winrust_common::t!("Удалено", "Deleted", ja: "削除しました", pt: "Excluído", zh: "已删除", es: "Eliminado", de: "Gelöscht", fr: "Supprimé", tr: "Silinme tarihi", tw: "已刪除"), lines, true, None));
+            return post(
+                hw,
+                done(
+                    winrust_common::t!("Удалено", "Deleted", ja: "削除しました", pt: "Excluído", zh: "已删除", es: "Eliminado", de: "Gelöscht", fr: "Supprimé", tr: "Silinme tarihi", tw: "已刪除"),
+                    lines,
+                    true,
+                    None,
+                ),
+            );
         }
         let bak = backup_path(&path);
         if let Err(e) = regsweep::backup(&hits, &bak) {
             lines.push(winrust_common::tf!("Реестр не тронут: не удалось записать копию ({}).", "Registry left as is: the backup could not be written ({}).", ja: "レジストリはそのままです: バックアップを書き込めませんでした ({}).", pt: "Registro mantido: não foi possível gravar o backup ({}).", zh: "注册表未改动：备份写入失败（{}）。", es: "El registro se dejó como estaba: no se pudo escribir la copia de seguridad ({}).", de: "Registrierung unverändert: Die Sicherung konnte nicht geschrieben werden ({}).", fr: "Registre inchangé : impossible d’écrire la sauvegarde ({}).", tr: "Kayıt defteri olduğu gibi bırakıldı: yedek yazılamadı ({}).", tw: "登錄檔未更動：無法寫入備份（{}）。", e));
-            return post(hw, done(winrust_common::t!("Удалено, реестр сохранён", "Deleted, registry kept", ja: "削除しました（レジストリは保持）", pt: "Excluído, registro mantido", zh: "已删除，注册表保留", es: "Eliminado; registro conservado", de: "Gelöscht, Registrierung beibehalten", fr: "Supprimé, registre conservé", tr: "Silindi, kayıt defteri korundu", tw: "已刪除，保留登錄檔"), lines, false, None));
+            return post(
+                hw,
+                done(
+                    winrust_common::t!("Удалено, реестр сохранён", "Deleted, registry kept", ja: "削除しました（レジストリは保持）", pt: "Excluído, registro mantido", zh: "已删除，注册表保留", es: "Eliminado; registro conservado", de: "Gelöscht, Registrierung beibehalten", fr: "Supprimé, registre conservé", tr: "Silindi, kayıt defteri korundu", tw: "已刪除，保留登錄檔"),
+                    lines,
+                    false,
+                    None,
+                ),
+            );
         }
         let r = regsweep::delete(&hits);
         lines.push(winrust_common::tf!("Удалено: {}", "{} removed", ja: "{} 削除", pt: "{} removidas", zh: "已删除 {}", es: "Eliminación completa: {}", de: "{} entfernt", fr: "{} supprimé", tr: "{} kaldırıldı", tw: "已移除 {}", entries_text(r.removed)));
         if r.denied > 0 {
             lines.push(winrust_common::tf!("{} требуют прав администратора и оставлены как есть", "{} need administrator rights and were left in place", ja: "{} は管理者権限が必要なため残しました", pt: "{} exigem direitos de administrador e foram mantidas", zh: "{} 需要管理员权限，已保留", es: "{} necesitan permisos de administrador y se dejaron en su lugar", de: "Für {} sind Administratorrechte erforderlich, sie blieben unverändert", fr: "{} nécessitent des droits administrateur et n’ont pas été supprimés", tr: "{} için yönetici izni gerekiyor; oldukları yerde bırakıldılar", tw: "{} 需要系統管理員權限，已保留於原處", entries_text(r.denied)));
         }
-        post(hw, done(winrust_common::t!("Удалено", "Deleted", ja: "削除しました", pt: "Excluído", zh: "已删除", es: "Eliminado", de: "Gelöscht", fr: "Supprimé", tr: "Silinme tarihi", tw: "已刪除"), lines, r.denied == 0, Some(bak.display().to_string())));
+        post(
+            hw,
+            done(
+                winrust_common::t!("Удалено", "Deleted", ja: "削除しました", pt: "Excluído", zh: "已删除", es: "Eliminado", de: "Gelöscht", fr: "Supprimé", tr: "Silinme tarihi", tw: "已刪除"),
+                lines,
+                r.denied == 0,
+                Some(bak.display().to_string()),
+            ),
+        );
     });
 }
 
@@ -1600,7 +1843,7 @@ struct View {
     all: bool,
     renaming: bool,
     menu: Option<(i32, i32, usize)>, // left, top, hot item
-    menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
+    menu_pinned: bool,               // the menu's file is already in Start: item 3 reads "Remove from Start"
     purge: Option<PView>,
     run: bool,
 }
@@ -1617,7 +1860,9 @@ struct PView {
 
 fn purge_view(s: &St) -> Option<PView> {
     let rects = purge_buttons(s);
-    let btn = |labels: &[(&'static str, bool)], hot: usize| rects.iter().zip(labels).enumerate().map(|(i, (r, (l, d)))| (*r, *l, *d, i == hot)).collect::<Vec<_>>();
+    let btn = |labels: &[(&'static str, bool)], hot: usize| {
+        rects.iter().zip(labels).enumerate().map(|(i, (r, (l, d)))| (*r, *l, *d, i == hot)).collect::<Vec<_>>()
+    };
     Some(match s.purge.as_ref()? {
         Purge::Scanning(path) => PView {
             glyph: ("\u{E721}", c_dim()),
@@ -1701,26 +1946,73 @@ unsafe fn draw_purge(dc: HDC, w: i32, v: &View, pv: &PView) {
     }
     GdipDeleteGraphics(g);
     let left = p(58);
-    text(dc, v.fonts[F_ICON], pv.glyph.1, RECT { left: p(22), top: top + p(12), right: p(52), bottom: top + p(40) }, pv.glyph.0, DT_SINGLELINE | DT_VCENTER);
-    text(dc, v.fonts[F_NAME], pv.title.1, RECT { left, top: top + p(12), right: w - p(22), bottom: top + p(40) }, &pv.title.0, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    text(dc, v.fonts[F_PATH], c_dim(), RECT { left, top: top + p(40), right: w - p(22), bottom: top + p(60) }, &pv.path, DT_SINGLELINE | DT_PATH_ELLIPSIS);
+    text(
+        dc,
+        v.fonts[F_ICON],
+        pv.glyph.1,
+        RECT { left: p(22), top: top + p(12), right: p(52), bottom: top + p(40) },
+        pv.glyph.0,
+        DT_SINGLELINE | DT_VCENTER,
+    );
+    text(
+        dc,
+        v.fonts[F_NAME],
+        pv.title.1,
+        RECT { left, top: top + p(12), right: w - p(22), bottom: top + p(40) },
+        &pv.title.0,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    text(
+        dc,
+        v.fonts[F_PATH],
+        c_dim(),
+        RECT { left, top: top + p(40), right: w - p(22), bottom: top + p(60) },
+        &pv.path,
+        DT_SINGLELINE | DT_PATH_ELLIPSIS,
+    );
     let mut y = top + p(74);
     for (line, c, small) in &pv.lines {
         let hgt = p(if *small { 18 } else { 22 });
         let (font, indent) = if *small { (v.fonts[F_HINT], p(12)) } else { (v.fonts[F_PATH], 0) };
-        text(dc, font, *c, RECT { left: left + indent, top: y, right: w - p(22), bottom: y + hgt }, line, DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS);
+        text(
+            dc,
+            font,
+            *c,
+            RECT { left: left + indent, top: y, right: w - p(22), bottom: y + hgt },
+            line,
+            DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS,
+        );
         y += hgt;
     }
     let bottom = top + p(PANEL_H);
     if !pv.note.is_empty() {
-        text(dc, v.fonts[F_HINT], c_faint(), RECT { left: p(22), top: bottom - p(20 + 36 + 30), right: w - p(22), bottom: bottom - p(20 + 36 + 8) }, &pv.note, DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS);
+        text(
+            dc,
+            v.fonts[F_HINT],
+            c_faint(),
+            RECT { left: p(22), top: bottom - p(20 + 36 + 30), right: w - p(22), bottom: bottom - p(20 + 36 + 8) },
+            &pv.note,
+            DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS,
+        );
     }
     for ((l, t, r, b), label, danger, hot) in &pv.buttons {
-        let c = if *danger && *hot { (20, 20, 24) } else if *danger { DANGER } else { c_text() };
-        text(dc, v.fonts[F_PATH], c, RECT { left: *l, top: *t, right: *r, bottom: *b }, label, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        let c = if *danger && *hot {
+            (20, 20, 24)
+        } else if *danger {
+            DANGER
+        } else {
+            c_text()
+        };
+        text(
+            dc,
+            v.fonts[F_PATH],
+            c,
+            RECT { left: *l, top: *t, right: *r, bottom: *b },
+            label,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
     }
 }
-
 
 /// A Run-box entry ("cmd", "%appdata%", "control") as a real path the shell has an icon for: %VARIABLES% expanded and a
 /// bare name looked up on PATH like Win+R does. Anything else comes back as it was.
@@ -1747,7 +2039,8 @@ unsafe fn icon_path(p: &str) -> String {
         return e;
     }
     let mut b = [0u16; 520];
-    let n = SearchPathW(null(), wide(&e).as_ptr(), wide(".exe").as_ptr(), b.len() as u32, b.as_mut_ptr(), null_mut()) as usize;
+    let n = SearchPathW(null(), wide(&e).as_ptr(), wide(".exe").as_ptr(), b.len() as u32, b.as_mut_ptr(), null_mut())
+        as usize;
     if n > 0 && n < b.len() { String::from_utf16_lossy(&b[..n]) } else { e }
 }
 
@@ -1763,7 +2056,10 @@ static ICONS_DONE: std::sync::Mutex<Vec<(String, isize)>> = std::sync::Mutex::ne
 /// is not enough either — the position has to be re-stated whenever the text, the window height or the input method changes
 /// (a switch drops the old one), so `ime_follow` is called from all of those places, not only at the start of a composition.
 unsafe fn place_ime(h: HWND) {
-    use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
+    use windows_sys::Win32::UI::Input::Ime::{
+        CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
+        ImmSetCandidateWindow, ImmSetCompositionWindow,
+    };
     let (scale, font, text) = st(|s| (s.scale, s.fonts[F_INPUT], s.text.clone()));
     let p = |v: i32| (v as f32 * scale).round() as i32;
     let mut rc: RECT = zeroed();
@@ -1810,7 +2106,9 @@ unsafe fn ime_follow(h: HWND) {
 /// struct to fill in; a non-zero result means "answered". TSF IMEs (Microsoft Pinyin among them) prefer this to `hIMC`, and
 /// the card has no `hIMC` to give them when none is attached yet, so answering here is what keeps the list at the caret.
 unsafe fn ime_request(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, IMR_CANDIDATEWINDOW, IMR_COMPOSITIONWINDOW};
+    use windows_sys::Win32::UI::Input::Ime::{
+        CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, IMR_CANDIDATEWINDOW, IMR_COMPOSITIONWINDOW,
+    };
     let _ = h;
     let Some((x, top, bottom)) = st(|s| s.ime) else { return 0 };
     if lp == 0 {
@@ -1846,7 +2144,14 @@ unsafe fn ensure_icons(h: HWND) {
     });
     // a pending path is cached as 0 at once, so it is asked for only once even if its worker never returns
     let need: Vec<String> = st(|s| {
-        let need: Vec<String> = s.results.iter().skip(s.top).take(MAX_ROWS).filter(|p| !s.icons.contains_key(*p) && quick::split(p).is_none()).cloned().collect();
+        let need: Vec<String> = s
+            .results
+            .iter()
+            .skip(s.top)
+            .take(MAX_ROWS)
+            .filter(|p| !s.icons.contains_key(*p) && quick::split(p).is_none())
+            .cloned()
+            .collect();
         need.iter().for_each(|p| _ = s.icons.insert(p.clone(), 0));
         need
     });
@@ -1863,7 +2168,13 @@ unsafe fn ensure_icons(h: HWND) {
             SHGetFileInfoW(path.as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
             if fi.hIcon.is_null() {
                 // no icon of its own (unregistered type, vanished file): the generic one for that extension
-                SHGetFileInfoW(path.as_ptr(), 0x80, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
+                SHGetFileInfoW(
+                    path.as_ptr(),
+                    0x80,
+                    &mut fi,
+                    size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+                );
             }
             ICONS_DONE.lock().unwrap().push((p, fi.hIcon as isize));
             PostMessageW(hw as HWND, WM_ICONS, 0, 0); // each icon shows as soon as it is ready
@@ -1877,10 +2188,17 @@ unsafe fn paint(h: HWND) {
         scale: s.scale,
         fonts: s.fonts,
         text: s.text.clone(),
-        rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
-            let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
-            (a, b, s.icons.get(p).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()))
-        }).collect(),
+        rows: s
+            .results
+            .iter()
+            .enumerate()
+            .skip(s.top)
+            .take(MAX_ROWS)
+            .map(|(i, p)| {
+                let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
+                (a, b, s.icons.get(p).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()))
+            })
+            .collect(),
         total: s.results.len(),
         sel_f: s.sel_f,
         caret: s.caret,
@@ -1964,11 +2282,22 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     // input row
     let mid = p(INPUT_H) / 2;
     let (glyph, gc) = if v.run { ("\u{E756}", c_accent()) } else { ("\u{E721}", c_dim()) }; // Run mode: a prompt, not a magnifier
-    text(dc, v.fonts[F_ICON], gc, RECT { left: p(22), top: mid - p(14), right: p(52), bottom: mid + p(14) }, glyph, DT_SINGLELINE | DT_VCENTER);
+    text(
+        dc,
+        v.fonts[F_ICON],
+        gc,
+        RECT { left: p(22), top: mid - p(14), right: p(52), bottom: mid + p(14) },
+        glyph,
+        DT_SINGLELINE | DT_VCENTER,
+    );
     let area = RECT { left: p(58), top: mid - p(18), right: w - p(24), bottom: mid + p(18) };
     let shown = String::from_utf16_lossy(&v.text);
     if v.text.is_empty() {
-        let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站", es: "Escribe un programa, carpeta, documento o sitio web", de: "Programm, Ordner, Dokument oder Website eingeben", fr: "Saisissez le nom d’un programme, dossier, document ou site web", tr: "Program, klasör, belge veya web sitesi yaz", tw: "輸入程式、資料夾、文件或網站", ko: "프로그램, 폴더, 문서 또는 웹사이트 입력") } else { winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店", es: "Archivos, apps, comandos  ·  «mods» abre la tienda de mods", de: "Dateien, Apps, Befehle  ·  mods öffnet den Mod-Store", fr: "Fichiers, applications, commandes · « mods » ouvre la boutique de mods", tr: "Dosyalar, uygulamalar, komutlar · mod mağazası için mods yaz", tw: "檔案、應用程式、命令  ·  輸入 mods 開啟模組商店", ko: "파일, 앱, 명령어 · mods 입력 시 모드 스토어 열기") };
+        let hint = if v.run {
+            winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站", es: "Escribe un programa, carpeta, documento o sitio web", de: "Programm, Ordner, Dokument oder Website eingeben", fr: "Saisissez le nom d’un programme, dossier, document ou site web", tr: "Program, klasör, belge veya web sitesi yaz", tw: "輸入程式、資料夾、文件或網站", ko: "프로그램, 폴더, 문서 또는 웹사이트 입력")
+        } else {
+            winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店", es: "Archivos, apps, comandos  ·  «mods» abre la tienda de mods", de: "Dateien, Apps, Befehle  ·  mods öffnet den Mod-Store", fr: "Fichiers, applications, commandes · « mods » ouvre la boutique de mods", tr: "Dosyalar, uygulamalar, komutlar · mod mağazası için mods yaz", tw: "檔案、應用程式、命令  ·  輸入 mods 開啟模組商店", ko: "파일, 앱, 명령어 · mods 입력 시 모드 스토어 열기")
+        };
         text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
     } else {
         let mut size: SIZE = zeroed();
@@ -1981,9 +2310,23 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         if v.all {
             fill(dc, area.left - overflow, mid - p(13), area.left - overflow + size.cx, mid + p(13), c_border());
         }
-        text(dc, v.fonts[F_INPUT], c_text(), RECT { left: area.left - overflow, ..area }, &shown, DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+        text(
+            dc,
+            v.fonts[F_INPUT],
+            c_text(),
+            RECT { left: area.left - overflow, ..area },
+            &shown,
+            DT_SINGLELINE | DT_VCENTER | DT_NOCLIP,
+        );
         if v.caret {
-            fill(dc, area.left - overflow + size.cx + p(2), mid - p(13), area.left - overflow + size.cx + p(4), mid + p(13), c_accent());
+            fill(
+                dc,
+                area.left - overflow + size.cx + p(2),
+                mid - p(13),
+                area.left - overflow + size.cx + p(4),
+                mid + p(13),
+                c_accent(),
+            );
         }
         RestoreDC(dc, saved);
     }
@@ -1999,7 +2342,14 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     }
     if nrows == 0 {
         if !v.text.is_empty() {
-            text(dc, v.fonts[F_NAME], c_dim(), RECT { left: 0, top: rows_top, right: w, bottom: rows_top + row_h as i32 }, winrust_common::t!("Нет результатов", "No results", ja: "結果なし", pt: "Nada encontrado", zh: "无结果", es: "Sin resultados", de: "Keine Ergebnisse", fr: "Aucun résultat", tr: "Sonuç yok", tw: "無結果", ko: "검색 결과가 없습니다"), DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            text(
+                dc,
+                v.fonts[F_NAME],
+                c_dim(),
+                RECT { left: 0, top: rows_top, right: w, bottom: rows_top + row_h as i32 },
+                winrust_common::t!("Нет результатов", "No results", ja: "結果なし", pt: "Nada encontrado", zh: "无结果", es: "Sin resultados", de: "Keine Ergebnisse", fr: "Aucun résultat", tr: "Sonuç yok", tw: "無結果", ko: "검색 결과가 없습니다"),
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+            );
         }
         return;
     }
@@ -2008,13 +2358,34 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         let y0 = rows_top + (i as f32 * row_h) as i32;
         let isz = p(28);
         if !glyph.is_empty() {
-            text(dc, v.fonts[F_ICON], c_accent(), RECT { left: p(PAD + 16), top: y0, right: p(PAD + 16) + isz, bottom: y0 + row_h as i32 }, glyph, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            text(
+                dc,
+                v.fonts[F_ICON],
+                c_accent(),
+                RECT { left: p(PAD + 16), top: y0, right: p(PAD + 16) + isz, bottom: y0 + row_h as i32 },
+                glyph,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+            );
         } else if *icon != 0 {
             DrawIconEx(dc, p(PAD + 16), y0 + (row_h as i32 - isz) / 2, *icon as _, isz, isz, 0, null_mut(), DI_NORMAL);
         }
         let (left, right) = (p(PAD + 16 + 28 + 14), w - p(PAD + 14));
-        text(dc, v.fonts[F_NAME], c_text(), RECT { left, top: y0 + p(7), right, bottom: y0 + p(29) }, name, DT_SINGLELINE | DT_END_ELLIPSIS);
-        text(dc, v.fonts[F_PATH], c_dim(), RECT { left, top: y0 + p(29), right, bottom: y0 + p(47) }, sub, DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(
+            dc,
+            v.fonts[F_NAME],
+            c_text(),
+            RECT { left, top: y0 + p(7), right, bottom: y0 + p(29) },
+            name,
+            DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        text(
+            dc,
+            v.fonts[F_PATH],
+            c_dim(),
+            RECT { left, top: y0 + p(29), right, bottom: y0 + p(47) },
+            sub,
+            DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
     }
     let foot_y = rows_top + (nrows as f32 * row_h) as i32;
     let more = if v.total > nrows { format!("   \u{2022}   {}", results_text(v.total)) } else { String::new() };
@@ -2041,13 +2412,32 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         round_rect(g, l as f32, t as f32, mw as f32, mh as f32, 10.0 * s, c_border());
         round_rect(g, (l + 1) as f32, (t + 1) as f32, (mw - 2) as f32, (mh - 2) as f32, 9.0 * s, c_menu_bg());
-        round_rect(g, (l + pad) as f32, (t + pad + hot as i32 * ih) as f32, (mw - 2 * pad) as f32, ih as f32, 7.0 * s, c_menu_hot());
+        round_rect(
+            g,
+            (l + pad) as f32,
+            (t + pad + hot as i32 * ih) as f32,
+            (mw - 2 * pad) as f32,
+            ih as f32,
+            7.0 * s,
+            c_menu_hot(),
+        );
         GdipDeleteGraphics(g);
         for (i, label) in menu_labels().iter().enumerate() {
-            let label = if i == 3 && v.menu_pinned { winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除") } else { label };
+            let label = if i == 3 && v.menu_pinned {
+                winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除")
+            } else {
+                label
+            };
             let y0 = t + pad + i as i32 * ih;
             let c = if i == menu_len() - 1 { DANGER } else { c_text() };
-            text(dc, v.fonts[F_PATH], c, RECT { left: l + pad + p(12), top: y0, right: l + mw - pad, bottom: y0 + ih }, label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            text(
+                dc,
+                v.fonts[F_PATH],
+                c,
+                RECT { left: l + pad + p(12), top: y0, right: l + mw - pad, bottom: y0 + ih },
+                label,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
         }
     }
 }
@@ -2063,7 +2453,12 @@ fn search_host_guard() {
     unsafe extern "system" fn created(_: HWINEVENTHOOK, _: u32, w: HWND, id: i32, child: i32, _: u32, _: u32) {
         thread_local! { static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } // one app opens many windows in a row
         let mut pid = 0u32;
-        if id != 0 || child != 0 || unsafe { GetWindowThreadProcessId(w, &mut pid) } == 0 || pid == 0 || LAST.replace(pid) == pid {
+        if id != 0
+            || child != 0
+            || unsafe { GetWindowThreadProcessId(w, &mut pid) } == 0
+            || pid == 0
+            || LAST.replace(pid) == pid
+        {
             return;
         }
         if winrust_common::proc::exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("SearchHost.exe")) {
@@ -2091,7 +2486,17 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--autostart") {
         let exe = std::env::current_exe().unwrap();
         let ok = std::process::Command::new("reg")
-            .args(winrust_common::reg::user_args(&["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"]))
+            .args(winrust_common::reg::user_args(&[
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "rs-launcher",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{}\"", exe.display()),
+                "/f",
+            ]))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -2121,7 +2526,20 @@ fn main() {
             lpszMenuName: null(),
             lpszClassName: cls.as_ptr(),
         });
-        let main = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.as_ptr(), wide("rs launcher").as_ptr(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), hi, null());
+        let main = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            cls.as_ptr(),
+            wide("rs launcher").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        );
         if main.is_null() {
             let msg = wide(&format!("cannot create window (error {})", GetLastError()));
             MessageBoxW(null_mut(), msg.as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
@@ -2140,7 +2558,10 @@ fn main() {
         // Windows' search UI (SearchHost) is ended whenever it appears, when the installer asked for it (an uninstalled
         // setup gets its search back). Older installs marked that with an IFEO Debugger, which antivirus flags.
         let blocked = winrust_common::reg::get_dword(r"HKLM\SOFTWARE\WinRust\search", "BlockSearchHost") == Some(1)
-            || winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));
+            || winrust_common::reg::exists(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe",
+                Some("Debugger"),
+            );
         if blocked {
             std::thread::spawn(|| search_host_guard());
         }
@@ -2171,7 +2592,17 @@ mod tests {
         fs::set_permissions(&ro, perm).unwrap();
         fs::write(outside.join("keep.txt"), "keep").unwrap();
         let link = doomed.join("link");
-        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&outside).creation_flags(0x0800_0000).output().unwrap().status.success());
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
 
         assert_eq!(measure(&doomed), (2, 1), "ro.txt + the junction itself, target not counted");
         let mut failed = Vec::new();

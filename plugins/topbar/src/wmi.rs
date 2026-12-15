@@ -1,10 +1,19 @@
 // WMI over COM: what used to be a PowerShell `Get-CimInstance` (~0.5 s and a new process per call).
 use windows::{
     Win32::System::{
-        Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE},
+        Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, EOAC_NONE,
+            RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+        },
         Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE},
-        Variant::{VARENUM, VARIANT, VARIANT_NOVALUEPROP, VT_BSTR, VT_EMPTY, VT_I4, VT_I8, VT_NULL, VT_UI1, VT_UI8, VariantChangeType},
-        Wmi::{IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator},
+        Variant::{
+            VARENUM, VARIANT, VARIANT_NOVALUEPROP, VT_BSTR, VT_EMPTY, VT_I4, VT_I8, VT_NULL, VT_UI1, VT_UI8,
+            VariantChangeType,
+        },
+        Wmi::{
+            IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
+            WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator,
+        },
     },
     core::{BSTR, HSTRING},
 };
@@ -14,15 +23,33 @@ fn connect(ns: &str) -> Option<IWbemServices> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // already initialised (any model) is fine
         let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
-        let svc = loc.ConnectServer(&BSTR::from(ns), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None).ok()?;
-        CoSetProxyBlanket(&svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, None, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE).ok()?;
+        let svc =
+            loc.ConnectServer(&BSTR::from(ns), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None).ok()?;
+        CoSetProxyBlanket(
+            &svc,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            None,
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+        .ok()?;
         Some(svc)
     }
 }
 
 fn first(svc: &IWbemServices, wql: &str) -> Option<IWbemClassObject> {
     unsafe {
-        let e: IEnumWbemClassObject = svc.ExecQuery(&BSTR::from("WQL"), &BSTR::from(wql), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None).ok()?;
+        let e: IEnumWbemClassObject = svc
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(wql),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .ok()?;
         let mut objs = [None];
         let mut n = 0;
         let _ = e.Next(WBEM_INFINITE, &mut objs, &mut n);
@@ -46,7 +73,9 @@ fn coerce(value: &VARIANT, to: VARENUM) -> Option<VARIANT> {
         return None;
     }
     let mut converted = VARIANT::default();
-    unsafe { VariantChangeType(&mut converted, value, VARIANT_NOVALUEPROP, to).ok()?; }
+    unsafe {
+        VariantChangeType(&mut converted, value, VARIANT_NOVALUEPROP, to).ok()?;
+    }
     Some(converted)
 }
 
@@ -76,7 +105,11 @@ fn put(o: &IWbemClassObject, name: &str, vt: VARENUM, val: i32) -> Option<()> {
     unsafe {
         let inner = &mut *v.Anonymous.Anonymous;
         inner.vt = vt;
-        if vt == VT_UI1 { inner.Anonymous.bVal = val as u8 } else { inner.Anonymous.lVal = val }
+        if vt == VT_UI1 {
+            inner.Anonymous.bVal = val as u8
+        } else {
+            inner.Anonymous.lVal = val
+        }
         o.Put(&HSTRING::from(name), 0, &v, 0).ok()
     }
 }
@@ -88,13 +121,15 @@ pub fn set_brightness(level: u8) -> bool {
         let inst = first(&svc, "SELECT * FROM WmiMonitorBrightnessMethods")?;
         let path = variant_string(&get(&inst, "__PATH")?)?;
         let mut class = None;
-        svc.GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), Default::default(), None, Some(&mut class), None).ok()?;
+        svc.GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), Default::default(), None, Some(&mut class), None)
+            .ok()?;
         let mut sig = None;
         class?.GetMethod(&HSTRING::from("WmiSetBrightness"), 0, &mut sig, std::ptr::null_mut()).ok()?;
         let args = sig?.SpawnInstance(0).ok()?;
         put(&args, "Timeout", VT_I4, 1)?;
         put(&args, "Brightness", VT_UI1, level as i32)?;
-        svc.ExecMethod(&BSTR::from(path), &BSTR::from("WmiSetBrightness"), Default::default(), None, &args, None, None).ok()
+        svc.ExecMethod(&BSTR::from(path), &BSTR::from("WmiSetBrightness"), Default::default(), None, &args, None, None)
+            .ok()
     })()
     .is_some()
 }
@@ -125,10 +160,30 @@ mod tests {
 
     #[test]
     fn reads_live_wmi() {
-        assert!(super::int(r"root\cimv2", "SELECT NumberOfLogicalProcessors FROM Win32_ComputerSystem", "NumberOfLogicalProcessors").unwrap() > 0);
+        assert!(
+            super::int(
+                r"root\cimv2",
+                "SELECT NumberOfLogicalProcessors FROM Win32_ComputerSystem",
+                "NumberOfLogicalProcessors"
+            )
+            .unwrap()
+                > 0
+        );
         let me = std::process::id();
-        let cl = super::string(r"root\cimv2", &format!("SELECT CommandLine FROM Win32_Process WHERE ProcessId={me}"), "CommandLine").unwrap();
+        let cl = super::string(
+            r"root\cimv2",
+            &format!("SELECT CommandLine FROM Win32_Process WHERE ProcessId={me}"),
+            "CommandLine",
+        )
+        .unwrap();
         assert!(cl.to_lowercase().contains("topbar"), "{cl}");
-        assert_eq!(super::string(r"root\cimv2", "SELECT CommandLine FROM Win32_Process WHERE ProcessId=4294967295", "CommandLine"), None);
+        assert_eq!(
+            super::string(
+                r"root\cimv2",
+                "SELECT CommandLine FROM Win32_Process WHERE ProcessId=4294967295",
+                "CommandLine"
+            ),
+            None
+        );
     }
 }

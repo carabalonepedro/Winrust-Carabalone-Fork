@@ -227,8 +227,14 @@ impl Perf {
         }
 
         // физические диски: экземпляры вида «0 C:» или «1 D: E:»
-        let (act, rd, wr, lat) = (Self::array(&self.disk_time_a), Self::array(&self.disk_read_a), Self::array(&self.disk_write_a), Self::array(&self.disk_lat_a));
-        let (rd, wr, lat): (HashMap<String, f64>, HashMap<String, f64>, HashMap<String, f64>) = (rd.into_iter().collect(), wr.into_iter().collect(), lat.into_iter().collect());
+        let (act, rd, wr, lat) = (
+            Self::array(&self.disk_time_a),
+            Self::array(&self.disk_read_a),
+            Self::array(&self.disk_write_a),
+            Self::array(&self.disk_lat_a),
+        );
+        let (rd, wr, lat): (HashMap<String, f64>, HashMap<String, f64>, HashMap<String, f64>) =
+            (rd.into_iter().collect(), wr.into_iter().collect(), lat.into_iter().collect());
         for (name, a) in act {
             if name == "_Total" {
                 continue;
@@ -249,7 +255,8 @@ impl Perf {
 
         // состав памяти
         s.mem_modified = Self::value(&self.mem_mod) as u64;
-        s.mem_standby = (Self::value(&self.mem_sb_res) + Self::value(&self.mem_sb_norm) + Self::value(&self.mem_sb_core)) as u64;
+        s.mem_standby =
+            (Self::value(&self.mem_sb_res) + Self::value(&self.mem_sb_norm) + Self::value(&self.mem_sb_core)) as u64;
         s.mem_free = Self::value(&self.mem_free) as u64;
 
         let (rx, tx, bw) = (Self::array(&self.net_rx), Self::array(&self.net_tx), Self::array(&self.net_bw));
@@ -257,11 +264,20 @@ impl Perf {
         let bw: HashMap<String, f64> = bw.into_iter().collect();
         let bad = |n: &str| {
             let l = n.to_lowercase();
-            l.contains("loopback") || l.contains("isatap") || l.contains("teredo") || l.contains("pseudo") || l.contains("6to4")
+            l.contains("loopback")
+                || l.contains("isatap")
+                || l.contains("teredo")
+                || l.contains("pseudo")
+                || l.contains("6to4")
         };
         let mut best: Option<NetIf> = None;
         for (name, r) in rx.into_iter().filter(|(n, _)| !bad(n)) {
-            let cand = NetIf { rx: r, tx: tx.get(&name).copied().unwrap_or(0.0), bw: bw.get(&name).copied().unwrap_or(0.0), name };
+            let cand = NetIf {
+                rx: r,
+                tx: tx.get(&name).copied().unwrap_or(0.0),
+                bw: bw.get(&name).copied().unwrap_or(0.0),
+                name,
+            };
             if cand.bw > 0.0 {
                 s.nics.push(cand.clone());
             }
@@ -298,19 +314,39 @@ pub struct SysInfo {
 }
 
 fn reg_string(sub: &str, name: &str) -> Option<String> {
-    use winapi::um::winreg::{RegGetValueW, HKEY_LOCAL_MACHINE};
+    use winapi::um::winreg::{HKEY_LOCAL_MACHINE, RegGetValueW};
     let (s, n) = (wide(sub), wide(name));
     let mut buf = vec![0u16; 512];
     let mut size = (buf.len() * 2) as u32;
-    let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, s.as_ptr(), n.as_ptr(), 0x2 /*RRF_RT_REG_SZ*/, null_mut(), buf.as_mut_ptr() as *mut _, &mut size) };
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            s.as_ptr(),
+            n.as_ptr(),
+            0x2, /*RRF_RT_REG_SZ*/
+            null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut size,
+        )
+    };
     (rc == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
 }
 
 fn reg_dword(sub: &str, name: &str) -> Option<u32> {
-    use winapi::um::winreg::{RegGetValueW, HKEY_LOCAL_MACHINE};
+    use winapi::um::winreg::{HKEY_LOCAL_MACHINE, RegGetValueW};
     let (s, n) = (wide(sub), wide(name));
     let (mut v, mut size) = (0u32, 4u32);
-    let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, s.as_ptr(), n.as_ptr(), 0x10 /*RRF_RT_REG_DWORD*/, null_mut(), &mut v as *mut u32 as *mut _, &mut size) };
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            s.as_ptr(),
+            n.as_ptr(),
+            0x10, /*RRF_RT_REG_DWORD*/
+            null_mut(),
+            &mut v as *mut u32 as *mut _,
+            &mut size,
+        )
+    };
     (rc == 0).then_some(v)
 }
 
@@ -355,7 +391,15 @@ fn base_mhz() -> u32 {
     }
     // PROCESSOR_POWER_INFORMATION: Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState (по 4 байта) на каждый логический процессор
     let mut buf = vec![0u8; 24 * 64];
-    let rc = unsafe { CallNtPowerInformation(11 /*ProcessorInformation*/, std::ptr::null(), 0, buf.as_mut_ptr(), buf.len() as u32) };
+    let rc = unsafe {
+        CallNtPowerInformation(
+            11, /*ProcessorInformation*/
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
     if rc == 0 {
         let max = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
         if max > 0 {
@@ -368,7 +412,10 @@ fn base_mhz() -> u32 {
 pub fn static_info() -> SysInfo {
     let (sockets, cache) = processor_info();
     let class = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    let mut gpus: Vec<String> = (0..8).filter_map(|i| reg_string(&format!(r"{class}\{i:04}"), "DriverDesc")).filter(|n| !n.to_lowercase().contains("basic")).collect();
+    let mut gpus: Vec<String> = (0..8)
+        .filter_map(|i| reg_string(&format!(r"{class}\{i:04}"), "DriverDesc"))
+        .filter(|n| !n.to_lowercase().contains("basic"))
+        .collect();
     gpus.sort_by_key(|n| {
         let l = n.to_lowercase();
         !(l.contains("nvidia") || l.contains("radeon") || l.contains("geforce")) // дискретная видеокарта — первой
@@ -380,7 +427,8 @@ pub fn static_info() -> SysInfo {
         l2: cache[1],
         l3: cache[2],
         // «Виртуализация включена»: прошивка разрешила её либо уже работает гипервизор (CPUID.1:ECX[31])
-        virt: unsafe { winapi::um::processthreadsapi::IsProcessorFeaturePresent(21) } != 0 || (std::arch::x86_64::__cpuid(1).ecx >> 31) & 1 == 1,
+        virt: unsafe { winapi::um::processthreadsapi::IsProcessorFeaturePresent(21) } != 0
+            || (std::arch::x86_64::__cpuid(1).ecx >> 31) & 1 == 1,
         gpu_name: gpus.into_iter().next().unwrap_or_default(),
     }
 }
@@ -440,16 +488,62 @@ mod tests {
         assert!((0.0..=100.0).contains(&s.disk_active));
         assert!((0.0..=100.0).contains(&s.gpu_total));
         let i = static_info();
-        assert!(i.base_mhz > 500 && i.sockets >= 1 && i.l2 > 0, "base={} sockets={} l2={}", i.base_mhz, i.sockets, i.l2);
+        assert!(
+            i.base_mhz > 500 && i.sockets >= 1 && i.l2 > 0,
+            "base={} sockets={} l2={}",
+            i.base_mhz,
+            i.sockets,
+            i.l2
+        );
         let m = mem_info();
         assert!(m.processes > 10 && m.threads > m.processes && m.commit_limit > 0);
         assert!(uptime_secs() > 10);
         assert!(!s.disks.is_empty(), "PhysicalDisk(*) должен вернуть хотя бы один диск");
         assert!(s.disks.iter().any(|d| d.letters.contains("C:")), "{:?}", s.disks);
         assert!(s.mem_free > 0 && s.mem_standby > 0, "состав памяти: free={} standby={}", s.mem_free, s.mem_standby);
-        eprintln!("disks={:?}\nnics={:?}\ngpus={:?}\nmem mod={}MB standby={}MB free={}MB", s.disks, s.nics.iter().map(|n| &n.name).collect::<Vec<_>>(), s.gpus, s.mem_modified >> 20, s.mem_standby >> 20, s.mem_free >> 20);
-        eprintln!("base={}MHz perf={:.0}% sockets={} L1={}K L2={}K L3={}K virt={} gpu='{}'", i.base_mhz, s.cpu_perf, i.sockets, i.l1 / 1024, i.l2 / 1024, i.l3 / 1024, i.virt, i.gpu_name);
-        eprintln!("disk active={:.0}% rd={:.0} wr={:.0} lat={:.2}ms | gpu={:.0}% ded={}MB shr={}MB pids={} | net={:?} util={:.2}%", s.disk_active, s.disk_read, s.disk_write, s.disk_ms, s.gpu_total, s.gpu_ded >> 20, s.gpu_shr >> 20, s.gpu_by_pid.len(), s.net, s.net_util);
-        eprintln!("commit={}/{}MB cache={}MB paged={}MB nonpaged={}MB procs={} threads={} handles={}", m.commit_total >> 20, m.commit_limit >> 20, m.cache >> 20, m.paged >> 20, m.nonpaged >> 20, m.processes, m.threads, m.handles);
+        eprintln!(
+            "disks={:?}\nnics={:?}\ngpus={:?}\nmem mod={}MB standby={}MB free={}MB",
+            s.disks,
+            s.nics.iter().map(|n| &n.name).collect::<Vec<_>>(),
+            s.gpus,
+            s.mem_modified >> 20,
+            s.mem_standby >> 20,
+            s.mem_free >> 20
+        );
+        eprintln!(
+            "base={}MHz perf={:.0}% sockets={} L1={}K L2={}K L3={}K virt={} gpu='{}'",
+            i.base_mhz,
+            s.cpu_perf,
+            i.sockets,
+            i.l1 / 1024,
+            i.l2 / 1024,
+            i.l3 / 1024,
+            i.virt,
+            i.gpu_name
+        );
+        eprintln!(
+            "disk active={:.0}% rd={:.0} wr={:.0} lat={:.2}ms | gpu={:.0}% ded={}MB shr={}MB pids={} | net={:?} util={:.2}%",
+            s.disk_active,
+            s.disk_read,
+            s.disk_write,
+            s.disk_ms,
+            s.gpu_total,
+            s.gpu_ded >> 20,
+            s.gpu_shr >> 20,
+            s.gpu_by_pid.len(),
+            s.net,
+            s.net_util
+        );
+        eprintln!(
+            "commit={}/{}MB cache={}MB paged={}MB nonpaged={}MB procs={} threads={} handles={}",
+            m.commit_total >> 20,
+            m.commit_limit >> 20,
+            m.cache >> 20,
+            m.paged >> 20,
+            m.nonpaged >> 20,
+            m.processes,
+            m.threads,
+            m.handles
+        );
     }
 }

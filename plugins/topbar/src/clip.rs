@@ -55,18 +55,36 @@ pub fn start() {
 unsafe fn run() {
     // physical pixels on every monitor: with system awareness a secondary monitor at another scale is cut short (#77)
     windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-4isize as _);
-    let (vx, vy, w, h) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    let (vx, vy, w, h) = (
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    );
     if w <= 0 || h <= 0 {
         return;
     }
     let scr = GetDC(null_mut());
     let (mem, dd, one) = (CreateCompatibleDC(scr), CreateCompatibleDC(scr), CreateCompatibleDC(scr));
-    let (orig, dim, black) = (CreateCompatibleBitmap(scr, w, h), CreateCompatibleBitmap(scr, w, h), CreateCompatibleBitmap(scr, 1, 1));
+    let (orig, dim, black) =
+        (CreateCompatibleBitmap(scr, w, h), CreateCompatibleBitmap(scr, w, h), CreateCompatibleBitmap(scr, 1, 1));
     let (o1, o2, o3) = (SelectObject(mem, orig), SelectObject(dd, dim), SelectObject(one, black));
     BitBlt(mem, 0, 0, w, h, scr, vx, vy, SRCCOPY | 0x4000_0000); // CAPTUREBLT: layered windows too
     BitBlt(dd, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     PatBlt(one, 0, 0, 1, 1, BLACKNESS);
-    AlphaBlend(dd, 0, 0, w, h, one, 0, 0, 1, 1, BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 110, AlphaFormat: 0 });
+    AlphaBlend(
+        dd,
+        0,
+        0,
+        w,
+        h,
+        one,
+        0,
+        0,
+        1,
+        1,
+        BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 110, AlphaFormat: 0 },
+    );
     SelectObject(mem, o1);
     SelectObject(dd, o2);
     SelectObject(one, o3);
@@ -84,7 +102,20 @@ unsafe fn run() {
     wc.hCursor = LoadCursorW(null_mut(), IDC_CROSS);
     wc.lpszClassName = cls.as_ptr();
     RegisterClassW(&wc); // 0 when it exists already (a second clip): fine
-    let hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP | WS_VISIBLE, vx, vy, w, h, null_mut(), null_mut(), hi, null());
+    let hw = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        cls.as_ptr(),
+        null(),
+        WS_POPUP | WS_VISIBLE,
+        vx,
+        vy,
+        w,
+        h,
+        null_mut(),
+        null_mut(),
+        hi,
+        null(),
+    );
     if !hw.is_null() {
         super::force_fg(hw);
         let mut m: MSG = std::mem::zeroed();
@@ -103,7 +134,8 @@ unsafe fn paint(hw: HWND) {
     let wdc = BeginPaint(hw, &mut ps);
     let p = ps.rcPaint;
     // off screen first: the selection flashed dark before it was drawn bright again (#224)
-    let (hdc, back) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, (p.right - p.left).max(1), (p.bottom - p.top).max(1)));
+    let (hdc, back) =
+        (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, (p.right - p.left).max(1), (p.bottom - p.top).max(1)));
     let old_back = SelectObject(hdc, back);
     SetWindowOrgEx(hdc, p.left, p.top, null_mut());
     let mem = CreateCompatibleDC(hdc);
@@ -117,7 +149,11 @@ unsafe fn paint(hw: HWND) {
         if rr > l && b > t {
             BitBlt(hdc, l, t, rr - l, b - t, mem, l, t, SRCCOPY);
         }
-        FrameRect(hdc, &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 }, GetStockObject(WHITE_BRUSH) as HBRUSH);
+        FrameRect(
+            hdc,
+            &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 },
+            GetStockObject(WHITE_BRUSH) as HBRUSH,
+        );
     }
     SelectObject(mem, old);
     DeleteDC(mem);
@@ -132,7 +168,12 @@ unsafe fn paint(hw: HWND) {
 unsafe fn dirty(hw: HWND, before: Option<RECT>) {
     let now = sel();
     let r = match (before, now) {
-        (Some(a), Some(b)) => RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) },
+        (Some(a), Some(b)) => RECT {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        },
         (Some(a), None) | (None, Some(a)) => a,
         _ => return,
     };
@@ -192,7 +233,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_MOUSEMOVE => {
-            if wp & 1 != 0 && sel().is_some() { // MK_LBUTTON
+            if wp & 1 != 0 && sel().is_some() {
+                // MK_LBUTTON
                 let before = sel();
                 ST.with_borrow_mut(|s| {
                     if let Some(s) = s {

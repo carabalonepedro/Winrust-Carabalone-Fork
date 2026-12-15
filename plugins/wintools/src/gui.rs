@@ -63,7 +63,24 @@ pub fn os_error(owner: HWND, what: &str, code: u32) {
 }
 
 pub fn font(face: &str, pt: i32) -> HFONT {
-    unsafe { CreateFontW(-px(pt * 96 / 72), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, w(face).as_ptr()) }
+    unsafe {
+        CreateFontW(
+            -px(pt * 96 / 72),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            w(face).as_ptr(),
+        )
+    }
 }
 
 pub type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -71,7 +88,10 @@ pub type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 /// A top-level window of `width` x `height` logical pixels; controls are made in WM_CREATE.
 pub fn window(class: &str, title: &str, width: i32, height: i32, proc: Proc, style: u32, ex: u32) -> HWND {
     unsafe {
-        let icc = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES };
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES,
+        };
         InitCommonControlsEx(&icc);
         let class = w(class);
         let wc = WNDCLASSW {
@@ -84,7 +104,20 @@ pub fn window(class: &str, title: &str, width: i32, height: i32, proc: Proc, sty
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
-        let h = CreateWindowExW(ex, class.as_ptr(), w(title).as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, px(width), px(height), null_mut(), null_mut(), wc.hInstance, null());
+        let h = CreateWindowExW(
+            ex,
+            class.as_ptr(),
+            w(title).as_ptr(),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            px(width),
+            px(height),
+            null_mut(),
+            null_mut(),
+            wc.hInstance,
+            null(),
+        );
         assert!(!h.is_null(), "window was not created");
         h
     }
@@ -98,7 +131,9 @@ pub fn run(main: HWND, keys: &[(bool, u16, usize)]) {
         ShowWindow(main, SW_SHOW);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) { continue; }
+            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) {
+                continue;
+            }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             if m.message == WM_KEYDOWN && GetAncestor(m.hwnd, GA_ROOT) == main {
                 if let Some(k) = keys.iter().find(|k| k.0 == ctrl && k.1 as usize == m.wParam) {
@@ -114,7 +149,20 @@ pub fn run(main: HWND, keys: &[(bool, u16, usize)]) {
 
 pub fn ctl(parent: HWND, class: &str, label: &str, style: u32, ex: u32, id: usize) -> HWND {
     unsafe {
-        let h = CreateWindowExW(ex, w(class).as_ptr(), w(label).as_ptr(), WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, parent, id as HMENU, GetModuleHandleW(null()), null());
+        let h = CreateWindowExW(
+            ex,
+            w(class).as_ptr(),
+            w(label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
         send(h, WM_SETFONT, ui_font() as usize, 1);
         h
     }
@@ -150,7 +198,14 @@ pub fn menu(h: HWND, items: &[(&str, &[Item])]) {
 
 // ---- list view (report mode) ----
 pub fn list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
-    let h = ctl(parent, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, WS_EX_CLIENTEDGE, id);
+    let h = ctl(
+        parent,
+        "SysListView32",
+        "",
+        WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        WS_EX_CLIENTEDGE,
+        id,
+    );
     send(h, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
     for (i, (name, width)) in cols.iter().enumerate() {
         let mut t = w(name);
@@ -193,7 +248,14 @@ pub fn notification(lp: LPARAM) -> (usize, u32) {
 
 // ---- tree view ----
 pub fn tree(parent: HWND, id: usize) -> HWND {
-    ctl(parent, "SysTreeView32", "", WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS, WS_EX_CLIENTEDGE, id)
+    ctl(
+        parent,
+        "SysTreeView32",
+        "",
+        WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS,
+        WS_EX_CLIENTEDGE,
+        id,
+    )
 }
 
 /// Adds a node; `has_children` shows the [+] before they are loaded. `parent` 0 = top level.
@@ -269,7 +331,15 @@ unsafe extern "system" fn prompt_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// A modal one-line input box. None = cancelled.
 pub fn prompt(owner: HWND, title: &str, initial: &str) -> Option<String> {
-    let h = window("wintools-prompt", title, 420, 140, prompt_proc, WS_POPUP | WS_CAPTION | WS_SYSMENU, WS_EX_DLGMODALFRAME);
+    let h = window(
+        "wintools-prompt",
+        title,
+        420,
+        140,
+        prompt_proc,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        WS_EX_DLGMODALFRAME,
+    );
     // not id 1: that is IDOK, and the edit's focus notice would press it
     let edit = ctl(h, "EDIT", initial, WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 100);
     send(edit, EM_SETLIMITTEXT, 0x10000, 0);
@@ -292,7 +362,9 @@ pub fn prompt(owner: HWND, title: &str, initial: &str) -> Option<String> {
         send(edit, EM_SETSEL, 0, -1);
         let mut m: MSG = std::mem::zeroed();
         while PROMPT.get() == 0 && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) { continue; }
+            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) {
+                continue;
+            }
             if IsDialogMessageW(h, &m) == 0 {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
@@ -322,7 +394,9 @@ pub fn set_kind(button: HWND, kind: usize) {
 pub fn elevate(main: HWND, tool: &str) {
     let Ok(exe) = std::env::current_exe() else { return };
     let (verb, exe, tool) = (w("runas"), w(&exe.display().to_string()), w(tool));
-    let code = unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(main, verb.as_ptr(), exe.as_ptr(), tool.as_ptr(), null(), SW_SHOW) };
+    let code = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(main, verb.as_ptr(), exe.as_ptr(), tool.as_ptr(), null(), SW_SHOW)
+    };
     if code as isize > 32 {
         unsafe { DestroyWindow(main) };
     }

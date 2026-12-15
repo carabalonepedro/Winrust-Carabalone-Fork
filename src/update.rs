@@ -24,7 +24,10 @@ pub(crate) fn registration_sync() {
     }
     leftovers();
     if PLUGINS.iter().any(|p| (p.installed)()) {
-        soft(t!("установщик не зарегистрирован", "the installer was not registered", pt: "o instalador não foi registrado"), register());
+        soft(
+            t!("установщик не зарегистрирован", "the installer was not registered", pt: "o instalador não foi registrado"),
+            register(),
+        );
     } else {
         let _ = run("reg", &["delete", ARP, "/f"]);
         let _ = fs::remove_dir_all(home()); // fails harmlessly if this very copy is running
@@ -35,29 +38,52 @@ pub(crate) fn registration_sync() {
 /// fork does not have. Only names it used; a folder goes only when that empties it.
 fn leftovers() {
     let dirs = [
-        (tm_dir(), &["rtaskmgr-win32", "rs-du", "debloat"][..]), (prog_dir(), &["rs", "rs-launcher"]), (bar_dir(), &["topbar", "reshell"]), (rx_dir(), &["rust-explorer", "rs-shell"]), (files_dir(), &["rs-files"]),
-        (wt_dir(), &["wintools"]), (wz_dir(), &["wiztree"]), (pv_dir(), &["photoview"]), (st_dir(), &["rust-settings"]), (db_dir(), &["debloat"]), (program_files().join("purge"), &["purge"]), (home(), &["winrust"]),
+        (tm_dir(), &["rtaskmgr-win32", "rs-du", "debloat"][..]),
+        (prog_dir(), &["rs", "rs-launcher"]),
+        (bar_dir(), &["topbar", "reshell"]),
+        (rx_dir(), &["rust-explorer", "rs-shell"]),
+        (files_dir(), &["rs-files"]),
+        (wt_dir(), &["wintools"]),
+        (wz_dir(), &["wiztree"]),
+        (pv_dir(), &["photoview"]),
+        (st_dir(), &["rust-settings"]),
+        (db_dir(), &["debloat"]),
+        (program_files().join("purge"), &["purge"]),
+        (home(), &["winrust"]),
     ];
     for (dir, names) in dirs {
         let mut any = false;
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let is_purge = || fs::read(e.path()).is_ok_and(|b| b.windows(10).any(|w| w == b"--onedrive")); // that purge, not another program of this name
             let n = e.file_name().to_string_lossy().into_owned();
-            if leftover(&n, names) && (!n.eq_ignore_ascii_case("purge.exe") || is_purge()) { any |= fs::remove_file(e.path()).is_ok(); }
+            if leftover(&n, names) && (!n.eq_ignore_ascii_case("purge.exe") || is_purge()) {
+                any |= fs::remove_file(e.path()).is_ok();
+            }
         }
-        if any { let _ = fs::remove_dir(&dir); } // fails, as it should, while anything is in it
+        if any {
+            let _ = fs::remove_dir(&dir);
+        } // fails, as it should, while anything is in it
     }
 }
 
 fn leftover(file: &str, names: &[&str]) -> bool {
     let f = file.to_lowercase();
-    names.iter().any(|n| f.strip_prefix(n).is_some_and(|r| r.starts_with(".exe.old") || r == ".exe.new")) || (f == "purge.exe" && names == ["purge"])
+    names.iter().any(|n| f.strip_prefix(n).is_some_and(|r| r.starts_with(".exe.old") || r == ".exe.new"))
+        || (f == "purge.exe" && names == ["purge"])
 }
 
 #[test]
 fn only_the_official_leftovers_go() {
-    assert!(leftover("Topbar.exe.old", &["topbar"]) && leftover("topbar.exe.old123", &["topbar"]) && leftover("purge.exe", &["purge"]));
-    assert!(!leftover("topbar.exe", &["topbar"]) && !leftover("other.exe.old", &["topbar"]) && !leftover("topbar.txt", &["topbar"]));
+    assert!(
+        leftover("Topbar.exe.old", &["topbar"])
+            && leftover("topbar.exe.old123", &["topbar"])
+            && leftover("purge.exe", &["purge"])
+    );
+    assert!(
+        !leftover("topbar.exe", &["topbar"])
+            && !leftover("other.exe.old", &["topbar"])
+            && !leftover("topbar.txt", &["topbar"])
+    );
 }
 
 fn register() -> Result<(), String> {
@@ -69,9 +95,20 @@ fn register() -> Result<(), String> {
     }
     let exe = self_exe().display().to_string();
     let uninstall = format!("\"{exe}\" rollback --yes");
-    let vals = [("DisplayName", "REG_SZ", "WinRust (local fork)"), ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")), ("Publisher", "REG_SZ", "Lemxy (modified local build)"), ("DisplayIcon", "REG_SZ", &exe), ("UninstallString", "REG_SZ", &uninstall), ("NoModify", "REG_DWORD", "1"), ("NoRepair", "REG_DWORD", "1")];
+    let vals = [
+        ("DisplayName", "REG_SZ", "WinRust (local fork)"),
+        ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")),
+        ("Publisher", "REG_SZ", "Lemxy (modified local build)"),
+        ("DisplayIcon", "REG_SZ", &exe),
+        ("UninstallString", "REG_SZ", &uninstall),
+        ("NoModify", "REG_DWORD", "1"),
+        ("NoRepair", "REG_DWORD", "1"),
+    ];
     for (name, kind, data) in vals {
-        soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”", es: "no hay entrada en Aplicaciones instaladas", de: "kein Eintrag unter „Installierte Apps“", fr: "aucune entrée dans les applications installées", tr: "Yüklü uygulamalar listesinde kayıt yok", tw: "「已安裝的應用程式」中沒有項目"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
+        soft(
+            t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”", es: "no hay entrada en Aplicaciones instaladas", de: "kein Eintrag unter „Installierte Apps“", fr: "aucune entrée dans les applications installées", tr: "Yüklü uygulamalar listesinde kayıt yok", tw: "「已安裝的應用程式」中沒有項目"),
+            run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]),
+        );
     }
     Ok(())
 }

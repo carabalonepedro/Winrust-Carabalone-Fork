@@ -100,13 +100,26 @@ unsafe fn read_values(key: HKEY) -> Vec<Val> {
     let mut name = vec![0u16; 16384];
     loop {
         let (mut nlen, mut dlen, mut ty) = (name.len() as u32, data.len() as u32, 0u32);
-        match RegEnumValueW(key, i, name.as_mut_ptr(), &mut nlen, std::ptr::null(), &mut ty, data.as_mut_ptr(), &mut dlen) {
+        match RegEnumValueW(
+            key,
+            i,
+            name.as_mut_ptr(),
+            &mut nlen,
+            std::ptr::null(),
+            &mut ty,
+            data.as_mut_ptr(),
+            &mut dlen,
+        ) {
             ERROR_SUCCESS => {
-                out.push(Val { name: String::from_utf16_lossy(&name[..nlen as usize]), ty, data: data[..dlen as usize].to_vec() });
+                out.push(Val {
+                    name: String::from_utf16_lossy(&name[..nlen as usize]),
+                    ty,
+                    data: data[..dlen as usize].to_vec(),
+                });
                 i += 1;
             }
             ERROR_MORE_DATA => data.resize((dlen as usize).max(data.len() * 2), 0), // retry the same index
-            _ => break, // ERROR_NO_MORE_ITEMS or unreadable
+            _ => break,                                                             // ERROR_NO_MORE_ITEMS or unreadable
         }
     }
     out
@@ -117,7 +130,17 @@ unsafe fn subkeys(key: HKEY) -> Vec<String> {
     let mut buf = vec![0u16; 256];
     loop {
         let mut len = buf.len() as u32;
-        if RegEnumKeyExW(key, i, buf.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != ERROR_SUCCESS {
+        if RegEnumKeyExW(
+            key,
+            i,
+            buf.as_mut_ptr(),
+            &mut len,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != ERROR_SUCCESS
+        {
             break;
         }
         out.push(String::from_utf16_lossy(&buf[..len as usize]));
@@ -130,7 +153,10 @@ unsafe fn subkeys(key: HKEY) -> Vec<String> {
 /// (Deleting just C:\App\icon.ico must not wipe App's uninstall entry: then only its DisplayIcon value goes.)
 const OWNER_VALUES: [&str; 5] = ["installlocation", "uninstallstring", "quietuninstallstring", "", "path"];
 fn owns(vals: &[Val], needle: &str) -> bool {
-    vals.iter().any(|v| OWNER_VALUES.contains(&v.name.to_lowercase().as_str()) && v.text().is_some_and(|t| !t.is_empty() && under(&t, needle)))
+    vals.iter().any(|v| {
+        OWNER_VALUES.contains(&v.name.to_lowercase().as_str())
+            && v.text().is_some_and(|t| !t.is_empty() && under(&t, needle))
+    })
 }
 
 unsafe fn walk(root: Root, key: HKEY, path: &str, needle: &str, depth: u32, hits: &mut Vec<Hit>) {
@@ -169,7 +195,11 @@ pub fn scan(path: &str) -> Vec<Hit> {
 }
 
 fn reg_line(v: &Val) -> String {
-    let name = if v.name.is_empty() { "@".into() } else { format!("\"{}\"", v.name.replace('\\', "\\\\").replace('"', "\\\"")) };
+    let name = if v.name.is_empty() {
+        "@".into()
+    } else {
+        format!("\"{}\"", v.name.replace('\\', "\\\\").replace('"', "\\\""))
+    };
     let hex = || v.data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(",");
     let data = match v.ty {
         REG_DWORD if v.data.len() == 4 => format!("dword:{:08x}", u32::from_le_bytes(v.data[..4].try_into().unwrap())),
@@ -261,17 +291,45 @@ mod tests {
     #[ignore = "writes to the Windows registry; run only in a disposable Windows VM"]
     fn scan_backup_delete_restore_in_the_real_registry() {
         let p = "C:\\rs-sweep-test-9f3a\\App";
-        let reg = |args: &[&str]| std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output().unwrap().status.success();
+        let reg = |args: &[&str]| {
+            std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output().unwrap().status.success()
+        };
         let base = "HKCU\\Software\\rs-sweep-test-9f3a";
         let _ = reg(&["delete", base, "/f"]);
         assert!(reg(&["add", &format!("{base}\\Run"), "/v", "x", "/d", &format!("\"{p}\\a.exe\" /s"), "/f"]));
         assert!(reg(&["add", &format!("{base}\\Run"), "/v", "keep", "/d", "C:\\rs-sweep-test-9f3aXYZ\\a.exe", "/f"]));
         assert!(reg(&["add", &format!("{base}\\Run"), "/v", "n", "/t", "REG_DWORD", "/d", "7", "/f"]));
         assert!(reg(&["add", &format!("{base}\\Uninstall\\Prod"), "/v", "InstallLocation", "/d", p, "/f"]));
-        assert!(reg(&["add", &format!("{base}\\Uninstall\\Prod\\Sub"), "/v", "Size", "/t", "REG_DWORD", "/d", "5", "/f"]));
+        assert!(reg(&[
+            "add",
+            &format!("{base}\\Uninstall\\Prod\\Sub"),
+            "/v",
+            "Size",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "5",
+            "/f"
+        ]));
         // a program elsewhere whose icon was the deleted thing: only that value may go, not the entry
-        assert!(reg(&["add", &format!("{base}\\Uninstall\\Other"), "/v", "DisplayIcon", "/d", &format!("{p}\\icon.ico"), "/f"]));
-        assert!(reg(&["add", &format!("{base}\\Uninstall\\Other"), "/v", "InstallLocation", "/d", "C:\\Elsewhere", "/f"]));
+        assert!(reg(&[
+            "add",
+            &format!("{base}\\Uninstall\\Other"),
+            "/v",
+            "DisplayIcon",
+            "/d",
+            &format!("{p}\\icon.ico"),
+            "/f"
+        ]));
+        assert!(reg(&[
+            "add",
+            &format!("{base}\\Uninstall\\Other"),
+            "/v",
+            "InstallLocation",
+            "/d",
+            "C:\\Elsewhere",
+            "/f"
+        ]));
 
         let hits: Vec<Hit> = scan(p).into_iter().filter(|h| h.key.contains("rs-sweep-test-9f3a")).collect();
         assert_eq!(hits.len(), 3, "{hits:?}");
@@ -285,7 +343,10 @@ mod tests {
         assert!(!reg(&["query", &format!("{base}\\Run"), "/v", "x"]), "value must be gone");
         assert!(reg(&["query", &format!("{base}\\Run"), "/v", "keep"]), "look-alike path must stay");
         assert!(!reg(&["query", &format!("{base}\\Uninstall\\Prod")]), "uninstall key must be gone");
-        assert!(reg(&["query", &format!("{base}\\Uninstall\\Other"), "/v", "InstallLocation"]), "other program's entry must stay");
+        assert!(
+            reg(&["query", &format!("{base}\\Uninstall\\Other"), "/v", "InstallLocation"]),
+            "other program's entry must stay"
+        );
 
         assert!(reg(&["import", bak.to_str().unwrap()]), "backup must import");
         assert!(reg(&["query", &format!("{base}\\Run"), "/v", "x"]), "value restored");

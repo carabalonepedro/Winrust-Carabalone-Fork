@@ -126,7 +126,9 @@ pub fn ask_all(q: &str) -> Vec<String> {
     let mut out: Vec<String> = drive_letters()
         .into_iter()
         .filter_map(|d| ask(d, q)?.ok())
-        .flat_map(|s| s.lines().filter(|l| !l.is_empty() && !l.starts_with("... ")).map(String::from).collect::<Vec<_>>())
+        .flat_map(|s| {
+            s.lines().filter(|l| !l.is_empty() && !l.starts_with("... ")).map(String::from).collect::<Vec<_>>()
+        })
         .collect();
     sort_paths(&mut out, q);
     out
@@ -157,15 +159,22 @@ mod tests {
     fn startup_and_recent_shortcuts_rank_below_start_menu_apps() {
         let mut paths = vec![
             r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Recent\my code.lnk".to_string(),
-            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Code Helper Auto Start.lnk".to_string(),
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Code Helper Auto Start.lnk"
+                .to_string(),
             r"D:\Tools\code.exe".to_string(),
             r"C:\Users\Alice\Desktop\Code.lnk".to_string(),
             r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk".to_string(),
         ];
         sort_paths(&mut paths, "code");
-        assert_eq!(paths[0], r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk");
+        assert_eq!(
+            paths[0],
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk"
+        );
         assert_eq!(paths[1], r"C:\Users\Alice\Desktop\Code.lnk");
-        assert_eq!(paths[2], r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Code Helper Auto Start.lnk");
+        assert_eq!(
+            paths[2],
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Code Helper Auto Start.lnk"
+        );
         assert_eq!(paths[3], r"D:\Tools\code.exe");
         assert_eq!(paths[4], r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Recent\my code.lnk");
     }
@@ -173,11 +182,15 @@ mod tests {
     #[test]
     fn word_boundary_beats_midword_substring() {
         let mut code_paths = vec![
-            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\MySQL\MySQL Command Line Client - Unicode.lnk".to_string(),
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\MySQL\MySQL Command Line Client - Unicode.lnk"
+                .to_string(),
             r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk".to_string(),
         ];
         sort_paths(&mut code_paths, "code");
-        assert_eq!(code_paths[0], r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk");
+        assert_eq!(
+            code_paths[0],
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code.lnk"
+        );
 
         let mut edge_paths = vec![
             r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Knowledge Base.lnk".to_string(),
@@ -196,10 +209,8 @@ mod tests {
         sort_paths(&mut exes, "notepad");
         assert_eq!(exes[0], r"C:\Windows\System32\notepad.exe");
 
-        let mut others = vec![
-            r"C:\Windows\Prefetch\NOTEPAD.EXE-12345678.pf".to_string(),
-            r"D:\notes\notepad.txt".to_string(),
-        ];
+        let mut others =
+            vec![r"C:\Windows\Prefetch\NOTEPAD.EXE-12345678.pf".to_string(), r"D:\notes\notepad.txt".to_string()];
         sort_paths(&mut others, "notepad");
         assert_eq!(others[0], r"D:\notes\notepad.txt");
 
@@ -226,10 +237,7 @@ mod tests {
         assert_eq!(paths[0], r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Microsoft Edge.lnk");
         assert_eq!(paths[1], r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Microsoft Edge Beta.lnk");
 
-        let mut cn = vec![
-            r"D:\docs\关于文档edge说明.txt".to_string(),
-            r"D:\docs\文档 edge.txt".to_string(),
-        ];
+        let mut cn = vec![r"D:\docs\关于文档edge说明.txt".to_string(), r"D:\docs\文档 edge.txt".to_string()];
         sort_paths(&mut cn, "edge");
         assert_eq!(cn[0], r"D:\docs\文档 edge.txt");
     }

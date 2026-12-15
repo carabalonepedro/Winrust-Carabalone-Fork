@@ -55,7 +55,9 @@ pub(crate) fn worker() {
 
 /// Today's image in `dir`, and whether it was downloaded just now.
 fn fetch(dir: &std::path::Path) -> Option<(PathBuf, bool)> {
-    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
     let (date, url) = image_of_the_day(&get_text(INFO)?)?;
     std::fs::create_dir_all(dir).ok()?;
     let file = dir.join(format!("bing-{date}.jpg"));
@@ -93,7 +95,13 @@ fn is_jpeg(b: &[u8]) -> bool {
 
 /// Keeps the newest KEEP images.
 fn prune(dir: &std::path::Path) {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("bing-"))).collect();
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("bing-")))
+        .collect();
     v.sort(); // bing-YYYYMMDD.jpg: by name is by date
     while v.len() > KEEP {
         let _ = std::fs::remove_file(v.remove(0));
@@ -102,9 +110,13 @@ fn prune(dir: &std::path::Path) {
 
 /// As Settings sets it: the registry value, and every window (the desktop) is told.
 fn set_wallpaper(file: &std::path::Path) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
+    };
     let mut w: Vec<u16> = file.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, w.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+    unsafe {
+        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, w.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+    };
 }
 
 fn client() -> Option<windows::Web::Http::HttpClient> {
@@ -137,7 +149,10 @@ mod tests {
     #[test]
     fn bings_answer_gives_the_date_and_the_full_picture() {
         let j = r#"{"images":[{"startdate":"20261214","url":"/th?id=OHR.Foo_PT-BR123_1920x1080.jpg&rf=x","urlbase":"/th?id=OHR.Foo_PT-BR123","copyright":"c"}],"tooltips":{}}"#;
-        assert_eq!(image_of_the_day(j), Some(("20261214".into(), "https://www.bing.com/th?id=OHR.Foo_PT-BR123_UHD.jpg".into())));
+        assert_eq!(
+            image_of_the_day(j),
+            Some(("20261214".into(), "https://www.bing.com/th?id=OHR.Foo_PT-BR123_UHD.jpg".into()))
+        );
         // a picture somewhere else, or a strange date, is not taken
         assert_eq!(image_of_the_day(r#"{"images":[{"startdate":"20261214","urlbase":"//evil.example/x"}]}"#), None);
         assert_eq!(image_of_the_day(r#"{"images":[{"startdate":"../../x","urlbase":"/th?id=OHR.Foo"}]}"#), None);

@@ -1,12 +1,15 @@
 //! Windows Service Control Manager operations for rust-explorer.
 use super::service_state::ServiceState;
 use crate::{run, wide};
-use std::{ptr::{null, null_mut}, thread, time::{Duration, Instant}};
+use std::{
+    ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
-    SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_CONTINUE_PENDING, SERVICE_NO_CHANGE,
-    SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STOP_PENDING,
+    SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_CONTINUE_PENDING, SERVICE_NO_CHANGE, SERVICE_PAUSE_PENDING,
+    SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING,
 };
 
 struct Handle(SC_HANDLE);
@@ -82,8 +85,19 @@ pub(super) fn change_start(name: &str, start: u32) -> Result<(), String> {
     // Keep the SCM's configuration in sync so a restored start mode is usable
     // immediately. SERVICE_NO_CHANGE and null parameters leave other fields alone.
     let changed = unsafe {
-        ChangeServiceConfigW(service.0, SERVICE_NO_CHANGE, start, SERVICE_NO_CHANGE, null(),
-            null(), null_mut(), null(), null(), null(), null())
+        ChangeServiceConfigW(
+            service.0,
+            SERVICE_NO_CHANGE,
+            start,
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
     };
     if changed == 0 {
         return Err(service_error(name));

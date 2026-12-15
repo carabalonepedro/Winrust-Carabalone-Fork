@@ -52,7 +52,13 @@ const WINRUST_ARP: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\
 
 enum Row {
     /// On when the DWORD equals `on_when`; a missing value counts as `default`.
-    Toggle { label: String, key: &'static str, name: &'static str, on_when: u32, default: u32 },
+    Toggle {
+        label: String,
+        key: &'static str,
+        name: &'static str,
+        on_when: u32,
+        default: u32,
+    },
     Info(String, String),
     /// A click does `Op`; the value shown is read live.
     Cycle(String, fn() -> String, Op),
@@ -86,7 +92,12 @@ enum Row {
 /// What the row is called, for the search.
 fn label_of(r: &Row) -> Option<&str> {
     Some(match r {
-        Row::Toggle { label, .. } | Row::Cycle(label, ..) | Row::Slider(label, _) | Row::Item(label, ..) | Row::Switch(label, ..) | Row::Info(label, _) => label,
+        Row::Toggle { label, .. }
+        | Row::Cycle(label, ..)
+        | Row::Slider(label, _)
+        | Row::Item(label, ..)
+        | Row::Switch(label, ..)
+        | Row::Info(label, _) => label,
         Row::Menu(e) => &e.name,
         Row::Notify(e) => &e.name,
         Row::Bar(b) => &b.label,
@@ -109,25 +120,38 @@ enum Op {
     Screen,
     Sleep,
     Plan,
-    Radio,  // Wi-Fi on/off
-    Hidden, // asks for the name of a hidden network
-    Nop, // a live value that does nothing when clicked
-    OutDev, // playback device
-    InDev,  // recording device
-    Night,  // night-light strength
-    Proxy,  // asks for the proxy address
-    Pac,    // asks for the proxy script address
-    Bt,     // Bluetooth radio
-    Air,    // airplane mode
-    Hot,    // mobile hotspot on/off
-    HotName, // asks for the hotspot's network name
-    HotPass, // asks for the hotspot's password
-    UiLang, // the language of every WinRust program
+    Radio,        // Wi-Fi on/off
+    Hidden,       // asks for the name of a hidden network
+    Nop,          // a live value that does nothing when clicked
+    OutDev,       // playback device
+    InDev,        // recording device
+    Night,        // night-light strength
+    Proxy,        // asks for the proxy address
+    Pac,          // asks for the proxy script address
+    Bt,           // Bluetooth radio
+    Air,          // airplane mode
+    Hot,          // mobile hotspot on/off
+    HotName,      // asks for the hotspot's network name
+    HotPass,      // asks for the hotspot's password
+    UiLang,       // the language of every WinRust program
     Bar(u8, u16), // a list of the bar's settings: section, row
 }
 
 /// The languages the drop-down offers, in the order it shows them.
-const LANGS: [winrust_common::Lang; 12] = [winrust_common::Lang::En, winrust_common::Lang::Ru, winrust_common::Lang::Ja, winrust_common::Lang::Pt, winrust_common::Lang::Zh, winrust_common::Lang::Cs, winrust_common::Lang::Es, winrust_common::Lang::De, winrust_common::Lang::Fr, winrust_common::Lang::Tr, winrust_common::Lang::ZhTw, winrust_common::Lang::Ko];
+const LANGS: [winrust_common::Lang; 12] = [
+    winrust_common::Lang::En,
+    winrust_common::Lang::Ru,
+    winrust_common::Lang::Ja,
+    winrust_common::Lang::Pt,
+    winrust_common::Lang::Zh,
+    winrust_common::Lang::Cs,
+    winrust_common::Lang::Es,
+    winrust_common::Lang::De,
+    winrust_common::Lang::Fr,
+    winrust_common::Lang::Tr,
+    winrust_common::Lang::ZhTw,
+    winrust_common::Lang::Ko,
+];
 
 fn lang_text() -> String {
     lang!().name().to_string()
@@ -165,27 +189,27 @@ struct App {
     pages: Vec<Page>,
     page: usize,
     dpi: i32,
-    fonts: [isize; 6], // see refresh_fonts
-    mono: bool,        // the fonts are the monospace ones of the terminal/tiling styles
-    pending: u32,      // seconds left to confirm a display change; 0 = nothing to confirm
-    drag: Option<audio::Src>, // a volume slider is being dragged
-    scroll: i32,       // how far the rows are scrolled up, logical px
-    hover: Option<usize>, // the clickable row under the pointer
-    nav_hover: Option<usize>, // the rail's slot under the pointer
-    prompt: Option<Prompt>, // the bottom bar asks for a Wi-Fi password or a hidden network's name
-    edit: isize,            // its text field (HWND), 0 when no prompt
-    brush: isize,           // the field's background brush
-    msg: Option<String>,    // a Wi-Fi status shown in the bottom bar
+    fonts: [isize; 6],                          // see refresh_fonts
+    mono: bool,                                 // the fonts are the monospace ones of the terminal/tiling styles
+    pending: u32,                               // seconds left to confirm a display change; 0 = nothing to confirm
+    drag: Option<audio::Src>,                   // a volume slider is being dragged
+    scroll: i32,                                // how far the rows are scrolled up, logical px
+    hover: Option<usize>,                       // the clickable row under the pointer
+    nav_hover: Option<usize>,                   // the rail's slot under the pointer
+    prompt: Option<Prompt>,                     // the bottom bar asks for a Wi-Fi password or a hidden network's name
+    edit: isize,                                // its text field (HWND), 0 when no prompt
+    brush: isize,                               // the field's background brush
+    msg: Option<String>,                        // a Wi-Fi status shown in the bottom bar
     connecting: Option<(String, String, bool)>, // (SSID, profile, profile made just now): waiting for the result
-    ticks: u32,             // network refreshes since start: every 8th also scans
-    pick: Option<Pick>,     // an open drop-down list of values
-    arr: Option<ArrDrag>,   // a display of the arrangement picture is being dragged
-    layout: Vec<display::Mon>, // the displays as the picture shows them
-    armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
-    apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
-    entered: u64,           // when the page was opened (motion::now)
-    search: isize,          // the search field (HWND)
-    back: usize,            // the page a cleared search returns to
+    ticks: u32,                                 // network refreshes since start: every 8th also scans
+    pick: Option<Pick>,                         // an open drop-down list of values
+    arr: Option<ArrDrag>,                       // a display of the arrangement picture is being dragged
+    layout: Vec<display::Mon>,                  // the displays as the picture shows them
+    armed: Option<String>,                      // the row (by label) whose destructive action waits for a second click
+    apps: Option<Vec<ext::App>>,                // the installed programs, read when the page opens
+    entered: u64,                               // when the page was opened (motion::now)
+    search: isize,                              // the search field (HWND)
+    back: usize,                                // the page a cleared search returns to
 }
 
 /// A display being dragged in the arrangement picture (desktop pixels).
@@ -247,7 +271,21 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 13] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"], &["notification"], &["taskbar"], &[]];
+const PAGE_KEYS: [&[&str]; 13] = [
+    &["display"],
+    &["sound"],
+    &["power", "battery", "storage"],
+    &["network", "wifi", "ethernet"],
+    &["bluetooth", "airplane"],
+    &["apps"],
+    &["update"],
+    &["personal", "color", "theme"],
+    &["contextmenu", "rightclick"],
+    &["about"],
+    &["notification"],
+    &["taskbar"],
+    &[],
+];
 
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 fn page_for(arg: &str) -> usize {
@@ -281,10 +319,18 @@ fn topo_text() -> String {
 fn topo_name(t: display::Topo) -> &'static str {
     use display::Topo::*;
     match t {
-        Extend => t!("Расширить", "Extend", ja: "拡張", pt: "Estender", zh: "扩展", es: "Extender", de: "Erweitern", fr: "Étendre", tr: "Genişlet", tw: "延伸"),
-        Duplicate => t!("Повторять", "Duplicate", ja: "複製", pt: "Duplicar", zh: "复制", es: "Duplicar", de: "Duplizieren", fr: "Dupliquer", tr: "Çoğalt", tw: "同步顯示"),
-        PcOnly => t!("Только этот ПК", "PC screen only", ja: "PC 画面のみ", pt: "Somente a tela do PC", zh: "仅电脑屏幕", es: "Solo la pantalla del PC", de: "Nur PC-Bildschirm", fr: "Écran du PC uniquement", tr: "Yalnızca bilgisayar ekranı", tw: "僅限電腦螢幕"),
-        SecondOnly => t!("Только второй экран", "Second screen only", ja: "2 番目の画面のみ", pt: "Somente a segunda tela", zh: "仅第二屏幕", es: "Solo la segunda pantalla", de: "Nur zweiter Bildschirm", fr: "Second écran uniquement", tr: "Yalnızca ikinci ekran", tw: "僅限第二個螢幕"),
+        Extend => {
+            t!("Расширить", "Extend", ja: "拡張", pt: "Estender", zh: "扩展", es: "Extender", de: "Erweitern", fr: "Étendre", tr: "Genişlet", tw: "延伸")
+        }
+        Duplicate => {
+            t!("Повторять", "Duplicate", ja: "複製", pt: "Duplicar", zh: "复制", es: "Duplicar", de: "Duplizieren", fr: "Dupliquer", tr: "Çoğalt", tw: "同步顯示")
+        }
+        PcOnly => {
+            t!("Только этот ПК", "PC screen only", ja: "PC 画面のみ", pt: "Somente a tela do PC", zh: "仅电脑屏幕", es: "Solo la pantalla del PC", de: "Nur PC-Bildschirm", fr: "Écran du PC uniquement", tr: "Yalnızca bilgisayar ekranı", tw: "僅限電腦螢幕")
+        }
+        SecondOnly => {
+            t!("Только второй экран", "Second screen only", ja: "2 番目の画面のみ", pt: "Somente a segunda tela", zh: "仅第二屏幕", es: "Solo la segunda pantalla", de: "Nur zweiter Bildschirm", fr: "Second écran uniquement", tr: "Yalnızca ikinci ekran", tw: "僅限第二個螢幕")
+        }
     }
 }
 
@@ -310,13 +356,32 @@ fn orient_text() -> String {
 }
 
 fn orient_names() -> [&'static str; 4] {
-    [t!("Альбомная", "Landscape", ja: "横", pt: "Paisagem", zh: "横向", es: "Horizontal", de: "Querformat", fr: "Paysage", tr: "Yatay", tw: "橫向"), t!("Книжная", "Portrait", ja: "縦", pt: "Retrato", zh: "纵向", es: "Vertical", de: "Hochformat", tr: "Dikey", tw: "直向"), t!("Альбомная (перевёрнутая)", "Landscape (flipped)", ja: "横 (反転)", pt: "Paisagem (invertida)", zh: "横向（翻转）", es: "Horizontal (volteada)", de: "Querformat (umgedreht)", fr: "Paysage (retourné)", tr: "Yatay (ters)", tw: "橫向（翻轉）"), t!("Книжная (перевёрнутая)", "Portrait (flipped)", ja: "縦 (反転)", pt: "Retrato (invertido)", zh: "纵向（翻转）", es: "Vertical (volteada)", de: "Hochformat (umgedreht)", fr: "Portrait (retourné)", tr: "Dikey (ters)", tw: "直向（翻轉）")]
+    [
+        t!("Альбомная", "Landscape", ja: "横", pt: "Paisagem", zh: "横向", es: "Horizontal", de: "Querformat", fr: "Paysage", tr: "Yatay", tw: "橫向"),
+        t!("Книжная", "Portrait", ja: "縦", pt: "Retrato", zh: "纵向", es: "Vertical", de: "Hochformat", tr: "Dikey", tw: "直向"),
+        t!("Альбомная (перевёрнутая)", "Landscape (flipped)", ja: "横 (反転)", pt: "Paisagem (invertida)", zh: "横向（翻转）", es: "Horizontal (volteada)", de: "Querformat (umgedreht)", fr: "Paysage (retourné)", tr: "Yatay (ters)", tw: "橫向（翻轉）"),
+        t!("Книжная (перевёрнутая)", "Portrait (flipped)", ja: "縦 (反転)", pt: "Retrato (invertido)", zh: "纵向（翻转）", es: "Vertical (volteada)", de: "Hochformat (umgedreht)", fr: "Portrait (retourné)", tr: "Dikey (ters)", tw: "直向（翻轉）"),
+    ]
 }
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 fn listed(op: Op) -> bool {
-    matches!(op, Op::Bar(..) | Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang)
-        || (matches!(op, Op::Topology) && display::connected() > 1)
+    matches!(
+        op,
+        Op::Bar(..)
+            | Op::Res
+            | Op::Hz
+            | Op::Orient
+            | Op::Scale
+            | Op::Monitor
+            | Op::Plan
+            | Op::Screen
+            | Op::Sleep
+            | Op::OutDev
+            | Op::InDev
+            | Op::Night
+            | Op::UiLang
+    ) || (matches!(op, Op::Topology) && display::connected() > 1)
 }
 
 /// The values a list offers and the index of the current one. None when there is nothing to choose.
@@ -334,7 +399,9 @@ fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
             let r = display::rates_at(&modes, c);
             (r.iter().map(|h| format!("{h} Hz")).collect(), r.iter().position(|&h| h == c.hz))
         }
-        Op::Orient => (orient_names().iter().map(|s| s.to_string()).collect(), display::orientation().map(|o| o as usize)),
+        Op::Orient => {
+            (orient_names().iter().map(|s| s.to_string()).collect(), display::orientation().map(|o| o as usize))
+        }
         Op::Scale => {
             let (v, i) = display::scales()?;
             (v.iter().map(|p| format!("{p}%")).collect(), Some(i))
@@ -342,7 +409,10 @@ fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
         Op::Monitor => (display::monitor_names(), Some(display::selected_index())),
         Op::Topology if display::connected() > 1 => {
             let cur = display::topology();
-            (display::Topo::ALL.iter().map(|&t| topo_name(t).to_string()).collect(), display::Topo::ALL.iter().position(|&t| Some(t) == cur))
+            (
+                display::Topo::ALL.iter().map(|&t| topo_name(t).to_string()).collect(),
+                display::Topo::ALL.iter().position(|&t| Some(t) == cur),
+            )
         }
         Op::OutDev | Op::InDev => {
             let d = audio::devices(matches!(op, Op::InDev));
@@ -380,7 +450,9 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
                 }
             }
         }
-        (Op::Orient, _) if display::orientation() != Some(i as u32) && display::set_orientation(i as u32, false) => confirm(),
+        (Op::Orient, _) if display::orientation() != Some(i as u32) && display::set_orientation(i as u32, false) => {
+            confirm()
+        }
         (Op::Scale, _) => drop(display::set_scale_index(i)),
         (Op::Monitor, _) => display::select_monitor(i),
         (Op::UiLang, _) => {
@@ -432,7 +504,9 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
 unsafe fn open_pick(hwnd: HWND, op: Op, row: usize) {
     let Some((items, cur)) = choices(op) else { return };
     let top = cur.unwrap_or(0).saturating_sub(PICK_MAX / 2).min(items.len().saturating_sub(PICK_MAX));
-    APP.with_borrow_mut(|a| a.pick = Some(Pick { op, row, items, cur, hover: cur, top, t0: std::time::Instant::now() }));
+    APP.with_borrow_mut(|a| {
+        a.pick = Some(Pick { op, row, items, cur, hover: cur, top, t0: std::time::Instant::now() })
+    });
     winrust_common::motion::frame(hwnd, 4);
 }
 
@@ -456,7 +530,8 @@ fn pick_item(a: &App, cw: i32, ch: i32, x: i32, y: i32) -> Option<usize> {
     let (r, n, _) = pick_geom(a, cw, ch)?;
     let row = a.dpi * PICK_ROW / 96;
     let pad = a.dpi * 6 / 96;
-    (x >= r.left && x < r.right && y >= r.top + pad && y < r.top + pad + row * n as i32).then(|| a.pick.as_ref().unwrap().top + ((y - r.top - pad) / row) as usize)
+    (x >= r.left && x < r.right && y >= r.top + pad && y < r.top + pad + row * n as i32)
+        .then(|| a.pick.as_ref().unwrap().top + ((y - r.top - pad) / row) as usize)
 }
 
 fn night_labels() -> Vec<String> {
@@ -518,7 +593,8 @@ const NOTIFY_PAGE: usize = 10;
 const BAR_PAGE: usize = 11;
 const SEARCH_PAGE: usize = 12; // what the search field found, not in the rail
 /// The rail, top to bottom.
-const NAV: [usize; 12] = [0, 1, 2, NET_PAGE, BT_PAGE, APPS_PAGE, WU_PAGE, PERSONAL_PAGE, BAR_PAGE, NOTIFY_PAGE, MENU_PAGE, 9];
+const NAV: [usize; 12] =
+    [0, 1, 2, NET_PAGE, BT_PAGE, APPS_PAGE, WU_PAGE, PERSONAL_PAGE, BAR_PAGE, NOTIFY_PAGE, MENU_PAGE, 9];
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -583,7 +659,11 @@ fn network_rows() -> Vec<Row> {
     RADIO.set(radio);
     if let Some((_, hw)) = radio {
         rows.push(Row::Header("Wi-Fi".into()));
-        let label = if hw { "Wi-Fi".into() } else { t!("Wi-Fi выключен кнопкой на устройстве", "Wi-Fi is off by the hardware switch", ja: "Wi-Fi がハードウェア スイッチでオフになっています", pt: "O Wi-Fi está desligado pela chave de hardware", zh: "Wi-Fi 已被硬件开关关闭", es: "El Wi-Fi está apagado con el interruptor físico", de: "Wi-Fi ist über den Hardwareschalter ausgeschaltet", fr: "Le Wi-Fi est désactivé par le commutateur matériel", tr: "Wi-Fi donanım anahtarıyla kapalı", tw: "Wi-Fi 已被硬體開關關閉").into() };
+        let label = if hw {
+            "Wi-Fi".into()
+        } else {
+            t!("Wi-Fi выключен кнопкой на устройстве", "Wi-Fi is off by the hardware switch", ja: "Wi-Fi がハードウェア スイッチでオフになっています", pt: "O Wi-Fi está desligado pela chave de hardware", zh: "Wi-Fi 已被硬件开关关闭", es: "El Wi-Fi está apagado con el interruptor físico", de: "Wi-Fi ist über den Hardwareschalter ausgeschaltet", fr: "Le Wi-Fi est désactivé par le commutateur matériel", tr: "Wi-Fi donanım anahtarıyla kapalı", tw: "Wi-Fi 已被硬體開關關閉").into()
+        };
         rows.push(Row::Switch(label, radio_on, Op::Radio));
         for n in wifi::list().into_iter().take(12) {
             let note = wifi_note(&n);
@@ -598,7 +678,11 @@ fn network_rows() -> Vec<Row> {
     }
     rows.push(Row::Header(t!("Мобильная точка доступа", "Mobile hotspot", ja: "モバイル ホットスポット", pt: "Hotspot móvel", zh: "移动热点", es: "Punto de acceso móvil", de: "Mobiler Hotspot", fr: "Point d’accès mobile", tr: "Mobil erişim noktası", tw: "行動熱點").into()));
     let hs = hotspot::state();
-    let label = if hs.on.is_some() { t!("Раздавать интернет по Wi-Fi", "Share the internet over Wi-Fi", ja: "Wi-Fi でインターネットを共有", pt: "Compartilhar a internet por Wi-Fi", zh: "通过 Wi-Fi 共享网络", es: "Compartir internet por Wi-Fi", de: "Internet über Wi-Fi teilen", fr: "Partager la connexion Internet via le Wi-Fi", tr: "İnterneti Wi-Fi üzerinden paylaş", tw: "透過 Wi-Fi 分享網路") } else { t!("Точка доступа: нет подключения к интернету для раздачи", "Hotspot: no internet connection to share", ja: "ホットスポット: 共有できるインターネット接続がありません", pt: "Hotspot: sem conexão com a internet para compartilhar", zh: "移动热点：没有可共享的互联网连接", es: "Punto de acceso: no hay conexión a internet para compartir", de: "Hotspot: keine Internetverbindung zum Teilen", fr: "Point d’accès : aucune connexion Internet à partager", tr: "Erişim noktası: paylaşılacak internet bağlantısı yok", tw: "行動熱點：沒有可分享的網際網路連線") };
+    let label = if hs.on.is_some() {
+        t!("Раздавать интернет по Wi-Fi", "Share the internet over Wi-Fi", ja: "Wi-Fi でインターネットを共有", pt: "Compartilhar a internet por Wi-Fi", zh: "通过 Wi-Fi 共享网络", es: "Compartir internet por Wi-Fi", de: "Internet über Wi-Fi teilen", fr: "Partager la connexion Internet via le Wi-Fi", tr: "İnterneti Wi-Fi üzerinden paylaş", tw: "透過 Wi-Fi 分享網路")
+    } else {
+        t!("Точка доступа: нет подключения к интернету для раздачи", "Hotspot: no internet connection to share", ja: "ホットスポット: 共有できるインターネット接続がありません", pt: "Hotspot: sem conexão com a internet para compartilhar", zh: "移动热点：没有可共享的互联网连接", es: "Punto de acceso: no hay conexión a internet para compartir", de: "Hotspot: keine Internetverbindung zum Teilen", fr: "Point d’accès : aucune connexion Internet à partager", tr: "Erişim noktası: paylaşılacak internet bağlantısı yok", tw: "行動熱點：沒有可分享的網際網路連線")
+    };
     rows.push(Row::Switch(label.into(), hot_on, Op::Hot));
     if hs.on.is_some() {
         rows.push(Row::Cycle(t!("Имя сети", "Network name", ja: "ネットワーク名", pt: "Nome da rede", zh: "网络名称", es: "Nombre de red", de: "Netzwerkname", fr: "Nom du réseau", tr: "Ağ adı", tw: "網路名稱").into(), hot_name, Op::HotName));
@@ -613,7 +697,11 @@ fn network_rows() -> Vec<Row> {
         rows.push(Row::Info(t!("VPN-подключения", "VPN connections", ja: "VPN 接続", pt: "Conexões VPN", zh: "VPN 连接", es: "Conexiones VPN", de: "VPN-Verbindungen", fr: "Connexions VPN", tr: "VPN bağlantıları", tw: "VPN 連線").into(), t!("не настроены", "none set up", ja: "未設定", pt: "nenhuma configurada", zh: "尚未设置", es: "ninguna configurada", de: "keine eingerichtet", fr: "aucune configuration", tr: "henüz ayarlanmamış", tw: "尚未設定").into()));
     }
     for v in vpns {
-        let state = if v.on { t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") } else { t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开", es: "Desconectado", de: "Getrennt", fr: "Déconnecté", tr: "Bağlı değil", tw: "已中斷連線") };
+        let state = if v.on {
+            t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線")
+        } else {
+            t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开", es: "Desconectado", de: "Getrennt", fr: "Déconnecté", tr: "Bağlı değil", tw: "已中斷連線")
+        };
         rows.push(Row::Item(v.name.clone(), state.into(), Cmd::Vpn(v)));
     }
     rows.push(Row::Header(t!("Прокси-сервер", "Proxy", ja: "プロキシ", pt: "Proxy", zh: "代理").into()));
@@ -629,7 +717,9 @@ fn toggle_row(label: &str, key: &'static str, name: &'static str, on_when: u32, 
 
 fn display_rows() -> Vec<Row> {
     let head = |s: &str| Row::Header(s.into());
-    let mut rows = vec![head(t!("Дисплеи", "Displays", ja: "ディスプレイ", pt: "Telas", zh: "显示器", es: "Pantallas", de: "Bildschirme", fr: "Écrans", tr: "Ekranlar", tw: "顯示器", ko: "디스플레이"))];
+    let mut rows = vec![head(
+        t!("Дисплеи", "Displays", ja: "ディスプレイ", pt: "Telas", zh: "显示器", es: "Pantallas", de: "Bildschirme", fr: "Écrans", tr: "Ekranlar", tw: "顯示器", ko: "디스플레이"),
+    )];
     if display::layout().len() > 1 {
         rows.extend((0..4).map(Row::Arrange));
     }
@@ -698,7 +788,11 @@ fn power_rows() -> Vec<Row> {
 fn bt_rows() -> Vec<Row> {
     let s = bt::state();
     let head = |x: &str| Row::Header(x.into());
-    let label = if s.bt.is_some() { "Bluetooth".into() } else { t!("Bluetooth: адаптера нет", "Bluetooth: no adapter", ja: "Bluetooth: アダプターなし", pt: "Bluetooth: sem adaptador", zh: "蓝牙：没有适配器", es: "Bluetooth: no hay adaptador", de: "Bluetooth: kein Adapter", fr: "Bluetooth : aucun adaptateur", tr: "Bluetooth: bağdaştırıcı yok", tw: "藍牙：找不到介面卡").into() };
+    let label = if s.bt.is_some() {
+        "Bluetooth".into()
+    } else {
+        t!("Bluetooth: адаптера нет", "Bluetooth: no adapter", ja: "Bluetooth: アダプターなし", pt: "Bluetooth: sem adaptador", zh: "蓝牙：没有适配器", es: "Bluetooth: no hay adaptador", de: "Bluetooth: kein Adapter", fr: "Bluetooth : aucun adaptateur", tr: "Bluetooth: bağdaştırıcı yok", tw: "藍牙：找不到介面卡").into()
+    };
     let mut rows = vec![head("Bluetooth"), Row::Switch(label, bt_on, Op::Bt), Row::Switch(t!("Режим «в самолёте»", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式", es: "Modo avión", de: "Flugzeugmodus", fr: "Mode avion", tr: "Uçak modu", tw: "飛航模式").into(), air_on, Op::Air)];
     if s.bt == Some(true) {
         rows.push(head(t!("Сопряжённые устройства", "Paired devices", ja: "ペアリング済みデバイス", pt: "Dispositivos pareados", zh: "已配对设备", es: "Dispositivos emparejados", de: "Gekoppelte Geräte", fr: "Appareils associés", tr: "Eşleştirilmiş aygıtlar", tw: "已配對裝置")));
@@ -706,7 +800,11 @@ fn bt_rows() -> Vec<Row> {
             rows.push(Row::Info(t!("Устройства", "Devices", ja: "デバイス", pt: "Dispositivos", zh: "设备", es: "Dispositivos", de: "Geräte", fr: "Appareils", tr: "Aygıtlar", tw: "裝置").into(), t!("нет", "none", ja: "なし", pt: "nenhum", zh: "无", es: "ninguno", de: "keine", fr: "aucun", tr: "yok", tw: "無").into()));
         }
         for d in &s.paired {
-            let st = if d.connected { t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") } else { t!("Сопряжено", "Paired", ja: "ペアリング済み", pt: "Pareado", zh: "已配对", es: "Emparejado", de: "Gekoppelt", fr: "Associé", tr: "Eşleştirildi", tw: "已配對") };
+            let st = if d.connected {
+                t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線")
+            } else {
+                t!("Сопряжено", "Paired", ja: "ペアリング済み", pt: "Pareado", zh: "已配对", es: "Emparejado", de: "Gekoppelt", fr: "Associé", tr: "Eşleştirildi", tw: "已配對")
+            };
             rows.push(Row::Item(d.name.clone(), st.into(), Cmd::BtUnpair(d.id.clone())));
         }
         rows.push(head(t!("Устройства поблизости", "Nearby devices", ja: "近くのデバイス", pt: "Dispositivos próximos", zh: "附近的设备", es: "Dispositivos cercanos", de: "Geräte in der Nähe", fr: "Appareils à proximité", tr: "Yakındaki aygıtlar", tw: "附近的裝置")));
@@ -728,20 +826,32 @@ static BY_DATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 fn app_info(a: &ext::App) -> String {
     let size = if a.kb == 0 { String::new() } else { format!("{:.1} MB", a.kb as f64 / 1024.0) };
     let d = &a.date;
-    let date = if d.len() == 8 && d.bytes().all(|c| c.is_ascii_digit()) { format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..]) } else { String::new() };
+    let date = if d.len() == 8 && d.bytes().all(|c| c.is_ascii_digit()) {
+        format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
+    } else {
+        String::new()
+    };
     [a.version.clone(), size, date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 fn apps_rows(list: &[ext::App]) -> Vec<Row> {
-    let mut rows = vec![Row::Header(tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", es: "Programas instalados: {}", de: "Installierte Programme: {}", fr: "Programmes installés : {}", tr: "Kurulu programlar: {}", tw: "已安裝程式：{}", list.len()))];
+    let mut rows = vec![Row::Header(
+        tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", es: "Programas instalados: {}", de: "Installierte Programme: {}", fr: "Programmes installés : {}", tr: "Kurulu programlar: {}", tw: "已安裝程式：{}", list.len()),
+    )];
     let by_date = BY_DATE.load(std::sync::atomic::Ordering::Relaxed);
-    let order = if by_date { t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期", es: "fecha de instalación", de: "nach Installationsdatum", fr: "date d’installation", tr: "kurulum tarihi", tw: "安裝日期") } else { t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称", es: "nombre", de: "nach Name", fr: "nom", tr: "ad", tw: "名稱") };
+    let order = if by_date {
+        t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期", es: "fecha de instalación", de: "nach Installationsdatum", fr: "date d’installation", tr: "kurulum tarihi", tw: "安裝日期")
+    } else {
+        t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称", es: "nombre", de: "nach Name", fr: "nom", tr: "ad", tw: "名稱")
+    };
     rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式").into(), order.into(), Cmd::AppsSort));
     let mut list: Vec<&ext::App> = list.iter().collect();
     if by_date {
         list.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
     }
-    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone()))));
+    rows.extend(
+        list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone()))),
+    );
     rows
 }
 
@@ -770,11 +880,22 @@ fn wu_rows() -> Vec<Row> {
     }
     // the optional ones, as the Settings app's "Optional updates": nothing is picked until the user picks it
     let group = |driver: bool| found.iter().filter(move |f| f.optional && f.driver == driver);
-    for (driver, name) in [(true, t!("Обновления драйверов", "Driver updates", ja: "ドライバー更新プログラム", pt: "Atualizações de driver", zh: "驱动程序更新")), (false, t!("Другие обновления", "Other updates", ja: "その他の更新プログラム", pt: "Outras atualizações", zh: "其他更新"))] {
+    for (driver, name) in [
+        (
+            true,
+            t!("Обновления драйверов", "Driver updates", ja: "ドライバー更新プログラム", pt: "Atualizações de driver", zh: "驱动程序更新"),
+        ),
+        (
+            false,
+            t!("Другие обновления", "Other updates", ja: "その他の更新プログラム", pt: "Outras atualizações", zh: "其他更新"),
+        ),
+    ] {
         let n = group(driver).count();
         if n > 0 {
             rows.push(Row::Header(format!("{name} ({n})")));
-            rows.extend(group(driver).take(30).map(|f| Row::Optional(f.id.clone(), f.title.clone(), s.picked.contains(&f.id))));
+            rows.extend(
+                group(driver).take(30).map(|f| Row::Optional(f.id.clone(), f.title.clone(), s.picked.contains(&f.id))),
+            );
         }
     }
     if idle && found.iter().any(|f| f.optional) {
@@ -891,7 +1012,8 @@ fn pages() -> Vec<Page> {
 }
 
 fn winrust_home() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join("WinRust")
+    std::path::PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()))
+        .join("WinRust")
 }
 
 fn winrust_version() -> String {
@@ -961,7 +1083,10 @@ fn theme() -> Theme {
 use winrust_common::motion;
 
 /// The line icon of each page, in the order of `pages()`.
-const ICONS: [&str; 13] = ["\u{E7F4}", "\u{E767}", "\u{E83F}", "\u{E701}", "\u{E702}", "\u{E71D}", "\u{E896}", "\u{E70F}", "\u{E700}", "\u{E946}", "\u{EA8F}", "\u{E90E}", "\u{E721}"];
+const ICONS: [&str; 13] = [
+    "\u{E7F4}", "\u{E767}", "\u{E83F}", "\u{E701}", "\u{E702}", "\u{E71D}", "\u{E896}", "\u{E70F}", "\u{E700}",
+    "\u{E946}", "\u{EA8F}", "\u{E90E}", "\u{E721}",
+];
 
 /// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges;
 /// a GDI+ graphics per call keeps the order with the GDI text in between and follows the DC's clip.
@@ -977,7 +1102,15 @@ unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
             DeleteObject(b as _);
             return;
         }
-        if winrust_common::text::round_box(dc, r.left, r.top, r.right, r.bottom, d.min(r.right - r.left).min(r.bottom - r.top), color) {
+        if winrust_common::text::round_box(
+            dc,
+            r.left,
+            r.top,
+            r.right,
+            r.bottom,
+            d.min(r.right - r.left).min(r.bottom - r.top),
+            color,
+        ) {
             return;
         }
         let mut g = null_mut();
@@ -1009,7 +1142,13 @@ unsafe fn text(dc: HDC, font: isize, s: &str, mut r: RECT, color: u32, flags: u3
         SelectObject(dc, font as _);
         SetBkMode(dc, TRANSPARENT as _);
         SetTextColor(dc, color);
-        winrust_common::text::draw_text(dc, wide(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        winrust_common::text::draw_text(
+            dc,
+            wide(s).as_ptr(),
+            -1,
+            &mut r,
+            flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
     }
 }
 
@@ -1122,7 +1261,13 @@ fn arr_map(mons: &[display::Mon], bx: RECT) -> Map {
     let b = mons.iter().map(|m| m.y + m.h).max().unwrap_or(1);
     let (w, h) = (((r - l) as f32 * 1.8).max(1.0), ((b - t) as f32 * 1.8).max(1.0));
     let s = ((bx.right - bx.left) as f32 / w).min((bx.bottom - bx.top) as f32 / h).max(0.0001);
-    Map { s, cx: (l + r) as f32 / 2.0, cy: (t + b) as f32 / 2.0, ox: (bx.left + bx.right) as f32 / 2.0, oy: (bx.top + bx.bottom) as f32 / 2.0 }
+    Map {
+        s,
+        cx: (l + r) as f32 / 2.0,
+        cy: (t + b) as f32 / 2.0,
+        ox: (bx.left + bx.right) as f32 / 2.0,
+        oy: (bx.top + bx.bottom) as f32 / 2.0,
+    }
 }
 
 /// The picture's rectangle on screen (device px), from the page's first arrangement slot.
@@ -1142,7 +1287,9 @@ fn max_scroll(rows: usize, ch: i32) -> i32 {
 /// Paints the title bar and border in the style's colours (Windows 11; older Windows ignores the calls and keeps its own).
 unsafe fn frame(hwnd: HWND) {
     let t = theme();
-    let set = |attr: u32, v: u32| unsafe { windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as _, 4) };
+    let set = |attr: u32, v: u32| unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as _, 4)
+    };
     set(20, !winrust_common::style::style().light() as u32); // dark caption buttons, except on the light style
     set(35, t.side); // caption colour: one surface with the sidebar
     set(36, t.fg); // caption text
@@ -1158,9 +1305,33 @@ fn refresh_fonts() {
         if a.fonts[0] != 0 && a.mono == mono {
             return;
         }
-        let font = |h: f32, w: i32, face: &str| unsafe { CreateFontW(-((h * a.dpi as f32 / 96.0).round() as i32), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize };
+        let font = |h: f32, w: i32, face: &str| unsafe {
+            CreateFontW(
+                -((h * a.dpi as f32 / 96.0).round() as i32),
+                0,
+                0,
+                0,
+                w,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide(face).as_ptr(),
+            ) as isize
+        };
         let (face, icons) = (winrust_common::style::ui_face(), winrust_common::style::icon_face());
-        let new = [font(14.0, 400, face), font(20.0, 600, face), font(16.0, 400, icons), font(14.0, 400, face), font(14.0, 600, face), font(13.0, 400, icons)];
+        let new = [
+            font(14.0, 400, face),
+            font(20.0, 600, face),
+            font(16.0, 400, icons),
+            font(14.0, 400, face),
+            font(14.0, 600, face),
+            font(13.0, 400, icons),
+        ];
         for f in a.fonts.into_iter().filter(|&f| f != 0) {
             unsafe { DeleteObject(f as _) };
         }
@@ -1543,7 +1714,9 @@ unsafe fn paint(hwnd: HWND) {
                 RestoreDC(mem, saved);
             }
         });
-        if winrust_common::frame::buttons(mem, hwnd, cw, APP.with_borrow(|a| CAP * a.dpi / 96), t.bg) || motion::BUSY.get() {
+        if winrust_common::frame::buttons(mem, hwnd, cw, APP.with_borrow(|a| CAP * a.dpi / 96), t.bg)
+            || motion::BUSY.get()
+        {
             motion::frame(hwnd, 9);
         }
         BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
@@ -1584,7 +1757,9 @@ fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
     APP.with_borrow(|a| {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
         if x < p(side()) {
-            return (0..=NAV.len()).find(|&i| inside(&nav_slot(i, ch, a.dpi), x, y)).map(|i| if i == 0 { Act::Rail } else { Act::Page(NAV[i - 1]) });
+            return (0..=NAV.len())
+                .find(|&i| inside(&nav_slot(i, ch, a.dpi), x, y))
+                .map(|i| if i == 0 { Act::Rail } else { Act::Page(NAV[i - 1]) });
         }
         let (cl, cr) = col(cw, a.dpi);
         if x < cl || x >= cr {
@@ -1687,8 +1862,10 @@ fn note(s: String) {
 /// outside the borrow of the state: the Win32/COM calls that read them can run the window procedure (STA message pumping).
 unsafe fn refresh_page(hwnd: HWND) {
     unsafe {
-        let (page, busy, mut apps) = APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take()));
-        let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
+        let (page, busy, mut apps) =
+            APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take()));
+        let (rows, layout) =
+            if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
         APP.with_borrow_mut(|a| {
             a.apps = apps;
             if let Some(l) = layout {
@@ -1744,7 +1921,20 @@ unsafe fn goto(hwnd: HWND, i: usize) {
 
 /// Lower case without accents, so "memoria" finds "Memória".
 fn plain(s: &str) -> String {
-    s.to_lowercase().chars().map(|c| match c { 'á' | 'à' | 'â' | 'ã' | 'ä' => 'a', 'é' | 'è' | 'ê' | 'ë' => 'e', 'í' | 'ì' | 'î' | 'ï' => 'i', 'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o', 'ú' | 'ù' | 'û' | 'ü' => 'u', 'ç' => 'c', 'ñ' => 'n', 'ё' => 'е', c => c }).collect()
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            'ё' => 'е',
+            c => c,
+        })
+        .collect()
 }
 
 /// The search field changed: the result page follows it, an empty field goes back.
@@ -1760,7 +1950,10 @@ unsafe fn search(hwnd: HWND) {
         }
         if page != SEARCH_PAGE {
             let mut none = Some(Vec::new()); // the programs are many and take a while to read
-            let fresh: Vec<_> = [PERSONAL_PAGE, NOTIFY_PAGE, BAR_PAGE].into_iter().filter_map(|i| Some((i, dynamic(i, &mut none)?))).collect();
+            let fresh: Vec<_> = [PERSONAL_PAGE, NOTIFY_PAGE, BAR_PAGE]
+                .into_iter()
+                .filter_map(|i| Some((i, dynamic(i, &mut none)?)))
+                .collect();
             APP.with_borrow_mut(|a| fresh.into_iter().for_each(|(i, r)| a.pages[i].rows = r));
             goto(hwnd, SEARCH_PAGE);
         }
@@ -1807,7 +2000,11 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             }
             Cmd::Uninstall(c) => {
                 if once_more(label) {
-                    say(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
+                    say(if ext::uninstall(&c) {
+                        tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label)
+                    } else {
+                        tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label)
+                    });
                 }
             }
             Cmd::BtUnpair(id) => {
@@ -1823,11 +2020,17 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         if v.on {
                             std::thread::spawn(move || {
                                 ext::hang_up(&name);
-                                note(tf!("VPN «{}» отключён", "VPN \"{}\" disconnected", ja: "VPN「{}」を切断しました", pt: "VPN \"{}\" desconectada", zh: "VPN“{}”已断开", es: "VPN «{}» desconectada", de: "VPN „{}“ getrennt", fr: "VPN « {} » déconnecté", tr: "VPN \"{}\" bağlantısı kesildi", tw: "VPN「{}」已中斷連線", name));
+                                note(
+                                    tf!("VPN «{}» отключён", "VPN \"{}\" disconnected", ja: "VPN「{}」を切断しました", pt: "VPN \"{}\" desconectada", zh: "VPN“{}”已断开", es: "VPN «{}» desconectada", de: "VPN „{}“ getrennt", fr: "VPN « {} » déconnecté", tr: "VPN \"{}\" bağlantısı kesildi", tw: "VPN「{}」已中斷連線", name),
+                                );
                             });
                         } else {
-                            say(tf!("Подключение к «{}»…", "Connecting to \"{}\"…", ja: "「{}」に接続中…", pt: "Conectando a \"{}\"…", zh: "正在连接“{}”…", es: "Conectando a «{}»…", de: "Verbindung mit „{}“ wird hergestellt …", fr: "Connexion à « {} »…", tr: "\"{}\" ağına bağlanılıyor…", tw: "正在連線至「{}”…", name));
-                            std::thread::spawn(move || note(ext::dial(&name, v.pbk.as_deref()).map_or_else(|e| e, |_| tf!("VPN «{}» подключён", "VPN \"{}\" connected", ja: "VPN「{}」に接続しました", pt: "VPN \"{}\" conectada", zh: "VPN“{}”已连接", es: "VPN «{}» conectada", de: "VPN „{}“ verbunden", fr: "VPN « {} » connecté", tr: "VPN \"{}\" bağlandı", tw: "VPN「{}」已連線", name))));
+                            say(
+                                tf!("Подключение к «{}»…", "Connecting to \"{}\"…", ja: "「{}」に接続中…", pt: "Conectando a \"{}\"…", zh: "正在连接“{}”…", es: "Conectando a «{}»…", de: "Verbindung mit „{}“ wird hergestellt …", fr: "Connexion à « {} »…", tr: "\"{}\" ağına bağlanılıyor…", tw: "正在連線至「{}”…", name),
+                            );
+                            std::thread::spawn(move || {
+                                note(ext::dial(&name, v.pbk.as_deref()).map_or_else(|e| e, |_| tf!("VPN «{}» подключён", "VPN \"{}\" connected", ja: "VPN「{}」に接続しました", pt: "VPN \"{}\" conectada", zh: "VPN“{}”已连接", es: "VPN «{}» conectada", de: "VPN „{}“ verbunden", fr: "VPN « {} » connecté", tr: "VPN \"{}\" bağlandı", tw: "VPN「{}」已連線", name)))
+                            });
                         }
                     }
                     Cmd::CleanTemp => {
@@ -1912,7 +2115,15 @@ static SEARCH_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIs
 /// The search field: Esc empties it, then leaves it; the hint shows while it is empty.
 unsafe extern "system" fn search_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        let old = || CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(SEARCH_PROC.load(std::sync::atomic::Ordering::Relaxed)), h, msg, wp, lp);
+        let old = || {
+            CallWindowProcW(
+                std::mem::transmute::<isize, WNDPROC>(SEARCH_PROC.load(std::sync::atomic::Ordering::Relaxed)),
+                h,
+                msg,
+                wp,
+                lp,
+            )
+        };
         match msg {
             WM_KEYDOWN if wp == VK_ESCAPE as usize => {
                 if GetWindowTextLengthW(h) > 0 {
@@ -1931,7 +2142,14 @@ unsafe extern "system" fn search_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let mut rc: RECT = std::mem::zeroed();
                     GetClientRect(h, &mut rc);
                     let font = APP.with_borrow(|a| a.fonts[0]);
-                    text(dc, font, t!("Найти параметр", "Find a setting", ja: "設定の検索", pt: "Buscar um ajuste", zh: "查找设置", es: "Buscar un ajuste", de: "Einstellung suchen", fr: "Rechercher un paramètre", tr: "Ayar bul", tw: "尋找設定"), RECT { left: 1, ..rc }, theme().dim, DT_LEFT);
+                    text(
+                        dc,
+                        font,
+                        t!("Найти параметр", "Find a setting", ja: "設定の検索", pt: "Buscar um ajuste", zh: "查找设置", es: "Buscar un ajuste", de: "Einstellung suchen", fr: "Rechercher un paramètre", tr: "Ayar bul", tw: "尋找設定"),
+                        RECT { left: 1, ..rc },
+                        theme().dim,
+                        DT_LEFT,
+                    );
                     if msg == WM_PAINT {
                         ReleaseDC(h, dc);
                     }
@@ -1952,7 +2170,13 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 0
             }
             WM_CHAR if wp == 13 || wp == 27 => 0,
-            _ => CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed)), h, msg, wp, lp),
+            _ => CallWindowProcW(
+                std::mem::transmute::<isize, WNDPROC>(EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed)),
+                h,
+                msg,
+                wp,
+                lp,
+            ),
         }
     }
 }
@@ -1989,14 +2213,30 @@ unsafe fn open_prompt(hwnd: HWND, pr: Prompt) {
         let (dpi, font) = APP.with_borrow(|a| (a.dpi, a.fonts[0]));
         let (_, e) = bar(rc.right, rc.bottom, dpi);
         let style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | if key { ES_PASSWORD as u32 } else { 0 };
-        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, e.left, e.top, e.right - e.left, e.bottom - e.top, hwnd, null_mut(), GetModuleHandleW(null()), null());
+        let ed = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            null(),
+            style,
+            e.left,
+            e.top,
+            e.right - e.left,
+            e.bottom - e.top,
+            hwnd,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
         if ed.is_null() {
             return;
         }
         SendMessageW(ed, WM_SETFONT, font as usize, 0);
         SendMessageW(ed, EM_LIMITTEXT, limit, 0);
         SendMessageW(ed, EM_SETMARGINS, 3, (6 * dpi / 96 * 0x10001) as isize); // left and right
-        EDIT_PROC.store(SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
+        EDIT_PROC.store(
+            SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_proc as *const () as isize),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         SetFocus(ed);
         APP.with_borrow_mut(|a| (a.prompt, a.edit, a.msg) = (Some(pr), ed as isize, None));
         InvalidateRect(hwnd, null(), 0);
@@ -2130,14 +2370,26 @@ unsafe fn wifi_click(hwnd: HWND, n: wifi::Net) {
 unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let hit = APP.with_borrow(|a| {
-            (x >= a.dpi * side() / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
-                Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),
-                _ => None,
+            (x >= a.dpi * side() / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| {
+                match a.pages.get(a.page)?.rows.get(i)? {
+                    Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),
+                    _ => None,
+                }
             })
         });
         let Some(n) = hit else { return };
         let Some(profile) = n.profile.clone() else { return };
-        let (on, off, forget) = (wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線")), wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線")), wide(t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络", es: "Olvidar red", de: "Netzwerk entfernen", fr: "Oublier le réseau", tr: "Ağı unut", tw: "忘記網路")));
+        let (on, off, forget) = (
+            wide(
+                t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線"),
+            ),
+            wide(
+                t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線"),
+            ),
+            wide(
+                t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络", es: "Olvidar red", de: "Netzwerk entfernen", fr: "Oublier le réseau", tr: "Ağı unut", tw: "忘記網路"),
+            ),
+        );
         let m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, 1, if n.connected { off.as_ptr() } else { on.as_ptr() });
         AppendMenuW(m, MF_STRING, 2, forget.as_ptr());
@@ -2166,7 +2418,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
                 let dpi = cap * 96 / CAP;
-                if (0..=NAV.len()).any(|i| inside(&nav_slot(i, rc.bottom, dpi), q.x, q.y)) || inside(&search_box(rc.right, dpi), q.x, q.y) {
+                if (0..=NAV.len()).any(|i| inside(&nav_slot(i, rc.bottom, dpi), q.x, q.y))
+                    || inside(&search_box(rc.right, dpi), q.x, q.y)
+                {
                     return HTCLIENT as isize;
                 }
             }
@@ -2208,10 +2462,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dpi = winrust_common::dpi_changed(hwnd, wp, lp) as i32;
                 APP.with_borrow_mut(|a| {
                     a.dpi = dpi;
-                    for f in std::mem::take(&mut a.fonts).into_iter().filter(|&f| f != 0) { DeleteObject(f as _); } // made anew at this size
+                    for f in std::mem::take(&mut a.fonts).into_iter().filter(|&f| f != 0) {
+                        DeleteObject(f as _);
+                    } // made anew at this size
                 });
                 refresh_fonts();
-                SendMessageW(APP.with_borrow(|a| a.search) as HWND, WM_SETFONT, APP.with_borrow(|a| a.fonts[0]) as usize, 1);
+                SendMessageW(
+                    APP.with_borrow(|a| a.search) as HWND,
+                    WM_SETFONT,
+                    APP.with_borrow(|a| a.fonts[0]) as usize,
+                    1,
+                );
                 place_search(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
@@ -2365,7 +2626,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     });
                     InvalidateRect(hwnd, null(), 0);
                 }
-                let mut te = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let mut te = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
                 TrackMouseEvent(&mut te);
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
                 let mut rc: RECT = std::mem::zeroed();
@@ -2385,9 +2651,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 let changed = APP.with_borrow_mut(|a| {
                     let side = a.dpi * side() / 96;
-                    let nav = (x < side).then(|| (0..=NAV.len()).find(|&i| inside(&nav_slot(i, rc.bottom, a.dpi), x, y))).flatten();
+                    let nav = (x < side)
+                        .then(|| (0..=NAV.len()).find(|&i| inside(&nav_slot(i, rc.bottom, a.dpi), x, y)))
+                        .flatten();
                     let moved = std::mem::replace(&mut a.nav_hover, nav) != nav;
-                    let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_) | Row::BarPic(_))));
+                    let now = a.pages.get(a.page).and_then(|pg| {
+                        (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| {
+                            !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_) | Row::BarPic(_))
+                        })
+                    });
                     std::mem::replace(&mut a.hover, now) != now || moved
                 });
                 if changed {
@@ -2411,7 +2683,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let m = mons[d.idx];
                     if d.moved {
                         // flush against the nearest edge of another display; Windows refuses gaps and overlaps
-                        let others: Vec<_> = mons.iter().enumerate().filter(|(j, _)| *j != d.idx).map(|(_, m)| *m).collect();
+                        let others: Vec<_> =
+                            mons.iter().enumerate().filter(|(j, _)| *j != d.idx).map(|(_, m)| *m).collect();
                         let (x, y) = display::snap(d.cur.0, d.cur.1, m.w, m.h, &others);
                         if (x, y) != (m.x, m.y) && !display::move_monitor(d.idx, x, y) {
                             APP.with_borrow_mut(|a| a.msg = Some(t!("Windows не приняла такое расположение", "Windows did not accept that arrangement", ja: "Windows がその配置を受け付けませんでした", pt: "O Windows não aceitou essa disposição", zh: "Windows 未接受该排列", es: "Windows no aceptó esa disposición", de: "Windows hat diese Anordnung nicht akzeptiert", fr: "Windows n’a pas accepté cette disposition", tr: "Windows bu ekran düzenini kabul etmedi", tw: "Windows 未接受該排列方式").into()));
@@ -2455,7 +2728,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let open = !RAIL_OPEN.get();
                         RAIL_OPEN.set(open);
                         let m = rail_marker();
-                        let _ = if open { std::fs::remove_file(m) } else { std::fs::create_dir_all(m.parent().unwrap_or(&m)).and_then(|_| std::fs::write(&m, "")) };
+                        let _ = if open {
+                            std::fs::remove_file(m)
+                        } else {
+                            std::fs::create_dir_all(m.parent().unwrap_or(&m)).and_then(|_| std::fs::write(&m, ""))
+                        };
                     }
                     Some(Act::Bar(s, i, confirm)) => {
                         let sure = confirm.is_some();
@@ -2476,17 +2753,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         APP.with_borrow_mut(|a| a.drag = Some(src));
                     }
                     Some(Act::Cmd(cmd)) => {
-                        let label = APP.with_borrow(|a| row_at_scrolled(a, (lp >> 16) as i16 as i32).and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
-                            Row::Item(l, ..) => Some(l.clone()),
-                            _ => None,
-                        }));
+                        let label = APP.with_borrow(|a| {
+                            row_at_scrolled(a, (lp >> 16) as i16 as i32).and_then(|i| {
+                                match a.pages.get(a.page)?.rows.get(i)? {
+                                    Row::Item(l, ..) => Some(l.clone()),
+                                    _ => None,
+                                }
+                            })
+                        });
                         run_cmd(hwnd, &label.unwrap_or_default(), cmd);
                     }
                     Some(Act::Arr(x, y)) => {
                         let started = APP.with_borrow_mut(|a| {
                             let bx = arr_box(a, rc.right)?;
                             let (px, py) = arr_map(&a.layout, bx).desk(x, y);
-                            let i = a.layout.iter().position(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h)?;
+                            let i = a
+                                .layout
+                                .iter()
+                                .position(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h)?;
                             let m = a.layout[i];
                             a.arr = Some(ArrDrag { idx: i, grab: (px - m.x, py - m.y), cur: (m.x, m.y), moved: false });
                             Some(())
@@ -2515,7 +2799,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     Some(Act::Wifi(n)) => wifi_click(hwnd, n),
                     Some(Act::Adapter(name)) => {
-                        EXPANDED.with_borrow_mut(|e| *e = if e.as_deref() == Some(name.as_str()) { None } else { Some(name) });
+                        EXPANDED.with_borrow_mut(|e| {
+                            *e = if e.as_deref() == Some(name.as_str()) { None } else { Some(name) }
+                        });
                         refresh_page(hwnd);
                     }
                     None => {}
@@ -2537,7 +2823,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             let n = pk.items.len();
                             match key {
                                 VK_UP | VK_DOWN => {
-                                    let h = pk.hover.map_or(0, |h| if key == VK_UP { h.saturating_sub(1) } else { (h + 1).min(n - 1) });
+                                    let h = pk.hover.map_or(0, |h| {
+                                        if key == VK_UP { h.saturating_sub(1) } else { (h + 1).min(n - 1) }
+                                    });
                                     pk.hover = Some(h);
                                     pk.top = pk.top.min(h).max((h + 1).saturating_sub(PICK_MAX));
                                     None
@@ -2566,7 +2854,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     VK_RETURN if APP.with_borrow(|a| a.pending > 0) => finish_confirm(hwnd, true),
                     k @ (VK_UP | VK_DOWN) => {
-                        let to = APP.with_borrow(|a| { let i = NAV.iter().position(|&n| n == a.page).unwrap_or(0); NAV[if k == VK_UP { i.saturating_sub(1) } else { (i + 1).min(NAV.len() - 1) }] });
+                        let to = APP.with_borrow(|a| {
+                            let i = NAV.iter().position(|&n| n == a.page).unwrap_or(0);
+                            NAV[if k == VK_UP { i.saturating_sub(1) } else { (i + 1).min(NAV.len() - 1) }]
+                        });
                         goto(hwnd, to);
                         InvalidateRect(hwnd, null(), 0);
                     }
@@ -2588,12 +2879,15 @@ fn main() {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
     }
     // the bar's quick settings tile switches the same filter as the Display page
-    if let [_, cmd, k] = &std::env::args().collect::<Vec<_>>()[..] && cmd == "--nightset" {
+    if let [_, cmd, k] = &std::env::args().collect::<Vec<_>>()[..]
+        && cmd == "--nightset"
+    {
         return ext::set_night(k.parse().unwrap_or(0));
     }
     audio::init();
     unsafe {
-        let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
+        let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) =
+            (0, std::mem::zeroed());
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         winrust_common::dpi_per_monitor();
@@ -2603,7 +2897,18 @@ fn main() {
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
         refresh_fonts();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
-        let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: LoadIconW(inst, 1 as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+        };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1040 * dpi / 96, 728 * dpi / 96, null_mut(), null_mut(), inst, null());
         frame(hwnd);
@@ -2611,8 +2916,24 @@ fn main() {
             RAIL_OPEN.set(false);
             RAIL_NOW.set(RAIL.0 as f32); // no slide on the first paint
         }
-        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 10, 10, hwnd, null_mut(), inst, null());
-        SEARCH_PROC.store(SetWindowLongPtrW(ed, GWLP_WNDPROC, search_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
+        let ed = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            null(),
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            10,
+            10,
+            hwnd,
+            null_mut(),
+            inst,
+            null(),
+        );
+        SEARCH_PROC.store(
+            SetWindowLongPtrW(ed, GWLP_WNDPROC, search_proc as *const () as isize),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         APP.with_borrow_mut(|a| a.search = ed as isize);
         winrust_common::frame::init(hwnd);
         // opened on a monitor with another scale than the main one: start at that one
@@ -2622,7 +2943,15 @@ fn main() {
             refresh_fonts();
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(hwnd, &mut r);
-            SetWindowPos(hwnd, null_mut(), r.left, r.top, 1040 * here / 96, 728 * here / 96, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                1040 * here / 96,
+                728 * here / 96,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
@@ -2673,7 +3002,10 @@ mod tests {
 
     #[test]
     fn the_arrangement_picture_maps_both_ways_and_keeps_displays_inside() {
-        let mons = [display::Mon { x: 0, y: 0, w: 1920, h: 1080, primary: true }, display::Mon { x: 1920, y: 0, w: 1280, h: 1024, primary: false }];
+        let mons = [
+            display::Mon { x: 0, y: 0, w: 1920, h: 1080, primary: true },
+            display::Mon { x: 1920, y: 0, w: 1280, h: 1024, primary: false },
+        ];
         let bx = RECT { left: 100, top: 20, right: 500, bottom: 180 };
         let m = arr_map(&mons, bx);
         let (x0, y0) = m.dev(0, 0);
@@ -2696,10 +3028,16 @@ mod tests {
         assert_eq!(os_name("Windows 10 Pro", 26100), "Windows 11 Pro");
         assert_eq!(os_name("Windows 10 Pro", 19045), "Windows 10 Pro");
         assert_eq!(gb(16 << 30), "16.0 GB");
-        assert_eq!((page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")), (9, 0, 0, 0));
+        assert_eq!(
+            (page_for("ms-settings:about"), page_for("more"), page_for("ms-settings:display"), page_for("")),
+            (9, 0, 0, 0)
+        );
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!(page_for("notifications"), 10);
-        assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
+        assert_eq!(
+            (page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")),
+            (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE)
+        );
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
     }
 }

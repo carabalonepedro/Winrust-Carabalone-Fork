@@ -21,7 +21,8 @@ fn object(path: &str) -> Vec<u16> {
 fn account(sid: PSID) -> String {
     let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
     let (mut n, mut d, mut kind) = (256u32, 256u32, 0);
-    if unsafe { LookupAccountSidW(null(), sid, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind) } == 0 {
+    if unsafe { LookupAccountSidW(null(), sid, name.as_mut_ptr(), &mut n, domain.as_mut_ptr(), &mut d, &mut kind) } == 0
+    {
         return "?".into();
     }
     let (name, domain) = (from_w(&name), from_w(&domain));
@@ -40,7 +41,18 @@ impl Drop for Dacl {
 
 fn read(path: &str) -> Result<Dacl, u32> {
     let mut d = Dacl { acl: null_mut(), descriptor: null_mut() };
-    let e = unsafe { GetNamedSecurityInfoW(object(path).as_ptr(), SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut d.acl, null_mut(), &mut d.descriptor) };
+    let e = unsafe {
+        GetNamedSecurityInfoW(
+            object(path).as_ptr(),
+            SE_REGISTRY_KEY,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut d.acl,
+            null_mut(),
+            &mut d.descriptor,
+        )
+    };
     if e == 0 { Ok(d) } else { Err(e) }
 }
 
@@ -66,7 +78,11 @@ fn list(path: &str) -> Result<String, u32> {
             t!("особые права", "special rights")
         };
         let deny = if a.Header.AceType == 1 { t!("ЗАПРЕТ: ", "DENY: ") } else { "" };
-        let inherited = if a.Header.AceFlags & INHERITED_ACE as u8 != 0 { t!(" (унаследовано)", " (inherited)") } else { "" };
+        let inherited = if a.Header.AceFlags & INHERITED_ACE as u8 != 0 {
+            t!(" (унаследовано)", " (inherited)")
+        } else {
+            ""
+        };
         out += &format!("{}: {deny}{rights}{inherited}\n", account((&a.SidStart as *const u32 as *mut u32).cast()));
     }
     Ok(out)
@@ -82,7 +98,17 @@ fn change(path: &str, user: &str, mode: ACCESS_MODE, mask: u32) -> Result<(), u3
     if e != 0 {
         return Err(e);
     }
-    let e = unsafe { SetNamedSecurityInfoW(object(path).as_ptr(), SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), new, null()) };
+    let e = unsafe {
+        SetNamedSecurityInfoW(
+            object(path).as_ptr(),
+            SE_REGISTRY_KEY,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new,
+            null(),
+        )
+    };
     unsafe { windows_sys::Win32::Foundation::LocalFree(new.cast()) };
     if e == 0 { Ok(()) } else { Err(e) }
 }
@@ -93,10 +119,13 @@ pub fn dialog(h: HWND, path: &str) {
         Ok(t) => t,
         Err(e) => return os_error(h, path, e),
     };
-    if !confirm(h, &tf!("{path}\n\n{text}\nИзменить права?", "{path}\n\n{text}\nChange the permissions?")) {
+    if !confirm(h, &tf!("{path}\n\n{text}\nИзменить права?", "{path}\n\n{text}\nChange the permissions?"))
+    {
         return;
     }
-    let Some(user) = prompt(h, t!("Учётная запись", "Account"), "").filter(|s| !s.is_empty()) else { return };
+    let Some(user) = prompt(h, t!("Учётная запись", "Account"), "").filter(|s| !s.is_empty()) else {
+        return;
+    };
     let what = t!("Права: чтение, полный или убрать (r / f / -)", "Rights: read, full or remove (r / f / -)");
     let Some(choice) = prompt(h, what, "r") else { return };
     let (mode, mask) = match choice.trim() {
@@ -105,7 +134,8 @@ pub fn dialog(h: HWND, path: &str) {
         "-" => (REVOKE_ACCESS, 0),
         _ => return,
     };
-    let ask = tf!("Изменить права «{user}» на этот раздел?\n{path}", "Change what '{user}' may do with this key?\n{path}");
+    let ask =
+        tf!("Изменить права «{user}» на этот раздел?\n{path}", "Change what '{user}' may do with this key?\n{path}");
     if !confirm(h, &ask) {
         return;
     }

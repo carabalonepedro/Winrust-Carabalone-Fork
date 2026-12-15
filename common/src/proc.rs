@@ -5,7 +5,9 @@ use windows_sys::Win32::{
     System::{
         Diagnostics::{
             Debug::ReadProcessMemory,
-            ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+            ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+            },
         },
         Threading::{OpenProcess, TerminateProcess},
     },
@@ -50,7 +52,11 @@ pub fn list() -> Vec<(u32, String)> {
 pub fn children(parents: &[u32]) -> Vec<u32> {
     let mut v = vec![];
     if !parents.is_empty() {
-        each(|e| if parents.contains(&e.th32ParentProcessID) { v.push(e.th32ProcessID) });
+        each(|e| {
+            if parents.contains(&e.th32ParentProcessID) {
+                v.push(e.th32ProcessID)
+            }
+        });
     }
     v
 }
@@ -84,7 +90,10 @@ pub fn window_is(h: *mut c_void, rel: &str) -> bool {
     let (Ok(me), Some(got)) = (std::env::current_exe(), exe_path(pid)) else { return false };
     let Some(dir) = me.parent() else { return false };
     let same = dir.join(rel.rsplit('\\').next().unwrap_or(rel));
-    [dir.parent().map(|d| d.join(rel)), Some(same)].into_iter().flatten().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&got))
+    [dir.parent().map(|d| d.join(rel)), Some(same)]
+        .into_iter()
+        .flatten()
+        .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&got))
 }
 
 /// The `units` UTF-16 units at `p`, which points into `buf`, cut where `buf` ends: the length in a program's version
@@ -100,7 +109,8 @@ pub fn units_in(buf: &[u8], p: *const c_void, units: u32) -> Vec<u16> {
 pub fn kill_exe(path: &std::path::Path) -> usize {
     let want = path.to_string_lossy().to_lowercase();
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return 0 };
-    let hits: Vec<u32> = pids(&name).into_iter().filter(|&p| exe_path(p).is_some_and(|e| e.to_lowercase() == want)).collect();
+    let hits: Vec<u32> =
+        pids(&name).into_iter().filter(|&p| exe_path(p).is_some_and(|e| e.to_lowercase() == want)).collect();
     hits.iter().for_each(|&p| kill(p));
     hits.len()
 }
@@ -116,20 +126,25 @@ pub fn copy_over(src: &std::path::Path, dst: &std::path::Path) -> std::io::Resul
         match std::fs::copy(src, dst) {
             Ok(_) => {
                 if moved && std::fs::remove_file(&aside).is_err() {
-                    let w: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(aside.as_os_str()).chain([0]).collect();
+                    let w: Vec<u16> =
+                        std::os::windows::ffi::OsStrExt::encode_wide(aside.as_os_str()).chain([0]).collect();
                     unsafe { MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
                 }
                 return Ok(());
             }
             // 32: in use, 5: refused (an exe that runs)
             Err(e) if !matches!(e.raw_os_error(), Some(32 | 5)) || n == 39 => {
-                if moved { let _ = std::fs::rename(&aside, dst); }
+                if moved {
+                    let _ = std::fs::rename(&aside, dst);
+                }
                 return Err(e);
             }
             Err(_) => {}
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
-        if n >= 10 && !moved { moved = std::fs::rename(dst, &aside).is_ok(); }
+        if n >= 10 && !moved {
+            moved = std::fs::rename(dst, &aside).is_ok();
+        }
     }
     unreachable!()
 }
@@ -146,7 +161,9 @@ pub fn cmdline(pid: u32) -> Option<String> {
         if h.is_null() {
             return None;
         }
-        let read = |addr: usize, buf: *mut c_void, n: usize| ReadProcessMemory(h, addr as *const c_void, buf, n, null_mut()) != 0;
+        let read = |addr: usize, buf: *mut c_void, n: usize| {
+            ReadProcessMemory(h, addr as *const c_void, buf, n, null_mut()) != 0
+        };
         let r = (|| {
             let mut pbi = [0usize; 6]; // PROCESS_BASIC_INFORMATION: [1] = PebBaseAddress
             if NtQueryInformationProcess(h, 0, pbi.as_mut_ptr().cast(), 48, null_mut()) != 0 {
@@ -207,13 +224,17 @@ pub fn kill_shell_explorers() {
 
 /// Whether this process runs with an elevated (administrator) token.
 pub fn elevated() -> bool {
-    use windows_sys::Win32::{Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
     let (mut t, mut e, mut n) = (null_mut(), TOKEN_ELEVATION { TokenIsElevated: 0 }, 0u32);
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
             return false;
         }
-        let ok = GetTokenInformation(t, TokenElevation, &mut e as *mut _ as _, size_of::<TOKEN_ELEVATION>() as u32, &mut n);
+        let ok =
+            GetTokenInformation(t, TokenElevation, &mut e as *mut _ as _, size_of::<TOKEN_ELEVATION>() as u32, &mut n);
         CloseHandle(t);
         ok != 0 && e.TokenIsElevated != 0
     }
@@ -226,7 +247,11 @@ pub fn start_shell_explorer() -> std::io::Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
     crate::settings::end_app_runtime(); // every hand-back goes through here
     if elevated() {
-        Command::new("runas.exe").args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"]).creation_flags(0x0800_0000).status().map(|_| ())
+        Command::new("runas.exe")
+            .args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"])
+            .creation_flags(0x0800_0000)
+            .status()
+            .map(|_| ())
     } else {
         Command::new(r"C:\Windows\explorer.exe").spawn().map(|_| ())
     }
@@ -252,7 +277,9 @@ mod tests {
         assert!(is_shell_cmdline(r#""C:\Windows\explorer.exe""#));
         assert!(is_shell_cmdline(r#""C:\Windows\EXPLORER.EXE" /NoUACCheck "#));
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe C:\Users"));
-        assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe /factory,{5BD95610-9434-43C2-886C-57852CC8A120} -Embedding"));
+        assert!(!is_shell_cmdline(
+            r"C:\Windows\explorer.exe /factory,{5BD95610-9434-43C2-886C-57852CC8A120} -Embedding"
+        ));
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe ms-settings:"));
     }
 
@@ -273,7 +300,11 @@ mod tests {
         let (new, exe) = (d.join("new.exe"), d.join("rs.exe"));
         std::fs::write(&new, b"new").unwrap();
         std::fs::copy(r"C:\Windows\System32\PING.EXE", &exe).unwrap();
-        let mut child = std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         assert!(std::fs::copy(&new, &exe).is_err(), "Windows let a running exe be overwritten");
         let r = super::copy_over(&new, &exe);
         let got = std::fs::read(&exe);

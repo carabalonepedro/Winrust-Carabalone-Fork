@@ -15,7 +15,10 @@ pub(crate) struct OptionalDwordBackup<'a> {
 }
 
 impl<'a> OptionalDwordBackup<'a> {
-    pub(crate) fn load(&self, read: impl Fn(Dword<'a>) -> Result<Option<u32>, String>) -> Result<Option<OriginalDword>, String> {
+    pub(crate) fn load(
+        &self,
+        read: impl Fn(Dword<'a>) -> Result<Option<u32>, String>,
+    ) -> Result<Option<OriginalDword>, String> {
         match (read(self.saved)?, read(self.absent)?) {
             (Some(old), None) => Ok(Some(OriginalDword::Present(old))),
             (None, Some(1)) => Ok(Some(OriginalDword::Absent)),
@@ -136,13 +139,17 @@ mod tests {
     }
 
     fn restore_shell(reg: &Registry) -> Result<bool, String> {
-        SHELL.restore(|key| Ok(reg.get(key)), |key, value| reg.write(key, value), |key| {
-            if reg.write_error == Some(key) {
-                return Err("access denied".into());
-            }
-            reg.values.borrow_mut().remove(&key);
-            Ok(())
-        })
+        SHELL.restore(
+            |key| Ok(reg.get(key)),
+            |key, value| reg.write(key, value),
+            |key| {
+                if reg.write_error == Some(key) {
+                    return Err("access denied".into());
+                }
+                reg.values.borrow_mut().remove(&key);
+                Ok(())
+            },
+        )
     }
 
     #[test]
@@ -182,9 +189,14 @@ mod tests {
     #[test]
     fn unknown_or_inconsistent_registry_state_is_not_treated_as_absent() {
         let reg = Registry::default();
-        assert!(SHELL.capture(|key| {
-            if key == SHELL.target { Err("access denied".into()) } else { Ok(reg.get(key)) }
-        }, |key, value| reg.write(key, value)).is_err());
+        assert!(
+            SHELL
+                .capture(
+                    |key| { if key == SHELL.target { Err("access denied".into()) } else { Ok(reg.get(key)) } },
+                    |key, value| reg.write(key, value)
+                )
+                .is_err()
+        );
         assert!(reg.values.borrow().is_empty());
         reg.write(SHELL.target, 0).unwrap();
         reg.write(SHELL.saved, 1).unwrap();
@@ -244,7 +256,8 @@ mod tests {
     #[test]
     fn a_read_error_is_not_treated_as_a_missing_value() {
         let reg = Registry::default();
-        let result = backup_and_set(START, BACKUP, 4, |_| Err("access denied".into()), |key, value| reg.write(key, value));
+        let result =
+            backup_and_set(START, BACKUP, 4, |_| Err("access denied".into()), |key, value| reg.write(key, value));
         assert!(result.is_err());
         assert!(reg.values.borrow().is_empty());
     }

@@ -21,7 +21,8 @@ pub fn clean(s: &str, max: usize) -> String {
 }
 
 fn hidden(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
 }
 
 pub struct Session {
@@ -50,7 +51,11 @@ impl Session {
     pub fn poll(&mut self) -> bool {
         let Some(yes) = self.pending.as_ref().and(self.asker.as_mut()).and_then(|a| a.answer()) else { return false };
         let folder = self.pending.take().unwrap();
-        if yes { self.policy.add(folder) } else { self.denied.push(folder) }
+        if yes {
+            self.policy.add(folder)
+        } else {
+            self.denied.push(folder)
+        }
         yes
     }
 
@@ -67,7 +72,9 @@ impl Session {
     }
 
     pub fn request(&mut self, args: &Value) -> Access {
-        let (Some(path), Some(reason)) = (args["path"].as_str(), args["reason"].as_str().filter(|r| !r.trim().is_empty())) else {
+        let (Some(path), Some(reason)) =
+            (args["path"].as_str(), args["reason"].as_str().filter(|r| !r.trim().is_empty()))
+        else {
             return Access::No("`path` and `reason` are needed");
         };
         if path.chars().any(hidden) {
@@ -77,16 +84,24 @@ impl Session {
             return Access::Already;
         }
         let Ok(folder) = Policy::check_root(path) else {
-            return Access::No("refused without asking: not a folder, protected, a system folder, or too wide (a drive, a whole user folder)");
+            return Access::No(
+                "refused without asking: not a folder, protected, a system folder, or too wide (a drive, a whole user folder)",
+            );
         };
         if self.denied.contains(&folder) {
             return Access::No("the user already said no to this folder: do not ask again, go on without it");
         }
         let Some(asker) = &mut self.asker else {
-            return Access::No("this server has no way to ask: the user can add the folder with --root in its configuration");
+            return Access::No(
+                "this server has no way to ask: the user can add the folder with --root in its configuration",
+            );
         };
         if let Some(p) = &self.pending {
-            return if *p == folder { Access::Asked } else { Access::No("another question is still on the user's screen: go on with other work and try later") };
+            return if *p == folder {
+                Access::Asked
+            } else {
+                Access::No("another question is still on the user's screen: go on with other work and try later")
+            };
         }
         if self.asked >= MAX_QUESTIONS {
             return Access::No("too many requests in this session");
@@ -164,7 +179,11 @@ mod tests {
     #[test]
     fn protected_folders_are_never_asked_about() {
         let home = home();
-        let bad = if cfg!(windows) { [r"C:\", r"C:\Windows", r"C:\ProgramData", r"\\localhost\c$"] } else { ["/", "/etc", "/mnt/c", "/proc"] };
+        let bad = if cfg!(windows) {
+            [r"C:\", r"C:\Windows", r"C:\ProgramData", r"\\localhost\c$"]
+        } else {
+            ["/", "/etc", "/mnt/c", "/proc"]
+        };
         for p in bad.iter().copied().chain([home.as_str(), "C:\\a\u{202E}b"]) {
             let mut s = session(&[]);
             assert!(matches!(s.request(&json!({"path": p, "reason": "x"})), Access::No(_)), "{p}");
