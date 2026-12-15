@@ -97,7 +97,11 @@ fn exe() -> Option<&'static Path> {
 /// gitk.exe, git-gui.exe: Git for Windows has them next to git.exe.
 fn tool(name: &str) -> Option<PathBuf> { exe()?.parent().map(|d| d.join(name)).filter(|p| p.is_file()) }
 
-fn remote(p: &str) -> bool { p.starts_with(r"\\") || p.starts_with("//") }
+/// An address on the network, or one past Windows' usual names: it takes either slash, and `\??\` too.
+fn remote(p: &str) -> bool {
+    let sep = |c: &u8| matches!(c, b'/' | b'\\');
+    matches!(p.as_bytes(), [a, b, ..] if sep(a) && (sep(b) || *b == b'?'))
+}
 
 /// This PC's Linux folders: their own git does the work, inside the distribution.
 fn linux(dir: &Path) -> bool { winrust_common::wsl::split(dir).is_some() }
@@ -130,7 +134,8 @@ fn config_text(root: &Path) -> Option<String> {
     let common = read(dir.join("commondir"))?;
     if remote(common.trim()) { return None; }
     let common = if common.trim().is_empty() { dir.clone() } else { dir.join(common.trim()) };
-    if read(common.join(r"objects\info\alternates"))?.lines().any(|l| remote(l.trim())) { return None; }
+    // objects kept in other repositories: each of those may name more, in ways of writing only git knows
+    if read(common.join(r"objects\info\alternates"))?.lines().any(|l| !l.trim().is_empty() && !l.starts_with('#')) { return None; }
     let mut all = String::new();
     for d in [&dir, &common] { for f in ["config", "config.worktree"] { all += &read(d.join(f))?; all.push('\n'); } }
     Some(all)
@@ -154,6 +159,16 @@ fn git(root: &Path, more: &[(&str, &str)]) -> Option<Command> {
     let vars: Vec<_> = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_LITERAL_PATHSPECS", "1")].into_iter().chain(more.iter().copied()).collect();
     let mut c = base(root, &vars)?;
     c.stdin(Stdio::null()).creation_flags(NO_WINDOW);
+    Some(c)
+}
+
+/// git for what nobody asked for by name: only in a repository with a plain config, and without fetching anything. A
+/// partial clone fetches what it lacks as soon as it is read, with programs its config names; no protocol is allowed
+/// for versions of git that do not know GIT_NO_LAZY_FETCH.
+fn passive(root: &Path) -> Option<Command> {
+    if !plain_config(root) { return None; }
+    let mut c = git(root, &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_ALLOW_PROTOCOL", "none")])?;
+    c.args(["-c", "core.fsmonitor=false"]);
     Some(c)
 }
 
@@ -197,12 +212,10 @@ fn web(url: &str) -> Option<String> {
 
 fn look(dir: &Path) -> Option<Info> {
     let root = root_of(dir)?;
-    if !plain_config(&root) { return None; }
-    let quiet = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_OPTIONAL_LOCKS", "0")];
-    let list = git(&root, &quiet)?.args(["config", "--list", "--show-scope", "-z"]).output().ok().filter(|o| o.status.success())?;
+    let list = passive(&root)?.args(["config", "--list", "--show-scope", "-z"]).output().ok().filter(|o| o.status.success())?;
     let (opts, site) = tamed(&String::from_utf8_lossy(&list.stdout))?;
     let rel: String = dir.strip_prefix(&root).ok()?.components().filter_map(|c| if let Component::Normal(n) = c { Some(format!("{}/", n.to_string_lossy())) } else { None }).collect();
-    let mut c = git(&root, &quiet)?;
+    let mut c = passive(&root)?;
     for o in &opts { c.args(["-c", o]); }
     c.args(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=normal", "--ignore-submodules=all"]);
     if !rel.is_empty() { c.args(["--", rel.trim_end_matches('/')]); }
@@ -333,7 +346,7 @@ fn line(i: &Info) -> String {
 // ---------- doing ----------
 
 fn branches(root: &Path) -> Vec<String> {
-    let out = git(root, &[]).and_then(|mut c| c.args(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)", "refs/heads"]).output().ok());
+    let out = passive(root).and_then(|mut c| c.args(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)", "refs/heads"]).output().ok());
     out.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|b| !b.starts_with('-')).take(MAX_BRANCHES).map(String::from).collect()).unwrap_or_default()
 }
 
@@ -540,7 +553,45 @@ mod tests {
         fs::write(&c, "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = true\n").unwrap();
         assert!(plain_config(&root));
         fs::write(root.join(".git").join("config.worktree"), "[includeIf \"gitdir:/\"]\n\tpath = //nowhere/x\n").unwrap();
-        assert!(!plain_config(&root) && look(&root).is_none());
+        assert!(!plain_config(&root) && look(&root).is_none() && branches(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn network_addresses_in_any_spelling() {
+        for p in [r"\\h\s", "//h/s", r"\/h/s", r"/\h\s", r"\??\UNC\h\s", r"\\?\UNC\h\s"] { assert!(remote(p), "{p}"); }
+        for p in ["", "/", r"C:\a", "/home/x", "../a", "a//b"] { assert!(!remote(p), "{p}"); }
+    }
+
+    /// A partial clone lacking a commit, whose config names the program that would bring it.
+    #[test]
+    fn looking_never_fetches_nor_follows_other_repositories() {
+        if exe().is_none() { return; }
+        let root = env::temp_dir().join(format!("rx-git-lazy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(git(&root, &[]).unwrap().args(["init", "-q", "-b", "main"]).output().unwrap().status.success());
+        let dot = root.join(".git");
+        let ran = root.join("ran.txt");
+        fs::write(dot.join("refs").join("heads").join("main"), "1111111111111111111111111111111111111111\n").unwrap();
+        let trap = format!("echo x > '{}' #", ran.to_string_lossy().replace('\\', "/"));
+        fs::write(dot.join("config"), format!("[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialclone = origin\n[remote \"origin\"]\n\turl = .\n\tpromisor = true\n\tuploadpack = \"{trap}\"\n")).unwrap();
+        let sort = ["for-each-ref", "--sort=-committerdate"];
+        // the protocol lock holds on its own, as in a git too old for the other one
+        let _ = git(&root, &[("GIT_ALLOW_PROTOCOL", "none")]).unwrap().args(sort).output();
+        assert!(!ran.exists());
+        let _ = (branches(&root), look(&root));
+        assert!(!ran.exists());
+        // the trap does work without the locks
+        let _ = git(&root, &[]).unwrap().args(sort).output();
+        assert!(ran.exists());
+
+        let alt = dot.join("objects").join("info").join("alternates");
+        fs::create_dir_all(alt.parent().unwrap()).unwrap();
+        fs::write(&alt, "# nothing\n\n").unwrap();
+        assert!(plain_config(&root));
+        fs::write(&alt, "\"\\057/nowhere/x\"\n").unwrap();
+        assert!(!plain_config(&root));
         let _ = fs::remove_dir_all(root);
     }
 
