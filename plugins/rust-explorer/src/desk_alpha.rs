@@ -73,6 +73,10 @@ thread_local! {
     static ATTACHED: Cell<bool> = const { Cell::new(false) };
     static LIVE_MODE: Cell<bool> = const { Cell::new(false) };
     static RENDERING: Cell<bool> = const { Cell::new(false) };
+    // A shell call inside a render (an icon whose handler lives in another apartment) handles messages while it waits.
+    // What comes then may not touch the surface the render holds: it is noted here and done when the render ends.
+    static OWED: Cell<bool> = const { Cell::new(false) }; // a render was asked for meanwhile
+    static STALE: Cell<bool> = const { Cell::new(false) }; // the surface must be drawn whole again
     static SUPPRESS_POST: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<DeskState> = RefCell::new(DeskState { hot: -1, ..Default::default() });
     static SURFACE: RefCell<Surface> = RefCell::new(Surface::default());
@@ -296,7 +300,7 @@ pub unsafe fn set_live(h: HWND, list: HWND, active: bool, cutouts: Vec<RECT>) {
     let changed = STATE.with_borrow_mut(|s| { let ch = was != active || !rects_eq(&s.cutouts, &cutouts); s.cutouts = cutouts; s.pending = false; ch });
     LIVE_MODE.set(active);
     if !changed { return; }
-    SURFACE.with_borrow_mut(|s| s.ready = false);
+    mark_stale();
     let ex = GetWindowLongPtrW(list, GWL_EXSTYLE);
     if active {
         if !was {
@@ -311,7 +315,12 @@ pub unsafe fn set_live(h: HWND, list: HWND, active: bool, cutouts: Vec<RECT>) {
     }
 }
 
-pub unsafe fn invalidate_wallpaper(list: HWND) { SURFACE.with_borrow_mut(|s| s.ready = false); request_render(list); }
+/// The surface must be drawn whole: now, or by the next render when one holds it.
+fn mark_stale() {
+    SURFACE.with(|s| match s.try_borrow_mut() { Ok(mut s) => s.ready = false, Err(_) => STALE.set(true) });
+}
+
+pub unsafe fn invalidate_wallpaper(list: HWND) { mark_stale(); request_render(list); }
 
 pub unsafe fn request_render(list: HWND) {
     if list.is_null() || !ATTACHED.get() || SUPPRESS_POST.get() { return; }
@@ -333,8 +342,13 @@ pub unsafe fn attach(list: HWND) { ATTACHED.set(true); SetWindowSubclass(list, S
 
 // ---------- Dirty-Rect Compositor ----------
 
-struct RenderGuard;
-impl Drop for RenderGuard { fn drop(&mut self) { RENDERING.set(false); } }
+struct RenderGuard(HWND);
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        RENDERING.set(false);
+        if OWED.replace(false) { unsafe { PostMessageW(self.0, WM_DESK_RENDER, 0, 0) }; }
+    }
+}
 
 unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
     let rows_snap: Vec<(String, i32)> = ST.with(|c| {
@@ -402,8 +416,10 @@ unsafe fn fill_bg_dirty(surf: &mut Surface, dirty: RECT, live: bool, cutouts: &[
 }
 
 unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>) {
-    if list.is_null() || IsWindowVisible(list) == 0 || RENDERING.replace(true) { return; }
-    let _guard = RenderGuard;
+    if list.is_null() || IsWindowVisible(list) == 0 { return; }
+    if RENDERING.replace(true) { OWED.set(true); return; }
+    let _guard = RenderGuard(list);
+    if STALE.replace(false) { SURFACE.with_borrow_mut(|s| s.ready = false); }
     let mut cr: RECT = std::mem::zeroed();
     if GetClientRect(list, &mut cr) == 0 || cr.right <= 0 || cr.bottom <= 0 { return; }
     let (cw, ch) = (cr.right, cr.bottom);
@@ -560,6 +576,12 @@ unsafe fn update_marquee_selection(list: HWND, mr: RECT, base: &[usize]) -> RECT
 
 unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+    if RENDERING.get() && matches!(m, WM_PAINT | WM_PRINTCLIENT | WM_SIZE | WM_DESK_RENDER) {
+        OWED.set(true); // see OWED
+        if m == WM_SIZE { mark_stale(); return DefSubclassProc(h, m, wp, lp); }
+        if m == WM_PAINT { ValidateRect(h, ptr::null()); }
+        return 0;
+    }
     match m {
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
@@ -577,7 +599,7 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
         }
         WM_PRINTCLIENT if !LIVE_MODE.get() => { if !(wp as HDC).is_null() { render_core(h, None, Some(wp as HDC)); } return 0; }
         WM_DESK_RENDER => { render_core(h, None, None); return 0; }
-        WM_SIZE => { let r = DefSubclassProc(h, m, wp, lp); SURFACE.with_borrow_mut(|s| s.ready = false); render_core(h, None, None); return r; }
+        WM_SIZE => { let r = DefSubclassProc(h, m, wp, lp); mark_stale(); render_core(h, None, None); return r; }
         WM_LBUTTONDOWN => {
             let hit = hit_item(h, pt);
             if hit < 0 {

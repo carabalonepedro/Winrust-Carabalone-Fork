@@ -169,6 +169,26 @@ pub fn mark_autostart_done() {
     }
 }
 
+/// Ends the ShellAppRuntime that rs-shell runs while Explorer is replaced: it owns the shell window, and Explorer started next
+/// to it stays a folder host (black desktop, no taskbar). Only in this session, and never while Explorer is the shell.
+pub fn end_app_runtime() {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let session = |pid: u32| {
+        let mut s = 0u32;
+        (unsafe { ProcessIdToSessionId(pid, &mut s) } != 0).then_some(s)
+    };
+    let mine = session(std::process::id());
+    if mine.is_none() || explorer_shell() {
+        return;
+    }
+    let hits: Vec<u32> = proc::pids("ShellAppRuntime.exe").into_iter().filter(|&p| session(p) == mine).collect();
+    if hits.is_empty() {
+        return;
+    }
+    hits.iter().for_each(|&p| proc::kill(p));
+    wait(30, || shell_pid().is_none_or(|p| !hits.contains(&p))); // TerminateProcess is asynchronous
+}
+
 /// After WinRust's shell parts are gone: makes sure Explorer is the shell with its taskbar. An explorer.exe started while
 /// our desktop (a Progman window) was up stays a plain folder host, and the user was left with no taskbar (#324).
 pub fn ensure_explorer_shell() {

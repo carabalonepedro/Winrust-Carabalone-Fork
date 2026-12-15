@@ -1,3 +1,5 @@
+> **Modified local fork** of [Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.3, not supported by its author. No automatic updates, no `purge`, no Defender/VBS switches. Where this page disagrees, [FORK.md](FORK.md) is right.
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
 <h1 align="center">WinRust</h1>
@@ -76,7 +78,6 @@ Na desinstalação, o `rust-explorer` restaura os valores de inicialização dos
 | **wintools** | Bloco de Notas, Calculadora, Editor do Registro, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco, player e avisos próprios. Só formata, redimensiona e exclui volumes que não são do sistema; só mostra os próprios avisos | Seguem o estilo WinRust escolhido. Substitui Bloco de Notas, Calculadora, regedit, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco e Windows Media Player via IFEO; desinstalar restaura |
 | **rust-settings** | Configurações em Rust: tela (resolução, taxa de atualização), som (volume), plano de energia e espaço nas unidades, volume por app e escolha de dispositivo, luz noturna, disposição das telas por arrastar, adaptadores de rede, Wi-Fi em qualquer adaptador (senha ou 802.1X), VPN e proxy, hotspot móvel (nome, senha), Bluetooth, apps, Windows Update, limpeza de disco, tema, sobre A página **Menu do botão direito** desliga o que os programas adicionam a esse menu (reversível, vale após reiniciar o gerenciador de arquivos). Transferência de arquivos por Bluetooth, dados recebidos e enviados por adaptador e programas com tamanho e data de instalação. | Nada, além do arquivo e de um atalho. Win+I e os menus da barra abrem esta janela no lugar das Configurações do Windows (só algumas páginas raras ainda abrem as do sistema) |
 | **debloat** | Desativa: telemetria, diagnósticos, Copilot, Recall, anúncios no Iniciar, Edge em segundo plano | Serviços e políticas de registro; os valores antigos são salvos e restaurados na desinstalação. **Somente linha de comando:** `install debloat --yes` |
-| **purge** | Remove o lixo pré-instalado como o Tiny11 faz: Clipchamp, Notícias, Clima, sobreposições do Xbox, Teams, Cortana, Widgets, Skype e mais, além de tarefas de telemetria | **IRREVERSÍVEL, sem desfazer.** Os apps são removidos para todos os usuários e da imagem; a Store, as Configurações, o Iniciar e os runtimes ficam. Execute o `purge.exe` primeiro: ele só lista. **Somente linha de comando:** `install purge --yes` (OneDrive e Edge: `purge.exe --apply --onedrive --edge`) |
 
 Toda alteração é reversível: desinstalar devolve os valores que existiam antes.
 
@@ -215,7 +216,6 @@ plugin-launcher update <plugin>|all        (reinstala a partir de payload\ ao la
 plugin-launcher uninstall <plugin>
 plugin-launcher rollback --yes           (remove tudo)
 plugin-launcher try [minutos]            (a barra por 15 min a partir de uma pasta temporária, depois tudo como antes)
-plugin-launcher autoupdate               (uma verificação de atualização agora: o que a tarefa WinRust-update executa)
 ```
 
 Para ver o que a instalação faria sem mudar nada: `plugin-launcher install <plugin>...|all --dry-run --json`.

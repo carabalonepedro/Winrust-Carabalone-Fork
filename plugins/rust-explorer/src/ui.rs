@@ -907,22 +907,14 @@ pub fn nav_hot(i: i32) {
     if NAVHOT.replace(i) != i { nav_dirty(); }
 }
 
-/// The installed Linux distributions, from the registry: asking the \\wsl.localhost share would start them.
-fn wsl_distros() -> Vec<String> {
-    use windows_sys::Win32::System::Registry::*;
-    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
-    let (mut out, mut k) = (vec![], ptr::null_mut());
-    unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w(LXSS).as_ptr(), 0, KEY_READ, &mut k) != 0 { return out; }
-        for i in 0.. {
-            let (mut name, mut n) = ([0u16; 64], 64u32);
-            if RegEnumKeyExW(k, i, name.as_mut_ptr(), &mut n, ptr::null(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) != 0 { break; }
-            let key = format!(r"HKCU\{LXSS}\{}", String::from_utf16_lossy(&name[..n as usize]));
-            out.extend(winrust_common::reg::get_text(&key, "DistributionName").filter(|d| !d.starts_with("docker-desktop")));
-        }
-        RegCloseKey(k);
-    }
-    out
+/// Every OneDrive of this user (personal and work accounts, each with its own folder), else the one Windows names.
+fn onedrives() -> Vec<PathBuf> {
+    const K: &str = r"HKCU\Software\Microsoft\OneDrive\Accounts";
+    let mut v: Vec<PathBuf> = winrust_common::reg::subkeys(K).iter().filter_map(|a| winrust_common::reg::get_text(&format!(r"{K}\{a}"), "UserFolder")).map(PathBuf::from).collect();
+    v.extend(env::var_os("OneDrive").map(PathBuf::from));
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|p| p.is_dir() && seen.insert(p.to_string_lossy().to_lowercase()));
+    v
 }
 
 struct Drive { root: String, title: String, kind: &'static str, cap: Option<(u64, u64)>, icon: SHSTOCKICONID }
@@ -970,7 +962,7 @@ pub fn drive_rows() -> Vec<Row> {
     DRIVES.with_borrow(|drives| drives.iter().map(|d| {
         let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
         let icon = if unsafe { SHGetStockIconInfo(d.icon, SHGSI_SYSICONINDEX, &mut info) } >= 0 { info.iSysImageIndex } else { -1 };
-        Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon, thumb: -1, hdr: false }
+        Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon, thumb: -1, hdr: false, cloud: false }
     }).collect())
 }
 
@@ -991,8 +983,9 @@ pub fn nav_init(h: HWND) {
     let rows = pin_rows();
     let pin_count = rows.len();
     v.extend(rows);
-    if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
-        v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
+    for p in onedrives() {
+        let title = p.file_name().map_or("OneDrive".into(), |n| n.to_string_lossy().into_owned()); // "OneDrive", "OneDrive - Company"
+        v.push(NavItem { title, path: p, glyph: "\u{E753}", cap: None });
     }
     v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
@@ -1002,7 +995,7 @@ pub fn nav_init(h: HWND) {
     }));
     DRIVES.set(drives);
     v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None });
-    for d in wsl_distros() {
+    for d in winrust_common::wsl::distros() {
         v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None });
     }
     if !crate::sh::portable_devices().is_empty() {

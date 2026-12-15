@@ -1,0 +1,20 @@
+[package]
+name = "winrust-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Local, read-only MCP server (stdio) for AI assistants, on Windows and inside WSL. The installer does not carry it.
+# No networking crate belongs here.
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+winrust-common = { path = "../../common" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+libc = "0.2.191"
+seccompiler = "0.5.0"

@@ -1,3 +1,5 @@
+> **Modified local fork** of [Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.3, not supported by its author. No automatic updates, no `purge`, no Defender/VBS switches. Where this page disagrees, [FORK.md](FORK.md) is right.
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
 <h1 align="center">WinRust</h1>
@@ -76,7 +78,6 @@ UAC が**別の管理者**のパスワードを求めた場合でも、ユーザ
 | **wintools** | 独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、プレーヤー、通知ポップアップ。フォーマット、サイズ変更、削除はシステム以外のボリュームのみ。通知は自分のものだけ | 選んだ WinRust スタイルに追従。メモ帳、電卓、regedit、イベント ビューアー、デバイス マネージャー、ディスクの管理、Windows Media Player を IFEO で置き換え。削除すると元に戻る |
 | **rust-settings** | Rust 製の設定: ディスプレイ (解像度、リフレッシュ レート)、サウンド (音量)、電源プランとドライブの空き容量、アプリごとの音量とデバイスの選択、夜間モード、ドラッグによるディスプレイの配置、ネットワーク アダプター、すべてのアダプターでの Wi-Fi (パスワードまたは 802.1X)、VPN とプロキシ、モバイル ホットスポット (名前、パスワード)、Bluetooth、アプリ、Windows Update、ディスク クリーンアップ、テーマ、バージョン情報 **右クリック メニュー** のページでは、プログラムがそのメニューに追加した項目をオフにできます (元に戻せます。ファイル マネージャーの再起動後に反映)。 Bluetooth のファイル転送、アダプターごとの送受信量、アプリのサイズとインストール日。 | ファイルとショートカット以外は何も変更しません。Win+I とバーのメニューは Windows の設定の代わりにこのウィンドウを開きます (ごく一部のあまり使われないページのみ、引き続きシステムの設定を開きます) |
 | **debloat** | オフにするもの: テレメトリ、診断、Copilot、Recall、スタートの広告、バックグラウンドの Edge | サービスとレジストリ ポリシー。元の値は保存され、アンインストール時に復元されます。**コマンド ラインのみ:** `install debloat --yes` |
-| **purge** | Tiny11 のように、プリインストールの不要なアプリを削除します: Clipchamp、ニュース、天気、Xbox オーバーレイ、Teams、Cortana、ウィジェット、Skype など、およびテレメトリ タスク | **元に戻せません。** アプリはすべてのユーザーから、およびイメージから削除されます。Store、設定、スタート、ランタイムは残ります。まず `purge.exe` を実行してください。一覧を表示するだけです。**コマンド ラインのみ:** `install purge --yes` (OneDrive と Edge: `purge.exe --apply --onedrive --edge`) |
 
 すべての変更は元に戻せます。アンインストールすると、以前の値が戻ります。
 
@@ -215,7 +216,6 @@ plugin-launcher update <plugin>|all        (exe の隣の payload\ から再イ�
 plugin-launcher uninstall <plugin>
 plugin-launcher rollback --yes           (すべて削除)
 plugin-launcher try [分]                 (一時フォルダーからバーを 15 分間試用し、その後すべて元どおり)
-plugin-launcher autoupdate               (今すぐ 1 回の更新確認: WinRust-update タスクが実行するもの)
 ```
 
 何も変更せずにインストール内容を確認: `plugin-launcher install <plugin>...|all --dry-run --json`。

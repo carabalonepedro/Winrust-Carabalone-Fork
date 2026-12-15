@@ -7,13 +7,13 @@ pub(crate) fn bar_dir() -> PathBuf {
 
 pub(crate) const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
-// topbar.cfg next to topbar.exe (the bar re-reads it every few seconds). Missing file = OneDrive hidden.
+// topbar.cfg next to topbar.exe (the bar re-reads it every few seconds). Missing file = OneDrive shown.
 pub(crate) fn cfg_path() -> PathBuf {
     bar_dir().join("topbar.cfg")
 }
 
 pub(crate) fn od_hidden() -> bool {
-    fs::read_to_string(cfg_path()).map_or(true, |c| !c.contains("hide_onedrive=0"))
+    fs::read_to_string(cfg_path()).is_ok_and(|c| c.contains("hide_onedrive=1"))
 }
 
 pub(crate) fn set_od_hidden(v: bool) -> Result<(), String> {

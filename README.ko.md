@@ -1,3 +1,5 @@
+> **Modified local fork** of [Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.3, not supported by its author. No automatic updates, no `purge`, no Defender/VBS switches. Where this page disagrees, [FORK.md](FORK.md) is right.
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
 
 <h1 align="center">WinRust</h1>
@@ -101,7 +103,6 @@ UAC에서 **다른 관리자 계정**의 암호를 입력하더라도 시작 프
 | **wintools** | 자체 메모장, 계산기, 레지스트리 편집기, 이벤트 뷰어, 장치 관리자, 디스크 관리, 플레이어, 알림 팝업. 포맷, 크기 조정, 삭제는 시스템이 아닌 볼륨만 가능하며 알림은 자체 알림만 | 선택한 WinRust 스타일을 따름. 메모장, 계산기, regedit, 이벤트 뷰어, 장치 관리자, 디스크 관리, Windows Media Player를 IFEO로 대체하며 제거하면 복원 |
 | **rust-settings** | Rust로 만든 설정 앱입니다. 디스플레이(해상도, 주사율), 사운드(볼륨), 전원 관리 옵션과 디스크 공간, 앱별 볼륨 및 장치 선택, 야간 모드, 드래그 방식 디스플레이 배치, 네트워크 어댑터, 모든 어댑터의 Wi-Fi(암호 또는 802.1X), VPN 및 프록시, 모바일 핫스팟(이름/암호), Bluetooth, 앱, Windows Update, 디스크 정리, 테마, 정보 등을 제공합니다. **Right-click menu** 페이지에서 프로그램이 우클릭 메뉴에 추가한 항목을 끌 수 있으며, 파일 관리자를 다시 시작하면 적용됩니다. Bluetooth 파일 전송, 어댑터별 송수신 데이터, 설치 크기/날짜가 포함된 프로그램 목록도 볼 수 있습니다. | 프로그램 파일과 바로 가기 외에는 변경하지 않습니다. Win+I와 작업 표시줄 메뉴에서 Windows 설정 대신 이 창을 엽니다(일부 드문 페이지는 여전히 Windows 설정을 엽니다). |
 | **debloat** | 원격 분석, 진단, Copilot, Recall, 시작 메뉴 광고, Edge 백그라운드 실행을 끕니다. | 서비스 및 레지스트리 정책을 변경하며 이전 값을 저장하고 제거 시 복원합니다. **명령줄 전용:** `install debloat --yes` |
-| **purge** | Tiny11처럼 Clipchamp, News, Weather, Xbox 오버레이, Teams, Cortana, Widgets, Skype 등 기본 제공 앱과 원격 분석 작업을 제거합니다. | **되돌릴 수 없습니다.** 모든 사용자와 Windows 이미지에서 앱을 제거하지만 Store, 설정, 시작 메뉴, 런타임은 유지합니다. 먼저 `purge.exe`를 실행하면 제거할 항목만 표시합니다. **명령줄 전용:** `install purge --yes` (OneDrive 및 Edge: `purge.exe --apply --onedrive --edge`) |
 
 모든 변경 사항은 되돌릴 수 있습니다. 제거하면 변경 전 값으로 복원합니다.
 
@@ -215,7 +216,6 @@ plugin-launcher update <plugin>|all        (exe 옆의 payload\에서 재설치)
 plugin-launcher uninstall <plugin>
 plugin-launcher rollback --yes           (모두 제거)
 plugin-launcher try [minutes]            (임시 폴더에서 15분간 작업 표시줄 체험 후 원래 상태로 복귀)
-plugin-launcher autoupdate               (WinRust-update 작업이 실행하는 업데이트 확인을 즉시 수행)
 ```
 
 새로 전체 설치할 때 `rust-explorer`를 포함하려면 `plugin-launcher install all rust-explorer --yes`를 실행합니다. `topbar`가 이미 설치되어 있다면 `rust-explorer`만 따로 설치할 수 있습니다.

@@ -116,12 +116,22 @@ pub(crate) fn program_files() -> PathBuf {
     PathBuf::from(env::var("ProgramFiles").unwrap_or(r"C:\Program Files".into()))
 }
 
-// shortcut: Windows makes at most one restore point per 24 h and it needs System Protection on; failures are ignored.
+/// A restore point made now, or one from the last 24 h (Windows makes at most one per day and only warns when it skips).
+/// Checked in the list of points: Checkpoint-Computer alone does not prove there is one to go back to.
 pub(crate) fn checkpoint() -> Result<(), String> {
-    // a stuck System Restore must not hold the whole install (#331); powershell is left to finish on its own
+    const PS: &str = "$ErrorActionPreference='Stop'; Checkpoint-Computer -Description 'WinRust' -RestorePointType MODIFY_SETTINGS -WarningAction SilentlyContinue; \
+        $t=(Get-Date).AddHours(-24); \
+        if(-not @(Get-ComputerRestorePoint | Where-Object { $_.ConvertToDateTime($_.CreationTime) -gt $t })){ throw 'no restore point from the last 24 hours' }";
+    static DONE: AtomicBool = AtomicBool::new(false); // one for the whole run, not one per component
+    if DONE.load(Relaxed) {
+        return Ok(());
+    }
+    // a stuck System Restore must not hold the installer for ever (#331); powershell is left to finish on its own
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-Command", "Checkpoint-Computer -Description 'Plugin Launcher' -RestorePointType MODIFY_SETTINGS"])));
-    rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| Err("Checkpoint-Computer: > 120 s".into()))
+    std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-NonInteractive", "-Command", PS])));
+    rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| Err("Checkpoint-Computer: > 120 s".into()))?;
+    DONE.store(true, Relaxed);
+    Ok(())
 }
 
 // Shared by the window and the command line, so both do exactly the same thing.
@@ -131,7 +141,14 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
     init().inspect_err(|e| log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", p.name)))?; // before anything is written: no user, no install
     let was = (p.installed)(); // already installed = an update: a failure must not remove the working copy
     WARN.lock().unwrap().clear();
-    soft(t!("точка восстановления не создана", "restore point was not created", ja: "復元ポイントを作成できませんでした", pt: "o ponto de restauração não foi criado", zh: "未创建还原点", es: "no se creó el punto de restauración", de: "Wiederherstellungspunkt wurde nicht erstellt", fr: "le point de restauration n’a pas été créé", tr: "geri yükleme noktası oluşturulmadı", tw: "未建立還原點"), checkpoint());
+    if let Err(e) = checkpoint() {
+        if needs_restore_point(p.name, was) {
+            let why = tf!("точка восстановления не создана, ничего не изменено. Включите защиту системы (sysdm.cpl) и повторите: {e}", "no restore point, so nothing was changed. Turn on System Protection (sysdm.cpl) and try again: {e}", pt: "sem ponto de restauração, então nada foi alterado. Ative a Proteção do Sistema (sysdm.cpl) e tente de novo: {e}");
+            log(&format!("{}: {why}", p.name));
+            return Err(why);
+        }
+        soft(t!("точка восстановления не создана", "restore point was not created", pt: "o ponto de restauração não foi criado"), Err(e));
+    }
     if let Err(e) = inst() {
         log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", p.name));
         if was {
@@ -144,7 +161,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
         log(&format!("{}: {rollback}", p.name));
         return Err(format!("{e} ({rollback})"));
     }
-    updater_sync(); // first install: the WinRust-update task appears (a failure is a warning)
+    registration_sync();
     let w = WARN.lock().unwrap().clone();
     log(&format!("{}: {} {}", p.name, if was { t!("обновлён", "updated", ja: "更新済み", pt: "atualizado", zh: "已更新", es: "actualizado", de: "aktualisiert", fr: "mis à jour", tr: "güncellendi", tw: "已更新") } else { t!("установлен", "installed", ja: "インストール済み", pt: "instalado", zh: "已安装", es: "instalado", de: "installiert", fr: "installé", tr: "yüklendi", tw: "已安裝") }, w.join(" | ")));
     let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", w.len()) };
@@ -157,7 +174,7 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     WARN.lock().unwrap().clear();
     init_soft();
     uninst().inspect_err(|e| log(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", es: "{}: ERROR al desinstalar {e}", de: "{}: FEHLER bei der Deinstallation {e}", fr: "{} : ERREUR de désinstallation {e}", tr: "{}: kaldırma HATASI {e}", tw: "{}：解除安裝錯誤 {e}", p.name)))?;
-    updater_sync();
+    registration_sync();
     let w = WARN.lock().unwrap().clone();
     log(&format!("{}: {} {}", p.name, t!("удалён", "removed", ja: "削除済み", pt: "removido", zh: "已移除", es: "quitado", de: "entfernt", fr: "supprimé", tr: "kaldırıldı", tw: "已移除"), w.join(" | ")));
     let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", w.len()) };
@@ -169,7 +186,7 @@ pub(crate) fn rollback() -> Result<String, String> {
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
     let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)()).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
-    updater_sync(); // nothing left: the update task and the installer copy go too
+    registration_sync(); // nothing left: the installer copy goes too
     let warnings = WARN.lock().unwrap().join(" | ");
     let note = if warnings.is_empty() { "" } else {
         log(&format!("rollback: {warnings}"));

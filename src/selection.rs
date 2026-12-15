@@ -31,6 +31,12 @@ pub(crate) fn express_pick(name: &str, bulk: bool, installed: bool) -> bool {
     installed || (bulk && selected_by_default(name, false))
 }
 
+/// Whether a first install may only go ahead with a restore point. The stand-alone tools add files and shortcuts; everything
+/// else (also a component added later) changes Windows. An update changes no settings that are not already changed.
+pub(crate) fn needs_restore_point(name: &str, installed: bool) -> bool {
+    !installed && !matches!(name, "wiztree" | "photoview" | "rust-settings" | "rust-explorer-app")
+}
+
 /// What the window's button does with the switches: (to remove, to install). A switch says "I want this installed", so
 /// only the difference is touched. `rows` is in install order; removal runs backwards (rust-explorer before topbar).
 pub(crate) fn plan(rows: &[usize], installed: impl Fn(usize) -> bool, wanted: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<usize>) {
@@ -108,6 +114,15 @@ mod tests {
         assert!(express_pick(RUST_EXPLORER, true, true), "an installed one is not removed");
         assert!(!express_pick("purge", false, false) && !express_pick("debloat", false, false), "extras never by default");
         assert!(express_pick("debloat", false, true));
+    }
+
+    #[test]
+    fn only_system_changes_wait_for_a_restore_point() {
+        for name in ["rust-search", "rtaskmgr-win32", "topbar", RUST_EXPLORER, "wintools", "debloat", "future-plugin"] {
+            assert!(needs_restore_point(name, false), "{name}");
+            assert!(!needs_restore_point(name, true), "{name}: an update");
+        }
+        assert!(!needs_restore_point("wiztree", false) && !needs_restore_point("photoview", false));
     }
 
     #[test]

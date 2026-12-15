@@ -2149,6 +2149,7 @@ pub(crate) fn close_bar() {
         if find_other("Shell_TrayWnd").is_null() {
             with("rust-explorer.exe", "--desktop").into_iter().for_each(proc::kill); // Explorer does not become the shell next to it
             settings::mark_autostart_done();
+            settings::end_app_runtime();
             if !(proc::elevated() && launch::program(r"C:\Windows\explorer.exe")) {
                 let _ = proc::start_shell_explorer();
             }

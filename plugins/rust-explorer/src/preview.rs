@@ -35,10 +35,14 @@ fn is_media(p: &Path) -> bool {
     super::is_pic(p) || p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "ts"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Only a file that is really here: reading a cloud-only one would download it (#134).
+/// The content is only in the cloud: reading it would download it.
+pub fn remote(m: &fs::Metadata) -> bool {
+    m.file_attributes() & (0x1000 | 0x0004_0000 | 0x0040_0000) != 0 // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+}
+
+/// Only a file that is really here (#134).
 fn local_file(p: &Path) -> bool {
-    const REMOTE: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000; // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
-    fs::metadata(p).is_ok_and(|m| m.is_file() && m.file_attributes() & REMOTE == 0)
+    fs::metadata(p).is_ok_and(|m| m.is_file() && !remote(&m))
 }
 
 /// Top left of a w x h popup at the pointer: below right of it, on the other side where the work area ends.

@@ -365,6 +365,7 @@ fn start_shell_explorer() {
 /// Use the same desktop-session launcher as other WinRust programs: inheriting
 /// an elevated overlay's token can break packaged shell experiences.
 fn start_native_explorer() {
+    winrust_common::settings::end_app_runtime();
     let started = winrust_common::launch::program(r"C:\Windows\explorer.exe");
     log(&format!("native explorer start requested: {started}"));
 }
@@ -435,7 +436,10 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
             }
         }
         // once Explorer's shell window is really gone (TerminateProcess is asynchronous), also when an earlier rs-shell ended it
-        if replace && !runtime && unsafe { GetShellWindow().is_null() } {
+        // Explorer lent to Windows' Settings ends the runtime: start it again once Explorer is gone
+        let lending = replace && winrust_common::settings::explorer_lent();
+        runtime &= !lending;
+        if replace && !runtime && !lending && unsafe { GetShellWindow().is_null() } {
             start_app_runtime();
             runtime = true;
         }

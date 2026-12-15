@@ -89,6 +89,7 @@ pub const KNOWN: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("msconfig", "Конфигурация системы, загрузка", "System Configuration, boot", "システム構成、ブート", "Configuração do Sistema, inicialização", "系统配置、启动"),
     ("services.msc", "Службы", "Services", "サービス", "Serviços", "服务"),
     ("devmgmt.msc", "Диспетчер устройств", "Device Manager", "デバイス マネージャー", "Gerenciador de Dispositivos", "设备管理器"),
+    ("wsl", "Linux (WSL)", "Linux (WSL)", "Linux (WSL)", "Linux (WSL)", "Linux (WSL)"),
     ("wt", "Терминал Windows", "Windows Terminal", "Windows ターミナル", "Terminal do Windows", "Windows 终端"),
     ("notepad", "Блокнот", "Notepad", "メモ帳", "Bloco de Notas", "记事本"),
     ("calc", "Калькулятор", "Calculator", "電卓", "Calculadora", "计算器"),

@@ -13,4 +13,3 @@ photoview.exe = target/release/photoview.exe
 rust-settings.exe = target/release/rust-settings.exe
 wintools.exe = target/release/wintools.exe
 debloat.exe = target/release/debloat.exe
-purge.exe = target/release/purge.exe

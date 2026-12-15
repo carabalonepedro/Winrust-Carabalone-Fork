@@ -135,7 +135,6 @@ pub(crate) const ID_GEAR: usize = 5;
 pub(crate) const ID_LANG: usize = 6;
 pub(crate) const ID_SHELL: usize = 7; // settings panel: replace Explorer with rust-explorer
 pub(crate) const ID_ALL: usize = 8; // "select all / none" on the custom page
-pub(crate) const ID_UPDATE: usize = 9; // "update available" link at the bottom of the step list
 const ID_BACK: usize = 10;
 const ID_EXPRESS: usize = 11;
 const ID_CUSTOM: usize = 12;
@@ -268,11 +267,6 @@ fn explorer_idx() -> Option<usize> {
     PLUGINS.iter().position(|p| p.name == crate::selection::RUST_EXPLORER)
 }
 
-/// "Update available: v0.6.0" at the bottom of the step list.
-pub(crate) fn update_box(_w: f32) -> Box4 {
-    [20.0, WIN_H - 78.0, SIDE_W - 12.0, WIN_H - 56.0]
-}
-
 /// The language drop-down at the right end of the header, and one item of its list.
 pub(crate) fn lang_box(_w: f32) -> Box4 {
     [X1 - 132.0, 19.0, X1, 45.0]
@@ -358,7 +352,6 @@ fn tile_color(name: &str) -> u32 {
         "photoview" => rgb(255, 55, 95),
         "wintools" => rgb(48, 176, 199),
         "debloat" => rgb(100, 210, 255),
-        "purge" => rgb(255, 69, 58),
         _ => rgb(142, 142, 147),
     }
 }
@@ -448,10 +441,6 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         }
         let fg = if cur { TEXT } else if done { lerp(TEXT, DIM, 0.3) } else { DIM };
         ui.text(label, [56.0, y, SIDE_W - 8.0, y + 38.0], 13.5, if cur { 600 } else { 400 }, fg, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    }
-    if let Some(v) = update::NEWER.lock().unwrap().clone() {
-        let t = tf!("Новая версия {} ›", "New version {} ›", ja: "新しいバージョン {} ›", pt: "Nova versão {} ›", zh: "新版本 {} ›", es: "Nueva versión {} ›", de: "Neue Version {} ›", fr: "Nouvelle version {} ›", tr: "Yeni sürüm {} kapıda ›", tw: "新版本 {} ›", v);
-        ui.text(&t, update_box(w), 12.0, 600, if hot(ID_UPDATE) { TEXT } else { ACCENT }, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
     ui.text(&update::current(), [20.0, WIN_H - 48.0, SIDE_W - 12.0, WIN_H - 24.0], 12.0, 400, lerp(DIM, SIDE, 0.25), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     ui.shape([SIDE_W, FOOT_Y, w, FOOT_Y + hair], 0.0, argb(BORDER, 255));
@@ -544,7 +533,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                     ui.shape(r, 0.0, argb(rgb(44, 44, 44), 255));
                 }
                 ui.shape([r[0], r[3] - hair, r[2], r[3]], 0.0, argb(rgb(48, 48, 48), 255));
-                check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], SELECTED[i].load(Relaxed), locked(i));
+                check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], SELECTED[i].load(Relaxed), false);
                 ui.text_in(p.glyph, [X0 + 32.0, mid - 10.0, X0 + 50.0, mid + 10.0], 14.0, 400, tile_color(p.name), DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
                 ui.text(p.name, [NAME_X, r[1], DESC_X - 34.0, r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                 if let Some((_, gb)) = gear.filter(|&(gi, _)| gi == i) {
@@ -760,9 +749,6 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
     if inside(lang_box(w)) {
         return Some(ID_LANG);
     }
-    if update::NEWER.lock().unwrap().is_some() && inside(update_box(w)) {
-        return Some(ID_UPDATE);
-    }
     let n_inst = rows().any(|i| INSTALLED[i].load(Relaxed));
     match PAGE.get() {
         0 => {
@@ -888,11 +874,6 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
     Ok(format!("{done}.{note}"))
 }
 
-/// A purge that has run stays on: unticking it would only delete purge.exe, the apps do not come back.
-fn locked(i: usize) -> bool {
-    PLUGINS[i].name == "purge" && INSTALLED[i].load(Relaxed)
-}
-
 pub(crate) unsafe fn ask(hwnd: HWND, d: Dialog) {
     DIALOG.set(Some(d));
     HOVER.set(None);
@@ -947,9 +928,6 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             open_lang_list(hwnd);
             HOVER.set(None);
             repaint();
-        }
-        (_, ID_UPDATE) => {
-            let _ = Command::new("explorer.exe").arg(format!("{}/latest", update::BASE)).spawn();
         }
         (0, ID_EXPRESS | ID_CUSTOM | ID_SAFE) => {
             INSTALL_MODE.set(id);
@@ -1008,11 +986,9 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
         }
         (1, i) if i >= ID_CHECK => {
             let i = i - ID_CHECK;
-            if !locked(i) {
-                let on = !SELECTED[i].fetch_xor(true, Relaxed);
-                if let Some((other, v)) = linked(PLUGINS[i].name, on) {
-                    PLUGINS.iter().position(|p| p.name == other).inspect(|&o| SELECTED[o].store(v, Relaxed));
-                }
+            let on = !SELECTED[i].fetch_xor(true, Relaxed);
+            if let Some((other, v)) = linked(PLUGINS[i].name, on) {
+                PLUGINS.iter().position(|p| p.name == other).inspect(|&o| SELECTED[o].store(v, Relaxed));
             }
             repaint();
         }
@@ -1040,12 +1016,9 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
                 text.push_str(&format!("\n\n{}: {}", PLUGINS[i].name, PLUGINS[i].warn.get()));
             }
             if !add.is_empty() {
-                text.push_str(t!("\n\nТочка восстановления создаётся, если включена защита системы.", "\n\nA restore point is made if System Protection is on.", ja: "\n\nシステムの保護が有効なら復元ポイントを作成します。", pt: "\n\nUm ponto de restauração é criado se a Proteção do Sistema estiver ativa.", zh: "\n\n如果已开启系统保护，安装前会创建还原点。", es: "\n\nSe crea un punto de restauración si la Protección del sistema está activada.", de: "\n\nEin Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist.", fr: "\n\nUn point de restauration est créé si la protection du système est activée.", tr: "\n\nSistem Koruması açıksa geri yükleme noktası oluşturulur.", tw: "\n\n如果已開啟系統保護，將會建立還原點。"));
+                text.push_str(t!("\n\nБез точки восстановления компоненты, меняющие Windows, не ставятся: включите защиту системы.", "\n\nComponents that change Windows are not installed without a restore point: turn on System Protection first.", pt: "\n\nComponentes que alteram o Windows não são instalados sem um ponto de restauração: ative antes a Proteção do Sistema."));
             }
-            let purge = add.iter().any(|&i| PLUGINS[i].name == "purge");
-            let (title, ok, danger) = if purge {
-                (t!("Удалить приложения навсегда?", "Remove apps for good?", ja: "アプリを完全に削除しますか?", pt: "Remover os apps de vez?", zh: "永久删除应用？", es: "¿Quitar las aplicaciones para siempre?", de: "Apps dauerhaft entfernen?", fr: "Supprimer définitivement les applications ?", tr: "Uygulamalar kalıcı olarak silinsin mi?", tw: "要永久移除應用程式嗎？"), t!("Удалить навсегда", "Remove for good", ja: "完全に削除", pt: "Remover de vez", zh: "永久删除", es: "Quitar para siempre", de: "Dauerhaft entfernen", fr: "Supprimer définitivement", tr: "Kalıcı olarak sil", tw: "永久移除"), true)
-            } else if add.is_empty() {
+            let (title, ok, danger) = if add.is_empty() {
                 (t!("Удалить выбранное?", "Remove the selected?", ja: "選択したものを削除しますか?", pt: "Remover os selecionados?", zh: "移除所选项目？", es: "¿Quitar lo seleccionado?", de: "Auswahl entfernen?", fr: "Supprimer les éléments sélectionnés ?", tr: "Seçilenler kaldırılsın mı?", tw: "要移除選取的項目嗎？"), t!("Удалить", "Remove", ja: "削除", pt: "Remover", zh: "移除", es: "Quitar", de: "Entfernen", fr: "Supprimer", tr: "Kaldır", tw: "移除"), true)
             } else if rm.is_empty() {
                 (t!("Установить выбранное?", "Install the selected?", ja: "選択したものをインストールしますか?", pt: "Instalar os selecionados?", zh: "安装所选项目？", es: "¿Instalar lo seleccionado?", de: "Auswahl installieren?", fr: "Installer les éléments sélectionnés ?", tr: "Seçilenler yüklensin mi?", tw: "要安裝選取的項目嗎？"), t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치"), false)

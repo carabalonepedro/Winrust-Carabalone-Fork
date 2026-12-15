@@ -33,8 +33,8 @@ pub(crate) unsafe fn announce() {
 }
 
 pub(crate) fn hide_onedrive() -> bool {
-    // topbar.cfg sits next to the exe (the launcher writes it); no file or no line = OneDrive hidden
-    std::env::current_exe().ok().and_then(|e| std::fs::read_to_string(e.with_file_name("topbar.cfg")).ok()).is_none_or(|c| !c.contains("hide_onedrive=0"))
+    // topbar.cfg sits next to the exe (the launcher writes it); no file or no line = OneDrive shown
+    std::env::current_exe().ok().and_then(|e| std::fs::read_to_string(e.with_file_name("topbar.cfg")).ok()).is_some_and(|c| c.contains("hide_onedrive=1"))
 }
 
 /// Explorer's volume, network and power icons ({7820AE73/74/75-23E3-4229-82C1-E41CB67D5B9C}): the bar draws those itself.

@@ -186,7 +186,7 @@ fn follow_bin(list: HWND) {
         unsafe { desk_alpha::request_render(list) };
     }
 }
-struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
+struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool, cloud: bool } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
 
 /// Back / forward trail of visited folders (one for the whole window, not per tab).
 #[derive(Default)]
@@ -234,7 +234,7 @@ const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
 
 fn row(name: String, m: Option<&fs::Metadata>) -> Row {
-    Row { name, dir: m.is_some_and(|m| m.is_dir()), size: m.map_or(0, |m| m.len()), time: m.map_or(0, |m| m.last_write_time()), icon: -1, thumb: -2, hdr: false }
+    Row { name, dir: m.is_some_and(|m| m.is_dir()), size: m.map_or(0, |m| m.len()), time: m.map_or(0, |m| m.last_write_time()), icon: -1, thumb: -2, hdr: false, cloud: m.is_some_and(|m| !m.is_dir() && preview::remote(m)) }
 }
 
 /// Folders first (unless "Folders first" is off in the folder's menu, #162); inside each group by the column (0 name, 1 size, 2 modified), ties by name.
@@ -317,7 +317,7 @@ fn add_headers(rows: &mut Vec<Row>) {
         let b = bucket(r.time);
         if b != last {
             last = b;
-            out.push(Row { name: format!("?{}", bucket_name(b as usize)), dir: false, size: 0, time: 0, icon: -1, thumb: -1, hdr: true });
+            out.push(Row { name: format!("?{}", bucket_name(b as usize)), dir: false, size: 0, time: 0, icon: -1, thumb: -1, hdr: true, cloud: false });
         }
         out.push(r);
     }
@@ -419,6 +419,7 @@ const MENU_TERM: u32 = 0x9006;
 const MENU_CODE: u32 = 0x9007;
 const MENU_CMD_ADMIN: u32 = 0x9008;
 const MENU_PS_ADMIN: u32 = 0x9009;
+const MENU_WSL: u32 = 0x900A;
 
 /// True while the window shows the inside of a .zip: read-only, its rows are no files on disk.
 fn in_zip() -> bool { zipx::split_zip(&cur_dir()).is_some() }
@@ -578,13 +579,25 @@ fn code() -> Option<PathBuf> {
 fn term_label() -> &'static str { t!("Открыть в Терминале", "Open in Terminal", ja: "ターミナルで開く", pt: "Abrir no Terminal", zh: "在终端中打开", es: "Abrir en Terminal", de: "In Terminal öffnen", fr: "Ouvrir dans le terminal", tr: "Terminal'de aç", tw: "在終端機中開啟") }
 fn code_label() -> &'static str { t!("Открыть в VS Code", "Open in VS Code", ja: "VS Code で開く", pt: "Abrir no VS Code", zh: "在 VS Code 中打开", es: "Abrir en VS Code", de: "In VS Code öffnen", fr: "Ouvrir dans VS Code", tr: "VS Code'da aç", tw: "在 VS Code 中開啟") }
 
+fn wsl_label() -> &'static str { t!("Открыть в Linux (WSL)", "Open in Linux (WSL)", pt: "Abrir no Linux (WSL)", es: "Abrir en Linux (WSL)") }
+
+fn open_wsl(dir: &Path) { let _ = winrust_common::wsl::open_shell(dir); }
+
 fn open_term(dir: &Path) {
+    // a Linux folder opens in its own distribution, not in PowerShell on a network path
+    if winrust_common::wsl::split(dir).is_some() { return open_wsl(dir); }
     // "-d ." and not the path: wt reads a ";" in it as the next command
     if let Some(exe) = wt() { let _ = std::process::Command::new(exe).args(["-d", "."]).current_dir(dir).spawn(); }
 }
 
 fn open_code(what: &Path) {
-    if let Some(exe) = code() { let _ = std::process::Command::new(exe).arg(what).spawn(); }
+    let Some(exe) = code() else { return };
+    let mut c = std::process::Command::new(exe);
+    match winrust_common::wsl::vscode_uri(what) {
+        Some(uri) => c.arg(if what.is_dir() { "--folder-uri" } else { "--file-uri" }).arg(uri), // runs on the Linux side
+        None => c.arg(what),
+    };
+    let _ = c.spawn();
 }
 
 /// The shell menu for the selection, with our "Compress to ZIP" / "Extract here" on top.
@@ -597,6 +610,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     if code().is_some() && paths.len() == 1 { extra.insert(1, (MENU_CODE, code_label())); }
     if wt().is_some() { extra.insert(1, (MENU_TERM, term_label())); }
     let here = match paths { [p] if p.is_dir() => p.as_path(), _ => dir };
+    if console_dir(here) && winrust_common::wsl::available() { extra.insert(1, (MENU_WSL, wsl_label())); }
     if console_dir(here) { extra.splice(1..1, [(MENU_CMD_ADMIN, cmd_admin_label()), (MENU_PS_ADMIN, ps_admin_label())]); }
     if paths.iter().all(|p| p.is_file() && jobs::is_archive(p)) {
         extra.insert(0, (MENU_EXTRACT, t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處")));
@@ -610,6 +624,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     match picked {
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
         Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(here),
+        Ok(sh::MenuChoice::Custom(MENU_WSL)) => open_wsl(here),
         Ok(sh::MenuChoice::Custom(MENU_CMD_ADMIN)) => open_admin(h, here, false),
         Ok(sh::MenuChoice::Custom(MENU_PS_ADMIN)) => open_admin(h, here, true),
         Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(&paths[0]),
@@ -678,6 +693,22 @@ fn desktop_row_spacing(height: i32, desired: i32) -> i32 {
     let rows = (height + desired - 1) / desired;
     let fitted = height / rows;
     if fitted * 5 >= desired * 4 { fitted } else { desired }
+}
+/// A grid row of a folder window: the picture, then two lines of name (the list shows two before it cuts one), so a long
+/// name does not run under the icons of the next row.
+fn grid_row_height(list: HWND) -> i32 {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW};
+    let line = unsafe {
+        let dc = GetDC(list);
+        let font = SendMessageW(list, WM_GETFONT, 0, 0);
+        let old = if font != 0 { SelectObject(dc, font as _) } else { ptr::null_mut() };
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        let ok = GetTextMetricsW(dc, &mut tm) != 0;
+        if !old.is_null() { SelectObject(dc, old); }
+        ReleaseDC(list, dc);
+        if ok { tm.tmHeight + tm.tmExternalLeading } else { ui::sc(18) }
+    };
+    THUMB + 2 * line + ui::sc(16)
 }
 fn set_desktop_spacing(list: HWND) -> bool {
     let scale = desktop_scale() as i32;
@@ -762,6 +793,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(m, 33, "\u{E7EF}", cmd_admin_label(), false);
         menu::item(m, 34, "\u{E7EF}", ps_admin_label(), false);
         if wt().is_some() { menu::item(m, 18, "\u{E756}", term_label(), false); }
+        if winrust_common::wsl::available() { menu::item(m, 37, "\u{E756}", wsl_label(), false); }
         if code().is_some() { menu::item(m, 19, "\u{E943}", code_label(), false); }
     }
     menu::sep(m);
@@ -830,6 +862,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         14 => flip_marker(&mixed_marker()),
         15 => flip_marker(&preview::off_marker()),
         18 => open_term(&dir),
+        37 => open_wsl(&dir),
         19 => open_code(&dir),
         32 => flip_marker(&single_marker()),
         40..=43 => { // keep saved icon positions, mapped to the new grid
@@ -1114,13 +1147,13 @@ fn label(dir: &PathBuf) -> String {
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
     if this_pc(dir) { return Some(ui::drive_rows()); }
     if sh::is_portable(dir) {
-        let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
+        let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, cloud: false }).collect();
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
         return Some(rows);
     }
     if !desk() {
         if let Some((arc, inner)) = zipx::split_zip(dir) { // inside a .zip: its entries are the rows
-            let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).ok()?.into_iter().map(|i| Row { name: i.name, dir: i.dir, size: i.size, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false }).collect();
+            let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).ok()?.into_iter().map(|i| Row { name: i.name, dir: i.dir, size: i.size, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false, cloud: false }).collect();
             sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
             add_headers(&mut rows);
             return Some(rows);
@@ -1129,7 +1162,7 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
     let mut dirs = vec![dir.clone()];
     if desk() { dirs.extend(sh::desktop_dirs().into_iter().skip(1)); }
     // the desktop shows the Recycle Bin like Explorer's (#219): a row named by its shell address, opened by Explorer
-    let mut rows = if desk() { vec![Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }] } else { vec![] };
+    let mut rows = if desk() { vec![Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, cloud: false }] } else { vec![] };
     for (n, d) in dirs.iter().enumerate() {
         let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
         for e in rd.flatten() {
@@ -1327,13 +1360,12 @@ fn reset_thumbs() {
 
 /// Bytes under `p`, not following junctions or symlinks (they point elsewhere, often back up the tree); stops when `stale`.
 fn tree_size(p: &std::path::Path, stale: &dyn Fn() -> bool) -> u64 {
-    const REPARSE: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
     let Ok(rd) = fs::read_dir(p) else { return 0 };
     let mut n = 0;
     for e in rd.flatten() {
         if stale() { return n; }
         let Ok(m) = e.metadata() else { continue };
-        if m.file_attributes() & REPARSE != 0 { continue; }
+        if m.is_symlink() { continue; } // a junction too; a OneDrive folder is also a reparse point, but no link
         n += if m.is_dir() { tree_size(&e.path(), stale) } else { m.len() };
     }
     n
@@ -2817,7 +2849,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     SetTimer(h, 11, 1500, None); // refresh_if_changed
                     let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-                    put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
+                    put(list, LVM_SETICONSPACING, 0, ((grid_row_height(list) as isize) << 16) | (THUMB as isize + 24));
                     let _ = TX.set(sh::start_thumbs(h as isize));
                     ST.with_borrow_mut(|st| st.himl = himl as isize);
                     // the same columns, in the same order, as Explorer's details view
@@ -3032,7 +3064,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if it.mask & LVIF_TEXT != 0 && it.cchTextMax > 0 {
                                 let s = if drives { ui::drive_text(&r.name, it.iSubItem) }
                                     else if r.hdr { if it.iSubItem == 0 { r.name[1..].to_string() } else { String::new() } }
-                                    else { match it.iSubItem { 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 => type_text(&r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
+                                    else { match it.iSubItem { 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 if r.cloud => format!("{} ({})", type_text(&r.name, r.dir), t!("в облаке", "online only", pt: "só na nuvem", es: "solo en línea")), 2 => type_text(&r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
                                 let u: Vec<u16> = s.encode_utf16().take(it.cchTextMax as usize - 1).collect();
                                 ptr::copy_nonoverlapping(u.as_ptr(), it.pszText, u.len());
                                 *it.pszText.add(u.len()) = 0;
@@ -3609,7 +3641,7 @@ mod tests {
 
     use super::*;
 
-    fn r(name: &str, dir: bool, size: u64, time: u64) -> Row { Row { name: name.into(), dir, size, time, icon: -1, thumb: -2 , hdr: false } }
+    fn r(name: &str, dir: bool, size: u64, time: u64) -> Row { Row { name: name.into(), dir, size, time, icon: -1, thumb: -2 , hdr: false, cloud: false } }
     fn names(v: &[Row]) -> Vec<&str> { v.iter().map(|r| r.name.as_str()).collect() }
 
     /// A folder name full of what cmd and PowerShell treat as code: both consoles must land in it and run nothing else.

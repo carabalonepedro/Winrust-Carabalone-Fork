@@ -3,11 +3,11 @@
 // debloat --undo               put every value and service back exactly as it was
 // debloat <cmd> <group>        the same for one optional group, each with its own undo file (rtaskmgr's Speed page uses them):
 //   updaters   third-party updater services and tasks off, one weekly `winget upgrade --all` task instead (browsers keep theirs)
-//   defender   Defender exclusions for build caches and game libraries (opt-in: those folders are no longer scanned)
+//   defender   Defender exclusions: this fork only takes them back (--undo, --status)
 //   ntfs       NTFS stops updating last-access times and creating 8.3 short names (after a reboot)
 //   dns        ad and tracker domains blocked in the hosts file
 //   background Store apps kept out of the background, no peer-to-peer update sharing, startup apps without Explorer's delay
-//   vbs        virtualization-based security and memory integrity off (opt-in: faster games, weaker protection; after a reboot)
+//   vbs        virtualization-based security off: this fork only turns it back on (--undo, --status)
 // debloat --status <group>     prints on/off; exit code 0 = applied (its undo file exists)
 //
 // Only reversible things. Not touched on purpose: Windows Update, Print Spooler, Xbox/Game services, SysMain, installed apps,
@@ -100,8 +100,6 @@ const UPD_TASKS: &[&str] = &[
     r"\Opera GX scheduled Autoupdate",
     r"\Opera scheduled assistant Autoupdate",
     r"\AppleSoftwareUpdate",
-    r"\OneDrive Standalone Update Task",
-    r"\OneDrive Reporting Task",
     r"\ZoomUpdateTask",
 ];
 
@@ -736,6 +734,11 @@ fn main() {
         },
     };
     let has = |f: &str| args.iter().any(|a| a == f);
+    // this fork only takes these two back (an official install may have applied them): no weaker protection for speed
+    if matches!(group, Group::Defender | Group::Vbs) && !has("--status") && !has("--undo") {
+        eprintln!("{}", t!("в этой сборке доступны только --undo и --status", "only --undo and --status are available in this build", pt: "nesta versão só --undo e --status estão disponíveis"));
+        std::process::exit(2);
+    }
     let r = if has("--status") {
         let on = undo_path(group).is_file();
         println!("{}", if on { t!("включено", "on", ja: "オン", pt: "ligado", zh: "开", es: "activado", de: "an", fr: "activé", tr: "açık", tw: "開啟") } else { t!("выключено", "off", ja: "オフ", pt: "desligado", zh: "关", es: "desactivado", de: "aus", fr: "désactivé", tr: "kapalı", tw: "關閉") });

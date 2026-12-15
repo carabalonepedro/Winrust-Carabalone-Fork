@@ -7,5 +7,5 @@ publish = false
 
 # The owner's release signing tool (release.ps1 runs it). Not part of the installer or its payload.
 [dependencies]
-ed25519-dalek = "2.1.1"
+ed25519-dalek = "3.0.0"
 getrandom = "0.2.15"

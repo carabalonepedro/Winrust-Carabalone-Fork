@@ -1,0 +1,107 @@
+# WinRust: fork local modificado
+
+Base: [Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.3 (commit `544e8c9`), licença MIT OR Apache-2.0. Os arquivos de licença
+e os créditos originais continuam aqui. Este fork não é do autor original nem tem o apoio dele: não peça suporte lá por esta versão.
+
+## O que mudou
+
+| Assunto | Original | Neste fork |
+|---|---|---|
+| Atualização automática | Tarefa diária como SYSTEM baixa e instala sozinha | Removida. Atualizar = compilar e instalar de novo |
+| Ponto de restauração | Se falhasse, a instalação seguia | Conferido na lista do Windows. Sem ele, componentes que alteram o Windows não são instalados |
+| `purge` (remoção irreversível de apps) | Incluído | Removido |
+| Exclusões do Defender e desligar VBS | Opcionais | Não podem mais ser ligadas. Desfazer continua funcionando |
+| Tela preta ao sair ou desinstalar (#498) | `ShellAppRuntime.exe` ficava dono da área de trabalho | É encerrado antes de o Explorer voltar |
+| `curve25519-dalek` (RUSTSEC-2026-0620) | 4.1.3 | Atualizado com `ed25519-dalek` 3 |
+| Ícone do OneDrive | Escondido por padrão | Visível por padrão |
+| OneDrive no explorador | Uma conta; pastas contavam 0 bytes | Todas as contas; tamanho certo; "só na nuvem" na coluna Tipo |
+| OneDrive em debloat, "atualizador único" e perfil Jogo | Atualização desligada, sincronização fechada | Não é mais tocado |
+| WSL | Distros no painel lateral | Também: "Abrir no Linux (WSL)", terminal na própria distro, VS Code no lado Linux, `wsl` no Executar |
+| IA | Nada | `winrust-mcp`, abaixo |
+
+## winrust-mcp: ponte local para IA
+
+Servidor MCP por stdin/stdout, só de leitura. Não é instalado pelo WinRust: só roda quando o cliente de IA o inicia.
+Ferramentas: `roots`, `list_dir`, `read_file`, `find_files`, `search_text`, `disk_usage`, `request_access`.
+
+**Velocidade.** `find_files` usa o índice do WinRust (componente rust-search) quando ele está instalado; sem ele, percorre as pastas.
+`search_text` lê em paralelo. As duas pulam `node_modules`, `target`, `venv` e `__pycache__`, a menos que a busca comece dentro de uma delas.
+
+**Pastas.** Nada é visível até você indicar com `--root`. São recusados: a unidade inteira, a pasta inteira do usuário, pastas do sistema,
+rede e caminhos de dispositivo. Dentro de uma pasta liberada continuam escondidos: nomes que começam com ponto (`.ssh`, `.env`, `.git`),
+`AppData`, Cofre Pessoal, chaves, certificados, cofres de senha, nomes com credential/secret/password/senha, e links que saem da pasta.
+A lista é por **nome**: um segredo dentro de um arquivo de nome comum será lido. Libere só pastas de projeto.
+
+**Pedir outra pasta.** Com `request_access`, a IA pede mais uma pasta e o Windows mostra uma janela com o caminho e o motivo. Só o usuário
+responde, e "Não" é o padrão. A IA continua trabalhando enquanto isso. O "Sim" vale até a sessão acabar e não é gravado. Há no máximo uma
+janela por vez e cinco por sessão, e uma pasta negada não é pedida de novo. Pastas protegidas são recusadas sem perguntar. No WSL a janela é
+mostrada pela versão Windows, indicada em `--approver`.
+
+**Processo.**
+
+| | Windows | Linux / WSL |
+|---|---|---|
+| Rede | O programa não tem código de rede (só importa kernel32, user32, ntdll, bcryptprimitives) | Sockets bloqueados pelo kernel (seccomp) |
+| Iniciar programas | Bloqueado pelo Windows | Bloqueado pelo kernel |
+| Ler fora das pastas | Bloqueado pelo programa | Bloqueado pelo programa e pelo kernel (Landlock) |
+| Gravar | Não existe ferramenta para isso | Bloqueado pelo kernel |
+
+Se o bloqueio não puder ser ativado, o servidor não inicia. Confira na sua máquina com `winrust-mcp --self-test --root <pasta>`.
+
+**O que isto não cobre.** O texto lido é entregue ao cliente de IA, que o envia ao provedor do modelo. E a ponte limita só a si mesma: as outras
+ferramentas do cliente (terminal, edição) seguem as permissões dele.
+
+**OneDrive.** Pastas do OneDrive podem ser `--root`. Arquivos que estão só na nuvem aparecem com `cloud_only` e nunca são baixados.
+
+### Configurar no Claude Code
+
+Windows:
+
+```powershell
+claude mcp add winrust -- C:\caminho\winrust-mcp.exe --root C:\caminho\do\projeto
+```
+
+Claude rodando dentro do WSL (copie `winrust-mcp-linux` para `~/.local/bin/winrust-mcp` e dê `chmod +x`):
+
+```bash
+claude mcp add winrust -- ~/.local/bin/winrust-mcp --approver /mnt/c/caminho/winrust-mcp.exe --root ~/projeto
+```
+
+Claude rodando no Windows, lendo um projeto do WSL:
+
+```powershell
+claude mcp add winrust-wsl -- wsl.exe -d Ubuntu -e /home/USUARIO/.local/bin/winrust-mcp --approver /mnt/c/caminho/winrust-mcp.exe --root /home/USUARIO/projeto
+```
+
+Cada lado serve só os próprios arquivos: a versão Linux recusa `/mnt/c` e a versão Windows recusa `\\wsl.localhost`.
+
+## Compilar
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+```
+
+```powershell
+cargo build --release -p winrust-mcp
+```
+
+```powershell
+rustup target add x86_64-unknown-linux-musl
+```
+
+```powershell
+$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld'; cargo build --release -p winrust-mcp --target x86_64-unknown-linux-musl
+```
+
+Use um caminho curto (por exemplo `C:\src\WinRust`): o linker da Microsoft falha em caminhos muito longos.
+
+## Limites
+
+O executável não tem assinatura digital: SmartScreen e antivírus podem alertar. Teste primeiro em uma máquina virtual.
+
+## Correções de 14/12 (depois da primeira instalação)
+
+- **Área de trabalho caindo em loop:** o painel `rust-explorer --desktop` fechava com "RefCell already mutably borrowed" a cada ~9 s. Pedir um ícone ao shell durante o desenho processa mensagens, e um `WM_PAINT` chegava no meio. Agora o que chega durante o desenho é anotado e feito ao fim dele.
+- **DoSvc: Acesso negado:** o Windows protege esse serviço até de administradores. Agora uma recusa deixa o serviço como está, sem aviso, e não sobra backup de uma mudança que não aconteceu.
+- **Menu da barra cortando texto em português:** a largura agora acompanha o item mais longo, com o atalho.
+- **Nomes sobrepostos na grade de pastas:** a altura da linha agora comporta duas linhas de nome.

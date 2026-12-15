@@ -113,7 +113,31 @@ fn write_service_start(name: &str, start: u32) -> Result<(), String> {
 
 fn apply_service_setting(name: &str, start: u32) -> Result<(), String> {
     let key = svc_key(name);
-    let changed = backup_and_set((&key, "Start"), (RX_STATE, name), start, trim_read, |address, value| {
+    let state_name = format!("{name}State");
+    let fresh = trim_read((RX_STATE, name))?.is_none() && trim_read((RX_STATE, &state_name))?.is_none();
+    let before = trim_read((&key, "Start"))?;
+    let result = change_service_setting(name, &key, start);
+    // Windows protects some services (DoSvc) even from administrators: when the change did not happen, nothing is owed
+    // back, so a backup made just now goes, and a refused service is left as it is without a warning.
+    if result.is_err() && trim_read((&key, "Start"))? == before {
+        if fresh {
+            remove_dword((RX_STATE, name))?;
+            remove_dword((RX_STATE, &state_name))?;
+        }
+        if result.as_ref().is_err_and(|e| refused(e)) {
+            return Ok(());
+        }
+    }
+    result
+}
+
+/// The error of a change Windows refused ("Access is denied", os error 5).
+fn refused(e: &str) -> bool {
+    e.contains("(os error 5)")
+}
+
+fn change_service_setting(name: &str, key: &str, start: u32) -> Result<(), String> {
+    let changed = backup_and_set((key, "Start"), (RX_STATE, name), start, trim_read, |address, value| {
         if address.0 == RX_STATE {
             return trim_write(address, value);
         }

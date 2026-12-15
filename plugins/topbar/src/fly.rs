@@ -1129,7 +1129,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Cal => (330, CAL_H + REM_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (560, start_h()),
-        Kind::Menu => (MW, menu_rows().1),
+        Kind::Menu => (MENU_W.get(), menu_rows().1),
     }
 }
 
@@ -1499,7 +1499,36 @@ thread_local! {
     static MCLOSE: RefCell<Option<Pick>> = const { RefCell::new(None) }; // gets the index of a closable row whose × was clicked
     static MKEYS: RefCell<(String, Vec<&'static str>)> = const { RefCell::new((String::new(), Vec::new())) };
 }
-const MW: i32 = 272; // menu width
+const MW: i32 = 272; // narrowest menu width
+thread_local! { static MENU_W: Cell<i32> = const { Cell::new(MW) }; } // the open menu's width: its longest row fits
+
+/// Width of `s` in the menu's font, in unscaled units.
+fn text_w(s: &str, px: i32, weight: i32) -> i32 {
+    if s.is_empty() { return 0; }
+    unsafe {
+        let dc = GetDC(null_mut());
+        let f = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+        let old = SelectObject(dc, f);
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut sz);
+        SelectObject(dc, old);
+        DeleteObject(f);
+        ReleaseDC(null_mut(), dc);
+        sz.cx
+    }
+}
+
+/// Room for a shortcut hint at the right of a row.
+fn hint_room(hint: &str) -> i32 {
+    if hint.is_empty() { 0 } else { text_w(hint, 12, 400) + 16 }
+}
+
+/// Wide enough for every label with its hint (translations are longer than the English), within reason.
+fn menu_width(items: &[MItem]) -> i32 {
+    let row = |it: &MItem| 14 + if it.icon.is_null() { 0 } else { 26 } + text_w(&it.label, 13, 400) + hint_room(&it.hint) + 18 + 34 + 14;
+    items.iter().map(row).max().unwrap_or(0).clamp(MW, 460)
+}
 const MROW: i32 = 38;
 const MHEAD_H: i32 = 58;
 
@@ -1509,12 +1538,13 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     if is_open(Kind::Menu) {
         close_now();
     }
+    MENU_W.set(menu_width(&items));
     MITEMS.set(items);
     MHEAD.set(head);
     MPICK.set(Some(Box::new(pick)));
     MCLOSE.set(None);
     MKEYS.set((String::new(), Vec::new()));
-    MENU_X.set(if vert() { cx } else { cx - sc(MW) / 2 }); // along a side bar it holds the anchor y
+    MENU_X.set(if vert() { cx } else { cx - sc(MENU_W.get()) / 2 }); // along a side bar it holds the anchor y
     toggle(Kind::Menu);
 }
 
@@ -2807,7 +2837,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         text(dc, &it.hint, RECT { left: lx, right: rx, ..*rc }, mix(pal().dim, pal().bg, 0.25), DT_RIGHT);
                     }
                     SelectObject(dc, f_txt);
-                    text(dc, &it.label, RECT { left: lx, right: rx - match it.hint.chars().count() { 0 => 0, 1..=2 => sc(20), _ => sc(96) }, ..*rc }, if it.on { pal().accent } else { col }, DT_LEFT);
+                    text(dc, &it.label, RECT { left: lx, right: rx - sc(hint_room(&it.hint)), ..*rc }, if it.on { pal().accent } else { col }, DT_LEFT);
                 }
             });
         }
