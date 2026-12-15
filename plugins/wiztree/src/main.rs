@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::*},
 };
 
 const WM_DONE: u32 = WM_APP + 1; // lparam = Box<Result<Tree, String>>
@@ -235,7 +235,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         match msg {
             WM_CREATE => {
-                let dpi = GetDpiForSystem() as i32;
+                let dpi = winrust_common::window_dpi(hwnd) as i32;
                 let f = CreateFontW(-(15 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
                 0
@@ -245,6 +245,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ERASEBKGND => 1,
+            0x02E0 => {
+                // WM_DPICHANGED: moved to a monitor with another scale; the font is made again at it
+                let dpi = winrust_common::dpi_changed(hwnd, wp, lp) as i32;
+                let f = CreateFontW(-(15 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
+                let old = APP.with_borrow_mut(|a| {
+                    let old = a.font;
+                    (a.dpi, a.font) = (dpi, f as isize);
+                    old
+                });
+                DeleteObject(old as _);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_DONE => {
                 match *Box::from_raw(lp as *mut Result<Tree, String>) {
                     Ok(t) => APP.with_borrow_mut(|a| {
@@ -393,7 +406,7 @@ fn main() {
             ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe).as_ptr(), wide(&format!("{mode} --elevated")).as_ptr(), null(), SW_SHOWNORMAL);
             return;
         }
-        SetProcessDPIAware();
+        winrust_common::dpi_per_monitor();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustDisk"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);

@@ -44,20 +44,25 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Fundo do pedido de confirmação (UAC)
 - **Pedido:** quando o UAC pede confirmação, o fundo fica todo preto. No Windows, a tela atrás fica escurecida e translúcida.
-- **Por que acontece:** o UAC mostra o pedido numa área de trabalho separada (a "área de trabalho segura"). O fundo é uma foto da tela que o Windows tira antes de trocar. Sem o Explorer como shell, essa foto parece sair preta. Falta descobrir por quê.
-- **Onde olhar:** se a barra ou o papel de parede do WinRust usam camadas que a captura não pega, e o valor `PromptOnSecureDesktop` (desligar resolve o fundo, mas tira a proteção da área segura; não é a solução).
+- **O que se descobriu:**
+  - Uma captura da tela sem as janelas em camada não sai preta, então a hipótese das camadas caiu.
+  - Desde o Windows 8, segundo relatos, o fundo do UAC é o **papel de parede** escurecido, não uma foto da tela.
+  - No PC, o papel de parede está registrado, mas o tipo de fundo é **apresentação de slides** (`BackgroundType = 2`) e a cor de fundo é preta (`0 0 0`). O WinRust não mexe nisso.
+- **Teste para confirmar (o usuário faz):** em Configurações > Personalização > Plano de fundo, trocar para "Imagem" e abrir algo como administrador. Se o fundo do UAC aparecer, a causa é a apresentação. Aí a correção é escolher um fundo fixo ou ajustar a cor de fundo.
+- **Não é solução:** desligar `PromptOnSecureDesktop` tira a proteção da área segura.
 
 ### Menu Iniciar como hub
-- **Pedido:** um Iniciar organizado como o do Windows 11, com seções (fixados, recomendados, todos os apps) e não só uma lista simples.
-- **Código:** a janela do Iniciar fica em `plugins/topbar/src/fly.rs` (`Kind::Start`).
+- **Feito:** sem nada digitado, o Iniciar mostra **Fixados** em grade (6 × 2, a rolagem troca a página) e **Recomendados** (os 6 arquivos abertos por último, da pasta Recentes, com "há 5 min"). O botão **Todos os apps ›** leva à lista de todos os apps em ordem, com a loja de mods e "‹ Voltar". Ao digitar, a busca funciona como antes. Se "Mostrar itens abertos recentemente" estiver desligado no Windows, os Recomendados não aparecem.
+- **Falta ver na tela.**
 
 ### Escala e nitidez em todos os apps
-- **Feito:** o texto está em DirectWrite (`common/src/text.rs`) e os cantos estão lisos.
-- **Falta:**
-  - **DPI por monitor.** Os apps chamam `SetProcessDPIAware` (DPI do sistema), então ficam borrados ao mover entre monitores com escalas diferentes. O certo é `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` e tratar `WM_DPICHANGED` em cada janela.
-  - **Listas e caixas do próprio Windows** (a lista de arquivos do explorador, por exemplo) ainda desenham com GDI. Elas ficam nítidas com o DPI por monitor, mas não com DirectWrite.
-  - **Rótulos da área de trabalho** usam GDI+ com `AntiAliasGridFit`; podem passar para `text::draw_text`.
-  - **Design dos apps:** revisão visual de cada app (espaçamentos, ícones, estados de hover), pedida junto.
+- **Feito:**
+  - O texto está em DirectWrite (`common/src/text.rs`) e os cantos estão lisos.
+  - Configurações, Fotos e WizTree seguem a escala de cada monitor: `winrust_common::dpi_per_monitor` e `dpi_changed` refazem as fontes e o tamanho ao mudar de monitor.
+- **Falta, só com mais de um monitor de escalas diferentes** (o PC tem um só, 1920×1080 a 100 %):
+  - A barra, o gerenciador de tarefas, o wintools e o instalador ainda usam a escala do sistema.
+  - Na barra, cada monitor tem a sua barra, mas a escala é uma só para todas.
+- **Rótulos da área de trabalho:** usam GDI+ suavizado numa camada transparente. Passar para DirectWrite exige tratar o canal de transparência; fica para a revisão de design.
 
 ### Revisão de design (depois de implementar tudo)
 - **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.

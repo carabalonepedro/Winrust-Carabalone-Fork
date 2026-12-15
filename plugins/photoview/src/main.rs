@@ -16,7 +16,6 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        HiDpi::GetDpiForSystem,
         Input::KeyboardAndMouse::*,
         Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, FOF_ALLOWUNDO, FO_DELETE, HDROP, SHFileOperationW, SHFILEOPSTRUCTW},
         WindowsAndMessaging::*,
@@ -191,7 +190,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         };
         match msg {
             WM_CREATE => {
-                let dpi = GetDpiForSystem() as i32;
+                let dpi = winrust_common::window_dpi(hwnd) as i32;
                 let f = CreateFontW(-(18 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
                 DragAcceptFiles(hwnd, 1);
@@ -202,6 +201,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ERASEBKGND => 1,
+            0x02E0 => {
+                // WM_DPICHANGED: moved to a monitor with another scale; the font is made again at it
+                let dpi = winrust_common::dpi_changed(hwnd, wp, lp) as i32;
+                let f = CreateFontW(-(18 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
+                let old = APP.with_borrow_mut(|a| {
+                    let old = a.font;
+                    (a.dpi, a.font) = (dpi, f as isize);
+                    old
+                });
+                DeleteObject(old as _);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_SIZE => {
                 InvalidateRect(hwnd, null(), 0);
                 title(hwnd); // a fitted picture changes its zoom with the window
@@ -317,7 +329,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 fn main() {
     unsafe {
         decode::com_init();
-        SetProcessDPIAware();
+        winrust_common::dpi_per_monitor();
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustPhoto"));
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);

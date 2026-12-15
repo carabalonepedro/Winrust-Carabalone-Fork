@@ -45,7 +45,9 @@ enum Act {
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,   // the on-screen keyboard button in the Start search field
-    Store,      // the mod store banner, always at the top of Start
+    Store,      // the mod store banner, at the top of Start's app list
+    AllApps,    // Start: "All apps ›" on the hub, "‹ Back" on the list of every app
+    Recent(usize), // Start's Recommended: a file opened lately
 }
 
 /// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
@@ -212,15 +214,46 @@ pub unsafe fn clear_icons() {
         }
     }
 }
-/// The app list starts under the store banner, or in its place (#352).
-fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
+// Start with nothing typed is a hub, as Windows 11's: the pinned apps in a grid, then Recommended (the files opened
+// lately), and "All apps ›" for the list of every app. Typing searches, in the list, as before.
+const PIN_COLS: usize = 6;
+const PIN_ROWS: usize = 2;
+const PIN_W: i32 = 84;
+const PIN_H: i32 = 80;
+const PIN_Y: i32 = 100;
+const REC_Y: i32 = 304;
+const REC_H: i32 = 52;
+
+/// The hub: Start open with nothing typed and not switched to All apps.
+fn hub() -> bool {
+    VIEW.get() == 0 && QUERY.with_borrow(|q| q.is_empty())
+}
+fn all_apps() -> bool {
+    VIEW.get() == 1 && QUERY.with_borrow(|q| q.is_empty())
+}
+fn pin_count() -> usize {
+    PINNED.lock().unwrap().len()
+}
+/// Rows of Recommended (two files each) that fit above the power buttons.
+fn rec_rows() -> usize {
+    ((start_h() - START_FOOT - REC_Y) / REC_H).clamp(0, 3) as usize
+}
+/// The mod store banner: over the search results and the list of every app, not on the hub.
+fn store_y() -> Option<i32> {
+    if crate::opt(crate::Opt::NoStore) != 0 || hub() { None } else if all_apps() { Some(100) } else { Some(66) }
+}
+/// The app list starts under the store banner, or in its place (#352); All apps has its title row above both.
+fn list_y() -> i32 {
+    let title = if all_apps() { 34 } else { 0 };
+    title + if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 }
+}
 /// Start's height below its app list: the gap and the power buttons.
 const START_FOOT: i32 = 112;
 /// Start's height in logical px: 640, less when that does not fit next to the bar. On 1600x1200 at 175 % (or a bigger
 /// scale) the panel began above the top of the screen and the search field was gone (#474). Never under three rows.
 fn start_h() -> i32 {
     let room = (unsafe { pop_room() } as f32 / SCALE.get()) as i32;
-    room.min(640).max(list_y() + 40 * 3 + START_FOOT)
+    room.min(640).max(162 + 40 * 3 + START_FOOT)
 }
 /// App rows that fit in Start.
 fn start_rows() -> usize {
@@ -251,8 +284,10 @@ thread_local! {
     static QUERY_GEN: Cell<u64> = const { Cell::new(0) };
     static PINNED_GEN: Cell<u64> = const { Cell::new(0) };
     static OPEN_GROUP_GEN: Cell<u64> = const { Cell::new(0) };
-    static FILTER_CACHE: RefCell<Option<((u64, u64, u64, u64), Vec<usize>)>> = const { RefCell::new(None) };
+    static FILTER_CACHE: RefCell<Option<((u64, u64, u64, u64, u8), Vec<usize>)>> = const { RefCell::new(None) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
+    static VIEW: Cell<u8> = const { Cell::new(0) }; // Start with nothing typed: 0 the hub, 1 All apps
+    static PIN_PAGE: Cell<usize> = const { Cell::new(0) }; // the hub's page of pinned apps (12 to a page)
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
@@ -624,6 +659,70 @@ fn score(name: &str, q: &str) -> Option<u8> {
 
 static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // paths of .lnk / .exe files, in the order they were added
 
+// ---------- Recommended: the files opened lately ----------
+
+#[derive(Clone)]
+struct RecentFile {
+    name: String,   // "report.pdf"
+    path: Vec<u16>, // the shortcut in the Recent folder: opening it opens the file
+    when: u64,      // seconds since 1970
+}
+static RECENT: Mutex<Vec<RecentFile>> = Mutex::new(Vec::new());
+
+/// The newest files in Windows' Recent folder, as Start's Recommended shows them; none when the user turned off "Show
+/// recently opened items". Shortcuts to folders (no extension in the name) are left out.
+fn load_recent() {
+    let on = winrust_common::reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs").unwrap_or(1) != 0;
+    let mut v: Vec<RecentFile> = Vec::new();
+    if let (true, Some(dir)) = (on, std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Recent"))) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                continue;
+            }
+            let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            if !name.contains('.') {
+                continue; // a folder
+            }
+            let when = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            v.push(RecentFile { name, path: wide(&p.to_string_lossy()), when });
+        }
+    }
+    v.sort_by(|a, b| b.when.cmp(&a.when));
+    v.truncate(6);
+    *RECENT.lock().unwrap() = v;
+}
+
+/// "now", "5 min ago", "3 h ago", "yesterday", "4 days ago".
+fn ago(secs: u64) -> String {
+    let (m, h, d) = (secs / 60, secs / 3600, secs / 86400);
+    if m < 1 {
+        t!("только что", "just now", pt: "agora", es: "ahora").to_string()
+    } else if h < 1 {
+        tf!("{m} мин назад", "{m} min ago", pt: "há {m} min", es: "hace {m} min")
+    } else if d < 1 {
+        tf!("{h} ч назад", "{h} h ago", pt: "há {h} h", es: "hace {h} h")
+    } else if d == 1 {
+        t!("вчера", "yesterday", pt: "ontem", es: "ayer").to_string()
+    } else {
+        tf!("{d} дн. назад", "{d} days ago", pt: "há {d} dias", es: "hace {d} días")
+    }
+}
+
+/// An icon at the list's size: from the cache, or queued to the background worker (never extracted while painting).
+fn app_icon(path: &[u16]) -> HICON {
+    let px = icon_px();
+    ICONS.with_borrow_mut(|m| {
+        if let Some(&ic) = m.get(path) {
+            ic
+        } else {
+            m.insert(path.to_vec(), null_mut());
+            enqueue_icon(path.to_vec(), px);
+            null_mut()
+        }
+    })
+}
+
 fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
 }
@@ -790,13 +889,17 @@ fn find_loose_exes(hw: HWND) {
 }
 
 fn filtered() -> Vec<usize> {
-    let key = (QUERY_GEN.get(), APPS_GEN.load(Acquire), PINNED_GEN.get(), OPEN_GROUP_GEN.get());
+    let key = (QUERY_GEN.get(), APPS_GEN.load(Acquire), PINNED_GEN.get(), OPEN_GROUP_GEN.get(), VIEW.get());
     if let Some(cached) = FILTER_CACHE.with_borrow(|c| c.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
         return cached;
     }
     let q = QUERY.with_borrow(|q| q.to_lowercase());
     let mut apps = APPS.lock().unwrap();
-    let res: Vec<usize> = if q.is_empty() {
+    let res: Vec<usize> = if q.is_empty() && VIEW.get() == 1 {
+        // All apps: every app in order, folders included; the pinned ones in their place, not first
+        let paths: Vec<String> = apps.iter().map(|a| a.path_str.clone()).collect();
+        grouped(&paths, Vec::new(), &OPEN_GROUP.lock().unwrap())
+    } else if q.is_empty() {
         let pinned = PINNED.lock().unwrap();
         // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
         // rest, so one pinned app does not hide all the others (#273)
@@ -1436,11 +1539,36 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
         Kind::Start => {
-            let f = filtered();
-            let s = SCROLL.get();
-            let mut v: Vec<_> = (0..start_rows()).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
-            if crate::opt(crate::Opt::NoStore) == 0 {
-                v.push((r(20, 66, w - 20, 118), Act::Store));
+            let mut v: Vec<(RECT, Act)> = Vec::new();
+            if hub() {
+                // the pinned apps come first in the filtered list, so a cell is an App row like any other
+                let (p, per) = (pin_count(), PIN_COLS * PIN_ROWS);
+                let x0 = (w - PIN_COLS as i32 * PIN_W) / 2;
+                for j in 0..per {
+                    let i = PIN_PAGE.get() * per + j;
+                    if i >= p {
+                        break;
+                    }
+                    let (c, row) = ((j % PIN_COLS) as i32, (j / PIN_COLS) as i32);
+                    v.push((r(x0 + c * PIN_W, PIN_Y + row * PIN_H, x0 + (c + 1) * PIN_W - 4, PIN_Y + (row + 1) * PIN_H - 4), Act::App(i)));
+                }
+                let n = RECENT.lock().unwrap().len().min(rec_rows() * 2);
+                let cw = (w - 56) / 2;
+                for i in 0..n {
+                    let (c, row) = ((i % 2) as i32, (i / 2) as i32);
+                    let x = 24 + c * (cw + 8);
+                    v.push((r(x, REC_Y + row * REC_H, x + cw, REC_Y + (row + 1) * REC_H - 4), Act::Recent(i)));
+                }
+            } else {
+                let f = filtered();
+                let s = SCROLL.get();
+                v.extend((0..start_rows()).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))));
+                if let Some(y) = store_y() {
+                    v.push((r(20, y, w - 20, y + 52), Act::Store));
+                }
+            }
+            if QUERY.with_borrow(|q| q.is_empty()) {
+                v.push((r(w - 176, 64, w - 20, 94), Act::AllApps));
             }
             v.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
             v.push((r(w - 58, 24, w - 26, 52), Act::Keyboard)); // inside the search field, at its right end
@@ -1820,6 +1948,8 @@ pub fn toggle(k: Kind) {
             }
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
+                VIEW.set(0);
+                PIN_PAGE.set(0);
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
                 let empty = APPS.lock().unwrap().is_empty();
                 let stale = now_ms().saturating_sub(LAST_APPS_LOAD.load(Relaxed)) >= 60_000;
@@ -1861,6 +1991,7 @@ pub fn toggle(k: Kind) {
         begin_state_reads(hw, k);
         ShowWindow(hw, SW_SHOW);
         if k == Kind::Start {
+            load_recent(); // a folder listing: quick, and Start is then drawn whole the first time
             // The fade changes only opacity and position. Draw Start before it begins.
             RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
         }
@@ -2185,6 +2316,17 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             if launch(i) {
                 close();
             }
+        }
+        Act::AllApps => {
+            VIEW.set(1 - VIEW.get());
+            SCROLL.set(0);
+            SEL.set(0);
+            InvalidateRect(FH.get(), null(), 0);
+        }
+        Act::Recent(i) => {
+            let Some(f) = RECENT.lock().unwrap().get(i).cloned() else { return };
+            close();
+            ShellExecuteW(null_mut(), wide("open").as_ptr(), f.path.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
         Act::Power(p) => {
             if p >= 2 && CONFIRM.get() != p as i32 {
@@ -2911,11 +3053,31 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
             }
             let f = filtered();
-            if f.is_empty() {
+            if q.is_empty() {
+                SelectObject(dc, f_semi);
+                let title = if hub() { t!("Закреплённые", "Pinned", pt: "Fixados", es: "Anclados") } else { t!("Все приложения", "All apps", pt: "Todos os apps", es: "Todas las aplicaciones") };
+                text(dc, title, r(28, 64, w - 180, 94), pal().text, DT_LEFT);
+                if hub() && !RECENT.lock().unwrap().is_empty() && rec_rows() > 0 {
+                    text(dc, t!("Рекомендуем", "Recommended", pt: "Recomendados", es: "Recomendado"), r(28, REC_Y - 30, w - 28, REC_Y - 4), pal().text, DT_LEFT);
+                }
+                SelectObject(dc, f_txt);
+                if hub() && pin_count() > PIN_COLS * PIN_ROWS {
+                    // one dot a page, the current one lit
+                    let pages = pin_count().div_ceil(PIN_COLS * PIN_ROWS) as i32;
+                    let x0 = w / 2 - pages * 7;
+                    for pg in 0..pages {
+                        let c = if pg as usize == PIN_PAGE.get() { pal().accent } else { mix(pal().bg, pal().dim, 0.6) };
+                        fill(dc, r(x0 + pg * 14 + 3, PIN_Y + PIN_ROWS as i32 * PIN_H + 2, x0 + pg * 14 + 9, PIN_Y + PIN_ROWS as i32 * PIN_H + 8), c, sc(3));
+                    }
+                }
+            }
+            let empty_hub = hub() && pin_count() == 0;
+            if f.is_empty() || empty_hub {
+                let ly = if hub() { PIN_Y } else { list_y() };
                 if q.is_empty() {
-                    text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有", es: "Todavía no hay nada aquí", de: "Hier ist noch nichts", fr: "Rien pour le moment", tr: "Şimdilik burada bir şey yok", tw: "這裡還沒有任何項目"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
-                    text(dc, t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加", es: "Arrastra una aplicación o un archivo al botón Inicio para agregarlo", de: "Ziehen Sie eine App oder Datei auf die Start-Schaltfläche, um sie hinzuzufügen", fr: "Faites glisser une application ou un fichier sur le bouton Démarrer pour l’ajouter", tr: "Eklemek için bir uygulamayı veya dosyayı Başlat düğmesine sürükle", tw: "將應用程式或檔案拖曳到「開始」按鈕即可新增"), r(24, list_y() + 30, w - 24, list_y() + 58), pal().dim, DT_LEFT);
-                    text(dc, t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单", es: "O busca una aplicación y haz clic derecho → Agregar a Inicio", de: "Oder suchen Sie eine App und klicken Sie mit der rechten Maustaste darauf → Zu Start hinzufügen", fr: "Ou recherchez une application et faites un clic droit dessus → Ajouter à Démarrer", tr: "Ya da uygulamayı ara ve sağ tıkla → Başlat'a ekle", tw: "或搜尋應用程式並按一下右鍵 → 新增至「開始」"), r(24, list_y() + 58, w - 24, list_y() + 86), pal().dim, DT_LEFT);
+                    text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有", es: "Todavía no hay nada aquí", de: "Hier ist noch nichts", fr: "Rien pour le moment", tr: "Şimdilik burada bir şey yok", tw: "這裡還沒有任何項目"), r(24, ly, w - 24, ly + 30), pal().text, DT_LEFT);
+                    text(dc, t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加", es: "Arrastra una aplicación o un archivo al botón Inicio para agregarlo", de: "Ziehen Sie eine App oder Datei auf die Start-Schaltfläche, um sie hinzuzufügen", fr: "Faites glisser une application ou un fichier sur le bouton Démarrer pour l’ajouter", tr: "Eklemek için bir uygulamayı veya dosyayı Başlat düğmesine sürükle", tw: "將應用程式或檔案拖曳到「開始」按鈕即可新增"), r(24, ly + 30, w - 24, ly + 58), pal().dim, DT_LEFT);
+                    text(dc, t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单", es: "O busca una aplicación y haz clic derecho → Agregar a Inicio", de: "Oder suchen Sie eine App und klicken Sie mit der rechten Maustaste darauf → Zu Start hinzufügen", fr: "Ou recherchez une application et faites un clic droit dessus → Ajouter à Démarrer", tr: "Ya da uygulamayı ara ve sağ tıkla → Başlat'a ekle", tw: "或搜尋應用程式並按一下右鍵 → 新增至「開始」"), r(24, ly + 58, w - 24, ly + 86), pal().dim, DT_LEFT);
                 } else {
                     text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用", es: "No se encontraron aplicaciones", de: "Keine Apps gefunden", fr: "Aucune application trouvée", tr: "Uygulama bulunamadı", tw: "找不到應用程式"), r(24, list_y(), w - 24, list_y() + 40), pal().dim, DT_LEFT);
                 }
@@ -2927,6 +3089,19 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     Act::App(i) => {
                         // the list is reloaded on a background thread: an index from a moment ago may be gone
                         let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
+                        if hub() {
+                            // a pinned app: its icon over its name, as Windows' grid
+                            g(*a, *rc, pal().bg, pal().hover, sc(8));
+                            let px = icon_px();
+                            let ic = app_icon(&app.path);
+                            if !ic.is_null() {
+                                DrawIconEx(dc, (rc.left + rc.right - px) / 2, rc.top + sc(12), ic, px, px, 0, null_mut(), DI_NORMAL);
+                            }
+                            SelectObject(dc, f_small);
+                            text(dc, &app.name, RECT { left: rc.left + sc(4), top: rc.top + sc(14) + px, right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, pal().text, DT_CENTER);
+                            SelectObject(dc, f_txt);
+                            continue;
+                        }
                         // the row that was just pinned pulses in the accent colour for a moment
                         let pulse = JUST.with_borrow(|j| {
                             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
@@ -2966,6 +3141,28 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         SelectObject(dc, f_small);
                         let kind = if sel && !q.is_empty() { "Enter ↵" } else if app.is_store { t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用", es: "Aplicación", fr: "Application", tr: "Uygulama", tw: "應用程式") } else { "" };
                         text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
+                        SelectObject(dc, f_txt);
+                    }
+                    Act::AllApps => {
+                        g(*a, *rc, mix(pal().bg, card, 0.6), pal().hover, sc(8));
+                        SelectObject(dc, f_small);
+                        let label = if hub() { t!("Все приложения ›", "All apps ›", pt: "Todos os apps ›", es: "Todas las aplicaciones ›") } else { t!("‹ Назад", "‹ Back", pt: "‹ Voltar", es: "‹ Atrás") };
+                        text(dc, label, *rc, pal().text, DT_CENTER);
+                        SelectObject(dc, f_txt);
+                    }
+                    Act::Recent(i) => {
+                        let Some(file) = RECENT.lock().unwrap().get(i).cloned() else { continue };
+                        g(*a, *rc, pal().bg, pal().hover, sc(8));
+                        let px = icon_px();
+                        let ic = app_icon(&file.path);
+                        if !ic.is_null() {
+                            DrawIconEx(dc, rc.left + sc(10), (rc.top + rc.bottom - px) / 2, ic, px, px, 0, null_mut(), DI_NORMAL);
+                        }
+                        let left = rc.left + sc(18) + px;
+                        text(dc, &file.name, RECT { left, top: rc.top + sc(4), right: rc.right - sc(8), bottom: rc.top + sc(26) }, pal().text, DT_LEFT);
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                        SelectObject(dc, f_small);
+                        text(dc, &ago(now.saturating_sub(file.when)), RECT { left, top: rc.top + sc(24), right: rc.right - sc(8), bottom: rc.bottom - sc(4) }, pal().dim, DT_LEFT);
                         SelectObject(dc, f_txt);
                     }
                     Act::Power(p) => {
@@ -3163,13 +3360,19 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_MOUSEWHEEL => {
-            if k == Kind::Start {
+            if k == Kind::Start && hub() {
+                // the hub's wheel turns the pages of pinned apps
+                let up = (wp >> 16) as i16 > 0;
+                let pages = pin_count().div_ceil(PIN_COLS * PIN_ROWS).max(1);
+                PIN_PAGE.set(if up { PIN_PAGE.get().saturating_sub(1) } else { (PIN_PAGE.get() + 1).min(pages - 1) });
+                InvalidateRect(hw, null(), 0);
+            } else if k == Kind::Start {
                 let up = (wp >> 16) as i16 > 0;
                 SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(start_rows())) });
                 InvalidateRect(hw, null(), 0);
             }
         }
-        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
+        WM_KEYDOWN if k == Kind::Start && !hub() && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
             let n = filtered().len();
             if n > 0 {
@@ -3237,7 +3440,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             } else if k == Kind::Start {
                 if c == 13 {
-                    if launch(SEL.get()) {
+                    if !hub() && launch(SEL.get()) {
                         close();
                         return 0;
                     }
@@ -3399,7 +3602,9 @@ mod tests {
             assert_eq!(GetUpdateRect(hwnd, null_mut(), 0), 0);
 
             FLY.set(Some(Kind::Start));
+            VIEW.set(1); // All apps scrolls; the hub's wheel turns the pages of pinned apps
             proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
+            VIEW.set(0);
             assert_eq!(SCROLL.get(), 0);
             assert_ne!(GetUpdateRect(hwnd, null_mut(), 0), 0);
             FH.set(null_mut());

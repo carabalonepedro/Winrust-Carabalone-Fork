@@ -119,3 +119,5 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Selos dos apps:** o ícone de cada app mostra o selo que ele manda para a barra (as mensagens não lidas do WhatsApp), lido de onde o Windows guarda esses selos.
 - **Prévia da janela (peek):** com o mouse parado numa miniatura, a janela aparece na tela e as outras ficam transparentes.
 - **Widget Limites do Claude:** mostra o uso dos limites de 5 horas e semanal com o login do Claude Code, sem novo login.
+- **Iniciar como hub:** Fixados em grade, Recomendados (arquivos recentes) e Todos os apps, como no Windows 11.
+- **Escala por monitor:** Configurações, Fotos e WizTree ficam nítidos ao mudar para um monitor com outra escala.

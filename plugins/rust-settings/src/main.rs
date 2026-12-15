@@ -1885,6 +1885,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ERASEBKGND => 1,
+            0x02E0 => {
+                // WM_DPICHANGED: moved to a monitor with another scale; the fonts and the layout follow it
+                let dpi = winrust_common::dpi_changed(hwnd, wp, lp) as i32;
+                APP.with_borrow_mut(|a| a.dpi = dpi);
+                refresh_fonts();
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             WM_SIZE | WM_SETTINGCHANGE => {
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
@@ -2244,7 +2252,7 @@ fn main() {
         let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
-        SetProcessDPIAware();
+        winrust_common::dpi_per_monitor();
         let dpi = GetDpiForSystem() as i32;
         let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
@@ -2255,6 +2263,15 @@ fn main() {
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 940 * dpi / 96, 620 * dpi / 96, null_mut(), null_mut(), inst, null());
         frame(hwnd);
+        // opened on a monitor with another scale than the main one: start at that one
+        let here = winrust_common::window_dpi(hwnd) as i32;
+        if here != dpi {
+            APP.with_borrow_mut(|a| a.dpi = here);
+            refresh_fonts();
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut r);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, 940 * here / 96, 620 * here / 96, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
         goto(hwnd, start); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)

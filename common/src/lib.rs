@@ -440,3 +440,35 @@ mod tests {
         assert_eq!(Lang::Pt.next(), Lang::Zh);
     }
 }
+
+/// Each window at its own monitor's scale (per-monitor DPI, v2), so text stays sharp on a second screen with another
+/// scale; Windows older than 10 1703 get the system scale as before. Call once, before the first window.
+pub fn dpi_per_monitor() {
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+        }
+    }
+}
+
+/// The scale of the monitor a window is on, in DPI (96 = 100 %).
+pub fn window_dpi(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
+    match unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } {
+        0 => 96,
+        d => d,
+    }
+}
+
+/// WM_DPICHANGED: the new DPI, after moving the window to the size and place Windows suggests for it.
+pub fn dpi_changed(hwnd: windows_sys::Win32::Foundation::HWND, wp: usize, lp: isize) -> u32 {
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos}};
+    if lp != 0 {
+        let r = unsafe { &*(lp as *const RECT) };
+        unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+    match (wp & 0xFFFF) as u32 {
+        0 => 96,
+        d => d,
+    }
+}
