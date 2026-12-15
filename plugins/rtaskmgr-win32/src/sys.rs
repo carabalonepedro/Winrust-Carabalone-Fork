@@ -111,11 +111,6 @@ fn with_proc<T>(pid: u32, access: u32, f: impl FnOnce(HANDLE) -> T) -> Option<T>
     }
 }
 
-/// Завершает процесс.
-pub fn end(pid: u32) -> bool {
-    with_proc(pid, 1 /*PROCESS_TERMINATE*/, |h| unsafe { winapi::um::processthreadsapi::TerminateProcess(h, 1) != 0 }).unwrap_or(false)
-}
-
 pub static PRIORITIES: std::sync::LazyLock<[(&'static str, u32); 5]> = std::sync::LazyLock::new(|| [
     (t!("Низкий", "Low", ja: "低", pt: "Baixa", zh: "低", es: "Baja", de: "Niedrig", fr: "Faible", tr: "Düşük", tw: "低"), IDLE_PRIORITY_CLASS),
     (t!("Ниже среднего", "Below normal", ja: "通常以下", pt: "Abaixo do normal", zh: "低于正常", es: "Por debajo de lo normal", de: "Niedriger als normal", fr: "Inférieure à la normale", tr: "Normalin altında", tw: "低於標準"), BELOW_NORMAL_PRIORITY_CLASS),
@@ -576,8 +571,32 @@ mod diag_tests {
     }
 }
 
-/// Завершает процесс (TerminateProcess).
+/// Завершает процесс (TerminateProcess). Тот, без которого Windows падает с синим экраном, — никогда: с SeDebugPrivilege
+/// система его уже не защищает.
 pub fn kill(pid: u32) -> bool {
     use winapi::um::{processthreadsapi::TerminateProcess, winnt::PROCESS_TERMINATE};
-    with_proc(pid, PROCESS_TERMINATE, |h| unsafe { TerminateProcess(h, 1) != 0 }).unwrap_or(false)
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn IsProcessCritical(process: HANDLE, critical: *mut i32) -> i32;
+    }
+    with_proc(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
+        let mut critical = 1;
+        IsProcessCritical(h, &mut critical) != 0 && critical == 0 && TerminateProcess(h, 1) != 0
+    })
+    .unwrap_or(false)
+}
+
+/// Когда процесс запущен (FILETIME числом).
+fn started(pid: u32) -> Option<u64> {
+    with_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
+        let mut t: [winapi::shared::minwindef::FILETIME; 4] = std::mem::zeroed();
+        let [made, exit, kernel, user] = &mut t;
+        (winapi::um::processthreadsapi::GetProcessTimes(h, made, exit, kernel, user) != 0).then(|| (made.dwHighDateTime as u64) << 32 | made.dwLowDateTime as u64)
+    })?
+}
+
+/// `child` и вправду запущен процессом `parent`: номер закончившегося родителя Windows отдаёт новому процессу, и чужие
+/// дети выглядели бы его детьми. Родитель не моложе ребёнка; не узнать — значит нет.
+pub fn is_child(child: u32, parent: u32) -> bool {
+    started(child).zip(started(parent)).is_some_and(|(c, p)| p <= c)
 }

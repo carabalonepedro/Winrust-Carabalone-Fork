@@ -1296,15 +1296,16 @@ impl App {
         match act {
             Act::EndTask => {
                 let d = self.data.borrow();
-                let ok = pids.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::end(p)).count();
+                let ok = pids.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::kill(p)).count();
                 drop(d);
                 report(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束"), ok);
             }
             Act::EndTree => {
                 let d = self.data.borrow();
                 let parents: HashMap<u32, u32> = d.procs.iter().map(|p| (p.pid, p.ppid)).collect();
-                let all = descendants(&parents, &pids);
-                let ok = all.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::end(p)).count();
+                let safe = |p: u32| d.sys.procs.get(&p).is_some_and(|x| !CRITICAL.contains(&x.name.to_lowercase().as_str()));
+                let all = descendants(&parents, &pids, |child, parent| safe(child) && sys::is_child(child, parent));
+                let ok = all.iter().filter(|&&p| d.sys.procs.contains_key(&p) && sys::kill(p)).count();
                 drop(d);
                 self.toast(&tf!("Завершено {ok} из {} (с потомками)", "Ended {ok} of {} (with children)", ja: "{} 件中 {ok} 件を終了しました (子プロセス含む)", pt: "Finalizados {ok} de {} (com os filhos)", zh: "已结束 {ok} 个，共 {} 个（含子进程）", es: "Finalizados {ok} de {} (con sus hijos)", de: "{ok} von {} beendet (mit untergeordneten Prozessen)", fr: "{ok} sur {} terminés (avec les enfants)", tr: "{ok} / {} işlem sonlandırıldı (alt işlemleriyle)", tw: "已結束 {ok}/{} 個（含子處理程序）", all.len()));
             }
@@ -1550,14 +1551,15 @@ impl App {
     }
 }
 
-/// pid + все его потомки (по таблице pid -> родитель).
-pub fn descendants(parent_of: &HashMap<u32, u32>, roots: &[u32]) -> Vec<u32> {
+/// pid + все его потомки (по таблице pid -> родитель). `take(ребёнок, родитель)`: брать ли его; не взятый не берётся и со
+/// своими потомками.
+pub fn descendants(parent_of: &HashMap<u32, u32>, roots: &[u32], take: impl Fn(u32, u32) -> bool) -> Vec<u32> {
     let mut out: Vec<u32> = roots.to_vec();
     let mut i = 0;
     while i < out.len() {
         let cur = out[i];
         for (&pid, &par) in parent_of {
-            if par == cur && !out.contains(&pid) {
+            if par == cur && !out.contains(&pid) && take(pid, par) {
                 out.push(pid);
             }
         }
@@ -1652,10 +1654,24 @@ mod tests {
     #[test]
     fn descendants_collects_all_once() {
         let parents = HashMap::from([(2, 1), (3, 2), (4, 1), (9, 8)]);
-        let mut got = descendants(&parents, &[1]);
+        let mut got = descendants(&parents, &[1], |_, _| true);
         got.sort();
         assert_eq!(got, vec![1, 2, 3, 4]);
-        assert_eq!(descendants(&parents, &[9]), vec![9]);
+        assert_eq!(descendants(&parents, &[9], |_, _| true), vec![9]);
+        // a protected process is left alone, and so is what hangs from it
+        let mut got = descendants(&parents, &[1], |child, _| child != 2);
+        got.sort();
+        assert_eq!(got, vec![1, 4]);
+    }
+
+    #[test]
+    fn only_a_real_child_is_one() {
+        let mut c = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let me = std::process::id();
+        let (down, up) = (sys::is_child(c.id(), me), sys::is_child(me, c.id()));
+        let killed = sys::kill(c.id());
+        let _ = (c.kill(), c.wait());
+        assert!(down && !up && killed);
     }
 }
 

@@ -590,6 +590,47 @@ fn install_dir() -> std::path::PathBuf {
     std::path::Path::new(&env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into())).join("rs-search")
 }
 
+/// The boot task of one drive, as Windows keeps it.
+fn task_xml(drive: char, exe: &str, sid: &str) -> String {
+    let exe = exe.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
+         <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>\
+         <Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\
+         <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority>\
+         <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings>\
+         <Actions Context=\"Author\"><Exec><Command>{exe}</Command><Arguments>-d {drive} --serve --allow {sid}</Arguments></Exec></Actions></Task>"
+    )
+}
+
+/// Registers and starts the boot task of one drive. First by the scheduler's own interface, after removing an older task of
+/// the same name; when that refuses, by PowerShell's cmdlet, which one PC answered with "The parameter is incorrect" while
+/// it worked on others. Both answers are reported. `flags`: 6 = create or update, 1 = only check the definition.
+fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
+    let q = |s: &str| s.replace('\'', "''");
+    let check = flags == 1;
+    format!(
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $n = '{TASK}-{drive}'; \
+         try {{ \
+           $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); $f = $svc.GetFolder('\\'); \
+           if (-not ${check}) {{ try {{ $f.DeleteTask($n, 0) }} catch {{ }} }}; \
+           [void]$f.RegisterTask($n, '{xml}', {flags}, $null, $null, 5) \
+         }} catch {{ \
+           $first = $_.Exception.Message; \
+           if (${check}) {{ [Console]::Error.Write($first); exit 1 }}; \
+           try {{ \
+             $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
+             $a = New-ScheduledTaskAction -Execute '{exe}' -Argument '-d {drive} --serve --allow {sid}'; \
+             Register-ScheduledTask -TaskName $n -Action $a -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $s -User SYSTEM -RunLevel Highest -Force | Out-Null \
+           }} catch {{ [Console]::Error.Write(\"task ${{n}}: $first / $($_.Exception.Message)\"); exit 1 }} \
+         }}; \
+         if (-not ${check}) {{ try {{ Start-ScheduledTask -TaskName $n }} catch {{ [Console]::Error.Write(\"task $n does not start: $($_.Exception.Message)\"); exit 1 }} }}",
+        xml = q(&task_xml(drive, exe, sid)),
+        exe = q(exe),
+    )
+}
+
 /// Runs `rs --serve` for every fixed NTFS drive at boot, as SYSTEM, from Program Files (admin-only writable:
 /// a SYSTEM task must never run a binary from a user-writable folder). The installing user gets the pipes.
 fn install() -> Result<(), String> {
@@ -618,18 +659,10 @@ fn install() -> Result<(), String> {
         winrust_common::proc::kill_exe(&dst);
         winrust_common::proc::copy_over(&me, &dst).map_err(|e| format!("copy to {}: {e}", dst.display()))?;
     }
-    let list = drives.iter().map(|d| format!("'{d}'")).collect::<Vec<_>>().join(",");
-    ps(&format!(
-        "Unregister-ScheduledTask -TaskName {TASK} -Confirm:$false -ErrorAction SilentlyContinue; \
-         $t = New-ScheduledTaskTrigger -AtStartup; \
-         $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
-         foreach ($d in {list}) {{ \
-           $a = New-ScheduledTaskAction -Execute '{exe}' -Argument \"-d $d --serve --allow {sid}\"; \
-           Register-ScheduledTask -TaskName \"{TASK}-$d\" -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest -Force | Out-Null; \
-           Start-ScheduledTask -TaskName \"{TASK}-$d\" \
-         }}",
-        exe = dst.display()
-    ))?;
+    ps(&format!("Unregister-ScheduledTask -TaskName {TASK} -Confirm:$false -ErrorAction SilentlyContinue; exit 0"))?;
+    for d in &drives {
+        ps(&register_script(*d, &dst.to_string_lossy(), &sid, 6))?;
+    }
     let names: Vec<String> = drives.iter().map(|d| format!("{d}:")).collect();
     println!("installed to {} for {} and started; runs at every boot. Query with: rs <term>", dst.display(), names.join(" "));
     Ok(())
@@ -732,6 +765,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows reads the boot task's definition; nothing is registered (flag 1: only check).
+    #[test]
+    fn windows_accepts_the_boot_task() {
+        let sid = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+        let r = ps(&register_script('C', r"C:\Program Files\rs-search\rs.exe", sid, 1));
+        assert!(r.is_ok(), "{r:?}");
+        let bad = ps(&register_script('C', r"C:\a.exe", sid, 1).replace("PT1M", "nonsense"));
+        assert!(bad.is_err(), "the check lets anything through");
+        // the whole script parses, the way around included
+        let full = register_script('C', r"C:\O'Neil\rs.exe", sid, 6).replace('\'', "''");
+        let r = ps(&format!("$e = $null; [void][Management.Automation.Language.Parser]::ParseInput('{full}', [ref]$null, [ref]$e); if ($e.Count) {{ [Console]::Error.Write($e[0].Message); exit 1 }}"));
+        assert!(r.is_ok(), "{r:?}");
+    }
 
     fn sample() -> Index {
         let mut idx = Index::new();
