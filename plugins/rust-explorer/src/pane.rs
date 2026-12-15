@@ -264,11 +264,11 @@ fn load(a: &Ask) -> Loaded {
     if super::preview::remote(&m) || !m.is_file() {
         return Loaded::Nothing; // only in the cloud: reading it would download it
     }
-    if super::preview::is_media(&a.path) {
+    if super::preview::is_media(&a.path) && !super::preview::is_code(&a.path) {
         return thumb(true);
     }
     if a.handler && m.len() <= MAX_HANDLER && let Some(clsid) = handler_of(&a.path) {
-        return if from_internet(&a.path) && !a.allow { Loaded::Blocked } else { Loaded::Handler(clsid) };
+        return if !a.allow && super::zone::untrusted(&a.path) { Loaded::Blocked } else { Loaded::Handler(clsid) };
     }
     let mut head = vec![];
     if let Ok(f) = fs::File::open(&a.path) && f.take(MAX_TEXT).read_to_end(&mut head).is_ok() && let Some(s) = as_text(&head) {
@@ -287,16 +287,6 @@ fn handler_of(p: &Path) -> Option<GUID> {
         return None;
     }
     unsafe { windows::Win32::System::Com::CLSIDFromString(windows::core::PCWSTR(buf.as_ptr())).ok() }
-}
-
-/// Windows marks downloads with a Zone.Identifier stream: 3 internet, 4 restricted sites.
-fn from_internet(p: &Path) -> bool {
-    let mut s = p.as_os_str().to_owned();
-    s.push(":Zone.Identifier");
-    fs::read(s).is_ok_and(|b| zone(&String::from_utf8_lossy(&b)) >= 3)
-}
-fn zone(s: &str) -> u32 {
-    s.lines().find_map(|l| l.trim().strip_prefix("ZoneId=")).and_then(|z| z.trim().parse().ok()).unwrap_or(0)
 }
 
 /// The text in the first bytes of a file, with the line ends an edit box needs; None: not text.
@@ -743,15 +733,10 @@ mod tests {
     }
 
     #[test]
-    fn downloads_are_recognized() {
-        assert_eq!(zone("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=x"), 3);
-        assert_eq!(zone("[ZoneTransfer]\r\nZoneId=1"), 1);
-        assert_eq!(zone(""), 0);
-        let f = std::env::temp_dir().join(format!("rx-zone-{}.txt", std::process::id()));
+    fn downloads_wait_for_a_click() {
+        let f = std::env::temp_dir().join(format!("rx-wait-{}.txt", std::process::id()));
         fs::write(&f, "x").unwrap();
-        assert!(!from_internet(&f));
         fs::write(format!("{}:Zone.Identifier", f.display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
-        assert!(from_internet(&f));
         let a = Ask { id: 0, to: 0, path: f.clone(), dir: false, px: 64, allow: false, handler: true };
         assert_eq!(matches!(load(&a), Loaded::Blocked), handler_of(&f).is_some());
         let _ = fs::remove_file(f);

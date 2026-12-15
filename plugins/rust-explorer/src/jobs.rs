@@ -378,10 +378,14 @@ fn extract_one(archive: &Path, out: &Path) -> Result<(), String> {
 
 fn extract_with(archive: &Path, out: &Path, p: &Progress) -> Result<(), String> {
     let is7z = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("7z"));
-    if is7z {
-        return sevenz_rust2::decompress_file(archive, out).map_err(|e| e.to_string());
-    }
-    crate::zipx::extract(archive, out, |t| _ = p.total_bytes.fetch_add(t, Relaxed), |n| { p.bytes.fetch_add(n, Relaxed); !p.cancelled() })
+    let done = if is7z {
+        sevenz_rust2::decompress_file(archive, out).map_err(|e| e.to_string())
+    } else {
+        crate::zipx::extract(archive, out, |t| _ = p.total_bytes.fetch_add(t, Relaxed), |n| { p.bytes.fetch_add(n, Relaxed); !p.cancelled() })
+    };
+    // what came out before an error or a cancel came from the internet just the same
+    let marked = if out.exists() { crate::zone::carry(archive, out) } else { Ok(()) };
+    done.and(marked)
 }
 
 #[cfg(test)]
@@ -459,6 +463,11 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join("back/src/one.txt")).unwrap(), "hello");
         assert_eq!(fs::read(d.join("back/src/a/two.bin")).unwrap(), vec![7u8; 300_000]);
         assert!(d.join("back/src/a/b/empty").is_file());
+        assert!(!crate::zone::untrusted(&d.join("back/src/one.txt")));
+        // a downloaded archive hands its mark to what was in it
+        fs::write(format!("{}:Zone.Identifier", z.display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        extract_one(&z, &d.join("marked")).unwrap();
+        assert!(crate::zone::untrusted(&d.join("marked/src/one.txt")));
         assert!(extract_one(&d.join("src/one.txt"), &d.join("bad")).is_err(), "not an archive");
         let _ = fs::remove_dir_all(&d);
     }

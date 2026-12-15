@@ -1,5 +1,5 @@
 //! Linux distributions (WSL): which are installed, which folder belongs to one, and opening a folder in it.
-//! Nothing here starts a distribution except `open_shell`.
+//! Nothing here starts a distribution except `open_shell` and what is made with `command`.
 use crate::reg;
 use std::{
     io,
@@ -48,6 +48,15 @@ fn args(dir: &Path) -> Vec<String> {
 /// The Linux shell in `dir`, in the terminal Windows uses by default. No command line is built: names go as separate arguments.
 pub fn open_shell(dir: &Path) -> io::Result<()> {
     Command::new(exe().ok_or(io::ErrorKind::NotFound)?).args(args(dir)).spawn().map(drop)
+}
+
+/// A program of the distribution `dir` belongs to, run in that folder without a shell in between; its arguments are added
+/// by the caller. None for a Windows folder.
+pub fn command(dir: &Path) -> Option<Command> {
+    split(dir)?;
+    let mut c = Command::new(exe()?);
+    c.args(args(dir)).arg("--exec");
+    Some(c)
 }
 
 /// The address VS Code opens on the Linux side (its WSL extension), None for a Windows path.

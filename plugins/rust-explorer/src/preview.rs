@@ -35,6 +35,9 @@ pub fn is_media(p: &Path) -> bool {
     super::is_pic(p) || p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "ts"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// TypeScript, which shares its ending with a kind of video.
+pub fn is_code(p: &Path) -> bool { p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ts")) && !super::icons::is_video_ts(p) }
+
 /// The content is only in the cloud: reading it would download it.
 pub fn remote(m: &fs::Metadata) -> bool {
     m.file_attributes() & (0x1000 | 0x0004_0000 | 0x0040_0000) != 0 // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
@@ -104,7 +107,7 @@ unsafe fn ask(list: HWND) {
         let (tx, rx) = mpsc::channel::<(usize, usize, PathBuf)>();
         std::thread::spawn(move || {
             for (asked, to, path) in rx {
-                if !should_decode(asked, &LATEST) || !local_file(&path) {
+                if !should_decode(asked, &LATEST) || !local_file(&path) || is_code(&path) {
                     continue;
                 }
                 if let Some(bmp) = super::sh::image(&path, SIZE) {

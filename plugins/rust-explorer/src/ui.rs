@@ -334,14 +334,18 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
+            if let Some(t) = crate::icons::of(&name, is_dir, size).filter(|_| !drives) {
+                crate::icons::draw(dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, iw, t);
+            } else if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
             let (f_name, f_det) = list_fonts();
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
             let shown = if drives { drive_text(&name, 0) } else if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+            let git = if drives || hit_of_search { None } else { crate::git::mark(&name) };
+            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom), git.map_or(pal().text, |m| m.color()), DT_LEFT);
+            if let Some(m) = git { text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER); }
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
@@ -729,17 +733,34 @@ pub unsafe fn paint_status(h: HWND) {
             t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"),
         ][SORT_COL.load(Relaxed).min(3)];
         let right = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
+        let right = match crate::git::status_text().filter(|_| !searching()) { Some(g) => format!("{g}      {right}"), None => right };
+        let git = crate::git::status_text().is_some() && !searching();
         let f = font(12, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
         text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
         if !drives {
-            text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+            text(dc, &right, rc(strip.right / 2 + if git { sc(20) } else { 0 }, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+            if git {
+                let mut size: SIZE = std::mem::zeroed();
+                let u = w(&right);
+                GetTextExtentPoint32W(dc, u.as_ptr(), u.len() as i32 - 1, &mut size);
+                let x = (strip.right - sc(14) - size.cx - sc(19)).max(strip.right / 2);
+                crate::icons::branch(dc, rc(x, strip.top + sc(5), x + sc(16), strip.bottom - sc(5)), pal().accent);
+            }
         }
         SelectObject(dc, of);
         DeleteObject(f);
     }
     EndPaint(h, &ps);
+}
+
+/// The right half of the status line while it names a branch; `lp`: the point of a mouse message.
+pub unsafe fn on_git(h: HWND, lp: LPARAM) -> bool {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+    x > cr.right / 2 && y >= cr.bottom - sc(STATUS_H) && !searching() && crate::git::status_text().is_some()
 }
 
 pub unsafe fn status_dirty(h: HWND) {
@@ -873,6 +894,35 @@ pub fn save_pin(path: &Path, action: pins::Action) -> std::io::Result<()> {
     KNOWN_FOLDERS.with(|cell| pins::edit(path, action, cell.get_or_init(pins::known_folders)))
 }
 
+const RECENT: usize = 6;
+const CLOCK: &str = "\u{E81C}"; // only the recent folders and their heading have it
+
+/// The "Recent" heading and folders, without what is in `shown` already; nothing at all when there are none.
+fn recent_rows(shown: &[NavItem]) -> Vec<NavItem> {
+    let dirs = crate::recents::list(RECENT, |p| shown.iter().any(|i| i.glyph != CLOCK && pins::same_path(&i.path, p)));
+    if dirs.is_empty() { return vec![]; }
+    let mut v = vec![NavItem { title: t!("Недавние", "Recent", pt: "Recentes", es: "Recientes").into(), path: PathBuf::new(), glyph: CLOCK, cap: None }];
+    v.extend(dirs.into_iter().map(|path| NavItem { title: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(), path, glyph: CLOCK, cap: None }));
+    v
+}
+
+/// Update the recent folders without rescanning the drives.
+pub fn nav_refresh_recents() {
+    if NAVWND.get() == 0 { return; }
+    NAV.with_borrow_mut(|nav| {
+        let rows = recent_rows(nav);
+        nav.retain(|i| i.glyph != CLOCK);
+        // above the "Devices" heading, which is above This PC
+        let at = nav.iter().position(|i| i.path.as_os_str() == THIS_PC).map_or(nav.len(), |i| i - 1);
+        nav.splice(at..at, rows);
+    });
+    NAVHOT.set(-1);
+    unsafe { nav_scroll(NAVWND.get() as HWND, 0); }
+    nav_dirty();
+}
+
+pub fn nav_is_recent(i: usize) -> bool { NAV.with_borrow(|n| n.get(i).is_some_and(|x| x.glyph == CLOCK)) }
+
 /// Update pins without rescanning the drives and portable devices.
 pub fn nav_refresh_pins() {
     if NAVWND.get() == 0 { return; }
@@ -989,6 +1039,9 @@ pub fn nav_init(h: HWND) {
         v.push(NavItem { title, path: p, glyph: "\u{E753}", cap: None });
     }
     v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
+    let recent = recent_rows(&v);
+    v.extend(recent);
+    v.push(head(t!("Устройства", "Devices", pt: "Dispositivos", es: "Dispositivos")));
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
     let drives = drive_inventory();
     v.extend(drives.iter().map(|d| NavItem {
@@ -1145,6 +1198,7 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             if let Some((i, path)) = nav_at(y).filter(|(_, p)| p.as_os_str() != MAPDRIVE) {
                 let mut at = POINT { x: (lp & 0xFFFF) as i16 as i32, y };
                 ClientToScreen(h, &mut at);
+                if nav_is_recent(i) { crate::recent_menu(GetParent(h), path, at); return 0; }
                 crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), at);
             }
         }

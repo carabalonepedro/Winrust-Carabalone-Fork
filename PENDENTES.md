@@ -4,11 +4,24 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Git no explorador (rust-explorer)
+- **Feito:** usa o git que já está instalado (no Windows ou dentro da distribuição do WSL). Código: `plugins/rust-explorer/src/git.rs`.
+  - Barra de status: ramo, commits a enviar/receber e quantos arquivos mudaram. Clicar ali abre o menu do Git.
+  - Lista: cor e letra por arquivo (verde pronto para o commit, amarelo alterado, azul novo, vermelho conflito). Só na visão de detalhes.
+  - Menu da pasta > Git: commit, preparar tudo, pull, push, fetch, histórico, página do repositório, trocar de ramo. Menu do arquivo: alterações, histórico, preparar ou tirar do commit.
+  - No WSL, commit e histórico abrem num terminal, porque as janelas do Git do Windows não abrem repositórios do Linux.
+- **Segurança:** só olhar uma pasta não roda nada que veio com ela (`core.fsmonitor`, filtros) nem segue configuração que aponte para outro computador. Repositório com `[include]` na própria configuração fica sem Git no explorador. Pastas de rede também.
+- **Testado:** repositório com armadilhas e repositório de verdade no Ubuntu. **Falta ver na tela:** cores, menus, commit, pull, push e troca de ramo.
+
+### Ícones de código e pastas recentes no explorador
+- **Feito:** ícones do Material Icon Theme (os do VS Code, licença MIT em `plugins/rust-explorer/icons/LICENSE`) para arquivos de código e do Git (`src/icons.rs`; `icons/convert.py` gera os dados), com liga e desliga no menu da pasta. Seção **Recentes** na barra lateral (`src/recents.rs`): as 6 últimas pastas em que você ficou 3 segundos ou mais, sem repetir as fixadas. O botão direito tira uma ou limpa tudo. Respeita "Mostrar itens abertos recentemente" do Windows.
+- **Falta ver na tela.**
+
 ### Painel de visualização no explorador (rust-explorer)
 - **Feito:** ao selecionar um arquivo que dá para mostrar, abre um painel à direita da lista com a prévia, o tipo, o tamanho e a data. Fecha e abre com Alt+P, com o X dele ou no menu da pasta. A largura muda arrastando a borda e fica guardada. Código: `plugins/rust-explorer/src/pane.rs`.
   - Imagens e vídeos: miniatura grande do Windows (o vídeo não toca, mostra um quadro).
   - PDF, Office, código e texto: o visualizador que o Windows tem para o tipo (o mesmo do Explorer), sempre em outro processo. Sem visualizador, texto simples aparece direto.
-  - Arquivo baixado da internet só vai para o visualizador depois de um clique no painel, como no Explorer. Arquivo só na nuvem não é baixado.
+  - Arquivo baixado da internet só vai para o visualizador depois de um clique no painel, como no Explorer. Vale também para pastas de rede de fora e para o que sai de um ZIP ou 7z baixado: a extração agora repassa a marca do arquivo (`src/zone.rs`). Arquivo só na nuvem não é baixado.
   - Antes de apagar, mover ou renomear, o visualizador é solto para o arquivo não ficar preso.
 - **Testado em janela invisível:** PDF, código, CSV, Word, texto e imagem. O Word fica um tempo na memória, escondido, depois da prévia; é ele que decide quando sai, e a prévia seguinte usa o mesmo.
 - **Falta ver na tela:** o painel dentro da janela de verdade: abrir ao selecionar, arrastar a borda, Alt+P, setas do teclado trocando de arquivo, apagar e renomear com a prévia aberta.
@@ -82,10 +95,6 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - Na barra, cada monitor tem a sua barra, mas a escala é uma só para todas.
 - **Rótulos da área de trabalho:** usam GDI+ suavizado numa camada transparente. Passar para DirectWrite exige tratar o canal de transparência; fica para a revisão de design.
 
-### Integração com o Git no explorador
-- **Pedido:** integração nativa com o Git.
-- **A definir com o usuário:** o que ele quer ver ou fazer. Por exemplo: o ramo atual na barra de endereço, a cor de cada arquivo pelo estado (modificado, novo, ignorado) e ações no menu do botão direito (commit, pull, histórico).
-
 ### Instalador
 - **Pedido:** mexer no instalador. **A definir com o usuário** o que mudar.
 
@@ -93,6 +102,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Conferido:** já está desligada. O fork não tem atualizador, e ao instalar apaga a tarefa `WinRust-update` do original, que rodava como SYSTEM. No PC ela não existe.
 
 ### Revisão de design (depois de implementar tudo)
+- **Tela inicial (Home) do explorador:** pedida para o redesign, com pastas recentes, fixados e o que mais couber. A lista de recentes já existe (`src/recents.rs`, guarda 30).
 - **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.
 - **Widgets:** CPU, memória, Limites do Claude e os dos mods.
 - **Prévia da janela (peek):** funciona, mas o efeito do Windows (as outras janelas como vidro) ficou feio. Rever a transição, as miniaturas e talvez trocar pelo próprio desenho da barra (camada escurecida com `DwmRegisterThumbnail`).

@@ -28,6 +28,10 @@ mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress i
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
+mod zone; // which files came from the internet
+mod icons; // icons for code files
+mod recents; // the folders opened last
+mod git; // the branch, what changed and the everyday actions of a repository
 mod pane; // the preview pane on the right
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
@@ -453,6 +457,7 @@ fn materialize(arc: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
     }
     let out = root.join(format!("{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
     zipx::extract_some(arc, names, &out)?;
+    zone::carry(arc, &out)?;
     Ok(names.iter().map(|n| out.join(n.rsplit('/').next().unwrap_or(n))).collect())
 }
 
@@ -618,6 +623,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     }
     // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
     if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"))); }
+    if !desk() && !ui::searching() { extra.extend(git::file_items(paths)); }
     let pin = match paths { [path] => ui::pin_action(path), _ => None };
     if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
     let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
@@ -628,6 +634,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
         Ok(sh::MenuChoice::Custom(MENU_WSL)) => open_wsl(here),
         Ok(sh::MenuChoice::Custom(MENU_CMD_ADMIN)) => open_admin(h, here, false),
         Ok(sh::MenuChoice::Custom(MENU_PS_ADMIN)) => open_admin(h, here, true),
+        Ok(sh::MenuChoice::Custom(id @ git::MENU_DIFF..=git::MENU_UNSTAGE)) => git::file_picked(h, id, paths),
         Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(&paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => { if let Some(action) = pin { edit_pin(h, &paths[0], action); } }
         Ok(sh::MenuChoice::Custom(MENU_RENAME)) => unsafe {
@@ -658,6 +665,20 @@ fn edit_pin(h: HWND, path: &Path, action: pins::Action) {
     ui::nav_refresh_pins();
     let message = pins::changed_msg();
     if message != 0 { unsafe { PostMessageW(HWND_BROADCAST, message, h as usize, 0); } }
+}
+
+/// A recent folder in the left pane: the shell's menu, with ours on top.
+fn recent_menu(h: HWND, path: PathBuf, at: POINT) {
+    const ONE: u32 = 0x9020;
+    const ALL: u32 = 0x9021;
+    let extra = [(ONE, t!("Убрать из недавних", "Remove from Recent", pt: "Tirar dos recentes", es: "Quitar de recientes")), (ALL, t!("Очистить недавние", "Clear Recent", pt: "Limpar os recentes", es: "Vaciar recientes"))];
+    match sh::show(h, std::slice::from_ref(&path), &extra, Some(at)) {
+        Ok(sh::MenuChoice::Custom(ONE)) => recents::forget(Some(&path)),
+        Ok(sh::MenuChoice::Custom(ALL)) => recents::forget(None),
+        Err(_) => recents::forget(Some(&path)), // the folder is gone: no menu for it, and no use in the list
+        _ => return,
+    }
+    ui::nav_refresh_recents();
 }
 
 fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
@@ -817,6 +838,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::submenu(m, "\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式"), sort);
         menu::item(m, 15, "\u{E91B}", t!("Предпросмотр при наведении", "Preview on hover", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "游標懸停預覽"), !preview::off_marker().exists());
         menu::item(m, 45, "\u{E8FF}", t!("Панель просмотра (Alt+P)", "Preview pane (Alt+P)", pt: "Painel de visualização (Alt+P)", es: "Panel de vista previa (Alt+P)"), pane::on());
+        menu::item(m, 46, "\u{E943}", t!("Значки для файлов кода", "Icons for code files", pt: "Ícones de arquivos de código", es: "Iconos de archivos de código"), icons::on());
         // the same switch as Ctrl+H, here because nobody finds the shortcut (#264)
         menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"), SHOW_HIDDEN.load(Relaxed));
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組"), group_on());
@@ -848,7 +870,9 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     let disk = env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"winrust-disk\wiztree.exe")).filter(|p| p.is_file());
     if disk.is_some() { menu::item(m, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）", es: "Uso del disco (WinRust Disk)", de: "Speicherbelegung (WinRust Disk)", fr: "Utilisation du disque (WinRust Disk)", tr: "Disk kullanımı (WinRust Disk)", tw: "磁碟使用量（WinRust Disk）"), false); }
     menu::item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"), false);
+    let branches = if desk() { None } else { git::submenu() }.map(|(sub, list)| { menu::sep(m); menu::submenu(m, "\u{E943}", "Git", sub); list });
     let id = menu::track_at(h, m, at);
+    if branches.is_some_and(|b| git::picked(h, id, &b)) { return; }
     let dir = cur_dir();
     match id {
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
@@ -864,6 +888,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         14 => flip_marker(&mixed_marker()),
         15 => flip_marker(&preview::off_marker()),
         45 => return pane::toggle(h),
+        46 => icons::toggle(),
         18 => open_term(&dir),
         37 => open_wsl(&dir),
         19 => open_code(&dir),
@@ -1259,6 +1284,7 @@ fn load(h: HWND, dir: PathBuf) {
     if !this_pc(&dir) {
         folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
     }
+    if !desk() { git::ask(h, &cur_dir()); }
 }
 
 fn list_view(list: HWND, drives: bool) {
@@ -3063,7 +3089,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         // a request that arrives while ST is borrowed is skipped; the list repaints later
                         ST.with(|c| {
                             let Ok(mut st) = c.try_borrow_mut() else { return };
-                            let State { dir, rows, thumbs, .. } = &mut *st;
+                            let State { dir, rows, thumbs, himl, .. } = &mut *st;
                             let drives = this_pc(dir) && !ui::searching();
                             let Some(i) = usize::try_from(it.iItem).ok() else { return };
                             let Some(r) = rows.get_mut(i) else { return };
@@ -3079,7 +3105,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
                                 if r.thumb == -2 {
                                     r.thumb = -1;
-                                    if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
+                                    if let Some(t) = icons::of(&r.name, r.dir, r.size) {
+                                        let b = icons::bitmap(t, THUMB, THUMB / 6);
+                                        r.thumb = ImageList_Add(*himl as _, b, ptr::null_mut());
+                                        windows_sys::Win32::Graphics::Gdi::DeleteObject(b);
+                                    } else if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                             } else if it.mask & LVIF_IMAGE != 0 {
@@ -3289,6 +3319,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
+            git::WM_GIT => { if git::answered(h, wp) { InvalidateRect(ST.with_borrow(|st| st.list), ptr::null(), 0); } 0 }
+            // the branch in the status line: its menu
+            WM_LBUTTONUP if !desk() && ui::on_git(h, lp) => { git::popup(h); 0 }
             WM_DIRSIZE => {
                 let (era, name, n) = *Box::from_raw(wp as *mut (u32, String, u64));
                 if era == GEN.load(Relaxed) {
@@ -3345,7 +3378,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_DESKCHANGED => { SetTimer(h, 8, 300, None); 0 } // debounce
             WM_TIMER if !desk() && wp == pane::TIMER => { pane::tick(h); 0 }
-            WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); 0 }
+            WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); git::tick(h); if recents::tick(&cur_dir()) { ui::nav_refresh_recents(); } 0 }
             // waits out a drag or an open name box
             WM_TIMER if desk() && wp == 8 => {
                 if !desk::dragging() && put(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) == 0 {

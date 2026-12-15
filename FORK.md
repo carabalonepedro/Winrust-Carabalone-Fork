@@ -17,6 +17,10 @@ e os créditos originais continuam aqui. Este fork não é do autor original nem
 | OneDrive no explorador | Uma conta; pastas contavam 0 bytes | Todas as contas; tamanho certo; "só na nuvem" na coluna Tipo |
 | OneDrive em debloat, "atualizador único" e perfil Jogo | Atualização desligada, sincronização fechada | Não é mais tocado |
 | Prévia no explorador | Imagem perto do ponteiro | Também um painel à direita (Alt+P) com imagem, vídeo, PDF, Office e texto, pelos visualizadores do Windows |
+| Git no explorador | Nada | Ramo, estado de cada arquivo e ações no menu, no Windows e no WSL |
+| Ícones de código | Os do Windows | Os do Material Icon Theme (licença MIT): linguagens, ferramentas e Git |
+| Pastas recentes | Nada | Seção na barra lateral |
+| Marca "veio da internet" | Perdida ao extrair ZIP/7z | Repassada aos arquivos extraídos |
 | WSL | Distros no painel lateral | Também: "Abrir no Linux (WSL)", terminal na própria distro, VS Code no lado Linux, `wsl` no Executar |
 | IA | Nada | `winrust-mcp`, abaixo |
 
