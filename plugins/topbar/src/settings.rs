@@ -512,17 +512,9 @@ fn order(wp: WPARAM, lp: LPARAM, key: u64) -> Option<(usize, usize, bool, i32)> 
     (key != 0 && got == key).then_some(((wp >> 16 & 0x7FFF) as usize, (wp & 0xFFFF) as usize, wp >> 31 & 1 == 1, lp as u32 as i32))
 }
 
-/// Is `h` a window of the rust-settings installed beside this bar? Both folders are in Program Files, which only
-/// administrators write to; the path comes from the bar's own place, not from a variable the user's programs can change.
-unsafe fn is_ours(h: HWND) -> bool {
-    if fly::PREVIEW.load(Relaxed) {
-        return true; // a picture of the bar, started by hand
-    }
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, &mut pid);
-    let want = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join(r"rust-settings\rust-settings.exe")));
-    let got = winrust_common::proc::exe_path(pid);
-    want.zip(got).is_some_and(|(w, g)| w.to_string_lossy().eq_ignore_ascii_case(&g))
+/// Is `h` a window of the rust-settings installed beside this bar? (In a preview, started by hand, any window will do.)
+fn is_ours(h: HWND) -> bool {
+    fly::PREVIEW.load(Relaxed) || winrust_common::proc::window_is(h, r"rust-settings\rust-settings.exe")
 }
 
 fn new_key() -> u64 {

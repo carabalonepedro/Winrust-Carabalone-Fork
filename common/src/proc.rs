@@ -75,6 +75,18 @@ pub fn exe_path(pid: u32) -> Option<String> {
     }
 }
 
+/// Was the window's program started from `rel` beside this program's folder (or from this folder itself)? Installed, both
+/// are in Program Files, which only administrators write to. The path comes from this program's own place, not from a
+/// variable the user's programs can change.
+pub fn window_is(h: *mut c_void, rel: &str) -> bool {
+    let mut pid = 0;
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, &mut pid) };
+    let (Ok(me), Some(got)) = (std::env::current_exe(), exe_path(pid)) else { return false };
+    let Some(dir) = me.parent() else { return false };
+    let same = dir.join(rel.rsplit('\\').next().unwrap_or(rel));
+    [dir.parent().map(|d| d.join(rel)), Some(same)].into_iter().flatten().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&got))
+}
+
 /// The `units` UTF-16 units at `p`, which points into `buf`, cut where `buf` ends: the length in a program's version
 /// resource is whatever its author wrote there. Empty when `p` is outside.
 pub fn units_in(buf: &[u8], p: *const c_void, units: u32) -> Vec<u16> {

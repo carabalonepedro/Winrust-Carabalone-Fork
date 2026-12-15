@@ -32,8 +32,16 @@ thread_local! {
     static LOOK: std::cell::Cell<[u8; 7]> = const { std::cell::Cell::new([0, 1, 0, 0, 1, 1, 1]) }; // edge, size, icons left, Start left, CPU, memory, Claude
 }
 
+/// The bar's hidden window. Any program can make a window of that name, so only one of the bar's own program counts: it
+/// is told the key with every click.
 fn window() -> HWND {
-    unsafe { FindWindowW(wide("WinRustBarRows").as_ptr(), null()) }
+    let (class, mut h) = (wide("WinRustBarRows"), null_mut());
+    loop {
+        h = unsafe { FindWindowExW(null_mut(), h, class.as_ptr(), null()) };
+        if h.is_null() || winrust_common::proc::window_is(h, r"topbar\topbar.exe") {
+            return h;
+        }
+    }
 }
 
 /// The bar's answer, sent while `ask` waits.
@@ -141,6 +149,9 @@ pub fn choices(sec: u8, row: u16) -> Option<(Vec<String>, Option<usize>)> {
 pub fn act(sec: u8, row: u16, chip: i32, sure: bool) {
     let key = KEY.get();
     let bar = window();
+    if bar.is_null() {
+        return;
+    }
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(bar, &mut pid);

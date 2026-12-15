@@ -14,8 +14,8 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Testado em área invisível:** fotos das telas e cliques nos painéis. **Falta ver na tela:** a barra inteira funcionando, 125 % e 150 %, encaixar e maximizar janelas, instalar de verdade, a página Barra mudando a barra, e o mapa do disco numa unidade real.
 - **Não feito do desenho:** o menu Iniciar largo (664 px) só ganhou as cores e formas novas; arrastar ícones da bandeja continua como era; o painel de notificações usa um ícone genérico em vez do ícone de cada programa.
 
-### Correções da revisão de segurança (fork.3)
-- **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
+### Correções da revisão de segurança (fork.3 e fork.4)
+- **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). As Configurações também conferem que a janela é a da barra instalada antes de falar com ela (`window` em `plugins/rust-settings/src/barra.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
 - **Limite:** um programa já rodando na conta do usuário que consiga entrar no processo das Configurações ainda alcança essas opções.
 - **Falta ver na tela:** a página Barra com os programas instalados, porque a conferência do caminho só vale na instalação.
 
