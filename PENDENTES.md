@@ -34,6 +34,11 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Feito:** a chave em Configurações da barra > Widgets mostra `Claude 5h 12% · 7d 49%` com o login do Claude Code. Consulta a cada 5 min e nunca renova o token.
 - **Limite:** o endereço de uso (`/api/oauth/usage`) não é documentado e pode mudar.
 
+### Barra com admin gravando em `%LOCALAPPDATA%\WinRust`
+- **Achado na revisão de segurança:** a barra roda como admin e grava nessa pasta, que é do usuário. Um programa sem admin poderia trocar a pasta por uma junção para uma pasta do sistema e fazer a barra gravar lá.
+- **Feito:** o papel de parede do dia recusa pasta que seja junção e cria o arquivo temporário sempre novo.
+- **Falta:** os logs (`peek.log`, `work-area.log`) e os arquivos de opção da barra usam a mesma pasta sem essa checagem. A saída melhor é gravar com o token normal do usuário, ou fazer a barra rodar sem admin.
+
 ## A fazer
 
 ### Selos de notificação
@@ -67,6 +72,21 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - A barra, o gerenciador de tarefas, o wintools e o instalador ainda usam a escala do sistema.
   - Na barra, cada monitor tem a sua barra, mas a escala é uma só para todas.
 - **Rótulos da área de trabalho:** usam GDI+ suavizado numa camada transparente. Passar para DirectWrite exige tratar o canal de transparência; fica para a revisão de design.
+
+### Painel de visualização no explorador (rust-explorer)
+- **Pedido:** como no Explorer do Windows: ao selecionar uma imagem, um vídeo ou um PDF, abre um painel lateral com a prévia (e os detalhes do arquivo).
+- **O que já existe:** `plugins/rust-explorer/src/preview.rs` mostra uma imagem maior perto do ponteiro ao passar o mouse (imagens e a miniatura de vídeos). Não há painel lateral nem PDF.
+- **Caminho:** um painel à direita da lista que usa os "preview handlers" do próprio Windows (`IPreviewHandler`). São os mesmos do Explorer: PDF pelo leitor instalado, vídeo, Office, texto.
+
+### Integração com o Git no explorador
+- **Pedido:** integração nativa com o Git.
+- **A definir com o usuário:** o que ele quer ver ou fazer. Por exemplo: o ramo atual na barra de endereço, a cor de cada arquivo pelo estado (modificado, novo, ignorado) e ações no menu do botão direito (commit, pull, histórico).
+
+### Instalador
+- **Pedido:** mexer no instalador. **A definir com o usuário** o que mudar.
+
+### Atualização automática da versão oficial
+- **Conferido:** já está desligada. O fork não tem atualizador, e ao instalar apaga a tarefa `WinRust-update` do original, que rodava como SYSTEM. No PC ela não existe.
 
 ### Revisão de design (depois de implementar tudo)
 - **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.

@@ -42,15 +42,28 @@ fn update() -> Option<()> {
     let (date, url) = image_of_the_day(&get_text(INFO)?)?;
     let dir = dir()?;
     std::fs::create_dir_all(&dir).ok()?;
+    // The bar runs with admin rights and this folder is the user's: a program without them could turn it (or WinRust\)
+    // into a link to a system folder and have the bar write there. A folder that is a link is refused.
+    if is_link(dir.parent()?) || is_link(&dir) {
+        return None;
+    }
     let file = dir.join(format!("bing-{date}.jpg"));
     if !file.exists() {
         let bytes = get_bytes(&url)?;
         if !is_jpeg(&bytes) {
             return None;
         }
-        let part = file.with_extension("part");
-        std::fs::write(&part, &bytes).ok()?;
-        std::fs::rename(&part, &file).ok()?;
+        // a fresh name, created new: an existing file or link of that name is never written through
+        let part = dir.join(format!("{}-{date}.part", std::process::id()));
+        let _ = std::fs::remove_file(&part);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).ok()?;
+        std::io::Write::write_all(&mut f, &bytes).ok()?;
+        drop(f);
+        if is_link(&dir) {
+            let _ = std::fs::remove_file(&part);
+            return None;
+        }
+        std::fs::rename(&part, &file).ok()?; // a link already named like the file is replaced, not followed
         prune(&dir);
     }
     if current() != Some(file.clone()) {
@@ -71,6 +84,12 @@ pub(crate) fn image_of_the_day(json: &str) -> Option<(String, String)> {
         return None;
     }
     Some((date, format!("https://www.bing.com{base}_UHD.jpg")))
+}
+
+/// A junction or symbolic link (a reparse point), or not there.
+fn is_link(p: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(p).map_or(true, |m| m.file_attributes() & 0x400 != 0) // FILE_ATTRIBUTE_REPARSE_POINT
 }
 
 fn is_jpeg(b: &[u8]) -> bool {
@@ -138,6 +157,22 @@ mod tests {
         assert_eq!(image_of_the_day(r#"{"images":[{"startdate":"20261214","urlbase":"//evil.example/x"}]}"#), None);
         assert_eq!(image_of_the_day(r#"{"images":[{"startdate":"../../x","urlbase":"/th?id=OHR.Foo"}]}"#), None);
         assert_eq!(image_of_the_day(r#"{"images":[]}"#), None);
+    }
+
+    #[test]
+    fn a_folder_that_is_a_link_is_refused() {
+        let base = std::env::temp_dir().join(format!("daily-link-test-{}", std::process::id()));
+        let (real, link) = (base.join("real"), base.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        assert!(!is_link(&real));
+        assert!(is_link(&base.join("missing")));
+        // a junction needs no admin rights: mklink /J
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().is_ok_and(|o| o.status.success());
+        if made {
+            assert!(is_link(&link));
+        }
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
