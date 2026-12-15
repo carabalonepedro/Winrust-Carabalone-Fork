@@ -11,8 +11,6 @@ pub struct Note {
     pub id: u32,
     pub app: String,
     pub text: String,
-    pub aumid: String,  // lower-case AppUserModelID of the app that sent it
-    pub family: String, // lower-case package family name, "" for an unpackaged app
 }
 
 /// How many the panel shows.
@@ -30,11 +28,8 @@ fn one_line(parts: &[String]) -> String {
 fn note(n: &UserNotification) -> windows::core::Result<Note> {
     let texts = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
     let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).collect();
-    let info = n.AppInfo();
-    let app = info.as_ref().ok().and_then(|a| a.DisplayInfo().ok()).and_then(|d| d.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default();
-    let aumid = info.as_ref().ok().and_then(|a| a.AppUserModelId().ok()).map(|s| s.to_string().to_lowercase()).unwrap_or_default();
-    let family = info.as_ref().ok().and_then(|a| a.PackageFamilyName().ok()).map(|s| s.to_string().to_lowercase()).unwrap_or_default();
-    Ok(Note { id: n.Id()?, app, text: one_line(&parts), aumid, family })
+    let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
+    Ok(Note { id: n.Id()?, app, text: one_line(&parts) })
 }
 
 fn read() -> windows::core::Result<Option<Vec<Note>>> {
@@ -58,38 +53,13 @@ fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
         if let (Some(f), Ok(l)) = (f, UserNotificationListener::Current()) {
             f(&l);
         }
-        store(read().ok().flatten());
+        *LIST.lock().unwrap() = read().ok().flatten();
         BUSY.store(false, Relaxed);
     });
 }
 
 pub fn refresh() {
     run(None);
-}
-
-/// Keeps the new list; the bar repaints its badges when what is waiting changed.
-fn store(v: Option<Vec<Note>>) {
-    let ids = |l: &Option<Vec<Note>>| l.iter().flatten().map(|n| n.id).collect::<Vec<_>>();
-    let mut list = LIST.lock().unwrap();
-    let changed = ids(&list) != ids(&v);
-    *list = v;
-    drop(list);
-    if changed {
-        unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(super::BAR.load(Relaxed) as _, std::ptr::null(), 0) };
-    }
-}
-
-/// How many notifications wait for an app: one of `ids` is the AppUserModelID or package family they came from.
-pub fn waiting(ids: &[String]) -> usize {
-    LIST.lock().unwrap().iter().flatten().filter(|n| sent_by(n, ids)).count()
-}
-
-pub fn any() -> bool {
-    LIST.lock().unwrap().as_ref().is_some_and(|v| !v.is_empty())
-}
-
-fn sent_by(n: &Note, ids: &[String]) -> bool {
-    ids.iter().any(|id| !id.is_empty() && (*id == n.aumid || *id == n.family))
 }
 
 /// Notifications that came since the last look, for the bar's pop-up.
@@ -112,7 +82,7 @@ pub fn poll() {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
         if let Ok(Some(v)) = read() {
             let new = fresh(&mut SEEN.lock().unwrap(), &v);
-            store(Some(v));
+            *LIST.lock().unwrap() = Some(v);
             let mut quns = 0;
             let free = unsafe { windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) } < 0 || quns == 5; // QUNS_ACCEPTS_NOTIFICATIONS
             if !new.is_empty() && free {
@@ -155,7 +125,7 @@ pub fn clear() {
 mod tests {
     #[test]
     fn only_what_came_since_the_last_look_is_fresh() {
-        let n = |id| super::Note { id, app: String::new(), text: String::new(), aumid: String::new(), family: String::new() };
+        let n = |id| super::Note { id, app: String::new(), text: String::new() };
         let ids = |v: Vec<super::Note>| v.iter().map(|n| n.id).collect::<Vec<_>>();
         let mut seen = None;
         assert!(super::fresh(&mut seen, &[n(1), n(2)]).is_empty()); // the bar just started
@@ -164,30 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn a_note_belongs_to_its_app_by_aumid_or_package() {
-        let n = super::Note { id: 1, app: "WhatsApp".into(), text: String::new(), aumid: "5319275a.whatsappdesktop_cv1g1gvanyjgm!app".into(), family: "5319275a.whatsappdesktop_cv1g1gvanyjgm".into() };
-        assert!(super::sent_by(&n, &["5319275a.whatsappdesktop_cv1g1gvanyjgm".into()]));
-        assert!(super::sent_by(&n, &[String::new(), "5319275a.whatsappdesktop_cv1g1gvanyjgm!app".into()]));
-        assert!(!super::sent_by(&n, &[String::new(), "chrome".into()])); // an empty id matches nothing
-        let plain = super::Note { family: String::new(), ..n };
-        assert!(!super::sent_by(&plain, &[String::new()]));
-    }
-
-    #[test]
     fn toast_lines_become_one() {
         assert_eq!(super::one_line(&["Title".into(), "two\r\n lines".into(), String::new()]), "Title two lines");
-    }
-}
-
-#[cfg(test)]
-mod live {
-    #[test]
-    #[ignore]
-    fn shows_who_sent_what_is_waiting() {
-        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-        match super::read() {
-            Ok(Some(v)) => v.iter().for_each(|n| println!("{} | {} | {}", n.app, n.aumid, n.family)),
-            other => println!("no access: {:?}", other.map(|o| o.is_some())),
-        }
     }
 }

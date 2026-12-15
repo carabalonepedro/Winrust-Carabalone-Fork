@@ -225,7 +225,66 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     InvalidateRect(pv, null(), 0);
 }
 
+/// Peek: resting on a preview shows that window where it is and turns the others to glass, as Windows' taskbar does.
+/// DWM does it through dwmapi's unnamed export 113 (DwmpActivateLivePreview), the call Explorer makes; its signature
+/// on Windows 10 and 11 is (on, window to show, window to keep in front, type, reserved). Type 3 is the taskbar's peek.
+mod peek {
+    use super::*;
+    type Live = unsafe extern "system" fn(i32, HWND, HWND, u32, usize) -> i32;
+
+    thread_local! {
+        static LIVE: Cell<Option<Option<Live>>> = const { Cell::new(None) };
+        static SHOWN: Cell<HWND> = const { Cell::new(null_mut()) };
+        static RESTING: Cell<(usize, u64)> = const { Cell::new((usize::MAX, 0)) }; // card under the pointer, since when
+    }
+    const DELAY_MS: u64 = 500;
+
+    fn live() -> Option<Live> {
+        LIVE.get().unwrap_or_else(|| {
+            let f = unsafe {
+                let m = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+                if m.is_null() { None } else { GetProcAddress(m, 113 as *const u8) }
+            }
+            .map(|f| unsafe { std::mem::transmute::<_, Live>(f) });
+            LIVE.set(Some(f));
+            f
+        })
+    }
+
+    /// The pointer is over card `k` (None: over no card, or away). Called on every move and by the preview's timer.
+    pub(super) unsafe fn track(pv: HWND, k: Option<usize>, w: Option<HWND>) {
+        let now = now_ms();
+        let key = k.unwrap_or(usize::MAX);
+        if RESTING.get().0 != key {
+            RESTING.set((key, now));
+        }
+        let want = match w {
+            // once a peek is on, moving to another card switches at once, as in Windows
+            Some(w) if IsIconic(w) == 0 && (!SHOWN.get().is_null() || now.saturating_sub(RESTING.get().1) >= DELAY_MS) => w,
+            _ => null_mut(),
+        };
+        if want.is_null() {
+            end();
+        } else if want != SHOWN.get() {
+            if let Some(f) = live() {
+                f(1, want, pv, 3, 0);
+                SHOWN.set(want);
+            }
+        }
+    }
+
+    pub(super) unsafe fn end() {
+        RESTING.set((usize::MAX, 0));
+        if !SHOWN.replace(null_mut()).is_null() {
+            if let Some(f) = live() {
+                f(0, null_mut(), null_mut(), 3, 0);
+            }
+        }
+    }
+}
+
 pub(crate) unsafe fn hide_preview() {
+    peek::end();
     let pv = PVWND.get();
     if pv.is_null() || IsWindowVisible(pv) == 0 {
         return;
@@ -247,10 +306,12 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             if PV.with_borrow_mut(|p| std::mem::replace(&mut p.3, k)) != k {
                 InvalidateRect(hwnd, null(), 0);
             }
+            peek::track(hwnd, k, k.and_then(|k| PV.with_borrow(|p| p.0.get(k).copied())));
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             let Some((k, w, r)) = PV.with_borrow(|p| card_at(&p.1, x, y).map(|k| (k, p.0[k], p.1[k]))) else { return 0 };
             let c = close_rect(&r);
+            peek::end();
             if msg == WM_MBUTTONUP || (x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
                 PostMessageW(w, WM_CLOSE, 0, 0);
                 let mut rest = PV.with_borrow(|p| p.0.clone());
@@ -273,6 +334,9 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let mut wr: RECT = zeroed();
             GetWindowRect(hwnd, &mut wr);
             let inside = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+            // the peek starts once the pointer has rested on a card, and ends as soon as it leaves the previews
+            let k = if inside { PV.with_borrow(|p| card_at(&p.1, pt.x - wr.left, pt.y - wr.top)) } else { None };
+            peek::track(hwnd, k, k.and_then(|k| PV.with_borrow(|p| p.0.get(k).copied())));
             if inside || HOT.get() == PV_BTN.get() {
                 PV_AWAY.set(0);
             } else if PV_AWAY.get() == 0 {

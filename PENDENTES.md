@@ -26,16 +26,25 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - O wintools, que substitui programas do Windows.
 - Por enquanto nenhum deles foi marcado, mas qualquer um pode ser. Decidir se ficam.
 
+### Widget "Limites do Claude"
+- **Feito:** a chave em Configurações da barra > Widgets mostra `Claude 5h 12% · 7d 49%` com o login do Claude Code. Consulta a cada 5 min e nunca renova o token.
+- **Limite:** o endereço de uso (`/api/oauth/usage`) não é documentado e pode mudar.
+
 ## A fazer
 
 ### Selos de notificação
-- **Feito:** o ícone de cada app na barra mostra, num selo vermelho, quantas notificações dele estão na central (até "9+"). A barra relê a central a cada 4 s e identifica o app pelo ID ou pelo pacote.
-- **Falta ver na tela:** posição e tamanho do selo nas barras horizontal e vertical; o WhatsApp, quando chegar mensagem.
-- **Limite:** são as notificações da central, não o número que o app desenharia no ícone (SetOverlayIcon vai para a barra do Explorer, que não aparece). Apps sem ID próprio nas notificações não ganham selo.
+- **Feito:** o ícone de cada app mostra o selo que o próprio app manda para a barra (o WhatsApp põe as mensagens não lidas), como no Windows: um número até "99+" ou um ponto. A barra lê, só para leitura, o banco onde o Windows guarda esses selos (`wpndatabase.db`) a cada 4 s.
+- **Falta ver na tela:** a posição e o tamanho do selo.
+- **Limite:** só apps da Store mandam selo assim. Apps comuns que usam `SetOverlayIcon` falam com a barra do Explorer e ainda não aparecem.
 
 ### Mostrar a janela ao passar o mouse na miniatura (peek)
-- **Pedido:** ao passar o mouse na miniatura da barra, a janela aparece na tela e as outras ficam transparentes, como no Windows.
-- **Caminho:** DWM tem a função não documentada `DwmpActivateLivePreview` (ordinal 113 do dwmapi.dll). A alternativa documentada é desenhar a janela com `DwmRegisterThumbnail` em uma camada de tela cheia. As miniaturas ficam em `plugins/topbar/src/thumbs.rs`.
+- **Feito:** com o mouse parado meio segundo numa miniatura, a janela aparece na tela e as outras ficam transparentes. Passar para outra troca na hora; sair ou clicar desfaz. Usa a mesma chamada do DWM que o Explorer (exportação 113 do dwmapi.dll, tipo 3).
+- **Falta ver na tela:** a chamada não é documentada; se não acontecer nada, o tipo pode ser outro.
+
+### Fundo do pedido de confirmação (UAC)
+- **Pedido:** quando o UAC pede confirmação, o fundo fica todo preto. No Windows, a tela atrás fica escurecida e translúcida.
+- **Por que acontece:** o UAC mostra o pedido numa área de trabalho separada (a "área de trabalho segura"). O fundo é uma foto da tela que o Windows tira antes de trocar. Sem o Explorer como shell, essa foto parece sair preta. Falta descobrir por quê.
+- **Onde olhar:** se a barra ou o papel de parede do WinRust usam camadas que a captura não pega, e o valor `PromptOnSecureDesktop` (desligar resolve o fundo, mas tira a proteção da área segura; não é a solução).
 
 ### Menu Iniciar como hub
 - **Pedido:** um Iniciar organizado como o do Windows 11, com seções (fixados, recomendados, todos os apps) e não só uma lista simples.

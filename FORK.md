@@ -116,4 +116,6 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Janelas maximizadas:** ao reajustar uma após mudança da área de trabalho, a barra força o recálculo da moldura; as mudanças vão para `%LOCALAPPDATA%\WinRust\work-area.log`.
 - **rtaskmgr não substitui mais o Gerenciador de Tarefas:** o redirecionamento por IFEO `Debugger` foi removido porque antivírus o detectam como trojan (Kaspersky: `HEUR:Trojan.Multi.Ifeodeb.a`). O rtaskmgr fica no menu Iniciar, e o Ctrl+Shift+Esc abre o Gerenciador do Windows. Atualizar ou desinstalar apaga o redirecionamento de versões anteriores.
 - **Texto sem cortes embaixo:** numa linha mais baixa que a fonte (11 px numa faixa de 14 px), a caixa cresce até a altura da linha do DirectWrite. Antes, a perna do "g" e o acento do "É" eram cortados.
-- **Selos de notificação:** o ícone de cada app na barra mostra quantas notificações dele estão esperando na central.
+- **Selos dos apps:** o ícone de cada app mostra o selo que ele manda para a barra (as mensagens não lidas do WhatsApp), lido de onde o Windows guarda esses selos.
+- **Prévia da janela (peek):** com o mouse parado numa miniatura, a janela aparece na tela e as outras ficam transparentes.
+- **Widget Limites do Claude:** mostra o uso dos limites de 5 horas e semanal com o login do Claude Code, sem novo login.

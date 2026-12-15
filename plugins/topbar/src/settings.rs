@@ -361,6 +361,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     flip(Opt::MemWidget);
                     crate::widgets::poll();
                 })),
+                toggle(t!("Лимиты Claude", "Claude limits", pt: "Limites do Claude", es: "Límites de Claude"), crate::opt(Opt::ClaudeWidget) != 0, tb(|| {
+                    flip(Opt::ClaudeWidget);
+                    crate::widgets::poll();
+                }))
+                .hint(t!("с входом Claude Code", "with Claude Code's sign-in", pt: "com o login do Claude Code", es: "con el inicio de sesión de Claude Code")),
             ]
         }
         4 => vec![

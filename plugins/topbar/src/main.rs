@@ -20,6 +20,7 @@ extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 mod clip;
+mod claude; // the Claude limits widget
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
@@ -34,6 +35,7 @@ mod settings;
 mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod rem; // reminders of the calendar
+mod badges;
 mod openbot; // OpenBot's floating island, which the notch frames
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod thumbs;
@@ -233,8 +235,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim }
-pub(crate) const OPTS: [(Opt, &str); 24] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, NoKill, NeverCombine, PreviewGlass, AppIconPx, Island, IslandNotch, IslandSlim, ClaudeWidget }
+pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -259,6 +261,7 @@ pub(crate) const OPTS: [(Opt, &str); 24] = [
     (Opt::Island, "topbar-island.txt"), // the Dynamic Island at the top of the screen
     (Opt::IslandNotch, "topbar-island-notch.txt"), // 1: hangs from the top edge like a notch instead of floating
     (Opt::IslandSlim, "topbar-island-slim.txt"), // 1: folds into a thin line when nothing is going on
+    (Opt::ClaudeWidget, "topbar-widget-claude.txt"), // 1: Claude's usage limits, with Claude Code's login
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -2059,39 +2062,41 @@ unsafe fn pkg_family(w: HWND) -> String {
     f
 }
 
-/// How many notifications wait for a button's app: matched by its windows' AppUserModelID and package, and its pin's.
-unsafe fn waiting(b: &Btn) -> usize {
-    if !notif::any() {
-        return 0;
-    }
+/// The badge an app put on its button (WhatsApp's unread count), found by its windows' AppUserModelID and package and
+/// by its pin's.
+unsafe fn badge_of(b: &Btn) -> Option<badges::Badge> {
     let mut ids: Vec<String> = b.wins.iter().flat_map(|&w| [win_meta(w).0, pkg_family(w)]).collect();
     if let Some(p) = b.pin {
         PINS.with_borrow(|pins| ids.extend(pins.get(p).map(|p| p.aumid.clone())));
     }
-    notif::waiting(&ids)
+    badges::of(&ids)
 }
 
-/// The count of waiting notifications on the top right corner of an app's icon.
-unsafe fn badge(dc: HDC, ix: i32, iy: i32, isz: i32, n: usize) {
-    if n == 0 {
-        return;
-    }
-    let label = if n > 9 { "9+".to_string() } else { n.to_string() };
-    let h = (isz * 9 / 16).max(sc(10));
-    let w = if n > 9 { h * 3 / 2 } else { h };
-    let (right, top) = (ix + isz + h / 4, iy - h / 4);
-    let r = RECT { left: right - w, top, right, bottom: top + h };
+/// The badge on the bottom right corner of an app's icon, as Windows draws it: a number, or a dot for a glyph.
+unsafe fn badge(dc: HDC, ix: i32, iy: i32, isz: i32, b: Option<badges::Badge>) {
+    let Some(b) = b else { return };
+    let label = match b {
+        badges::Badge::Count(n) if n > 99 => "99+".to_string(),
+        badges::Badge::Count(n) => n.to_string(),
+        badges::Badge::Glyph => String::new(),
+    };
+    let h = if label.is_empty() { (isz * 3 / 8).max(sc(7)) } else { (isz * 9 / 16).max(sc(10)) };
+    let w = match label.len() { 0 | 1 => h, 2 => h * 4 / 3, _ => h * 5 / 3 };
+    let (right, bottom) = (ix + isz + h / 4, iy + isz + h / 4);
+    let r = RECT { left: right - w, top: bottom - h, right, bottom };
     // a ring in the bar's colour keeps the badge apart from the icon under it
     let ring = sc(1).max(1);
     fill(dc, RECT { left: r.left - ring, top: r.top - ring, right: r.right + ring, bottom: r.bottom + ring }, pal().bg, h);
-    fill(dc, r, 0x0038_38E0, h); // red, as Windows' own badges
-    let face = wide(ui_face());
-    let f = CreateFontW(-(h * 3 / 4), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-    let old = SelectObject(dc, f as _);
-    SetBkMode(dc, TRANSPARENT as _);
-    text(dc, &label, r, 0x00FF_FFFF, DT_CENTER);
-    SelectObject(dc, old);
-    DeleteObject(f as _);
+    fill(dc, r, pal().accent, h);
+    if !label.is_empty() {
+        let face = wide(ui_face());
+        let f = CreateFontW(-(h * 3 / 4), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let old = SelectObject(dc, f as _);
+        SetBkMode(dc, TRANSPARENT as _);
+        text(dc, &label, r, 0x00FF_FFFF, DT_CENTER);
+        SelectObject(dc, old);
+        DeleteObject(f as _);
+    }
 }
 
 /// A minimized window that Windows left as a caption stub on the desktop (it sits at the bottom left with its restore /
@@ -2140,7 +2145,7 @@ fn refresh_status() {
         if !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
             notif::poll(); // Explorer shows the pop-ups itself when it is there (#223)
         } else if n % 4 == 3 {
-            notif::refresh(); // the badges on the apps' buttons
+            badges::refresh(BAR.load(Relaxed) as isize); // the badges apps put on their buttons
         }
         // no icons yet (apps started before us, or explorer restarted): ask them to register again. Every 4 s for the first
         // minute, then once a minute: a PC with no tray apps at all should not wake every window in the session forever
@@ -3268,7 +3273,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             if !ic.is_null() {
                 DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
-            badge(dc, cx - isz / 2, mid - isz / 2, isz, waiting(b));
+            badge(dc, cx - isz / 2, mid - isz / 2, isz, badge_of(b));
             if !b.wins.is_empty() {
                 // the running-app pill stands on the edge facing the screen's border
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
@@ -3586,7 +3591,7 @@ unsafe fn paint(hwnd: HWND) {
                 if !ic.is_null() {
                     DrawIconEx(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
                 }
-                badge(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, isz, waiting(b));
+                badge(dc, ix, mid - isz / 2 - sc(1) - (sc(1) as f32 * th) as i32, isz, badge_of(b));
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
                 text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
@@ -3600,7 +3605,7 @@ unsafe fn paint(hwnd: HWND) {
                 if !ic.is_null() {
                     DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
                 }
-                badge(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, isz, waiting(b));
+                badge(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, isz, badge_of(b));
                 if !b.wins.is_empty() {
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                     let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active

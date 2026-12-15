@@ -43,6 +43,10 @@ fn own() -> Vec<String> {
         unsafe { GlobalMemoryStatusEx(&mut m) };
         v.push(format!("RAM {}%", m.dwMemoryLoad));
     }
+    if crate::opt(Opt::ClaudeWidget) != 0 {
+        crate::claude::tick(unsafe { now_ms() });
+        v.extend(crate::claude::text());
+    }
     v
 }
 
@@ -88,6 +92,8 @@ fn sample(s: &str) -> &str {
         "CPU 100%"
     } else if s.starts_with("RAM ") {
         "RAM 100%"
+    } else if s.starts_with("Claude ") {
+        "Claude 5h 100% · 7d 100%"
     } else {
         s // a mod's own text: no pattern to widen it to, the latch below keeps it from wobbling
     }
