@@ -1,75 +1,76 @@
 //! topbar: a new wallpaper every day, Bing's image of the day, as Windows Spotlight does on the desktop. Spotlight's
-//! desktop background is run by Explorer, so it stops when WinRust is the shell. The bar asks Bing every few hours (one
-//! small JSON request, nothing about the user is sent), downloads the picture when it is a new one, keeps the last week of
-//! them in %LOCALAPPDATA%\WinRust\daily and sets it as the wallpaper the Windows way (the desktop follows the change).
+//! desktop background is run by Explorer, so it stops when WinRust is the shell. Every half hour the bar starts
+//! `topbar --daily-wallpaper`, which asks Bing (one small JSON request, nothing about the user is sent), downloads the
+//! picture when it is a new one, keeps the last week of them in %LOCALAPPDATA%\WinRust\daily and sets it as the wallpaper
+//! the Windows way (the desktop follows the change).
+//!
+//! That is a process of its own because the bar has admin rights and the folder is the user's: a program without them
+//! could make it a link to a system folder, and no check by path closes that (it can be swapped after the check). The
+//! worker runs with the desktop user's normal token, so it can write only where that user can; it refuses to run as admin.
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 
-const EVERY_MS: u64 = 3 * 60 * 60 * 1000;
-const RETRY_MS: u64 = 10 * 60 * 1000; // offline, or Bing did not answer
+const EVERY_MS: u64 = 30 * 60 * 1000; // the worker reports nothing back, so being offline is covered by asking again soon
 const INFO: &str = "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1";
 const KEEP: usize = 7;
+pub(crate) const WORKER: &str = "--daily-wallpaper";
+const FORCE: &str = "--set"; // set today's picture even when it is not a new one
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
-static BUSY: AtomicBool = AtomicBool::new(false);
+static FORCED: AtomicBool = AtomicBool::new(false);
 
-/// Called once a second while the option is on: looks again when it is time.
+/// Called once a second while the option is on: starts the worker when it is time.
 pub(crate) fn tick(now_ms: u64) {
-    if now_ms < NEXT.load(Relaxed) || BUSY.swap(true, Relaxed) {
+    if now_ms < NEXT.load(Relaxed) {
         return;
     }
+    NEXT.store(now_ms + EVERY_MS, Relaxed);
+    let force = FORCED.swap(false, Relaxed);
     std::thread::spawn(move || {
-        let ok = update().is_some();
-        NEXT.store(now_ms + if ok { EVERY_MS } else { RETRY_MS }, Relaxed);
-        BUSY.store(false, Relaxed);
+        let Ok(exe) = std::env::current_exe() else { return };
+        winrust_common::launch::executable_args(&exe, if force { &[WORKER, FORCE] } else { &[WORKER] });
     });
 }
 
-/// Turning the option on looks at once.
+/// The option was just turned on: looks at once, and sets today's picture even if it is already downloaded.
 pub(crate) fn now() {
+    FORCED.store(true, Relaxed);
     NEXT.store(0, Relaxed);
 }
 
-fn dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"WinRust\daily"))
-}
-
-/// Today's image: downloaded when it is new, then set. Some once the wallpaper is today's.
-fn update() -> Option<()> {
-    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-    let (date, url) = image_of_the_day(&get_text(INFO)?)?;
-    let dir = dir()?;
-    std::fs::create_dir_all(&dir).ok()?;
-    // The bar runs with admin rights and this folder is the user's: a program without them could turn it (or WinRust\)
-    // into a link to a system folder and have the bar write there. A folder that is a link is refused.
-    if is_link(dir.parent()?) || is_link(&dir) {
-        return None;
+/// `topbar --daily-wallpaper [--set]`. Only a new picture is set, so a wallpaper the user picked stays until tomorrow's.
+pub(crate) fn worker() {
+    if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0 {
+        return;
     }
-    let file = dir.join(format!("bing-{date}.jpg"));
-    if !file.exists() {
-        let bytes = get_bytes(&url)?;
-        if !is_jpeg(&bytes) {
-            return None;
-        }
-        // a fresh name, created new: an existing file or link of that name is never written through
-        let part = dir.join(format!("{}-{date}.part", std::process::id()));
-        let _ = std::fs::remove_file(&part);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).ok()?;
-        std::io::Write::write_all(&mut f, &bytes).ok()?;
-        drop(f);
-        if is_link(&dir) {
-            let _ = std::fs::remove_file(&part);
-            return None;
-        }
-        std::fs::rename(&part, &file).ok()?; // a link already named like the file is replaced, not followed
-        prune(&dir);
-    }
-    if current() != Some(file.clone()) {
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"WinRust\daily")) else { return };
+    if let Some((file, new)) = fetch(&dir)
+        && (new || std::env::args().any(|a| a == FORCE))
+    {
         set_wallpaper(&file);
     }
-    Some(())
+}
+
+/// Today's image in `dir`, and whether it was downloaded just now.
+fn fetch(dir: &std::path::Path) -> Option<(PathBuf, bool)> {
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let (date, url) = image_of_the_day(&get_text(INFO)?)?;
+    std::fs::create_dir_all(dir).ok()?;
+    let file = dir.join(format!("bing-{date}.jpg"));
+    if file.exists() {
+        return Some((file, false));
+    }
+    let bytes = get_bytes(&url)?;
+    if !is_jpeg(&bytes) {
+        return None;
+    }
+    let part = file.with_extension("part");
+    std::fs::write(&part, &bytes).ok()?;
+    std::fs::rename(&part, &file).ok()?;
+    prune(dir);
+    Some((file, true))
 }
 
 /// The newest image's date ("20261214") and its full-size address, from Bing's answer.
@@ -86,12 +87,6 @@ pub(crate) fn image_of_the_day(json: &str) -> Option<(String, String)> {
     Some((date, format!("https://www.bing.com{base}_UHD.jpg")))
 }
 
-/// A junction or symbolic link (a reparse point), or not there.
-fn is_link(p: &std::path::Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::symlink_metadata(p).map_or(true, |m| m.file_attributes() & 0x400 != 0) // FILE_ATTRIBUTE_REPARSE_POINT
-}
-
 fn is_jpeg(b: &[u8]) -> bool {
     b.len() > 10_000 && b.len() < 40 << 20 && b.starts_with(&[0xFF, 0xD8, 0xFF])
 }
@@ -103,16 +98,6 @@ fn prune(dir: &std::path::Path) {
     while v.len() > KEEP {
         let _ = std::fs::remove_file(v.remove(0));
     }
-}
-
-fn current() -> Option<PathBuf> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETDESKWALLPAPER, SystemParametersInfoW};
-    let mut buf = [0u16; 520];
-    if unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr() as _, 0) } == 0 {
-        return None;
-    }
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
 /// As Settings sets it: the registry value, and every window (the desktop) is told.
@@ -160,22 +145,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_is_a_link_is_refused() {
-        let base = std::env::temp_dir().join(format!("daily-link-test-{}", std::process::id()));
-        let (real, link) = (base.join("real"), base.join("link"));
-        std::fs::create_dir_all(&real).unwrap();
-        assert!(!is_link(&real));
-        assert!(is_link(&base.join("missing")));
-        // a junction needs no admin rights: mklink /J
-        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().is_ok_and(|o| o.status.success());
-        if made {
-            assert!(is_link(&link));
-        }
-        let _ = std::fs::remove_dir(&link);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn only_a_jpeg_is_saved() {
         let mut j = vec![0xFF, 0xD8, 0xFF, 0xE0];
         j.resize(20_000, 0);
@@ -184,8 +153,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // downloads today's picture and sets it: run by hand
-    fn sets_todays_picture() {
-        assert!(update().is_some());
+    #[ignore] // downloads today's picture into a temporary folder; the wallpaper is not touched
+    fn downloads_todays_picture_once() {
+        let dir = std::env::temp_dir().join(format!("daily-test-{}", std::process::id()));
+        let first = fetch(&dir);
+        let again = fetch(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first.is_some_and(|f| f.1));
+        assert!(again.is_some_and(|f| !f.1));
     }
 }

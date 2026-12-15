@@ -36,7 +36,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Barra com admin gravando em `%LOCALAPPDATA%\WinRust`
 - **Achado na revisão de segurança:** a barra roda como admin e grava nessa pasta, que é do usuário. Um programa sem admin poderia trocar a pasta por uma junção para uma pasta do sistema e fazer a barra gravar lá.
-- **Feito:** o papel de parede do dia recusa pasta que seja junção e cria o arquivo temporário sempre novo.
+- **Feito:** o papel de parede do dia baixa e grava num processo separado sem admin (`topbar --daily-wallpaper`).
 - **Falta:** os logs (`peek.log`, `work-area.log`) e os arquivos de opção da barra usam a mesma pasta sem essa checagem. A saída melhor é gravar com o token normal do usuário, ou fazer a barra rodar sem admin.
 
 ## A fazer
