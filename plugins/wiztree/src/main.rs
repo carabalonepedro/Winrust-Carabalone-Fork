@@ -170,7 +170,7 @@ unsafe fn paint(hwnd: HWND) {
             let text = |s: &str, mut r: RECT, c: u32, fmt: u32| {
                 SetTextColor(mem, c);
                 let t = wide(s);
-                DrawTextW(mem, t.as_ptr(), -1, &mut r, fmt);
+                winrust_common::text::draw_text(mem, t.as_ptr(), -1, &mut r, fmt);
             };
             let one = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
             a.cells.clear();

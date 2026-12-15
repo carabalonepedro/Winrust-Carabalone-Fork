@@ -541,7 +541,7 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
             FillRect(dc, &r, b);
         } else {
             let (ob, op) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(NULL_PEN)));
-            RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
+            winrust_common::text::round_rect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
             SelectObject(dc, ob);
             SelectObject(dc, op);
         }
@@ -568,7 +568,7 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
 
 pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
-    DrawTextW(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 /// A rounded highlight that eases in on hover and flashes in the accent colour on click; `base` is what it sits on.
@@ -648,7 +648,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
             text(dc, &format!("Results for \u{201C}{q}\u{201D}"), rc(x0 + sc(6), l.pill.top, x1, l.pill.bottom), pal().accent, DT_LEFT);
         } else {
             let parts = crumbs_of(&dir);
-            let width = |s: &str| { let mut r = rc(0, 0, 0, 0); DrawTextW(dc, w(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX); r.right + sc(16) };
+            let width = |s: &str| { let mut r = rc(0, 0, 0, 0); winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX); r.right + sc(16) };
             let chev = sc(18);
             SelectObject(dc, f_txt);
             let ws: Vec<i32> = parts.iter().map(|p| width(&p.0)).collect();

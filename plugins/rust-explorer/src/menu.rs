@@ -250,7 +250,7 @@ unsafe fn bitmap_icon(dc: HDC, bitmap: HBITMAP, r: RECT) {
 
 unsafe fn label_width(dc: HDC, chars: &[u16]) -> i32 {
     let mut bounds = RECT::default();
-    DrawTextW(dc, chars.as_ptr(), chars.len() as i32, &mut bounds, DT_CALCRECT | DT_SINGLELINE);
+    winrust_common::text::draw_text(dc, chars.as_ptr(), chars.len() as i32, &mut bounds, DT_CALCRECT | DT_SINGLELINE);
     bounds.right
 }
 
@@ -317,12 +317,12 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     if !shortcut.is_empty() {
         let mut sr = bounds;
         SetTextColor(dc, pal().dim);
-        DrawTextW(dc, shortcut.as_ptr(), shortcut.len() as i32, &mut sr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        winrust_common::text::draw_text(dc, shortcut.as_ptr(), shortcut.len() as i32, &mut sr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         bounds.right -= label_width(dc, shortcut) + sc(12);
     }
     SetTextColor(dc, if e.off { ink } else if disabled { pal().dim } else { pal().text });
     let prefix = if !e.shell { DT_NOPREFIX } else if di.itemState & ODS_NOACCEL != 0 { DT_HIDEPREFIX } else { 0 };
-    DrawTextW(dc, label.as_ptr(), label.len() as i32, &mut bounds, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix);
+    winrust_common::text::draw_text(dc, label.as_ptr(), label.len() as i32, &mut bounds, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix);
     SelectObject(dc, old);
     DeleteObject(f_txt);
     DeleteObject(f_glyph);

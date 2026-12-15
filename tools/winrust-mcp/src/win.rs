@@ -42,7 +42,34 @@ pub fn well_formed(p: &str) -> Result<(), String> {
 }
 
 pub fn canonical(p: &Path) -> Option<PathBuf> {
-    fs::canonicalize(p).ok().and_then(|c| plain(&c)).filter(|c| local_drive(c))
+    // resolving a link that points at \\server\share makes Windows connect there and offer the user's NTLM hash: nothing is
+    // followed until the path and every link on the way are known to stay on local drives
+    let lexical = plain(p).filter(|l| local_drive(l))?;
+    local_links(&lexical, 0).then_some(())?;
+    fs::canonicalize(&lexical).ok().and_then(|c| plain(&c)).filter(|c| local_drive(c))
+}
+
+/// True when no link or junction on the way to `p` leads off the local drives, checked without following any of them.
+fn local_links(p: &Path, depth: u32) -> bool {
+    if depth > 16 {
+        return false; // a loop, or too deep to be worth it
+    }
+    let mut at = PathBuf::new();
+    for c in p.components() {
+        at.push(c);
+        let Ok(m) = fs::symlink_metadata(&at) else { return true }; // the rest does not exist: nothing more to follow
+        if !m.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = fs::read_link(&at) else { return false };
+        // a relative target stays where the link is; an absolute one must be a local drive path, and so must its own links
+        let next = if target.is_absolute() || target.has_root() { target } else { at.parent().map_or(target.clone(), |d| d.join(&target)) };
+        let Some(next) = plain(&next).filter(|n| local_drive(n)) else { return false };
+        if !local_links(&next, depth + 1) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `canonical` already refuses network drives; another local drive is only reached through its own --root.
@@ -187,6 +214,22 @@ pub fn index(dir: &Path, words: &str) -> Option<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn links_to_the_network_are_never_followed() {
+        let d = std::env::temp_dir().join(format!("wrmcp-links-{}", std::process::id()));
+        fs::create_dir_all(d.join("real")).unwrap();
+        // junctions need no privilege, unlike symbolic links
+        let junction = |name: &str, to: &str| std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join(name)).arg(to).output().unwrap();
+        junction("ok", &d.join("real").to_string_lossy());
+        junction("net", r"\\127.0.0.1\c$");
+        let ok = local_links(&plain(&d.join(r"ok\x")).unwrap(), 0);
+        let net = d.join("net").exists().then(|| local_links(&plain(&d.join(r"net\x")).unwrap(), 0));
+        assert!(canonical(Path::new(r"\\127.0.0.1\c$\Windows")).is_none());
+        let _ = fs::remove_dir_all(&d);
+        assert!(ok);
+        assert_ne!(net, Some(true));
+    }
+
     use super::*;
 
     #[test]

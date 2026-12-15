@@ -1209,17 +1209,17 @@ unsafe fn refresh_if_changed(h: HWND) {
     let (list, dir, paths) = selected();
     if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
     let root: PathBuf = dir.components().take(2).collect();
-    if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) } == 4 { return; } // DRIVE_REMOTE
     if changed_at(&dir) == SEEN_CHANGE.get() { return; }
     // not under a drag, an open menu or a name box: the next tick
-    let busy = !windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture().is_null()
-        || IsWindowVisible(FindWindowW(w("#32768").as_ptr(), ptr::null())) != 0
+    let busy = unsafe { !windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture().is_null() }
+        || unsafe { IsWindowVisible(FindWindowW(w("#32768").as_ptr(), ptr::null())) } != 0
         || put(list, LVM_GETEDITCONTROL, 0, 0) != 0;
     if busy { return; }
     reload(h);
     let again: Vec<usize> = ST.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.hdr && paths.contains(&st.dir.join(&r.name))).map(|(i, _)| i).collect());
     for i in again {
-        let mut item: LVITEMW = std::mem::zeroed();
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
         (item.stateMask, item.state) = (LVIS_SELECTED, LVIS_SELECTED);
         put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize);
     }

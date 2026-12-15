@@ -206,7 +206,7 @@ impl<'a> G<'a> {
                 None => GetStockObject(NULL_PEN as i32) as _,
             };
             let (ob, op) = (SelectObject(self.dc, brush as HGDIOBJ), SelectObject(self.dc, pen as HGDIOBJ));
-            RoundRect(self.dc, r.l, r.t, r.r + 1, r.b + 1, radius * 2, radius * 2);
+            winrust_common::text::round_rect(self.dc as _, r.l, r.t, r.r + 1, r.b + 1, radius * 2, radius * 2);
             SelectObject(self.dc, ob);
             SelectObject(self.dc, op);
             if fill.is_some() {
@@ -229,7 +229,7 @@ impl<'a> G<'a> {
             SetBkMode(self.dc, TRANSPARENT as i32);
             SetTextColor(self.dc, c.c());
             let mut rc = r.rc();
-            DrawTextW(self.dc, w.as_ptr(), w.len() as i32, &mut rc, flags | DT_NOPREFIX);
+            winrust_common::text::draw_text(self.dc as _, w.as_ptr(), w.len() as i32, &mut rc as *mut _ as _, flags | DT_NOPREFIX);
             SelectObject(self.dc, old);
         }
     }
@@ -252,7 +252,7 @@ impl<'a> G<'a> {
         unsafe {
             let old = SelectObject(self.dc, self.fonts.get(f) as HGDIOBJ);
             let mut rc = RECT { left: 0, top: 0, right: w.max(10), bottom: 0 };
-            DrawTextW(self.dc, ws.as_ptr(), ws.len() as i32, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            winrust_common::text::draw_text(self.dc as _, ws.as_ptr(), ws.len() as i32, &mut rc as *mut _ as _, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(self.dc, old);
             rc.bottom
         }

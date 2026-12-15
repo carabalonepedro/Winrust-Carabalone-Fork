@@ -1,7 +1,7 @@
 //! Code shared by the WinRust programs: the language switch (`t!`, `tf!`, `lang!`, `en!`), the NTFS MFT reader, Win+D.
 //! Use it with `#[macro_use] extern crate winrust_common;` at the crate root.
 //!
-//! The language of %ProgramData%\WinRust\lang.txt ("en", "ru", "ja", "pt" or "zh", written by the language list in the
+//! The language of %LOCALAPPDATA%\WinRust\lang.txt ("en", "ru", "ja", "pt" or "zh", written by the language list in the
 //! installer and in rust-settings); until one is picked, the Windows display language (English if untranslated).
 //! Every program follows a switch live: the file is read again at most once a second, and the switch broadcasts the
 //! "style changed" message (`style::msg()`, which makes windows repaint and re-read it at once).
@@ -28,6 +28,8 @@ pub mod search;
 pub mod settings;
 pub mod style;
 pub mod tables;
+#[cfg(feature = "text")]
+pub mod text;
 pub mod svc;
 pub mod wallpaper;
 pub mod wsl;
@@ -89,7 +91,7 @@ pub fn open_this_pc(address: &str) -> bool {
     is_this_pc_address(address) && replacement_file_manager().is_some_and(|exe| launch::executable_args(&exe, &[THIS_PC]))
 }
 
-/// The UI languages. The Windows display language by default (English if untranslated); the choice lives in %ProgramData%\WinRust\lang.txt.
+/// The UI languages. The Windows display language by default (English if untranslated); the choice lives in %LOCALAPPDATA%\WinRust\lang.txt.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
     En,
@@ -171,7 +173,7 @@ static LANG: AtomicU8 = AtomicU8::new(u8::MAX); // MAX = not read yet, else a `L
 static LANG_AT: AtomicU64 = AtomicU64::new(0); // when lang.txt was last read, ms since 1970
 
 fn file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("lang.txt"))
+    crate::shared_file("lang.txt")
 }
 
 /// The current language at run time. In code that has unit tests use `lang!()` instead: it is always Russian under `cargo test`.
@@ -271,7 +273,7 @@ pub fn reload_lang() {
 }
 
 /// Switches this process, writes the choice and tells every WinRust window to repaint in it.
-/// False: the file could not be written (an unelevated installer, a user without rights on %ProgramData%), so the
+/// False: the file could not be written (a profile folder that cannot be written), so the
 /// other programs keep their language; the caller can say so instead of promising a restart that changes nothing.
 pub fn set_lang(l: Lang) -> bool {
     LANG.store(l as u8, Relaxed);
@@ -369,6 +371,36 @@ macro_rules! __lang {
     (fr) => { $crate::Lang::Fr };
     (de) => { $crate::Lang::De };
     (es) => { $crate::Lang::Es };
+}
+
+/// A setting every WinRust program reads (style, colours, sizes, language), in this user's %LOCALAPPDATA%\WinRust. The bar
+/// runs elevated from its task and unelevated when reshell restarts it: both are this user and may write here, and nobody
+/// else may. (In %ProgramData% a file an elevated program made was the Administrators', so the unelevated bar could not save
+/// a new style; and a folder others may write is no place for elevated programs to write to.) A value saved there by an
+/// older version is taken over once.
+pub fn shared_file(name: &str) -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WinRust").join(name);
+    if !local.exists() {
+        let old = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join(name));
+        if let Some(old) = old.filter(|o| std::fs::symlink_metadata(o).is_ok_and(|m| m.is_file())) {
+            let _ = std::fs::create_dir_all(local.parent()?);
+            let _ = std::fs::copy(old, &local);
+        }
+    }
+    Some(local)
+}
+
+/// Rounded corners for a popup `w` x `h`. Windows 11 rounds and smooths them itself (DWM); a window region is a 1-bit mask
+/// and leaves a staircase (#349), so it is only for Windows 10, which cannot. `small`: the 4 px corners of tooltips.
+///
+/// # Safety
+/// `hwnd` is a window of this process.
+pub unsafe fn round_corners(hwnd: *mut std::ffi::c_void, w: i32, h: i32, radius: i32, small: bool) {
+    use windows_sys::Win32::Graphics::{Dwm::DwmSetWindowAttribute, Gdi::{CreateRoundRectRgn, SetWindowRgn}};
+    let pref: i32 = if small { 3 } else { 2 }; // DWMWCP_ROUNDSMALL / DWMWCP_ROUND
+    let dwm = unsafe { DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref as *const i32 as _, 4) } == 0;
+    let region = if dwm { std::ptr::null_mut() } else { unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius) } };
+    unsafe { SetWindowRgn(hwnd, region, 1) };
 }
 
 #[cfg(test)]

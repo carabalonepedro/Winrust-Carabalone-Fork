@@ -1,4 +1,4 @@
-//! The UI style shared by the WinRust programs: %ProgramData%\WinRust\style.txt holds its name (the topbar settings window writes it).
+//! The UI style shared by the WinRust programs: %LOCALAPPDATA%\WinRust\style.txt holds its name (the topbar settings window writes it).
 //! Programs re-read it at most once a second and repaint at once on the broadcast `set_style` sends (`msg()`).
 use std::{
     path::PathBuf,
@@ -66,7 +66,7 @@ static CUR: AtomicU8 = AtomicU8::new(u8::MAX); // index into ALL; MAX = not read
 static READ_AT: AtomicU64 = AtomicU64::new(0); // when the file was last read, ms since the epoch
 
 fn file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("style.txt"))
+    crate::shared_file("style.txt")
 }
 
 fn now_ms() -> u64 {
@@ -119,7 +119,7 @@ pub fn broadcast() {
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }
 fn autohide_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("autohide.txt"))
+    crate::shared_file("autohide.txt")
 }
 
 /// The bar hides when the pointer is away and comes back at the screen edge: never, only while the window in front
@@ -162,7 +162,7 @@ pub fn set_autohide_mode(m: AutoHide) {
 }
 
 fn left_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("align-left.txt"))
+    crate::shared_file("align-left.txt")
 }
 
 static LEFT: AtomicU8 = AtomicU8::new(0);
@@ -187,7 +187,7 @@ pub fn set_align_left(on: bool) {
     }
 }
 
-/// A 0/1 switch in %ProgramData%\WinRust\<file>, read again at most once a second. No file = the caller's default.
+/// A 0/1 switch in %LOCALAPPDATA%\WinRust\<file>, read again at most once a second. No file = the caller's default.
 struct Flag {
     file: &'static str,
     val: AtomicU8, // 0 off, 1 on, MAX not read yet
@@ -199,7 +199,7 @@ impl Flag {
         Flag { file, val: AtomicU8::new(u8::MAX), at: AtomicU64::new(0) }
     }
     fn path(&self) -> Option<PathBuf> {
-        std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join(self.file))
+        crate::shared_file(self.file)
     }
     fn get(&self, default: impl FnOnce() -> bool) -> bool {
         if self.val.load(Relaxed) == u8::MAX || now_ms().saturating_sub(self.at.load(Relaxed)) > 1000 {
@@ -239,7 +239,7 @@ pub fn set_tray_all(on: bool) {
 }
 
 fn start_left_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start-left.txt"))
+    crate::shared_file("start-left.txt")
 }
 
 static START_LEFT: AtomicU8 = AtomicU8::new(0);
@@ -292,7 +292,7 @@ impl Side {
 }
 
 fn side_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("side.txt"))
+    crate::shared_file("side.txt")
 }
 
 static SIDE: AtomicU8 = AtomicU8::new(0);
@@ -307,7 +307,7 @@ fn side_code(s: Side) -> u8 {
     }
 }
 
-/// The bar's edge (bottom unless %ProgramData%\WinRust\side.txt names another edge). Re-read once a second.
+/// The bar's edge (bottom unless %LOCALAPPDATA%\WinRust\side.txt names another edge). Re-read once a second.
 pub fn side() -> Side {
     if now_ms().saturating_sub(SIDE_AT.load(Relaxed)) > 1000 {
         let s = side_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Side::Bottom, |s| Side::parse(&s));
@@ -427,7 +427,7 @@ fn custom_pal(base: &Pal, o: [u32; 7]) -> Pal {
 pub const COLOR_NAMES: [&str; 7] = ["bg", "line", "hover", "active", "accent", "text", "dim"];
 
 fn colors_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("colors.txt"))
+    crate::shared_file("colors.txt")
 }
 
 static COLORS: std::sync::Mutex<[u32; 7]> = std::sync::Mutex::new([u32::MAX; 7]); // COLORREF, u32::MAX = the style's own
@@ -493,7 +493,7 @@ fn save_colors(c: [u32; 7]) {
 }
 
 fn opacity_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-opacity.txt"))
+    crate::shared_file("bar-opacity.txt")
 }
 
 static OPACITY: AtomicU8 = AtomicU8::new(100);
@@ -522,7 +522,7 @@ pub fn set_bar_opacity(v: u8) {
 }
 
 /// A saved look (a "template"): the style, the user's colours and the bar's opacity. One per line of
-/// %ProgramData%\WinRust\themes.txt: `name<TAB>style<TAB>opacity<TAB>bg=RRGGBB;text=RRGGBB;`.
+/// %LOCALAPPDATA%\WinRust\themes.txt: `name<TAB>style<TAB>opacity<TAB>bg=RRGGBB;text=RRGGBB;`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Theme {
     pub name: String,
@@ -556,7 +556,7 @@ impl Theme {
 }
 
 fn themes_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("themes.txt"))
+    crate::shared_file("themes.txt")
 }
 
 /// The saved templates, oldest first.
@@ -783,7 +783,7 @@ mod tests {
 }
 
 fn size_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-size.txt"))
+    crate::shared_file("bar-size.txt")
 }
 
 static SIZE: AtomicU8 = AtomicU8::new(1);
@@ -809,7 +809,7 @@ pub fn set_bar_size(v: u8) {
 }
 
 fn icon_size_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("icon-size.txt"))
+    crate::shared_file("icon-size.txt")
 }
 
 static ICON_SIZE: AtomicU8 = AtomicU8::new(60);
@@ -841,7 +841,7 @@ pub fn set_icon_size(v: u8) {
 }
 
 fn mon_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("alttab-monitor.txt"))
+    crate::shared_file("alttab-monitor.txt")
 }
 
 static MON: AtomicU8 = AtomicU8::new(0);

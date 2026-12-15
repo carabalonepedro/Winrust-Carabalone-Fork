@@ -35,7 +35,7 @@ pub fn round(dc: HDC, r: &RECT, radius: i32, back: u32, border: Option<u32>) {
     unsafe {
         let (pen, brush) = (CreatePen(PS_SOLID, 1, border.unwrap_or(back)), CreateSolidBrush(back));
         let (op, ob) = (SelectObject(dc, pen), SelectObject(dc, brush));
-        RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+        winrust_common::text::round_rect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
         SelectObject(dc, op);
         SelectObject(dc, ob);
         DeleteObject(pen);
@@ -48,7 +48,7 @@ pub fn text(dc: HDC, s: &str, mut r: RECT, colour: u32, f: &Font, format: u32) {
         let old = SelectObject(dc, f.0);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, colour);
-        DrawTextW(dc, w(s).as_ptr(), -1, &mut r, format | DT_NOPREFIX);
+        winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, format | DT_NOPREFIX);
         SelectObject(dc, old);
     }
 }
@@ -58,7 +58,7 @@ pub fn height(dc: HDC, s: &str, width: i32, f: &Font, format: u32) -> i32 {
     let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
     unsafe {
         let old = SelectObject(dc, f.0);
-        DrawTextW(dc, w(s).as_ptr(), -1, &mut r, format | DT_CALCRECT | DT_NOPREFIX);
+        winrust_common::text::draw_text(dc, w(s).as_ptr(), -1, &mut r, format | DT_CALCRECT | DT_NOPREFIX);
         SelectObject(dc, old);
     }
     r.bottom

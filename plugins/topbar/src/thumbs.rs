@@ -212,7 +212,7 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let old = PV.take();
     let mut ids = old.2;
     unregister(pv, &mut ids);
-    SetWindowRgn(pv, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
+    winrust_common::round_corners(pv, w, h, rr(18), false);
     if vert() {
         let y = (cx - h / 2).min(sch - h - sc(4)).max(sc(4));
         SetWindowPos(pv, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);

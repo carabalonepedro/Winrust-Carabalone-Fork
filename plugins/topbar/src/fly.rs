@@ -1750,7 +1750,7 @@ unsafe fn resize_state_panel(hw: HWND, k: Kind) {
     FIN.set((x, y));
     let offset = ((1.0 - opening_opacity(now_ms())) * sc(14) as f32) as i32;
     SetWindowPos(hw, null_mut(), x, y + offset, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+    winrust_common::round_corners(hw, w, h, rr(16), false);
 }
 
 unsafe fn begin_state_reads(hw: HWND, k: Kind) {
@@ -1844,7 +1844,7 @@ pub fn toggle(k: Kind) {
         FIN.set((x, fy));
         FIN_TOP.set(at_top());
         T0.set(now_ms());
-        SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+        winrust_common::round_corners(hw, w, h, rr(16), false);
         FH.set(hw);
         FLY.set(Some(k));
         begin_state_reads(hw, k);
@@ -2632,7 +2632,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 if now_ms() / 530 % 2 == 0 {
                     let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     let wd = wide(&dots);
-                    DrawTextW(dc, wd.as_ptr(), -1, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                    winrust_common::text::draw_text(dc, wd.as_ptr(), -1, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                     let cx = sc(30) + tr.right - tr.left + sc(2);
                     fill(dc, RECT { left: cx, top: sc(100), right: cx + sc(2), bottom: sc(118) }, pal().accent, 0);
                 }
@@ -2855,7 +2855,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             // a still caret: shows where the typing goes (#235)
             let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if !q.is_empty() {
-                DrawTextW(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+                winrust_common::text::draw_text(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
             }
             let cx = (sc(64) + tr.right).min(sc(w - 64)) + sc(1);
             fill(dc, RECT { left: cx, top: sc(28), right: cx + sc(1).max(1), bottom: sc(48) }, pal().accent, 0);

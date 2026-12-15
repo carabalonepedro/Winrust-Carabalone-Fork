@@ -1925,7 +1925,7 @@ unsafe fn text(dc: HDC, font: isize, c: Rgb, mut r: RECT, s: &str, flags: u32) {
     let w: Vec<u16> = s.encode_utf16().collect();
     let old = SelectObject(dc, font as _);
     SetTextColor(dc, rgb(c));
-    DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut r, flags | DT_NOPREFIX);
+    winrust_common::text::draw_text(dc, w.as_ptr(), w.len() as i32, &mut r, flags | DT_NOPREFIX);
     SelectObject(dc, old);
 }
 

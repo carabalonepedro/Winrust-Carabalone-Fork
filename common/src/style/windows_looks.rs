@@ -64,7 +64,7 @@ impl Selection {
 static STATE: LazyLock<Mutex<Selection>> = LazyLock::new(|| Mutex::new(Selection::read()));
 
 fn preference_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("windows-looks.txt"))
+    crate::shared_file("windows-looks.txt")
 }
 
 pub fn windows_looks() -> WindowsLooks {

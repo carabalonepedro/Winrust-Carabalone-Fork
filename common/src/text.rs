@@ -1,0 +1,374 @@
+//! `draw_text`: GDI's DrawTextW drawn with DirectWrite. GDI fits every letter to whole pixels, which looks jagged next to
+//! Windows 11 and browsers; DirectWrite places them at fractions of a pixel and smooths them in grays, like WinUI.
+//! A drop-in: it takes the font, colour and background mode selected into the DC, and the same flags. Anything it cannot
+//! do (a failure of Direct2D, a flag it does not know) is left to GDI, so text never goes missing. `round_rect` does the
+//! same for GDI's rounded boxes.
+use std::{cell::RefCell, collections::HashMap, ffi::c_void};
+use windows::{
+    Win32::{
+        Foundation::{COLORREF, POINT, RECT},
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::{
+                BS_NULL, BS_SOLID, DC_BRUSH, DC_PEN, GetBkColor, GetBkMode, GetCurrentObject, GetDCBrushColor, GetDCPenColor, GetObjectW,
+                DIBSECTION, GdiFlush, GetStockObject, GetTextColor, LPtoDP, OBJ_BITMAP, SetPixelV, GetTextMetricsW, HDC, HFONT, LOGBRUSH, LOGFONTW, LOGPEN, OBJ_BRUSH, OBJ_FONT, OBJ_PEN, OPAQUE,
+                PEN_STYLE, PS_INSIDEFRAME, PS_NULL, PS_SOLID, TEXTMETRICW,
+            },
+        },
+    },
+    core::PCWSTR,
+};
+
+const DT_CENTER: u32 = 0x1;
+const DT_RIGHT: u32 = 0x2;
+const DT_VCENTER: u32 = 0x4;
+const DT_BOTTOM: u32 = 0x8;
+const DT_WORDBREAK: u32 = 0x10;
+const DT_SINGLELINE: u32 = 0x20;
+const DT_NOCLIP: u32 = 0x100;
+const DT_CALCRECT: u32 = 0x400;
+const DT_NOPREFIX: u32 = 0x800;
+const DT_EDITCONTROL: u32 = 0x2000;
+const DT_PATH_ELLIPSIS: u32 = 0x4000;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+const DT_WORD_ELLIPSIS: u32 = 0x40000;
+const DT_HIDEPREFIX: u32 = 0x100000;
+/// The flags this draws itself; with any other, GDI draws.
+const KNOWN: u32 = DT_CENTER | DT_RIGHT | DT_VCENTER | DT_BOTTOM | DT_WORDBREAK | DT_SINGLELINE | DT_NOCLIP | DT_CALCRECT | DT_NOPREFIX
+    | DT_EDITCONTROL | DT_PATH_ELLIPSIS | DT_END_ELLIPSIS | DT_WORD_ELLIPSIS | DT_HIDEPREFIX;
+
+struct Kit {
+    dw: IDWriteFactory,
+    rt: ID2D1DCRenderTarget,
+    formats: HashMap<(Vec<u16>, u32, u32, bool), IDWriteTextFormat>,
+}
+
+thread_local! {
+    // Err: DirectWrite is not to be had on this thread; GDI draws
+    static KIT: RefCell<Option<Result<Kit, ()>>> = const { RefCell::new(None) };
+}
+
+fn kit() -> Result<Kit, ()> {
+    unsafe {
+        let d2: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(drop)?;
+        let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(drop)?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            // many small pieces of text bound to GDI surfaces: on the CPU, a GPU round trip per label costs more than it saves
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            // the DC's own pixels are the background: blending against them, not against transparent black
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+            dpiX: 96.0,
+            dpiY: 96.0, // the DC is in pixels: one DIP is one pixel
+            usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let rt = d2.CreateDCRenderTarget(&props).map_err(drop)?;
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // as WinUI does; no colour fringes on tinted or layered surfaces
+        Ok(Kit { dw, rt, formats: HashMap::new() })
+    }
+}
+
+/// GDI's DrawTextW, drawn with DirectWrite. Same arguments, same return value (the height of the text).
+///
+/// # Safety
+/// As DrawTextW: `dc` a valid DC, `s` `n` UTF-16 units (or NUL-terminated when `n` is -1), `rc` a valid RECT.
+pub unsafe fn draw_text(dc: *mut c_void, s: *const u16, n: i32, rc: *mut windows_sys::Win32::Foundation::RECT, flags: u32) -> i32 {
+    let gdi = move || unsafe { windows_sys::Win32::Graphics::Gdi::DrawTextW(dc, s, n, rc, flags) };
+    if dc.is_null() || s.is_null() || rc.is_null() || flags & !KNOWN != 0 {
+        return gdi();
+    }
+    let len = if n < 0 { (0..).take_while(|&i| unsafe { *s.add(i) } != 0).count() } else { n as usize };
+    let text = unsafe { std::slice::from_raw_parts(s, len) };
+    let sys = unsafe { &mut *rc };
+    let mut r = RECT { left: sys.left, top: sys.top, right: sys.right, bottom: sys.bottom };
+    let done = KIT.with_borrow_mut(|k| {
+        let k = k.get_or_insert_with(kit);
+        let Ok(k) = k else { return None };
+        unsafe { draw(k, HDC(dc), text, &mut r, flags) }
+    });
+    match done {
+        Some(h) => {
+            (sys.right, sys.bottom) = (r.right, r.bottom); // DT_CALCRECT's answer
+            h
+        }
+        None => gdi(),
+    }
+}
+
+/// What the user sees of a label: "&File" shows "File" (GDI underlines the F; nobody here draws menus with it).
+fn shown(text: &[u16], flags: u32) -> Vec<u16> {
+    if flags & DT_NOPREFIX != 0 {
+        return text.to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut it = text.iter().peekable();
+    while let Some(&c) = it.next() {
+        if c == b'&' as u16 {
+            if let Some(&&next) = it.peek() {
+                out.push(next);
+                it.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32) -> Option<i32> {
+    let text = shown(text, flags);
+    // the font of the DC: its face, its weight, and its em height (what CreateFontW's negative height asked for)
+    let font = HFONT(unsafe { GetCurrentObject(dc, OBJ_FONT) }.0);
+    let mut lf = LOGFONTW::default();
+    if unsafe { GetObjectW(font.into(), size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as *mut c_void)) } == 0 {
+        return None;
+    }
+    let mut tm = TEXTMETRICW::default();
+    if !unsafe { GetTextMetricsW(dc, &mut tm) }.as_bool() {
+        return None;
+    }
+    let em = (tm.tmHeight - tm.tmInternalLeading).max(1) as u32;
+    let face: Vec<u16> = lf.lfFaceName.iter().copied().take_while(|&c| c != 0).chain([0]).collect();
+    let key = (face.clone(), em, lf.lfWeight.clamp(1, 999) as u32, lf.lfItalic != 0);
+    let format = match k.formats.get(&key) {
+        Some(f) => f.clone(),
+        None => {
+            let style = if key.3 { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
+            let f = unsafe {
+                k.dw.CreateTextFormat(PCWSTR(face.as_ptr()), None, DWRITE_FONT_WEIGHT(key.2 as i32), style, DWRITE_FONT_STRETCH_NORMAL, em as f32, windows::core::w!(""))
+            }
+            .ok()?;
+            k.formats.insert(key, f.clone());
+            f
+        }
+    };
+    let (w, h) = ((r.right - r.left).max(0) as f32, (r.bottom - r.top).max(0) as f32);
+    let wrap = flags & DT_WORDBREAK != 0 && flags & DT_SINGLELINE == 0;
+    let calc = flags & DT_CALCRECT != 0;
+    // measuring a single line: no width limit, as GDI widens the rectangle to the text
+    let max_w = if calc && !wrap { 100_000.0 } else { w };
+    let layout = unsafe { k.dw.CreateTextLayout(&text, &format, max_w, if calc { 100_000.0 } else { h }) }.ok()?;
+    unsafe {
+        layout.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP }).ok()?;
+        if !calc {
+            let align = if flags & DT_CENTER != 0 {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else if flags & DT_RIGHT != 0 {
+                DWRITE_TEXT_ALIGNMENT_TRAILING
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            };
+            layout.SetTextAlignment(align).ok()?;
+            // GDI centres and bottoms only single lines
+            let single = flags & DT_SINGLELINE != 0;
+            let para = if single && flags & DT_VCENTER != 0 {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            } else if single && flags & DT_BOTTOM != 0 {
+                DWRITE_PARAGRAPH_ALIGNMENT_FAR
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            };
+            layout.SetParagraphAlignment(para).ok()?;
+            if flags & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS | DT_WORD_ELLIPSIS) != 0 {
+                let sign = k.dw.CreateEllipsisTrimmingSign(&format).ok()?;
+                let granularity = if flags & DT_WORD_ELLIPSIS != 0 { DWRITE_TRIMMING_GRANULARITY_WORD } else { DWRITE_TRIMMING_GRANULARITY_CHARACTER };
+                layout.SetTrimming(&DWRITE_TRIMMING { granularity, delimiter: 0, delimiterCount: 0 }, &sign).ok()?;
+            }
+        }
+    }
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut m) }.ok()?;
+    let height = m.height.ceil() as i32;
+    if calc {
+        r.right = r.left + m.widthIncludingTrailingWhitespace.ceil() as i32;
+        r.bottom = r.top + height;
+        return Some(height);
+    }
+    if w <= 0.0 || h <= 0.0 {
+        return Some(height);
+    }
+    let c = unsafe { GetTextColor(dc) }.0;
+    let rgb = |c: u32| D2D1_COLOR_F { r: (c & 0xFF) as f32 / 255.0, g: ((c >> 8) & 0xFF) as f32 / 255.0, b: ((c >> 16) & 0xFF) as f32 / 255.0, a: 1.0 };
+    let opaque = unsafe { GetBkMode(dc) } == OPAQUE.0 as i32;
+    let bk = unsafe { GetBkColor(dc) }.0;
+    unsafe {
+        let keep = KeepAlpha::new(dc, r);
+        k.rt.BindDC(dc, r).ok()?;
+        k.rt.BeginDraw();
+        if opaque {
+            k.rt.Clear(Some(&rgb(bk)));
+        }
+        let brush = k.rt.CreateSolidColorBrush(&rgb(c), None);
+        let options = if flags & DT_NOCLIP != 0 { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_CLIP };
+        if let Ok(brush) = &brush {
+            k.rt.DrawTextLayout(windows_numerics::Vector2 { X: 0.0, Y: 0.0 }, &layout, brush, options);
+        }
+        let drawn = k.rt.EndDraw(None, None);
+        keep.map(KeepAlpha::restore);
+        // a lost target is made again on the next call
+        if drawn.is_err() || brush.is_err() {
+            return None;
+        }
+    }
+    Some(height)
+}
+
+/// GDI never writes the alpha byte of a 32-bit bitmap, and the layered windows count on that: they tell their drawing from
+/// the background by it. Direct2D writes it, so it is put back as it was in the box drawn.
+struct KeepAlpha {
+    bits: *mut u8,
+    stride: usize,
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+    saved: Vec<u8>,
+}
+
+impl KeepAlpha {
+    unsafe fn new(dc: HDC, r: &RECT) -> Option<Self> {
+        unsafe {
+            let bmp = GetCurrentObject(dc, OBJ_BITMAP);
+            let mut ds = DIBSECTION::default();
+            let got = GetObjectW(bmp, size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as _));
+            if got != size_of::<DIBSECTION>() as i32 { return None; }
+            if ds.dsBm.bmBitsPixel != 32 || ds.dsBm.bmBits.is_null() { return None; }
+            let mut pt = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            let _ = LPtoDP(dc, &mut pt);
+            let (w, h) = (ds.dsBm.bmWidth.max(0), ds.dsBm.bmHeight.max(0));
+            let x = pt[0].x.min(pt[1].x).clamp(0, w) as usize..pt[0].x.max(pt[1].x).clamp(0, w) as usize;
+            let y = pt[0].y.min(pt[1].y).clamp(0, h) as usize..pt[0].y.max(pt[1].y).clamp(0, h) as usize;
+            if x.is_empty() || y.is_empty() { return None; }
+            let (bits, stride) = (ds.dsBm.bmBits as *mut u8, ds.dsBm.bmWidthBytes as usize);
+            // which way the rows run: GetObject reports a top-down DIB's height as positive too, so a pixel is set to see
+            // where it lands, and both candidates are put back byte for byte
+            let (px, py) = (pt[0].x, pt[0].y);
+            if px < 0 || py < 0 || px >= w || py >= h { return None; }
+            let at = |row: usize| bits.add(row * stride + px as usize * 4) as *mut u32;
+            let (down, up) = (at(py as usize), at((h - 1 - py) as usize));
+            let _ = GdiFlush();
+            let (was_down, was_up) = (down.read_unaligned(), up.read_unaligned());
+            let probe = (was_down & 0x00FF_FFFF) ^ 0x00A5_5A3C;
+            // COLORREF is 0x00BBGGRR, the pixel 0xAARRGGBB
+            let colorref = ((probe & 0xFF) << 16) | (probe & 0xFF00) | ((probe >> 16) & 0xFF);
+            let _ = SetPixelV(dc, r.left, r.top, COLORREF(colorref));
+            let _ = GdiFlush();
+            let top_down = down.read_unaligned() & 0x00FF_FFFF == probe;
+            let bottom_up = !top_down && up.read_unaligned() & 0x00FF_FFFF == probe;
+            down.write_unaligned(was_down);
+            up.write_unaligned(was_up);
+            let rows = if top_down { y } else if bottom_up { h as usize - y.end..h as usize - y.start } else { return None };
+            let mut k = Self { bits, stride, rows, cols: x, saved: Vec::new() };
+            k.saved = k.alphas().map(|p| *p).collect();
+            Some(k)
+        }
+    }
+
+    fn alphas(&mut self) -> impl Iterator<Item = &mut u8> {
+        let (bits, stride, cols) = (self.bits, self.stride, self.cols.clone());
+        self.rows.clone().flat_map(move |y| cols.clone().map(move |x| unsafe { &mut *bits.add(y * stride + x * 4 + 3) }))
+    }
+
+    fn restore(mut self) {
+        let _ = unsafe { GdiFlush() };
+        let saved = std::mem::take(&mut self.saved);
+        self.alphas().zip(saved).for_each(|(p, a)| *p = a);
+    }
+}
+
+/// GDI's RoundRect, with smooth edges: GDI's is drawn on whole pixels and its corners come out as steps. Filled with the
+/// brush selected into the DC and outlined with its pen, as RoundRect is; a brush or pen it does not know (a pattern, a
+/// dashed or geometric pen) is left to GDI.
+///
+/// # Safety
+/// As RoundRect: `dc` a valid DC.
+pub unsafe fn round_rect(dc: *mut c_void, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> i32 {
+    let gdi = || unsafe { windows_sys::Win32::Graphics::Gdi::RoundRect(dc, l, t, r, b, ew, eh) };
+    if dc.is_null() || r <= l || b <= t {
+        return gdi();
+    }
+    let Some((fill, pen)) = (unsafe { brush_and_pen(HDC(dc)) }) else { return gdi() };
+    let done = KIT.with_borrow_mut(|k| {
+        let Ok(k) = k.get_or_insert_with(kit) else { return false };
+        unsafe { shape(k, HDC(dc), RECT { left: l, top: t, right: r, bottom: b }, ew as f32 / 2.0, eh as f32 / 2.0, fill, pen) }
+    });
+    if done { 1 } else { gdi() }
+}
+
+/// The DC's brush colour (None: hollow) and pen (None: no outline), or None when GDI must draw.
+unsafe fn brush_and_pen(dc: HDC) -> Option<(Option<u32>, Option<(u32, f32)>)> {
+    unsafe {
+        let brush = GetCurrentObject(dc, OBJ_BRUSH);
+        let fill = if brush == GetStockObject(DC_BRUSH) {
+            Some(GetDCBrushColor(dc).0)
+        } else {
+            let mut lb = LOGBRUSH::default();
+            if GetObjectW(brush, size_of::<LOGBRUSH>() as i32, Some(&mut lb as *mut _ as _)) == 0 { return None; }
+            match lb.lbStyle {
+                BS_SOLID => Some(lb.lbColor.0),
+                BS_NULL => None,
+                _ => return None,
+            }
+        };
+        let pen = GetCurrentObject(dc, OBJ_PEN);
+        let line = if pen == GetStockObject(DC_PEN) {
+            Some((GetDCPenColor(dc).0, 1.0))
+        } else {
+            let mut lp = LOGPEN::default();
+            if GetObjectW(pen, size_of::<LOGPEN>() as i32, Some(&mut lp as *mut _ as _)) == 0 { return None; } // an extended pen
+            match PEN_STYLE(lp.lopnStyle as i32) {
+                PS_NULL => None,
+                PS_SOLID | PS_INSIDEFRAME => Some((lp.lopnColor.0, lp.lopnWidth.x.max(1) as f32)),
+                _ => return None,
+            }
+        };
+        Some((fill, line))
+    }
+}
+
+unsafe fn shape(k: &mut Kit, dc: HDC, r: RECT, rx: f32, ry: f32, fill: Option<u32>, pen: Option<(u32, f32)>) -> bool {
+    let rgb = |c: u32| D2D1_COLOR_F { r: (c & 0xFF) as f32 / 255.0, g: ((c >> 8) & 0xFF) as f32 / 255.0, b: ((c >> 16) & 0xFF) as f32 / 255.0, a: 1.0 };
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    // the outline lies inside the box, as GDI's does: half a pen in from every side
+    let half = pen.map_or(0.0, |p| p.1 / 2.0);
+    let round = |inset: f32| D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: inset, top: inset, right: w - inset, bottom: h - inset },
+        radiusX: (rx - inset).max(0.0),
+        radiusY: (ry - inset).max(0.0),
+    };
+    unsafe {
+        let keep = KeepAlpha::new(dc, &r);
+        if k.rt.BindDC(dc, &r).is_err() { return false; }
+        k.rt.BeginDraw();
+        k.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let mut ok = true;
+        if let Some(c) = fill {
+            match k.rt.CreateSolidColorBrush(&rgb(c), None) {
+                Ok(b) => k.rt.FillRoundedRectangle(&round(if pen.is_some() { half } else { 0.0 }), &b),
+                Err(_) => ok = false,
+            }
+        }
+        if let Some((c, width)) = pen {
+            match k.rt.CreateSolidColorBrush(&rgb(c), None) {
+                Ok(b) => k.rt.DrawRoundedRectangle(&round(half), &b, width, None),
+                Err(_) => ok = false,
+            }
+        }
+        let drawn = k.rt.EndDraw(None, None).is_ok();
+        keep.map(KeepAlpha::restore);
+        drawn && ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_are_hidden_like_gdi() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(shown(&w("&Arquivo && mais"), 0), w("Arquivo & mais"));
+        assert_eq!(shown(&w("a&"), 0), w("a"));
+        assert_eq!(shown(&w("&Arquivo"), DT_NOPREFIX), w("&Arquivo"));
+    }
+}

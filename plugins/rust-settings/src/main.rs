@@ -935,7 +935,7 @@ unsafe fn text(dc: HDC, font: isize, s: &str, mut r: RECT, color: u32, flags: u3
         SelectObject(dc, font as _);
         SetBkMode(dc, TRANSPARENT as _);
         SetTextColor(dc, color);
-        DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        winrust_common::text::draw_text(dc, wide(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
 }
 
@@ -944,7 +944,7 @@ unsafe fn text_width(dc: HDC, font: isize, s: &str) -> i32 {
     unsafe {
         SelectObject(dc, font as _);
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        winrust_common::text::draw_text(dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         r.right
     }
 }
