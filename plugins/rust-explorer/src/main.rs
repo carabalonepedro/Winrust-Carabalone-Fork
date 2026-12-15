@@ -30,6 +30,7 @@ mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
 mod zone; // which files came from the internet
 mod icons; // icons for code files
+mod home; // the first page: pinned folders and what was opened last
 mod recents; // the folders opened last
 mod git; // the branch, what changed and the everyday actions of a repository
 mod pane; // the preview pane on the right
@@ -332,7 +333,7 @@ fn add_headers(rows: &mut Vec<Row>) {
 
 /// Explorer's "Type" column in short form: "File folder", "TXT file", "File".
 fn type_text(name: &str, dir: bool) -> String {
-    if dir { return t!("Папка с файлами", "File folder", ja: "ファイル フォルダー", pt: "Pasta de arquivos", zh: "文件夹", es: "Carpeta de archivos", de: "Dateiordner", fr: "Dossier", tr: "Dosya klasörü", tw: "檔案資料夾").into(); }
+    if dir { return t!("Папка с файлами", "File folder", ja: "ファイル フォルダー", pt: "Pasta", zh: "文件夹", es: "Carpeta de archivos", de: "Dateiordner", fr: "Dossier", tr: "Dosya klasörü", tw: "檔案資料夾").into(); }
     let file = name.rsplit('\\').next().unwrap_or(name);
     match file.rsplit_once('.') { Some((stem, e)) if !stem.is_empty() && !e.is_empty() => tf!("Файл {}", "{} file", ja: "{} ファイル", pt: "Arquivo {}", zh: "{} 文件", es: "Archivo {}", de: "{}-Datei", fr: "{} fichier", tr: "{} dosyası", tw: "{} 檔案", e.to_uppercase()), _ => t!("Файл", "File", ja: "ファイル", pt: "Arquivo", zh: "文件", es: "Archivo", de: "Datei", fr: "Fichier", tr: "Dosya", tw: "檔案").into() }
 }
@@ -859,6 +860,83 @@ fn set_icons_hidden(hide: bool) {
 }
 
 /// Right click on empty space: the folder's own menu.
+/// Makes a folder here and lets its name be typed.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn new_folder(h: HWND) {
+    let dir = cur_dir();
+    if this_pc(&dir) || in_zip() || ui::searching() { return; }
+    let made = new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), true);
+    reload(h);
+    match made {
+        Some(name) => {
+            select_row(&name);
+            let list = ST.with_borrow(|st| st.list);
+            let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+            SetFocus(list);
+            if i >= 0 { put(list, LVM_EDITLABELW, i as usize, 0); }
+        }
+        None => warn(h, t!("Не удалось создать папку", "Could not create the folder", pt: "Não foi possível criar a pasta", es: "No se pudo crear la carpeta", de: "Der Ordner konnte nicht erstellt werden", fr: "Impossible de créer le dossier")),
+    }
+}
+
+/// The folders in the path part `i`, to step aside without going back. After the house: the drives.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn arrow_menu(h: HWND, i: usize) {
+    let Some((dir, r)) = ui::arrow(i) else { return };
+    let pc = this_pc(&dir);
+    let mut dirs: Vec<(String, PathBuf)> = if pc {
+        ui::drive_rows().into_iter().map(|d| (ui::drive_text(&d.name, 0), PathBuf::from(&d.name))).collect()
+    } else {
+        rows_of(&dir).unwrap_or_default().into_iter().filter(|r| r.dir && !r.hdr).map(|r| (r.name.clone(), dir.join(&r.name))).collect()
+    };
+    dirs.truncate(60); // a menu longer than the screen helps nobody: the folder itself is one click away
+    if dirs.is_empty() { return; }
+    let m = CreatePopupMenu();
+    for (k, (name, _)) in dirs.iter().enumerate() { menu::item(m, k + 1, if pc { "\u{EDA2}" } else { "\u{E8B7}" }, name, false); }
+    let tab = ST.with_borrow(|st| st.tab);
+    ui::arrow_open(i as i32);
+    InvalidateRect(tab, ptr::null(), 0);
+    let mut at = POINT { x: r.left, y: r.bottom + ui::sc(4) };
+    windows_sys::Win32::Graphics::Gdi::ClientToScreen(tab, &mut at);
+    let id = menu::track_at(h, m, Some(at));
+    ui::arrow_open(-1);
+    InvalidateRect(tab, ptr::null(), 0);
+    if id > 0 && let Some((_, p)) = dirs.into_iter().nth(id as usize - 1) { load(h, p); }
+}
+
+/// What the folder is sorted by, under its button.
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sort_menu(h: HWND) {
+    let m = CreatePopupMenu();
+    sort_items(m);
+    let id = menu::track_at(h, m, None) as usize;
+    match id {
+        20..=23 => SORT_COL.store(id - 20, Relaxed),
+        30 | 31 => SORT_ASC.store(id == 30, Relaxed),
+        14 => flip_marker(&mixed_marker()),
+        _ => return,
+    }
+    reload(h);
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sort_items(sort: HMENU) {
+    let (col, asc) = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+    // columns of sort_rows: 0 name, 1 modified, 2 type, 3 size
+    let cols = [
+        (0usize, "\u{E8D2}", t!("По имени", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱")),
+        (1, "\u{E787}", t!("По дате изменения", "Date modified", ja: "更新日時", pt: "Modificado", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期")),
+        (2, "\u{E7C3}", t!("По типу", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型")),
+        (3, "\u{E9D9}", t!("По размеру", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小")),
+    ];
+    for (c, glyph, lbl) in cols { menu::item(sort, 20 + c, glyph, lbl, col == c); }
+    menu::sep(sort);
+    menu::item(sort, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增"), asc);
+    menu::item(sort, 31, "\u{E74B}", t!("По убыванию", "Descending", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減"), !asc);
+    menu::sep(sort);
+    menu::item(sort, 14, "\u{E8B7}", t!("Папки сверху", "Folders first", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先", es: "Carpetas primero", de: "Ordner zuerst", fr: "Dossiers en premier", tr: "Önce klasörler", tw: "資料夾優先"), !mixed_marker().exists());
+}
+
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     if this_pc(&cur_dir()) {
@@ -883,20 +961,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     menu::sep(m);
     if !desk() {
         let sort = CreatePopupMenu();
-        let (col, asc) = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-        // columns of sort_rows: 0 name, 1 modified, 2 type, 3 size
-        let cols = [
-            (0usize, "\u{E8D2}", t!("По имени", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱")),
-            (1, "\u{E787}", t!("По дате изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期")),
-            (2, "\u{E7C3}", t!("По типу", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型")),
-            (3, "\u{E9D9}", t!("По размеру", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小")),
-        ];
-        for (c, glyph, lbl) in cols { menu::item(sort, 20 + c, glyph, lbl, col == c); }
-        menu::sep(sort);
-        menu::item(sort, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增"), asc);
-        menu::item(sort, 31, "\u{E74B}", t!("По убыванию", "Descending", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減"), !asc);
-        menu::sep(sort);
-        menu::item(sort, 14, "\u{E8B7}", t!("Папки сверху", "Folders first", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先", es: "Carpetas primero", de: "Ordner zuerst", fr: "Dossiers en premier", tr: "Önce klasörler", tw: "資料夾優先"), !mixed_marker().exists());
+        sort_items(sort);
         menu::submenu(m, "\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式"), sort);
         menu::item(m, 15, "\u{E91B}", t!("Предпросмотр при наведении", "Preview on hover", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "游標懸停預覽"), !preview::off_marker().exists());
         menu::item(m, 45, "\u{E8FF}", t!("Панель просмотра (Alt+P)", "Preview pane (Alt+P)", pt: "Painel de visualização (Alt+P)", es: "Panel de vista previa (Alt+P)"), pane::on());
@@ -1236,14 +1301,19 @@ fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(usize) -> Op
     (0..len).map(|k| (start.min(len) + k) % len).find(|&i| name_at(i).is_some_and(|n| n.to_lowercase().starts_with(&typed)))
 }
 
-fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
+fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC || is_home(path) }
+
+/// The first page: pinned folders and what was opened last. Not a folder: what guards against This PC guards here too.
+const HOME: &str = "::winrust-home";
+fn is_home(path: &Path) -> bool { path.as_os_str() == HOME }
+fn home_label() -> &'static str { t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页", es: "Inicio", de: "Start", fr: "Accueil", tr: "Giriş", tw: "首頁", ko: "홈") }
 fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC") }
 fn address_text(path: &Path) -> String {
-    if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
+    if is_home(path) { String::new() } else if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
 }
 
 fn window_target() -> (PathBuf, Option<String>) {
-    if namespace_target().as_deref().is_some_and(is_this_pc_address) { (THIS_PC.into(), None) } else { start_target() }
+    if namespace_target().as_deref().is_some_and(is_this_pc_address) { (THIS_PC.into(), None) } else if env::args().skip(1).all(|a| a == "--new-window") { (HOME.into(), None) } else { start_target() }
 }
 
 fn up_target(path: &Path) -> Option<PathBuf> {
@@ -1313,6 +1383,7 @@ fn drive_at(i: isize) -> Option<PathBuf> {
 }
 
 fn label(dir: &PathBuf) -> String {
+    if is_home(dir) { return home_label().into(); }
     if this_pc(dir) { return pc_label().into(); }
     dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
@@ -1320,6 +1391,7 @@ fn label(dir: &PathBuf) -> String {
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+    if is_home(dir) { return Some(vec![]); }
     if this_pc(dir) { return Some(ui::drive_rows()); }
     if sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, cloud: false }).collect();
@@ -1404,8 +1476,9 @@ fn load(h: HWND, dir: PathBuf) {
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
     let Some(rows) = rows_of(&dir) else { return };
     SEEN_CHANGE.set(seen);
-    if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
+    if !desk() { unsafe { SetWindowTextW(h, w(&label(&dir)).as_ptr()) }; }
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
+    let way = ST.with_borrow(|st| if st.dir != dir && st.dir.starts_with(&dir) { -1 } else { 1 });
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
         st.dir = dir.clone(); st.rows = rows;
@@ -1418,6 +1491,10 @@ fn load(h: HWND, dir: PathBuf) {
     if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
+    if !desk() {
+        home::show(is_home(&dir));
+        if !same { ui::entered(list, way); }
+    }
     reset_thumbs();
     if same && !desk() {
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
@@ -1474,7 +1551,7 @@ fn search(h: HWND, q: &str) {
     }
     if !indexed {
         // no rust-search installed: look through the current folder and below instead
-        let (local, cut, flipped) = local_search(&cur_dir(), q);
+        let (local, cut, flipped) = local_search(&if this_pc(&cur_dir()) { env::var_os("USERPROFILE").unwrap_or_default().into() } else { cur_dir() }, q);
         if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", flip_layout(q)); } // typed in the wrong layout: shown what was meant
         rows = local;
         if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt"); }
@@ -1486,6 +1563,7 @@ fn search(h: HWND, q: &str) {
     } else {
         tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", es: "búsqueda: {} - {} resultados{}{}", de: "Suche: {} - {} Treffer{}{}", fr: "recherche : {} — {} résultats{}{}", tr: "arama: {} - {} sonuç{}{}", q, n, where_, more)
     };
+    home::show(false);
     ui::set_search(Some(q.to_string()));
     unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
     let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
@@ -1762,6 +1840,19 @@ mod sh {
             let s = p.to_string().ok();
             CoTaskMemFree(Some(p.0 as *const c_void));
             s.map(PathBuf::from)
+        }
+    }
+
+    /// What a shortcut points at, without looking for it when it is gone.
+    pub fn link_target(link: &std::path::Path) -> Option<PathBuf> {
+        let wide: Vec<u16> = link.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            l.cast::<IPersistFile>().ok()?.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+            let mut buf = [0u16; 1024];
+            l.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            (n > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
         }
     }
 
@@ -3301,6 +3392,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if desk() { InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); }
             return 0;
         }
+        if !desk() && let Some(r) = winrust_common::frame::proc(h, m, wp, lp, ui::sc(ui::CAP_H), ST.with(|s| s.try_borrow().map_or(ptr::null_mut(), |s| s.tab))) { return r; }
         match m {
             WM_CREATE => {
                 ui::set_dpi(GetDpiForWindow(h));
@@ -3312,11 +3404,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
                     tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                     ui::nav_init(CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));
+                    home::create(h);
                     edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, tab, 0 as _, inst, ptr::null());
                     EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
                 }
                 let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
-                let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
+                let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                 put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
                 let mut fi: SHFILEINFOW = std::mem::zeroed();
                 let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
@@ -3345,9 +3438,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     ST.with_borrow_mut(|st| st.himl = himl as isize);
                     // the same columns, in the same order, as Explorer's details view
                     col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::sc(360), false);
-                    col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"), ui::sc(160), false);
+                    col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Modificado", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"), ui::sc(160), false);
                     col(list, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"), ui::sc(140), false);
-                    col(list, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::sc(96), true);
+                    col(list, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::sc(128), true);
                     ui::style_browser_list(list, edit);
                     if single_click() { put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
                     preview::attach(list);
@@ -3470,6 +3563,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             ui::WM_UI => {
                 match wp {
+                    22 => arrow_menu(h, lp as usize),
+                    24 => new_folder(h),
+                    25 => sort_menu(h),
+                    26 => winrust_common::settings::open("ms-settings:"), // the gear at the foot of the rail
                     1 => { let n = ST.with_borrow(|st| st.tabs.len()); if (lp as usize) < n { tab_select(h, lp as usize); } }
                     2 => tab_close_at(h, lp as usize),
                     3 => tab_new(),
@@ -3709,6 +3806,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x56 if ctrl && !this_pc(&dir) => paste(h, &dir),
                             // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
                             // folder with its name box open, as in Explorer
+                            0x42 if ctrl && !shift && !desk() => ui::toggle_rail(h),
                             0x4E if ctrl && !shift && !desk() && !this_pc(&dir) => tab_new(),
                             0x4E if ctrl && !this_pc(&dir) => {
                                 let made = new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), true);
@@ -3826,6 +3924,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         load(h, THIS_PC.into());
                     } else {
                         let p = PathBuf::from(text);
+                        // the first page's field also takes a file's name
+                        if is_home(&cur_dir()) && !text.is_empty() && !p.has_root() && !text.contains(['\\', '/']) { search(h, text); SetFocus(list); return 0; }
                         // \\server\share that is not open yet: Windows asks for the login (#23)
                         let s = p.to_string_lossy();
                         if s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !p.is_dir() { net_connect(h, &p); }
@@ -3936,6 +4036,7 @@ fn main() {
         // desktop: COLOR_BACKGROUND, the user's solid colour when there is no picture, never black (#108, #111)
         let bg = if desktop { windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _ } else { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(ui::pal().bg) };
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::proc), hInstance: inst, lpszClassName: w("RxChrome").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(home::proc), hInstance: inst, lpszClassName: w("RxHome").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::nav_proc), hInstance: inst, lpszClassName: w("RxNav").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: bg, ..std::mem::zeroed() });
         let browser = if desktop {
@@ -3957,7 +4058,8 @@ fn main() {
                 SORT_ASC.store(a, Relaxed);
             }
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
-            let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
+            let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1040), ui::sc(728), 0 as _, 0 as _, inst, ptr::null());
+            winrust_common::frame::init(win);
             match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {

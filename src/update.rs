@@ -15,10 +15,6 @@ fn self_exe() -> PathBuf {
     home().join("WinRust.exe")
 }
 
-pub(crate) fn current() -> &'static str {
-    concat!("v", env!("CARGO_PKG_VERSION"), "-fork")
-}
-
 /// After install / uninstall: the installer copy and its entry exist exactly while at least one plugin is installed.
 pub(crate) fn registration_sync() {
     let _ = run("schtasks", &["/delete", "/tn", TASK, "/f"]);

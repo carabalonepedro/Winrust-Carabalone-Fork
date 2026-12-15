@@ -35,6 +35,14 @@ pub(crate) unsafe fn run_box() {
     PostMessageW(h, WM_HOTKEY, 2, 0); // id 2: Run mode (1 is its Alt+Space)
 }
 
+/// Opens WinRust's task manager, or Windows' own when ours is not installed. Nothing redirects taskmgr.exe to ours any more
+/// (antivirus flags the IFEO redirect), so every way in has to come through here.
+pub(crate) unsafe fn open_task_manager() {
+    // a full path: explorer.exe does not search PATH
+    let exe = task_manager().unwrap_or_else(|| format!(r"{}\System32\taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())));
+    unsafe { crate::open(&crate::wide(&exe)) };
+}
+
 /// WinRust's task manager (the rtaskmgr plugin), when installed.
 pub(crate) fn task_manager() -> Option<String> {
     let p = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rtaskmgr\rtaskmgr-win32.exe");

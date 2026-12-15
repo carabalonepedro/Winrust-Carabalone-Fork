@@ -2,7 +2,7 @@
 //! Programs re-read it at most once a second and repaint at once on the broadcast `set_style` sends (`msg()`).
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, RegisterWindowMessageW};
 
@@ -21,9 +21,12 @@ pub enum Style {
     Win7,     // BETA: Aero-like glass blue
     Win11Light,
     Win11Dark,
+    Zinco, // cool light grey, graphite accent
+    Brasa, // warm charcoal, ember accent
+    Auto,  // Zinco or Brasa, whichever matches Windows' light / dark mode (the default). `style()` never returns it
 }
 
-pub const ALL: [Style; 10] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::Win11Light, Style::Win11Dark];
+pub const ALL: [Style; 13] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::Win11Light, Style::Win11Dark, Style::Zinco, Style::Brasa, Style::Auto];
 
 impl Style {
     pub fn name(self) -> &'static str {
@@ -38,10 +41,14 @@ impl Style {
             Style::Win7 => "win7",
             Style::Win11Light => "win11-light",
             Style::Win11Dark => "win11-dark",
+            Style::Zinco => "zinco",
+            Style::Brasa => "brasa",
+            Style::Auto => "auto",
         }
     }
-    /// Unknown or empty text (no file yet, a hand edit) is the normal style.
+    /// No text (no file yet) follows Windows between Zinco and Brasa; an unknown name (a hand edit) is the normal style.
     pub fn parse(s: &str) -> Style {
+        if s.trim().is_empty() { return Style::Auto; }
         ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(s.trim())).unwrap_or(Style::Normal)
     }
     /// Square corners everywhere.
@@ -53,12 +60,16 @@ impl Style {
     pub fn beta(self) -> bool {
         matches!(self, Style::Win98 | Style::Win7)
     }
+    /// The fork's own pair, drawn from exact tokens instead of mixes.
+    pub fn own(self) -> bool {
+        matches!(self, Style::Zinco | Style::Brasa)
+    }
     pub fn mono(self) -> bool {
         self == Style::Terminal
     }
     /// Dark text on a light background.
     pub fn light(self) -> bool {
-        matches!(self, Style::Road | Style::Win98 | Style::Win11Light)
+        matches!(self, Style::Road | Style::Win98 | Style::Win11Light | Style::Zinco)
     }
 }
 
@@ -92,11 +103,26 @@ fn reload_manual_style() {
     // WINRUST_STYLE overrides the file for this process only (to look at a style without switching every window)
     let name = std::env::var("WINRUST_STYLE").ok().or_else(|| file().and_then(|f| std::fs::read_to_string(f).ok()));
     store(Style::parse(&name.unwrap_or_default()));
+    LIGHT.store(windows_looks::windows_is_light(), Relaxed);
 }
 
-/// The current style. The file is read again at most once a second, so a program that missed the broadcast still follows.
+static LIGHT: AtomicBool = AtomicBool::new(false); // Windows' app mode, for Style::Auto
+
+/// The current style as it is drawn. The file is read again at most once a second, so a program that missed the broadcast still follows.
 pub fn style() -> Style {
-    if let Some(look) = windows_looks::active() { return look.style; }
+    match chosen() {
+        Style::Auto if LIGHT.load(Relaxed) => Style::Zinco,
+        Style::Auto => Style::Brasa,
+        s => s,
+    }
+}
+
+/// The style as it was picked: `Auto` stays `Auto`.
+pub fn chosen() -> Style {
+    windows_looks::active().map_or_else(chosen_by_hand, |look| look.style)
+}
+
+fn chosen_by_hand() -> Style {
     if CUR.load(Relaxed) == u8::MAX || now_ms().saturating_sub(READ_AT.load(Relaxed)) > 1000 {
         reload_manual_style();
     }
@@ -112,6 +138,23 @@ pub fn set_style(s: Style) {
         let _ = std::fs::write(f, s.name());
     }
     broadcast();
+}
+
+/// Once per PC, when the fork is installed: puts its own look on. The one in use is kept as a saved template called `keep`.
+pub fn adopt_own_look(keep: &str) {
+    let Some(mark) = crate::shared_file("own-look.txt") else { return };
+    if mark.exists() { return; }
+    let before = Theme::current(keep);
+    if !before.style.own() && before.style != Style::Auto && file().is_some_and(|f| f.exists()) {
+        let mut all = themes();
+        if !all.iter().any(|t| t.name == before.name) {
+            all.push(before);
+            save_themes(&all);
+        }
+    }
+    Theme { name: String::new(), style: Style::Auto, colors: [u32::MAX; 7], opacity: 100 }.apply();
+    let _ = mark.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(mark, "1");
 }
 
 /// Notify windows after the effective look changes.
@@ -362,7 +405,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 10] = [
+pub const PALS: [Pal; 13] = [
     // normal: graphite with the Apple system blue
     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
     // terminal: green on black
@@ -383,12 +426,108 @@ pub const PALS: [Pal; 10] = [
     Pal { bg: rgb(243, 243, 243), line: rgb(229, 229, 229), hover: rgb(234, 234, 234), active: rgb(214, 214, 214), accent: rgb(0, 103, 192), text: rgb(26, 26, 26), dim: rgb(97, 97, 97) },
     // Windows 11 dark: charcoal surfaces and the brighter dark-mode system accent
     Pal { bg: rgb(32, 32, 32), line: rgb(59, 59, 59), hover: rgb(42, 42, 42), active: rgb(51, 51, 51), accent: rgb(96, 205, 255), text: rgb(255, 255, 255), dim: rgb(157, 157, 157) },
+    ZINCO,
+    BRASA,
+    BRASA, // Auto: only for the swatch in the settings list
 ];
 
-/// Status colours shared by every style (Apple's dark-mode system green, yellow, red).
-pub const GOOD: u32 = rgb(48, 209, 88);
-pub const WARN: u32 = rgb(255, 214, 10);
-pub const BAD: u32 = rgb(255, 69, 58);
+const fn hex(v: u32) -> u32 {
+    rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+static ZINCO_P: Pal = ZINCO;
+static BRASA_P: Pal = BRASA;
+const ZINCO: Pal = Pal { bg: hex(0xF2F4F4), line: hex(0xCDD4D4), hover: hex(0xE2E6E6), active: hex(0xD6DBDB), accent: hex(0x1F2324), text: hex(0x1F2324), dim: hex(0x535C5E) };
+const BRASA: Pal = Pal { bg: hex(0x211E1D), line: hex(0x403936), hover: hex(0x2F2B29), active: hex(0x3A322E), accent: hex(0xF08A55), text: hex(0xF5F2F0), dim: hex(0xB3AAA5) };
+
+/// The colours beyond `Pal` (COLORREF).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tokens {
+    pub menu: u32,         // menus, tooltips and floating panels
+    pub outline: u32,      // the border of a field, a switch that is off
+    pub accent_hover: u32,
+    pub accent_press: u32,
+    pub on_accent: u32,
+    pub badge: u32,        // the unread count on an app
+    pub on_badge: u32,
+    pub file: u32,         // line icons of files and settings
+    pub track: u32,        // the empty part of a slider or a gauge
+    pub chart: [u32; 4],   // always in this order: CPU, memory, disk, network
+    pub good: u32,
+    pub warn: u32,
+    pub bad: u32,
+    pub on_bad: u32,
+}
+
+static ZINCO_TOK_S: Tokens = ZINCO_TOK;
+static BRASA_TOK_S: Tokens = BRASA_TOK;
+const ZINCO_TOK: Tokens = Tokens {
+    menu: hex(0xF2F4F4), outline: hex(0x748084), accent_hover: hex(0x363D3F), accent_press: hex(0x0F1213), on_accent: hex(0xF2F4F4), badge: hex(0xA13C18), on_badge: hex(0xFFFFFF),
+    file: hex(0x3D4648), track: hex(0xC3CBCB), chart: [hex(0xB0451C), hex(0x008A70), hex(0xA67800), hex(0x5F5AC0)], good: hex(0x1F6239), warn: hex(0x6F4E00), bad: hex(0xA81D2C), on_bad: hex(0xFFFFFF),
+};
+const BRASA_TOK: Tokens = Tokens {
+    menu: hex(0x2F2B29), outline: hex(0x8A807A), accent_hover: hex(0xF49E70), accent_press: hex(0xD97845), on_accent: hex(0x2A1109), badge: hex(0xF08A55), on_badge: hex(0x2A1109),
+    file: hex(0xD9D1CC), track: hex(0x4A423E), chart: [hex(0xE0743C), hex(0x14A08C), hex(0xC08F2A), hex(0x8A86E0)], good: hex(0x93CC9F), warn: hex(0xECC765), bad: hex(0xFF9A98), on_bad: hex(0x2E0A0B),
+};
+
+/// The extra colours of the current style. The older styles have none of their own: they are worked out from the palette.
+pub fn tok() -> Tokens {
+    let (s, p) = (style(), pal());
+    let base = if s.light() { ZINCO_TOK } else { BRASA_TOK };
+    if s.own() && custom_colors().is_none() { return base; }
+    let on = if s.own() { if luma(p.accent) > 140 { hex(0x1A1A1A) } else { hex(0xFFFFFF) } } else { on_accent_of(s, p) };
+    Tokens {
+        menu: p.bg,
+        outline: mix(p.dim, p.bg, 0.3),
+        accent_hover: mix(p.accent, p.text, 0.14),
+        accent_press: mix(p.accent, p.bg, 0.16),
+        on_accent: on,
+        badge: if s.own() { p.accent } else { rgb(232, 17, 35) },
+        on_badge: if s.own() { on } else { rgb(255, 255, 255) },
+        file: mix(p.text, p.bg, 0.14),
+        track: mix(p.bg, p.text, 0.18),
+        chart: base.chart,
+        good: if s.light() { base.good } else { GOOD },
+        warn: if s.light() { base.warn } else { WARN },
+        bad: if s.light() { base.bad } else { BAD },
+        on_bad: if s.light() { base.on_bad } else { rgb(255, 255, 255) },
+    }
+}
+
+fn luma(c: u32) -> u32 {
+    ((c & 255) * 299 + (c >> 8 & 255) * 587 + (c >> 16 & 255) * 114) / 1000
+}
+
+/// The fork's own pair whatever style is picked, by Windows' light / dark mode: the installer's colours.
+pub fn own_look() -> (&'static Pal, &'static Tokens) {
+    static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // WINRUST_STYLE=zinco / brasa, like for the other programs: to look at one without changing Windows
+    if *L.get_or_init(|| match std::env::var("WINRUST_STYLE").as_deref() { Ok("zinco") => true, Ok("brasa") => false, _ => windows_looks::windows_is_light() }) { (&ZINCO_P, &ZINCO_TOK_S) } else { (&BRASA_P, &BRASA_TOK_S) }
+}
+
+/// Zinco or Brasa whatever the chosen style is, with the palette of its rail: for a program with a light / dark switch of its own.
+pub fn look_of(light: bool) -> (&'static Pal, &'static Tokens, &'static Pal) {
+    if light { (&ZINCO_P, &ZINCO_TOK_S, &RAIL_Z) } else { (&BRASA_P, &BRASA_TOK_S, &RAIL_B) }
+}
+
+/// The taskbar's palette: in the fork's own pair the bar is a shade away from the windows (darker on Brasa, deeper on Zinco).
+pub fn bar_pal() -> &'static Pal {
+    match style() {
+        Style::Zinco if custom_colors().is_none() => &RAIL_Z,
+        Style::Brasa if custom_colors().is_none() => &RAIL_B,
+        _ => pal(),
+    }
+}
+static RAIL_Z: Pal = Pal { bg: hex(0xE2E6E6), line: hex(0xCDD4D4), hover: hex(0xD3D9D9), active: hex(0xC7CECE), accent: hex(0x1F2324), text: hex(0x1F2324), dim: hex(0x4D5658) };
+static RAIL_B: Pal = Pal { bg: hex(0x191716), line: hex(0x2F2B29), hover: hex(0x2B2725), active: hex(0x3A322E), accent: hex(0xF08A55), text: hex(0xEEEAE7), dim: hex(0xB3AAA5) };
+
+pub fn good() -> u32 { tok().good }
+pub fn warn() -> u32 { tok().warn }
+pub fn bad() -> u32 { tok().bad }
+
+/// Status colours of the older dark styles, use `good()` and friends (Apple's dark-mode system green, yellow, red).
+const GOOD: u32 = rgb(48, 209, 88);
+const WARN: u32 = rgb(255, 214, 10);
+const BAD: u32 = rgb(255, 69, 58);
 
 pub fn pal() -> &'static Pal {
     let base = &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)];
@@ -545,7 +684,7 @@ impl Theme {
     /// What is on screen now.
     pub fn current(name: &str) -> Theme {
         let colors = windows_looks::active().map_or_else(read_colors, |look| look.colors);
-        Theme { name: name.into(), style: style(), colors, opacity: bar_opacity() }
+        Theme { name: name.into(), style: chosen(), colors, opacity: bar_opacity() }
     }
     /// Switches every WinRust window to this look.
     pub fn apply(&self) {
@@ -583,17 +722,23 @@ pub fn reset_all() {
     TRAY_ALL.clear();
     set_start_left(false);
     set_alttab_per_monitor(false);
-    Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
+    Theme { name: String::new(), style: Style::Auto, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
 /// A raised surface (a card, a tile): pure white on the light style, a step up from the background on the dark ones.
 pub fn card() -> u32 {
-    if style().light() { rgb(255, 255, 255) } else { mix(pal().bg, pal().text, 0.06) }
+    let s = style();
+    if s.own() && custom_colors().is_none() { return pal().hover; }
+    if s.light() { rgb(255, 255, 255) } else { mix(pal().bg, pal().text, 0.06) }
 }
 
 /// Text and glyphs drawn on an accent fill.
 pub fn on_accent() -> u32 {
-    if style().light() || style() == Style::Ruby { rgb(255, 255, 255) } else { pal().bg }
+    tok().on_accent
+}
+
+fn on_accent_of(s: Style, p: &Pal) -> u32 {
+    if s.light() || s == Style::Ruby { rgb(255, 255, 255) } else { p.bg }
 }
 
 /// `a` moved toward `b` by `t` (0..1), per channel.
@@ -719,7 +864,7 @@ mod tests {
             assert_eq!(Style::parse(s.name()), s);
         }
         assert_eq!(Style::parse(" Tiling\r\n"), Style::Tiling);
-        assert_eq!(Style::parse(""), Style::Normal);
+        assert_eq!(Style::parse(""), Style::Auto);
         assert_eq!(Style::parse("neon"), Style::Normal);
         assert_eq!(PALS.len(), ALL.len());
     }
@@ -736,6 +881,25 @@ mod tests {
         assert_eq!(PALS[9].bg, rgb(32, 32, 32));
         assert_eq!(PALS[8].accent, rgb(0, 103, 192));
         assert_eq!(PALS[9].accent, rgb(96, 205, 255));
+    }
+
+    #[test]
+    fn own_pair_is_readable() {
+        let lum = |c: u32| {
+            let f = |v: u32| { let v = v as f64 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * f(c & 255) + 0.7152 * f(c >> 8 & 255) + 0.0722 * f(c >> 16 & 255)
+        };
+        let ratio = |a, b| { let (a, b) = (lum(a), lum(b)); (a.max(b) + 0.05) / (a.min(b) + 0.05) };
+        for (p, t) in [(ZINCO, ZINCO_TOK), (BRASA, BRASA_TOK)] {
+            for ink in [p.text, p.dim, t.good, t.warn, t.bad] {
+                for back in [p.bg, p.hover] { assert!(ratio(ink, back) >= 4.5, "{ink:06x} on {back:06x}"); }
+            }
+            for (ink, back) in [(t.on_accent, p.accent), (t.on_accent, t.accent_hover), (t.on_accent, t.accent_press), (t.on_badge, t.badge), (t.on_bad, t.bad)] {
+                assert!(ratio(ink, back) >= 4.5, "{ink:06x} on {back:06x}");
+            }
+        }
+        assert!(Style::Zinco.light() && !Style::Brasa.light());
+        assert_eq!((PALS[10].bg, PALS[11].bg), (ZINCO.bg, BRASA.bg));
     }
 
     #[test]

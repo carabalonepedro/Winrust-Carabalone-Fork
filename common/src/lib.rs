@@ -21,6 +21,8 @@ pub mod launch;
 pub mod mem;
 pub mod mft;
 pub mod mods;
+pub mod frame;
+pub mod motion;
 pub mod power;
 pub mod proc;
 pub mod reg;

@@ -117,6 +117,9 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Win7 => "Windows 7",
         Win11Light => t!("Windows 11 (светлая)", "Windows 11 Light", ja: "Windows 11 ライト", pt: "Windows 11 claro", zh: "Windows 11 浅色"),
         Win11Dark => t!("Windows 11 (тёмная)", "Windows 11 Dark", ja: "Windows 11 ダーク", pt: "Windows 11 escuro", zh: "Windows 11 深色"),
+        Zinco => t!("Цинк (светлая)", "Zinc (light)", pt: "Zinco (claro)"),
+        Brasa => t!("Уголь (тёмная)", "Ember (dark)", pt: "Brasa (escuro)"),
+        Auto => t!("Цинк и уголь, как в Windows", "Zinc and Ember, following Windows", pt: "Zinco e Brasa, seguindo o Windows"),
     }
 }
 
@@ -167,8 +170,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
     match s {
         0 => {
             let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", es: "Tema", de: "Design", fr: "Thème", tr: "Tema", tw: "佈景主題", ko: "테마"))];
-            for (k, &s) in ALL.iter().enumerate() {
-                v.push(radio(style_name(s), s == style(), move || {
+            for (k, &s) in ALL.iter().enumerate().rev().take(3).chain(ALL.iter().enumerate().take(ALL.len() - 3)) {
+                v.push(radio(style_name(s), s == st::chosen(), move || {
                     st::set_style(s);
                     relook(false);
                 }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
@@ -452,7 +455,7 @@ unsafe fn pick_color(i: usize, now: u32) {
     let mut cust = CUST.lock().unwrap();
     let mut cc: CHOOSECOLORW = zeroed();
     cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
-    cc.hwndOwner = WIN.get();
+    cc.hwndOwner = if WIN.get().is_null() { ASKER.get() } else { WIN.get() };
     cc.rgbResult = now;
     cc.lpCustColors = cust.as_mut_ptr();
     cc.Flags = CC_RGBINIT | CC_FULLOPEN;
@@ -491,8 +494,80 @@ fn keep_visible(now: i32, i: usize, h: i32) -> i32 {
     now.min(t).max(b - h)
 }
 
-/// Opens the window, or brings the open one to the front.
+const BRIDGE: &str = "WinRustBarRows"; // the hidden window rust-settings finds the bar by
+const ASK: usize = 0x5752; // WM_COPYDATA's number, both ways
+const DO: u32 = 0x8000 + 1; // WM_APP + 1: wParam = section << 16 | row, lParam = the chip, -1 for the row itself
+const DONE: u32 = 0x8000 + 4; // what rust-settings reads its page again on
+thread_local! { static ASKER: Cell<HWND> = const { Cell::new(null_mut()) }; }
+
+/// Every section but the language (rust-settings has that one), as text: one line per row, the fields split by tabs.
+/// The first line is what the picture of the bar shows.
+unsafe fn rows_text() -> String {
+    use i18n::style as st;
+    let side = match st::side() { st::Side::Bottom => 0, st::Side::Top => 1, st::Side::Left => 2, st::Side::Right => 3 };
+    let on = |o: Opt| crate::opt(o) != 0;
+    let mut out = format!("P\t{side}\t{}\t{}\t{}\t{}\t{}\t{}\n", st::bar_size(), st::align_left() as u8, st::start_left() as u8, on(Opt::CpuWidget) as u8, on(Opt::MemWidget) as u8, on(Opt::ClaudeWidget) as u8);
+    let clean = |s: &str| s.replace(['\t', '\n', '\x1f'], " ");
+    for s in [0, 1, 2, 3, 4, 5, 7] {
+        for (i, r) in rows(s).iter().enumerate() {
+            let (kind, now, opts) = match &r.kind {
+                Kind::Head => ('h', -1, String::new()),
+                Kind::Radio(on) => ('r', *on as i32, String::new()),
+                Kind::Toggle(on) => ('t', *on as i32, String::new()),
+                Kind::Choice(o, c) => ('c', c.map_or(-1, |c| c as i32), o.iter().map(|o| clean(o)).collect::<Vec<_>>().join("\x1f")),
+                Kind::Action => ('a', -1, String::new()),
+                Kind::Danger => ('d', -1, String::new()),
+            };
+            let swatch = r.swatch.map_or(-1, |c| c as i64);
+            out += &format!("{s}\t{i}\t{kind}\t{now}\t{swatch}\t{}\t{}\t{}\t{opts}\n", r.confirm as u8, clean(&r.label), clean(&r.hint));
+        }
+    }
+    out
+}
+
+unsafe extern "system" fn bridge_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        crate::WM_COPYDATA if lp != 0 && (*(lp as *const crate::Cds)).dw == ASK => {
+            ASKER.set(wp as HWND);
+            let t = rows_text();
+            let cd = crate::Cds { dw: ASK, cb: t.len() as u32, p: t.as_ptr() };
+            let mut got = 0;
+            SendMessageTimeoutW(wp as HWND, crate::WM_COPYDATA, h as usize, &cd as *const _ as isize, SMTO_ABORTIFHUNG, 1000, &mut got);
+            1
+        }
+        DO => {
+            let (s, i) = (wp >> 16, wp & 0xFFFF);
+            // a row of another process: only what the section has now, only the chips it shows
+            if let Some(r) = (s < 8 && s != 6).then(|| rows(s)).and_then(|v| v.into_iter().nth(i)).filter(Row::live) {
+                match &r.kind {
+                    Kind::Choice(o, _) if lp >= 0 && (lp as usize) < o.len() => (r.act)(lp as usize),
+                    Kind::Choice(..) => {}
+                    _ => (r.act)(0),
+                }
+            }
+            PostMessageW(ASKER.get(), DONE, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+/// Lets rust-settings show the bar's settings as pages of its own.
+pub(crate) unsafe fn bridge() {
+    let (hi, class) = (GetModuleHandleW(null()), wide(BRIDGE));
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(bridge_proc), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
+    let h = CreateWindowExW(0, class.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hi, null());
+    for m in [crate::WM_COPYDATA, DO] {
+        ChangeWindowMessageFilterEx(h, m, MSGFLT_ALLOW, null_mut()); // the bar may run with more rights than rust-settings
+    }
+}
+
+/// The bar's page of rust-settings; without rust-settings a window of the bar's own.
 pub(crate) unsafe fn bar_settings() {
+    if !fly::PREVIEW.load(Relaxed) && winrust_common::settings::has_own() {
+        fly::close();
+        return winrust_common::settings::open("ms-settings:taskbar");
+    }
     let w = WIN.get();
     if !w.is_null() && IsWindow(w) != 0 {
         if IsIconic(w) != 0 {
@@ -775,7 +850,7 @@ unsafe fn paint(h: HWND) {
                 text(dc, "\u{E76C}", RECT { left: rx - sc(16), right: rx, ..rc }, p.dim, DT_RIGHT);
                 rx -= sc(26);
             }
-            Kind::Danger => label_c = i18n::style::BAD,
+            Kind::Danger => label_c = i18n::style::bad(),
             Kind::Head => {}
         }
         let hint = if r.confirm && ARMED.get() { t!("Нажмите ещё раз, чтобы подтвердить", "Click again to confirm", ja: "もう一度クリックして確定", pt: "Clique de novo para confirmar", zh: "再次点击以确认", es: "Haz clic otra vez para confirmar", de: "Zum Bestätigen erneut klicken", fr: "Cliquez à nouveau pour confirmer", tr: "Onaylamak için tekrar tıkla", tw: "再按一下以確認", ko: "한 번 더 눌러 확인") } else { r.hint.as_str() };
@@ -783,7 +858,7 @@ unsafe fn paint(h: HWND) {
         if !hint.is_empty() {
             SelectObject(dc, f_small);
             hint_w = text_size(dc, f_small, hint).0.min((rx - lx) / 2);
-            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
+            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::bad() } else { p.dim }, DT_RIGHT);
             hint_w += sc(12);
         }
         SelectObject(dc, f_body);

@@ -10,7 +10,10 @@ use windows::UI::Notifications::{KnownNotificationBindings, Management::UserNoti
 pub struct Note {
     pub id: u32,
     pub app: String,
-    pub text: String,
+    pub title: String,
+    pub body: String,
+    pub text: String, // both, in one line
+    pub at: i64, // seconds since 1970, UTC
 }
 
 /// How many the panel shows.
@@ -29,7 +32,9 @@ fn note(n: &UserNotification) -> windows::core::Result<Note> {
     let texts = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?;
     let parts: Vec<String> = texts.into_iter().filter_map(|t| t.Text().ok().map(|s| s.to_string())).collect();
     let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
-    Ok(Note { id: n.Id()?, app, text: one_line(&parts) })
+    let at = n.CreationTime().map_or(0, |t| t.UniversalTime / 10_000_000 - 11_644_473_600);
+    let title = parts.first().map(|p| one_line(std::slice::from_ref(p))).unwrap_or_default();
+    Ok(Note { id: n.Id()?, app, title, body: one_line(parts.get(1..).unwrap_or_default()), text: one_line(&parts), at })
 }
 
 fn read() -> windows::core::Result<Option<Vec<Note>>> {
@@ -58,7 +63,24 @@ fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
     });
 }
 
+/// Made-up notifications for `--preview`: a picture of the panel shows nobody's messages.
+fn sample() -> Vec<Note> {
+    let now = crate::usage::utc_now();
+    let n = |id, app: &str, title: &str, body: &str, ago: i64| Note { id, app: app.into(), title: title.into(), body: body.into(), text: format!("{title} {body}"), at: now - ago };
+    vec![
+        n(1, "Chat", "Family", "Did anyone bring the charger?", 120),
+        n(2, "Browser", "Download complete", "fonts-test.zip, 2.4 MB", 900),
+        n(3, "Chat", "Team", "The meeting moved to 3 pm, same room as always, bring the printed pages", 1500),
+        n(4, "Mail", "Revised budget", "Here is the version with the new dates.", 86_400),
+        n(5, "Mail", "Invoice", "Due on Friday", 90_000),
+    ]
+}
+
 pub fn refresh() {
+    if crate::fly::PREVIEW.load(Relaxed) {
+        LIST.lock().unwrap().get_or_insert_with(sample);
+        return;
+    }
     run(None);
 }
 
@@ -72,9 +94,28 @@ fn fresh(seen: &mut Option<Vec<u32>>, now: &[Note]) -> Vec<Note> {
     old.map(|o| now.iter().filter(|n| !o.contains(&n.id)).cloned().collect()).unwrap_or_default()
 }
 
+/// Asking Windows for the list costs some 50 ms of processor time each time, so it is asked only for 10 s after Windows
+/// wrote to its notification database, and once a minute in any case.
+fn due() -> bool {
+    static LAST: Mutex<Option<(Option<Vec<u8>>, u64, u64)>> = Mutex::new(None); // the file then, when it changed, when the list was asked for
+    let (file, now) = (crate::badges::path().and_then(|p| crate::badges::stamp(&p)), winrust_common::motion::now());
+    let mut last = LAST.lock().unwrap();
+    let (changed, asked) = match &*last {
+        Some((f, c, a)) if *f == file => (*c, *a),
+        Some((_, _, a)) => (now, *a),
+        None => (now, 0),
+    };
+    let go = now.saturating_sub(changed) < 10_000 || now.saturating_sub(asked) >= 60_000;
+    *last = Some((file, changed, if go { now } else { asked }));
+    go
+}
+
 /// Looks for new notifications and tells the bar; nothing pops up over a game, a presentation or in quiet hours.
 // shortcut: asked every 4 s; Windows gives its own event only to packaged apps
 pub fn poll() {
+    if !due() {
+        return;
+    }
     if BUSY.swap(true, Relaxed) {
         return;
     }
@@ -85,7 +126,7 @@ pub fn poll() {
             *LIST.lock().unwrap() = Some(v);
             let mut quns = 0;
             let free = unsafe { windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) } < 0 || quns == 5; // QUNS_ACCEPTS_NOTIFICATIONS
-            if !new.is_empty() && free {
+            if !new.is_empty() && free && quiet().is_none() {
                 FRESH.lock().unwrap().extend(new.into_iter().take(ROWS));
                 unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(super::BAR.load(Relaxed) as _, super::TOAST, 0, 0) };
             }
@@ -104,11 +145,38 @@ pub fn open(id: u32) {
     });
 }
 
-pub fn dismiss(id: u32) {
+pub fn dismiss(ids: Vec<u32>) {
     if let Some(v) = LIST.lock().unwrap().as_mut() {
-        v.retain(|n| n.id != id); // the row goes at once; the read after corrects it
+        v.retain(|n| !ids.contains(&n.id)); // the rows go at once; the read after corrects it
     }
-    run(Some(Box::new(move |l| _ = l.RemoveNotification(id))));
+    run(Some(Box::new(move |l| {
+        for id in ids {
+            let _ = l.RemoveNotification(id);
+        }
+    })));
+}
+
+/// The file that means "do not disturb", shared with WinRust's own notices (wintools notify): empty or "0" lasts until it is
+/// deleted, another number is the moment it ends (seconds since 1970).
+fn quiet_file() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"WinRust\notifications.quiet"))
+}
+
+/// None: notifications show. Some(0): silent until switched off. Some(t): silent until `t`.
+pub fn quiet() -> Option<i64> {
+    let t = std::fs::read_to_string(quiet_file()?).ok()?.trim().parse().unwrap_or(0);
+    (t == 0 || t > crate::usage::utc_now()).then_some(t)
+}
+
+pub fn set_quiet(until: Option<i64>) {
+    let Some(p) = quiet_file() else { return };
+    match until {
+        Some(t) => {
+            let _ = p.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(p, t.to_string());
+        }
+        None => _ = std::fs::remove_file(p),
+    }
 }
 
 pub fn clear() {
@@ -123,9 +191,26 @@ pub fn clear() {
 
 #[cfg(test)]
 mod tests {
+    /// What one look costs here: `cargo test --release -p topbar what_a_look_costs -- --ignored --nocapture`. Prints no text of them.
+    #[test]
+    #[ignore]
+    fn what_a_look_costs() {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let cpu = || unsafe {
+            let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut a, mut b, mut k, mut u) = (z, z, z, z);
+            GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u);
+            (k.dwLowDateTime as f64 + u.dwLowDateTime as f64) / 1e4
+        };
+        let c = cpu();
+        let n = (0..20).map(|_| super::read().ok().flatten().map_or(0, |v| v.len())).last();
+        println!("{n:?} notifications, {:.1} ms of processor time a look", (cpu() - c) / 20.0);
+    }
+
     #[test]
     fn only_what_came_since_the_last_look_is_fresh() {
-        let n = |id| super::Note { id, app: String::new(), text: String::new() };
+        let n = |id| super::Note { id, app: String::new(), title: String::new(), body: String::new(), text: String::new(), at: 0 };
         let ids = |v: Vec<super::Note>| v.iter().map(|n| n.id).collect::<Vec<_>>();
         let mut seen = None;
         assert!(super::fresh(&mut seen, &[n(1), n(2)]).is_empty()); // the bar just started

@@ -166,6 +166,18 @@ pub fn wintools_exe() -> Option<String> {
     p.exists().then(|| p.to_string_lossy().into_owned())
 }
 
+/// Typing "taskmgr" in Run opens WinRust's task manager (`exe`, when installed). With arguments it stays Windows' own.
+pub fn task_manager(file: &str, args: &str, exe: Option<&str>) -> Option<(String, String)> {
+    let ours = args.trim().is_empty() && ["taskmgr", "taskmgr.exe"].iter().any(|n| n.eq_ignore_ascii_case(file.trim()));
+    Some((exe.filter(|_| ours)?.to_string(), String::new()))
+}
+
+/// rtaskmgr-win32.exe, when installed.
+pub fn task_manager_exe() -> Option<String> {
+    let p = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rtaskmgr\rtaskmgr-win32.exe");
+    p.exists().then(|| p.to_string_lossy().into_owned())
+}
+
 /// A bare "notepad" resolves to the Store app's execution alias; the System32 path opens the classic one.
 pub fn past_alias(file: &str) -> String {
     if file.eq_ignore_ascii_case("notepad") || file.eq_ignore_ascii_case("notepad.exe") {
@@ -388,5 +400,9 @@ mod wintools_tests {
         assert_eq!(super::wintools("devmgmt.msc", "", exe), Some((exe.unwrap().into(), "devices".into())));
         assert_eq!(super::wintools("cmd", "", exe), None);
         assert_eq!(super::wintools("notepad", "", None), None); // wintools not installed
+        assert_eq!(super::task_manager("TaskMgr", "", exe), Some((exe.unwrap().into(), String::new())));
+        assert_eq!(super::task_manager("taskmgr", "/7", exe), None);
+        assert_eq!(super::task_manager("taskmgr", "", None), None); // ours not installed
+        assert_eq!(super::task_manager("cmd", "", exe), None);
     }
 }

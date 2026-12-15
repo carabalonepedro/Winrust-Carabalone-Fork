@@ -18,7 +18,7 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
-        UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants},
+        UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants, UIA_BoundingRectanglePropertyId},
     },
     core::BSTR,
 };
@@ -151,11 +151,14 @@ unsafe fn read(ua: &IUIAutomation, window: isize, pill: &mut Option<(isize, IUIA
     };
     // the box around what it shows; the element itself spans its whole hit area
     let mut b: Option<RECT> = None;
+    // all the boxes come in one question; asking each element was a round trip to OpenBot for every one of them
     if let Ok(cond) = unsafe { ua.CreateTrueCondition() }
-        && let Ok(all) = unsafe { e.FindAll(TreeScope_Descendants, &cond) }
+        && let Ok(want) = unsafe { ua.CreateCacheRequest() }
+        && unsafe { want.AddProperty(UIA_BoundingRectanglePropertyId) }.is_ok()
+        && let Ok(all) = unsafe { e.FindAllBuildCache(TreeScope_Descendants, &cond, &want) }
     {
         for i in 0..unsafe { all.Length() }.unwrap_or(0) {
-            let Ok(r) = (unsafe { all.GetElement(i).and_then(|c| c.CurrentBoundingRectangle()) }) else { continue };
+            let Ok(r) = (unsafe { all.GetElement(i).and_then(|c| c.CachedBoundingRectangle()) }) else { continue };
             if r.right <= r.left || r.bottom <= r.top {
                 continue;
             }

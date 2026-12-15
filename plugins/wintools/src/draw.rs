@@ -92,17 +92,14 @@ pub fn icon(dc: HDC, x: i32, y: i32, size: i32) {
     }
 }
 
-/// Black or white, whichever reads on `c`.
+/// What is drawn on `c`: the style's own ink on the accent, else black or white, whichever reads.
 pub fn on(c: u32) -> u32 {
+    if c == pal().accent { return winrust_common::style::on_accent(); }
     let (r, g, b) = (c & 255, (c >> 8) & 255, (c >> 16) & 255);
     if r * 299 + g * 587 + b * 114 > 150_000 { 0 } else { 0xFF_FFFF }
 }
 
-/// A raised surface: a card on the window background.
-pub fn card() -> u32 {
-    let p = pal();
-    crate::anim::mix(p.bg, p.text, 0.06)
-}
+pub use winrust_common::style::card;
 
 /// WM_PAINT of a whole window through a back buffer; `f` draws in client coordinates.
 pub fn paint(h: HWND, f: impl FnOnce(HDC, RECT)) {

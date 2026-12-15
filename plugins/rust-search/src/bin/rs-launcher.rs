@@ -129,7 +129,7 @@ struct St {
     slide: f32,
     x: i32,
     y: i32,
-    last: Option<Instant>,
+    glides: [Glide; 4], // alpha, height, slide, the mark's row
     caret: bool,
     all: bool, // Ctrl+A: the whole field is selected
     mouse: (i32, i32),
@@ -224,7 +224,7 @@ fn target_height(s: &St) -> f32 {
 }
 
 unsafe fn start_anim(h: HWND) {
-    SetTimer(h, T_ANIM, 15, None);
+    winrust_common::motion::frame(h, T_ANIM);
 }
 
 unsafe fn show(h: HWND, run: bool) {
@@ -255,7 +255,7 @@ unsafe fn show(h: HWND, run: bool) {
         }
         (s.top, s.sel, s.sel_f, s.caret) = (0, 0, 0.0, true);
         s.th = target_height(s);
-        (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.last) = (s.th, 0.0, 1.0, 16.0 * s.scale, x, y, None);
+        (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.glides) = (s.th, 0.0, 1.0, -12.0 * s.scale, x, y, Default::default());
     });
     let (w, hgt, slide) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32));
     SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
@@ -271,27 +271,38 @@ unsafe fn hide(h: HWND) {
     start_anim(h);
 }
 
-fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool) {
-    *v += (target - *v) * k;
-    if (*v - target).abs() < eps {
-        *v = target;
-    } else {
-        *moving = true;
+/// One value on its way: from where, to where, since when. A new target starts again from where it is now.
+#[derive(Clone, Copy, Default)]
+struct Glide {
+    from: f32,
+    to: f32,
+    t0: u64,
+}
+
+impl Glide {
+    fn run(&mut self, v: &mut f32, target: f32, ms: f32, curve: fn(f32) -> f32, moving: &mut bool) {
+        use winrust_common::motion;
+        if self.to != target || self.t0 == 0 {
+            *self = Glide { from: *v, to: target, t0: motion::now() };
+        }
+        if *v == target { return; }
+        let t = motion::progress(self.t0, 0.0, ms);
+        *v = self.from + (target - self.from) * curve(t);
+        if t >= 1.0 { *v = target } else { *moving = true }
     }
 }
 
 unsafe fn step(h: HWND) {
     let (alpha, x, y, w, hgt, moving, gone, region) = st(|s| {
-        let now = Instant::now();
-        let dt = s.last.map_or(0.016, |l| (now - l).as_secs_f32()).min(0.05);
-        s.last = Some(now);
-        let (k, ks) = (1.0 - (-dt * 20.0).exp(), 1.0 - (-dt * 32.0).exp());
+        use winrust_common::motion::{QUICK, TOUCH, blade, enter, leave};
         let mut moving = false;
         let want_row = (s.sel - s.top) as f32;
-        ease(&mut s.alpha, s.ta, k, 0.004, &mut moving);
-        ease(&mut s.height, s.th, k, 0.6, &mut moving);
-        ease(&mut s.slide, 0.0, k, 0.6, &mut moving);
-        ease(&mut s.sel_f, want_row, ks, 0.01, &mut moving);
+        let (ta, th, opening) = (s.ta, s.th, s.ta > 0.0);
+        let [ga, gh, gs, gr] = &mut s.glides;
+        ga.run(&mut s.alpha, ta, if opening { QUICK } else { TOUCH }, if opening { enter } else { leave }, &mut moving);
+        gh.run(&mut s.height, th, QUICK, blade, &mut moving);
+        gs.run(&mut s.slide, 0.0, QUICK, enter, &mut moving);
+        gr.run(&mut s.sel_f, want_row, TOUCH, blade, &mut moving);
         let gone = s.ta == 0.0 && s.alpha == 0.0;
         (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
     });
@@ -305,10 +316,9 @@ unsafe fn step(h: HWND) {
     InvalidateRect(h, null(), 0);
     if gone {
         ShowWindow(h, SW_HIDE);
-        KillTimer(h, T_ANIM);
         KillTimer(h, T_CARET);
-    } else if !moving {
-        KillTimer(h, T_ANIM);
+    } else if moving {
+        winrust_common::motion::frame(h, T_ANIM);
     }
 }
 
@@ -407,6 +417,7 @@ unsafe fn start_cmd(line: &str, admin: bool) -> bool {
     }
     let (file, args) = run::control_applet(file, args);
     let (file, args) = run::wintools(&file, &args, run::wintools_exe().as_deref()).unwrap_or((file, args));
+    let (file, args) = run::task_manager(&file, &args, run::task_manager_exe().as_deref()).unwrap_or((file, args));
     let file = run::past_alias(&file);
     if !admin && let Some(rx) = winrust_common::replacement_file_manager() {
         use winrust_common::files::{Target, windows_explorer};

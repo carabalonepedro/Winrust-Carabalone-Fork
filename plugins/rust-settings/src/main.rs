@@ -16,6 +16,7 @@
 #[macro_use]
 extern crate winrust_common;
 mod audio;
+mod barra;
 mod bt;
 mod display;
 mod ext;
@@ -76,6 +77,21 @@ enum Row {
     Notify(notify::Entry),
     /// An optional Windows update (id, title, picked): its switch picks it for "Install selected".
     Optional(String, String, bool),
+    /// A row of the bar's own settings, see barra.rs.
+    Bar(barra::BarRow),
+    /// One of the three slots of the picture of the bar.
+    BarPic(u8),
+}
+
+/// What the row is called, for the search.
+fn label_of(r: &Row) -> Option<&str> {
+    Some(match r {
+        Row::Toggle { label, .. } | Row::Cycle(label, ..) | Row::Slider(label, _) | Row::Item(label, ..) | Row::Switch(label, ..) | Row::Info(label, _) => label,
+        Row::Menu(e) => &e.name,
+        Row::Notify(e) => &e.name,
+        Row::Bar(b) => &b.label,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +123,7 @@ enum Op {
     HotName, // asks for the hotspot's network name
     HotPass, // asks for the hotspot's password
     UiLang, // the language of every WinRust program
+    Bar(u8, u16), // a list of the bar's settings: section, row
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -132,6 +149,7 @@ enum Cmd {
     InstallPicked,
     PickUpdate(String),
     Wallpaper,
+    Goto(usize, String), // a search result: the page and the row's name
 }
 
 const CONFIRM_SECS: u32 = 15;
@@ -153,6 +171,7 @@ struct App {
     drag: Option<audio::Src>, // a volume slider is being dragged
     scroll: i32,       // how far the rows are scrolled up, logical px
     hover: Option<usize>, // the clickable row under the pointer
+    nav_hover: Option<usize>, // the rail's slot under the pointer
     prompt: Option<Prompt>, // the bottom bar asks for a Wi-Fi password or a hidden network's name
     edit: isize,            // its text field (HWND), 0 when no prompt
     brush: isize,           // the field's background brush
@@ -164,6 +183,9 @@ struct App {
     layout: Vec<display::Mon>, // the displays as the picture shows them
     armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
     apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
+    entered: u64,           // when the page was opened (motion::now)
+    search: isize,          // the search field (HWND)
+    back: usize,            // the page a cleared search returns to
 }
 
 /// A display being dragged in the arrangement picture (desktop pixels).
@@ -225,7 +247,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 11] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"], &["notification"]];
+const PAGE_KEYS: [&[&str]; 13] = [&["display"], &["sound"], &["power", "battery", "storage"], &["network", "wifi", "ethernet"], &["bluetooth", "airplane"], &["apps"], &["update"], &["personal", "color", "theme"], &["contextmenu", "rightclick"], &["about"], &["notification"], &["taskbar"], &[]];
 
 /// The page a name or an ms-settings: address points at; the first page when nothing matches.
 fn page_for(arg: &str) -> usize {
@@ -293,13 +315,14 @@ fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 fn listed(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang)
+    matches!(op, Op::Bar(..) | Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang)
         || (matches!(op, Op::Topology) && display::connected() > 1)
 }
 
 /// The values a list offers and the index of the current one. None when there is nothing to choose.
 fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
     let list = match op {
+        Op::Bar(s, i) => return barra::choices(s, i),
         Op::UiLang => (LANGS.iter().map(|l| l.name().to_string()).collect(), LANGS.iter().position(|l| *l == lang!())),
         Op::Res => {
             let (modes, c) = (display::modes(), display::current()?);
@@ -398,6 +421,7 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             }
         }
         (Op::Night, _) => ext::set_night(ext::NIGHT_STEPS.get(i).copied().unwrap_or(0)),
+        (Op::Bar(s, r), _) => barra::act(s, r, i as isize),
         (Op::Plan, _) => power::set_plan(i),
         (Op::Screen, _) => power::set_timeout(power::Timeout::Screen, i),
         (Op::Sleep, _) => power::set_timeout(power::Timeout::Sleep, i),
@@ -409,7 +433,7 @@ unsafe fn open_pick(hwnd: HWND, op: Op, row: usize) {
     let Some((items, cur)) = choices(op) else { return };
     let top = cur.unwrap_or(0).saturating_sub(PICK_MAX / 2).min(items.len().saturating_sub(PICK_MAX));
     APP.with_borrow_mut(|a| a.pick = Some(Pick { op, row, items, cur, hover: cur, top, t0: std::time::Instant::now() }));
-    unsafe { SetTimer(hwnd, 4, 15, None) }; // animation frames
+    winrust_common::motion::frame(hwnd, 4);
 }
 
 /// Where the open list sits (device px), how many items show, and whether it opens downward from its row.
@@ -489,7 +513,12 @@ const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
 const MENU_PAGE: usize = 8;
+const PERSONAL_PAGE: usize = 7;
 const NOTIFY_PAGE: usize = 10;
+const BAR_PAGE: usize = 11;
+const SEARCH_PAGE: usize = 12; // what the search field found, not in the rail
+/// The rail, top to bottom.
+const NAV: [usize; 12] = [0, 1, 2, NET_PAGE, BT_PAGE, APPS_PAGE, WU_PAGE, PERSONAL_PAGE, BAR_PAGE, NOTIFY_PAGE, MENU_PAGE, 9];
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -768,6 +797,8 @@ fn notify_rows() -> Vec<Row> {
         toggle_row(t!("Звук уведомлений", "Play a sound", ja: "通知音を鳴らす", pt: "Tocar um som", zh: "播放声音", es: "Reproducir un sonido", de: "Ton wiedergeben", fr: "Émettre un son", tr: "Ses çal", tw: "播放音效"), notify::SETTINGS, "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 1, 1),
         Row::Header(t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用", es: "Aplicaciones", de: "Apps", fr: "Applications", tr: "Uygulamalar", tw: "應用程式").into()),
     ];
+    let at = rows.len() - 1;
+    rows.splice(at..at, barra::groups(&[(4, 2)], false));
     rows.extend(notify::entries().into_iter().map(Row::Notify));
     rows
 }
@@ -779,6 +810,25 @@ fn menu_rows() -> Vec<Row> {
         Row::Info(t!("Когда подействует", "Takes effect", ja: "反映されるタイミング", pt: "Quando vale", zh: "生效时间", es: "Se aplica", de: "Wirksam", fr: "Prise en compte", tr: "Şu zaman uygulanır", tw: "生效時機").into(), t!("после перезапуска проводника или входа", "after the file manager restarts or you sign in again", ja: "ファイル マネージャーの再起動か再サインイン後", pt: "após reiniciar o gerenciador de arquivos ou entrar de novo", zh: "重启文件管理器或重新登录后", es: "cuando se reinicia el administrador de archivos o vuelves a iniciar sesión", de: "nach einem Neustart des Dateimanagers oder erneuter Anmeldung", fr: "après le redémarrage du gestionnaire de fichiers ou une nouvelle ouverture de session", tr: "dosya yöneticisi yeniden başlayınca veya tekrar oturum açınca", tw: "重新啟動檔案管理器或重新登入後").into()),
     ];
     rows.extend(list.into_iter().map(Row::Menu));
+    rows
+}
+
+fn personal_rows() -> Vec<Row> {
+    let head = |s: &str| Row::Header(s.into());
+    let mut rows = vec![
+                Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어").into(), lang_text, Op::UiLang),
+                head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경")),
+                Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
+                head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양")),
+                toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题", es: "Tema oscuro para las aplicaciones", de: "Dunkles Design für Apps", fr: "Thème sombre pour les applications", tr: "Uygulamalar için koyu tema", tw: "應用程式深色主題", ko: "앱에 어두운 테마 사용"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
+                toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题", es: "Tema oscuro para el sistema", de: "Dunkles Design für das System", fr: "Thème sombre pour le système", tr: "Sistem için koyu tema", tw: "系統深色主題", ko: "시스템에 어두운 테마 사용"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
+                toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果", es: "Efectos de transparencia", de: "Transparenzeffekte", fr: "Effets de transparence", tr: "Saydamlık efektleri", tw: "透明效果", ko: "투명 효과"), PERSONALIZE, "EnableTransparency", 1, 1),
+                toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色", es: "Color de énfasis en las barras de título", de: "Akzentfarbe auf Titelleisten", fr: "Couleur d’accentuation des barres de titre", tr: "Başlık çubuklarında vurgu rengi", tw: "標題列上的輔色"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
+    ];
+    // the bar's look is every program's look
+    let at = rows.iter().position(|r| matches!(r, Row::Item(_, _, Cmd::Wallpaper))).map_or(rows.len(), |i| i + 1);
+    rows.splice(at..at, barra::groups(&[(3, 3)], false).into_iter().skip(1));
+    rows.extend(barra::groups(&[(0, usize::MAX), (1, usize::MAX)], false));
     rows
 }
 
@@ -794,6 +844,8 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
         NOTIFY_PAGE => Some(notify_rows()),
+        PERSONAL_PAGE => Some(personal_rows()),
+        BAR_PAGE => Some(barra::rows()),
         _ => None,
     }
 }
@@ -808,25 +860,16 @@ fn pages() -> Vec<Page> {
     vec![
         Page { title: t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이").into(), rows: display_rows() },
         Page { title: t!("Звук", "Sound", ja: "サウンド", pt: "Som", zh: "声音", es: "Sonido", fr: "Son", tr: "Ses", tw: "音效", ko: "소리").into(), rows: sound_rows() },
-        Page { title: t!("Питание и диски", "Power & storage", ja: "電源とストレージ", pt: "Energia e armazenamento", zh: "电源和存储", es: "Energía y almacenamiento", de: "Energie und Speicher", fr: "Alimentation et stockage", tr: "Güç ve depolama", tw: "電源與儲存空間", ko: "전원 및 저장소").into(), rows: power_rows() },
+        Page { title: t!("Питание и диски", "Power & storage", ja: "電源とストレージ", pt: "Energia e disco", zh: "电源和存储", es: "Energía y almacenamiento", de: "Energie und Speicher", fr: "Alimentation et stockage", tr: "Güç ve depolama", tw: "電源與儲存空間", ko: "전원 및 저장소").into(), rows: power_rows() },
         Page { title: t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路", ko: "네트워크").into(), rows: network_rows() },
         Page { title: "Bluetooth".into(), rows: bt_rows() },
         Page { title: t!("Приложения", "Apps", ja: "アプリ", pt: "Apps", zh: "应用", es: "Aplicaciones", fr: "Applications", tr: "Uygulamalar", tw: "應用程式", ko: "앱").into(), rows: vec![] }, // read when the page opens
         Page { title: t!("Центр обновления", "Windows Update", ja: "Windows Update", pt: "Windows Update", zh: "Windows 更新", ko: "Windows 업데이트").into(), rows: wu_rows() },
         Page {
             title: t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化", es: "Personalización", de: "Personalisierung", fr: "Personnalisation", tr: "Kişiselleştirme", tw: "個人化", ko: "개인 설정").into(),
-            rows: vec![
-                Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어").into(), lang_text, Op::UiLang),
-                head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경")),
-                Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
-                head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양")),
-                toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题", es: "Tema oscuro para las aplicaciones", de: "Dunkles Design für Apps", fr: "Thème sombre pour les applications", tr: "Uygulamalar için koyu tema", tw: "應用程式深色主題", ko: "앱에 어두운 테마 사용"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
-                toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题", es: "Tema oscuro para el sistema", de: "Dunkles Design für das System", fr: "Thème sombre pour le système", tr: "Sistem için koyu tema", tw: "系統深色主題", ko: "시스템에 어두운 테마 사용"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
-                toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果", es: "Efectos de transparencia", de: "Transparenzeffekte", fr: "Effets de transparence", tr: "Saydamlık efektleri", tw: "透明效果", ko: "투명 효과"), PERSONALIZE, "EnableTransparency", 1, 1),
-                toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色", es: "Color de énfasis en las barras de título", de: "Akzentfarbe auf Titelleisten", fr: "Couleur d’accentuation des barres de titre", tr: "Başlık çubuklarında vurgu rengi", tw: "標題列上的輔色"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
-            ],
+            rows: personal_rows(),
         },
-        Page { title: t!("Меню правой кнопки", "Right-click menu", ja: "右クリック メニュー", pt: "Menu do botão direito", zh: "右键菜单", es: "Menú contextual", de: "Kontextmenü", fr: "Menu contextuel", tr: "Sağ tık menüsü", tw: "右鍵選單", ko: "마우스 오른쪽 버튼 메뉴").into(), rows: menu_rows() },
+        Page { title: t!("Меню правой кнопки", "Right-click menu", ja: "右クリック メニュー", pt: "Botão direito", zh: "右键菜单", es: "Menú contextual", de: "Kontextmenü", fr: "Menu contextuel", tr: "Sağ tık menüsü", tw: "右鍵選單", ko: "마우스 오른쪽 버튼 메뉴").into(), rows: menu_rows() },
         Page {
             title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于", es: "Acerca de", de: "Info", fr: "À propos", tr: "Hakkında", tw: "關於", ko: "정보").into(),
             rows: vec![
@@ -842,6 +885,8 @@ fn pages() -> Vec<Page> {
             ],
         },
         Page { title: t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", fr: "Notifications", tr: "Bildirimler", tw: "通知").into(), rows: notify_rows() },
+        Page { title: t!("Панель", "Taskbar", ja: "バー", pt: "Barra", zh: "任务栏", es: "Barra", de: "Leiste", fr: "Barre", tr: "Çubuk", tw: "工作列", ko: "표시줄").into(), rows: vec![] },
+        Page { title: t!("Найдено", "Results", ja: "結果", pt: "Resultados", zh: "结果", es: "Resultados", de: "Ergebnisse", fr: "Résultats", tr: "Sonuçlar", tw: "結果").into(), rows: vec![] },
     ]
 }
 
@@ -871,16 +916,19 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
-/// The colours of the shared WinRust style (the topbar settings window picks it), derived once per paint: quiet surfaces a few
-/// percent lighter than the background, hairline separators, one accent.
+/// The colours of the shared WinRust style, worked out once per paint. The fork's own pair brings every one of them; the
+/// older styles have theirs mixed from the palette.
 struct Theme {
     bg: u32,
     side: u32,
+    side_hover: u32,
     card: u32,
     sep: u32,
     hover: u32,
     sel: u32,
     accent: u32,
+    on_accent: u32,
+    outline: u32,
     fg: u32,
     dim: u32,
     off: u32,
@@ -888,27 +936,32 @@ struct Theme {
 }
 
 fn theme() -> Theme {
-    let p = winrust_common::style::pal();
+    use winrust_common::style::{bar_pal, card, mix, pal, style, tok};
+    let (p, b, t, own) = (pal(), bar_pal(), tok(), style().own());
     let up = |t: f32| mix(p.bg, p.text, t);
-    let card = winrust_common::style::card();
-    Theme { bg: p.bg, side: up(0.03), card, sep: up(0.1), hover: mix(card, p.text, 0.045), sel: up(0.1), accent: p.accent, fg: p.text, dim: p.dim, off: up(0.2), square: winrust_common::style::style().square() }
+    let card = if own { p.hover } else { card() };
+    Theme {
+        bg: p.bg,
+        side: if own { b.bg } else { up(0.03) },
+        side_hover: if own { b.hover } else { up(0.07) },
+        card,
+        sep: if own { p.line } else { up(0.1) },
+        hover: mix(card, p.text, 0.045),
+        sel: if own { p.active } else { mix(card, p.text, 0.08) },
+        accent: p.accent,
+        on_accent: t.on_accent,
+        outline: t.outline,
+        fg: p.text,
+        dim: p.dim,
+        off: t.track,
+        square: style().square(),
+    }
 }
 
-use winrust_common::style::rgb;
+use winrust_common::motion;
 
-/// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 10] = [
-    ("\u{E7F4}", rgb(10, 132, 255)),
-    ("\u{E767}", rgb(255, 55, 95)),
-    ("\u{E7E8}", rgb(48, 209, 88)),
-    ("\u{E774}", rgb(50, 173, 230)),
-    ("\u{E702}", rgb(0, 122, 255)),
-    ("\u{E71D}", rgb(255, 159, 10)),
-    ("\u{E895}", rgb(52, 199, 89)),
-    ("\u{E771}", rgb(191, 90, 242)),
-    ("\u{E8FD}", rgb(255, 159, 10)),
-    ("\u{E946}", rgb(142, 142, 147)),
-];
+/// The line icon of each page, in the order of `pages()`.
+const ICONS: [&str; 13] = ["\u{E7F4}", "\u{E767}", "\u{E83F}", "\u{E701}", "\u{E702}", "\u{E71D}", "\u{E896}", "\u{E70F}", "\u{E700}", "\u{E946}", "\u{EA8F}", "\u{E90E}", "\u{E721}"];
 
 /// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges;
 /// a GDI+ graphics per call keeps the order with the GDI text in between and follows the DC's clip.
@@ -967,19 +1020,64 @@ unsafe fn text_width(dc: HDC, font: isize, s: &str) -> i32 {
     }
 }
 
-const SIDE: i32 = 248;
-const ROW_H: i32 = 52;
-const ROWS_TOP: i32 = 84;
-const NAV_TOP: i32 = 14;
-const NAV_H: i32 = 40;
+const RAIL: (i32, i32) = (64, 216); // closed, open
+const ROW_H: i32 = 56;
+const ROWS_TOP: i32 = 112;
+const CAP: i32 = 44; // the window's own buttons; the strip that moves it
 const COL_MAX: i32 = 760;
+
+thread_local! {
+    static RAIL_NOW: std::cell::Cell<f32> = const { std::cell::Cell::new(216.0) }; // logical px, moving while the rail opens or closes
+    static RAIL_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static SLIDES: RefCell<[motion::Slide; 2]> = const { RefCell::new([motion::Slide::NEW; 2]) }; // the rail's width, the page mark
+}
+
+/// The rail's width right now, logical px.
+fn side() -> i32 {
+    RAIL_NOW.get().round() as i32
+}
+
+/// There when the user closed the rail.
+fn rail_marker() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("rust-settings").join("rail-closed")
+}
+
+/// Slot `i` of the rail (0 = the button that closes it, then the pages in the order of `NAV`), device px. A low window pulls them together.
+fn nav_slot(i: usize, ch: i32, dpi: i32) -> RECT {
+    let p = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+    let pitch = ((ch as f32 * 96.0 / dpi.max(1) as f32 - 24.0) / (NAV.len() + 1) as f32).clamp(24.0, 44.0);
+    let y = 12.0 + pitch * i as f32;
+    RECT { left: p(10.0), top: p(y), right: p(RAIL_NOW.get() - 10.0), bottom: p(y + pitch - 4.0) }
+}
+
+fn inside(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// The search field (device px); the text itself is a child window in it.
+fn search_box(cw: i32, dpi: i32) -> RECT {
+    let p = |v: i32| v * dpi / 96;
+    let l = col(cw, dpi).0;
+    RECT { left: l, top: p(12), right: (l + p(360)).min(cw - p(154)), bottom: p(52) }
+}
+
+unsafe fn place_search(hwnd: HWND) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let (ed, dpi) = APP.with_borrow(|a| (a.search, a.dpi));
+        let b = search_box(rc.right, dpi);
+        let p = |v: i32| v * dpi / 96;
+        MoveWindow(ed as HWND, b.left + p(42), b.top + p(10), b.right - b.left - p(54), p(21), 1);
+    }
+}
 
 /// Left and right edge of the content column (device px): at most `COL_MAX` wide, centred in the space beside the sidebar.
 fn col(cw: i32, dpi: i32) -> (i32, i32) {
     let p = |v: i32| v * dpi / 96;
-    let avail = cw - p(SIDE);
+    let avail = cw - p(side());
     let w = (avail - p(64)).min(p(COL_MAX)).max(p(200));
-    let l = p(SIDE) + ((avail - w) / 2).max(p(16));
+    let l = p(side()) + ((avail - w) / 2).max(p(16));
     (l, l + w)
 }
 
@@ -987,7 +1085,7 @@ fn col(cw: i32, dpi: i32) -> (i32, i32) {
 fn track(cw: i32, dpi: i32) -> (i32, i32) {
     let p = |v: i32| v * dpi / 96;
     let (_, r) = col(cw, dpi);
-    (r - p(18 + 220), r - p(18))
+    (r - p(24 + 220), r - p(24))
 }
 
 /// The volume (0..=1) a click or drag at `x` means.
@@ -1059,7 +1157,7 @@ fn refresh_fonts() {
         }
         let font = |h: f32, w: i32, face: &str| unsafe { CreateFontW(-((h * a.dpi as f32 / 96.0).round() as i32), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr()) as isize };
         let (face, icons) = (winrust_common::style::ui_face(), winrust_common::style::icon_face());
-        let new = [font(14.5, 400, face), font(28.0, 600, face), font(16.0, 400, icons), font(12.0, 400, face), font(12.5, 600, face), font(13.0, 400, icons)];
+        let new = [font(14.0, 400, face), font(20.0, 600, face), font(16.0, 400, icons), font(14.0, 400, face), font(14.0, 600, face), font(13.0, 400, icons)];
         for f in a.fonts.into_iter().filter(|&f| f != 0) {
             unsafe { DeleteObject(f as _) };
         }
@@ -1078,50 +1176,88 @@ unsafe fn paint(hwnd: HWND) {
         let (mem, bmp) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, cw, ch));
         let old = SelectObject(mem, bmp);
         let t = theme();
+        motion::BUSY.set(false);
         APP.with_borrow(|a| {
             let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
             let rd = |v: i32| if t.square { 0 } else { p(v) };
             let inset = |r: RECT, n: i32| RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
             let [body, title, icon, small, section, icon_s] = a.fonts;
-            // a switch at the right end of `inner`: None is drawn disabled
-            let switch = |inner: RECT, r: RECT, on: Option<bool>| {
-                let (w, h) = (p(42), p(24));
+            // a switch at the right end of `inner`: None is drawn disabled; `key` tells its movement from the others'
+            let switch = |inner: RECT, r: RECT, on: Option<bool>, key: usize| {
+                let (w, h) = (p(40), p(22));
                 let (l, tp) = (inner.right - w, r.top + (r.bottom - r.top - h) / 2);
-                let lit = on == Some(true);
-                let track = if lit { t.accent } else if on.is_none() { mix(t.card, t.off, 0.5) } else { t.off };
-                shape(mem, RECT { left: l, top: tp, right: l + w, bottom: tp + h }, track, rd(h));
-                let k = h - p(4);
-                let kx = if lit { l + w - k - p(2) } else { l + p(2) };
-                shape(mem, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
+                let k = motion::level(10000 + key as i32, on == Some(true));
+                let line = if on.is_none() { mix(t.card, t.outline, 0.4) } else { mix(t.outline, t.accent, k) };
+                let tr = RECT { left: l, top: tp, right: l + w, bottom: tp + h };
+                shape(mem, tr, line, rd(h));
+                shape(mem, inset(tr, p(1).max(1)), mix(t.card, t.accent, k), rd(h));
+                let d = p(12);
+                let kx = l + p(5) + ((w - d - p(10)) as f32 * k) as i32;
+                shape(mem, RECT { left: kx, top: tp + (h - d) / 2, right: kx + d, bottom: tp + (h - d) / 2 + d }, if on.is_none() { line } else { mix(t.outline, t.on_accent, k) }, rd(d));
+            };
+            // a value that opens a list
+            let pill = |inner: RECT, r: RECT, value: &str, open: bool, lit: f32| {
+                let w = (text_width(mem, body, value) + p(44)).min((inner.right - inner.left) * 3 / 5);
+                let b = RECT { left: inner.right - w, top: r.top + p(10), right: inner.right, bottom: r.bottom - p(10) };
+                let back = mix(t.sel, t.fg, if open { 0.1 } else { 0.06 * lit });
+                shape(mem, b, back, rd(16));
+                text(mem, body, value, RECT { left: b.left + p(12), right: b.right - p(30), ..b }, t.fg, DT_LEFT);
+                text(mem, icon_s, if open { "\u{E70E}" } else { "\u{E70D}" }, RECT { left: b.right - p(28), right: b.right - p(8), ..b }, t.dim, DT_CENTER);
+                b.left
+            };
+            // a name, with its explanation under it when it has one
+            let name = |s: &str, hint: &str, b: RECT, color: u32| {
+                if hint.is_empty() {
+                    text(mem, section, s, b, color, DT_LEFT);
+                } else {
+                    let m = (b.top + b.bottom) / 2;
+                    text(mem, section, s, RECT { top: m - p(20), bottom: m, ..b }, color, DT_LEFT);
+                    text(mem, small, hint, RECT { top: m, bottom: m + p(20), ..b }, t.dim, DT_LEFT);
+                }
             };
             shape(mem, rc, t.bg, 0);
-            // sidebar: one surface with the title bar, a hairline to the content
-            winrust_common::style::backdrop(mem, RECT { left: p(SIDE), ..rc }, a.dpi as f32 / 96.0);
-            shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
-            shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.sep, 0);
-            for (i, pg) in a.pages.iter().enumerate() {
-                let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
-                let sel = i == a.page;
-                if sel {
-                    shape(mem, r, t.sel, rd(8));
-                }
-                let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
-                let s = p(26);
-                let tr = RECT { left: r.left + p(8), top: (r.top + r.bottom - s) / 2, right: r.left + p(8) + s, bottom: (r.top + r.bottom + s) / 2 };
-                if t.square {
-                    text(mem, icon_s, glyph, tr, if sel { t.accent } else { t.dim }, DT_CENTER);
-                } else {
-                    shape(mem, tr, tile, p(14));
-                    text(mem, icon_s, glyph, tr, rgb(255, 255, 255), DT_CENTER);
-                }
-                text(mem, body, &pg.title, RECT { left: tr.right + p(12), ..r }, if sel { t.fg } else { mix(t.dim, t.fg, 0.55) }, DT_LEFT);
+            let open = RAIL_OPEN.get() && cw >= p(820);
+            let sd = SLIDES.with_borrow_mut(|s| s[0].to(if open { RAIL.1 } else { RAIL.0 } as f32, motion::MEDIUM));
+            RAIL_NOW.set(sd);
+            let side = side();
+            winrust_common::style::backdrop(mem, RECT { left: p(side), ..rc }, a.dpi as f32 / 96.0);
+            shape(mem, RECT { left: 0, top: 0, right: p(side), bottom: ch }, t.side, 0);
+            let names = ((sd - RAIL.0 as f32) / (RAIL.1 - RAIL.0) as f32).clamp(0.0, 1.0);
+            let cur = NAV.iter().position(|&n| n == a.page);
+            let my = cur.map(|c| SLIDES.with_borrow_mut(|s| s[1].to(nav_slot(c + 1, ch, a.dpi).top as f32, motion::MEDIUM)) as i32);
+            if let (Some(y), Some(c)) = (my, cur) {
+                let r = nav_slot(c + 1, ch, a.dpi);
+                shape(mem, RECT { top: y, bottom: y + r.bottom - r.top, ..r }, t.accent, rd(12));
             }
+            for slot in 0..=NAV.len() {
+                let r = nav_slot(slot, ch, a.dpi);
+                let sel = slot > 0 && cur == Some(slot - 1);
+                let lit = motion::hover(1 + slot as i32, a.nav_hover == Some(slot) && !sel);
+                let under = mix(t.side, t.side_hover, lit);
+                if lit > 0.0 && !sel {
+                    shape(mem, r, under, rd(12));
+                }
+                let on_mark = sel && my.is_some_and(|y| (y - r.top).abs() < (r.bottom - r.top) / 2); // the ink turns once the mark is under it
+                let ink = if on_mark { t.on_accent } else { t.fg };
+                let (glyph, title): (&str, &str) = if slot == 0 {
+                    ("\u{E90C}", t!("Свернуть", "Collapse", ja: "折りたたむ", pt: "Recolher", zh: "收起", es: "Contraer", de: "Einklappen", fr: "Réduire", tr: "Daralt", tw: "收合"))
+                } else {
+                    (ICONS[NAV[slot - 1]], a.pages.get(NAV[slot - 1]).map_or("", |pg| pg.title.as_str()))
+                };
+                text(mem, icon, glyph, RECT { right: r.left + p(RAIL.0 - 20), ..r }, ink, DT_CENTER);
+                if names > 0.05 {
+                    text(mem, body, title, RECT { left: r.left + p(46), right: r.right - p(6), ..r }, mix(if on_mark { t.accent } else { under }, ink, names), DT_LEFT);
+                }
+            }
+            let sb = search_box(cw, a.dpi);
+            shape(mem, sb, t.card, rd(16));
+            text(mem, icon, "\u{E721}", RECT { left: sb.left + p(8), right: sb.left + p(38), ..sb }, t.dim, DT_CENTER);
             let Some(pg) = a.pages.get(a.page) else { return };
             let (cl, cr) = col(cw, a.dpi);
-            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: cr, bottom: p(70) }, t.fg, DT_LEFT);
+            text(mem, title, &pg.title, RECT { left: cl, top: p(68), right: cr, bottom: p(104) }, t.fg, DT_LEFT);
             // rows scroll under the title: nothing is drawn above their top edge
             let saved = SaveDC(mem);
-            IntersectClipRect(mem, p(SIDE) + 1, p(ROWS_TOP - 8), cw, ch);
+            IntersectClipRect(mem, p(side), p(ROWS_TOP - 4), cw, ch);
             let scroll = a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1)));
             let n = pg.rows.len();
             let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
@@ -1132,13 +1268,13 @@ unsafe fn paint(hwnd: HWND) {
                     continue;
                 }
                 if let Row::Header(s) = row {
-                    text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
+                    text(mem, section, s, RECT { left: cl, top: r.bottom - p(32), right: cr, bottom: r.bottom - p(8) }, t.fg, DT_LEFT);
                     continue;
                 }
                 // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
                 let (first, last) = (i == 0 || is_head(i - 1), i + 1 == n || is_head(i + 1));
                 // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
-                let (rad, mid) = (rd(12), (r.top + r.bottom) / 2);
+                let (rad, mid) = (rd(8), (r.top + r.bottom) / 2);
                 shape(mem, RECT { bottom: mid + 1, ..r }, t.card, if first { rad * 2 } else { 0 });
                 shape(mem, RECT { top: mid, ..r }, t.card, if last { rad * 2 } else { 0 });
                 if first {
@@ -1147,53 +1283,91 @@ unsafe fn paint(hwnd: HWND) {
                 if last {
                     shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
                 }
+                let lit = motion::hover(1000 + i as i32, a.hover == Some(i));
+                if lit > 0.0 && !matches!(row, Row::Cycle(_, _, op) if listed(*op)) && !matches!(row, Row::Bar(b) if b.kind == 'c') {
+                    let c = mix(t.card, t.hover, lit);
+                    shape(mem, RECT { top: r.top + if first { 0 } else { 1 }, ..r }, c, if first || last { rad * 2 } else { 0 });
+                }
                 if !first {
-                    shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
+                    shape(mem, RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + 1 }, t.sep, 0);
                 }
-                if a.hover == Some(i) {
-                    shape(mem, inset(r, p(4)), t.hover, rd(9) * 2);
-                }
+                let id = a.page * 500 + i;
                 let inner = RECT { left: r.left + p(16), right: r.right - p(16), ..r };
                 match row {
                     Row::Header(_) => {}
                     Row::Menu(e) => {
-                        text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
-                        switch(inner, r, Some(e.on));
+                        text(mem, section, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
+                        switch(inner, r, Some(e.on), id);
                     }
                     Row::Notify(e) => {
-                        text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
-                        switch(inner, r, Some(e.on));
+                        text(mem, section, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
+                        switch(inner, r, Some(e.on), id);
                     }
                     Row::Optional(_, title, on) => {
-                        text(mem, body, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
-                        switch(inner, r, Some(*on));
+                        text(mem, section, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
+                        switch(inner, r, Some(*on), id);
                     }
                     Row::Toggle { label, key, name, on_when, default } => {
-                        text(mem, body, label, inner, t.fg, DT_LEFT);
-                        switch(inner, r, Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default)));
+                        text(mem, section, label, inner, t.fg, DT_LEFT);
+                        switch(inner, r, Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default)), id);
                     }
                     Row::Switch(label, value, _) => {
                         let v = value();
-                        text(mem, body, label, inner, if v.is_some() { t.fg } else { t.dim }, DT_LEFT);
-                        switch(inner, r, v);
+                        text(mem, section, label, inner, if v.is_some() { t.fg } else { t.dim }, DT_LEFT);
+                        switch(inner, r, v, id);
                     }
                     Row::Info(label, value) => {
                         // the label keeps what it needs (up to half the row), the value gets the rest
-                        let lw = text_width(mem, body, label).min((inner.right - inner.left) / 2);
-                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, t.fg, DT_LEFT);
+                        let lw = text_width(mem, section, label).min((inner.right - inner.left) / 2);
+                        text(mem, section, label, RECT { right: inner.left + lw, ..inner }, t.fg, DT_LEFT);
                         text(mem, body, value, RECT { left: inner.left + lw + p(16), ..inner }, t.dim, DT_RIGHT);
                     }
                     Row::Cycle(label, value, op) => {
-                        text(mem, body, label, inner, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, DT_LEFT);
-                        let chev = !matches!(op, Op::Nop | Op::Hidden) && (listed(*op) || !matches!(op, Op::Topology));
-                        let vr = RECT { right: inner.right - if chev { p(22) } else { 0 }, ..inner };
+                        text(mem, section, label, inner, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, DT_LEFT);
                         let open = a.pick.as_ref().is_some_and(|pk| pk.row == i);
-                        text(mem, body, &value(), vr, if open { t.accent } else { t.dim }, DT_RIGHT);
-                        if chev {
-                            // a list opens (chevron down, up while open); other rows act on a click
-                            let g = if !listed(*op) { "\u{E76C}" } else if open { "\u{E70E}" } else { "\u{E70D}" };
-                            text(mem, icon_s, g, inner, if open { t.accent } else { t.dim }, DT_RIGHT);
+                        if listed(*op) {
+                            pill(inner, r, &value(), open, lit);
+                        } else {
+                            let chev = !matches!(op, Op::Nop | Op::Hidden | Op::Topology);
+                            text(mem, body, &value(), RECT { right: inner.right - if chev { p(22) } else { 0 }, ..inner }, t.dim, DT_RIGHT);
+                            if chev {
+                                text(mem, icon_s, "\u{E76C}", inner, t.dim, DT_RIGHT);
+                            }
                         }
+                    }
+                    Row::BarPic(k) => barra::picture(mem, r, *k, &t, a, &p),
+                    Row::Bar(b) => {
+                        let armed = a.armed.as_deref() == Some(b.label.as_str());
+                        let mut l = inner.left;
+                        if let Some(c) = b.swatch {
+                            let d = p(18);
+                            let y = (r.top + r.bottom - d) / 2;
+                            shape(mem, RECT { left: l, top: y, right: l + d, bottom: y + d }, t.outline, rd(d));
+                            shape(mem, RECT { left: l + 1, top: y + 1, right: l + d - 1, bottom: y + d - 1 }, c, rd(d));
+                            l += p(30);
+                        }
+                        let open = a.pick.as_ref().is_some_and(|pk| pk.row == i);
+                        let right = match b.kind {
+                            't' => {
+                                switch(inner, r, Some(b.now == 1), id);
+                                inner.right - p(56)
+                            }
+                            'c' => pill(inner, r, b.opts.get(b.now.max(0) as usize).map_or("", |s| s), open, lit) - p(12),
+                            'r' => {
+                                if b.now == 1 {
+                                    text(mem, icon, "\u{E73E}", inner, t.accent, DT_RIGHT);
+                                }
+                                inner.right - p(30)
+                            }
+                            'a' => {
+                                text(mem, icon_s, "\u{E76C}", inner, t.dim, DT_RIGHT);
+                                inner.right - p(30)
+                            }
+                            _ => inner.right,
+                        };
+                        let again = t!("Нажмите ещё раз", "Click again", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次点击", es: "Haz clic de nuevo", de: "Erneut klicken", fr: "Cliquez de nouveau", tr: "Yeniden tıklayın", tw: "再按一次");
+                        let ink = if b.kind == 'd' { winrust_common::style::bad() } else { t.fg };
+                        name(&b.label, if armed { again } else { &b.hint }, RECT { left: l, right, ..inner }, ink);
                     }
                     Row::Adapter(ad, open) => {
                         let lit = ad.up && ad.internet != Some(false);
@@ -1203,16 +1377,16 @@ unsafe fn paint(hwnd: HWND) {
                         let st = ad.status();
                         let sw = text_width(mem, small, &st);
                         let right = inner.right - p(22) - sw - p(18);
-                        text(mem, body, &ad.name, RECT { left: tl, top: r.top + p(7), right, bottom: r.top + p(29) }, t.fg, DT_LEFT);
-                        text(mem, small, &ad.summary(), RECT { left: tl, top: r.top + p(27), right, bottom: r.bottom - p(7) }, t.dim, DT_LEFT);
+                        text(mem, section, &ad.name, RECT { left: tl, top: r.top + p(8), right, bottom: r.top + p(28) }, t.fg, DT_LEFT);
+                        text(mem, small, &ad.summary(), RECT { left: tl, top: r.top + p(28), right, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
                         let sr = RECT { right: inner.right - p(22), ..inner };
                         text(mem, small, &st, sr, t.dim, DT_RIGHT);
                         let dot = p(7);
                         let (dx, cy) = (sr.right - sw - p(8) - dot, (r.top + r.bottom) / 2);
                         let dc = match (ad.up, ad.internet) {
                             (false, _) => t.off,
-                            (_, Some(true)) => winrust_common::style::GOOD,
-                            (_, Some(false)) => winrust_common::style::WARN,
+                            (_, Some(true)) => winrust_common::style::good(),
+                            (_, Some(false)) => winrust_common::style::warn(),
                             _ => t.accent,
                         };
                         shape(mem, RECT { left: dx, top: cy - dot / 2, right: dx + dot, bottom: cy - dot / 2 + dot }, dc, rd(dot));
@@ -1231,9 +1405,9 @@ unsafe fn paint(hwnd: HWND) {
                             shape(mem, RECT { left: x, top: by - h, right: x + bw, bottom: by }, c, rd(2));
                         }
                         let tl = inner.left + p(34);
-                        text(mem, body, &nw.ssid, RECT { left: tl, top: r.top + p(7), right: inner.right - p(52), bottom: r.top + p(29) }, t.fg, DT_LEFT);
+                        text(mem, section, &nw.ssid, RECT { left: tl, top: r.top + p(8), right: inner.right - p(52), bottom: r.top + p(28) }, t.fg, DT_LEFT);
                         let sub = if busy { t!("Подключение…", "Connecting…", ja: "接続中…", pt: "Conectando…", zh: "正在连接…", es: "Conectando…", de: "Verbindung wird hergestellt …", fr: "Connexion…", tr: "Bağlanıyor…", tw: "正在連線…").into() } else { note.clone() };
-                        text(mem, small, &sub, RECT { left: tl, top: r.top + p(27), right: inner.right - p(52), bottom: r.bottom - p(7) }, if busy || nw.connected { t.accent } else { t.dim }, DT_LEFT);
+                        text(mem, small, &sub, RECT { left: tl, top: r.top + p(28), right: inner.right - p(52), bottom: r.bottom - p(8) }, if busy || nw.connected { t.accent } else { t.dim }, DT_LEFT);
                         if nw.connected {
                             text(mem, icon_s, "\u{E73E}", inner, t.accent, DT_RIGHT);
                         } else if nw.sec.is_none_or(|s| s.needs_key()) && nw.profile.is_none() {
@@ -1242,10 +1416,10 @@ unsafe fn paint(hwnd: HWND) {
                     }
                     Row::Item(label, value, cmd) => {
                         let armed = a.armed.as_deref() == Some(label.as_str());
-                        let lw = text_width(mem, body, label).min((inner.right - inner.left) * 3 / 5);
-                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, if armed { winrust_common::style::BAD } else { t.fg }, DT_LEFT);
+                        let lw = text_width(mem, section, label).min((inner.right - inner.left) * 3 / 5);
+                        text(mem, section, label, RECT { right: inner.left + lw, ..inner }, if armed { winrust_common::style::bad() } else { t.fg }, DT_LEFT);
                         let value = if armed { t!("Нажмите ещё раз", "Click again", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次点击", es: "Haz clic de nuevo", de: "Erneut klicken", fr: "Cliquez à nouveau", tr: "Tekrar tıkla", tw: "再按一下").to_string() } else { value.clone() };
-                        let ink = if armed { winrust_common::style::BAD } else if matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") { t.accent } else { t.dim };
+                        let ink = if armed { winrust_common::style::bad() } else if matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") { t.accent } else { t.dim };
                         text(mem, body, &value, RECT { left: inner.left + lw + p(16), right: inner.right - p(22), ..inner }, ink, DT_RIGHT);
                         text(mem, icon_s, "\u{E76C}", inner, t.dim, DT_RIGHT);
                     }
@@ -1267,17 +1441,19 @@ unsafe fn paint(hwnd: HWND) {
                             let (x1, y1) = map.dev(x + m.w, y + m.h);
                             let mr = RECT { left: x0, top: y0, right: x1, bottom: y1 };
                             let dragging = a.arr.as_ref().is_some_and(|d| d.idx == j);
-                            shape(mem, mr, if j == sel { t.accent } else { t.off }, rd(6));
-                            shape(mem, inset(mr, p(2)), if j == sel { mix(t.accent, t.bg, if dragging { 0.0 } else { 0.25 }) } else { mix(t.card, t.fg, 0.1) }, rd(5));
-                            text(mem, title, &(j + 1).to_string(), mr, if j == sel { rgb(255, 255, 255) } else { t.fg }, DT_CENTER);
+                            shape(mem, mr, if j == sel { t.accent } else { t.outline }, rd(12));
+                            shape(mem, inset(mr, 1), if j == sel { mix(t.accent, t.fg, if dragging { 0.1 } else { 0.0 }) } else { t.sel }, rd(5));
+                            let (ink, cy) = (if j == sel { t.on_accent } else { t.fg }, (y0 + y1) / 2);
+                            text(mem, title, &(j + 1).to_string(), RECT { top: cy - p(24), bottom: cy + p(2), ..mr }, ink, DT_CENTER);
+                            text(mem, small, &format!("{} × {}", m.w, m.h), RECT { top: cy + p(2), bottom: cy + p(22), ..mr }, ink, DT_CENTER);
                             if m.primary {
-                                shape(mem, RECT { left: x0 + (x1 - x0) / 2 - p(14), top: y1 - p(10), right: x0 + (x1 - x0) / 2 + p(14), bottom: y1 - p(6) }, if j == sel { rgb(255, 255, 255) } else { t.dim }, rd(4));
+                                shape(mem, RECT { left: x0 + (x1 - x0) / 2 - p(14), top: y1 - p(10), right: x0 + (x1 - x0) / 2 + p(14), bottom: y1 - p(6) }, if j == sel { t.on_accent } else { t.dim }, rd(4));
                             }
                         }
                         RestoreDC(mem, sv);
                     }
                     Row::Slider(label, src) => {
-                        text(mem, body, label, inner, t.fg, DT_LEFT);
+                        text(mem, section, label, inner, t.fg, DT_LEFT);
                         let (l, rt) = track(cw, a.dpi);
                         let v = audio::volume(*src);
                         let (cy, h) = ((r.top + r.bottom) / 2, p(4));
@@ -1285,8 +1461,7 @@ unsafe fn paint(hwnd: HWND) {
                         let x = l + ((rt - l) as f32 * v.unwrap_or(0.0)) as i32;
                         shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, t.accent, rd(h));
                         if v.is_some() {
-                            shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
-                            shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
+                            shape(mem, RECT { left: x - p(8), top: cy - p(8), right: x + p(8), bottom: cy + p(8) }, t.accent, rd(16));
                         }
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
                         text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
@@ -1294,13 +1469,14 @@ unsafe fn paint(hwnd: HWND) {
                 }
             }
             RestoreDC(mem, saved);
+            winrust_common::frame::page_in(mem, RECT { left: p(side), top: p(60), right: cw, bottom: ch }, t.bg, a.entered, p(12));
             // the floating bar at the bottom: a display change to confirm, a prompt, or a Wi-Fi message
             let (r, e) = bar(cw, ch, a.dpi);
             let rad = rd(14) * 2;
             if a.pending > 0 {
                 shape(mem, r, t.accent, rad);
                 let msg = tf!("Оставить этот режим? Enter: оставить, Esc или {} с: вернуть", "Keep this mode? Enter keeps it, Esc or {} s goes back", ja: "このモードを維持しますか? Enter で維持、Esc または {} 秒後に元に戻ります", pt: "Manter este modo? Enter mantém, Esc ou {} s volta ao anterior", zh: "保留此模式？按 Enter 保留，按 Esc 或 {} s 后还原", es: "¿Mantener este modo? Enter lo mantiene; Esc o {} s lo revierten", de: "Diesen Modus beibehalten? Enter behält ihn, Esc oder {} s kehrt zurück", fr: "Conserver ce mode ? Entrée pour le garder, Échap ou {} s pour revenir en arrière", tr: "Bu mod kalsın mı? Enter ile onayla; Esc veya {} sn sonra geri döner", tw: "要保留此模式嗎？按 Enter 保留，按 Esc 或等待 {} 秒後還原", a.pending);
-                text(mem, body, &msg, RECT { left: r.left + p(18), right: r.right - p(18), ..r }, rgb(255, 255, 255), DT_LEFT);
+                text(mem, body, &msg, RECT { left: r.left + p(18), right: r.right - p(18), ..r }, t.on_accent, DT_LEFT);
             } else if let Some(pr) = &a.prompt {
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
@@ -1318,7 +1494,7 @@ unsafe fn paint(hwnd: HWND) {
                     Prompt::Key(n, false) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
                 };
                 let label = a.msg.clone().unwrap_or(ask);
-                text(mem, body, &label, RECT { left: r.left + p(18), right: e.left - p(14), ..r }, if a.msg.is_some() { winrust_common::style::BAD } else { t.fg }, DT_LEFT);
+                text(mem, body, &label, RECT { left: r.left + p(18), right: e.left - p(14), ..r }, if a.msg.is_some() { winrust_common::style::bad() } else { t.fg }, DT_LEFT);
             } else if let Some(m) = &a.msg {
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
@@ -1329,8 +1505,8 @@ unsafe fn paint(hwnd: HWND) {
             }
             // the open drop-down list: unfolds away from its row, items fade in, the current value has a check mark
             if let (Some((pr, n, down)), Some(pk)) = (pick_geom(a, cw, ch), a.pick.as_ref()) {
-                let k = (pk.t0.elapsed().as_secs_f32() / 0.18).min(1.0);
-                let k = k * k * (3.0 - 2.0 * k);
+                let k = winrust_common::motion::enter(pk.t0.elapsed().as_secs_f32() * 1000.0 / winrust_common::motion::MEDIUM);
+                let k = if winrust_common::motion::enabled() { k } else { 1.0 };
                 let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
                 let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
                 let rad = rd(12) * 2;
@@ -1364,6 +1540,9 @@ unsafe fn paint(hwnd: HWND) {
                 RestoreDC(mem, saved);
             }
         });
+        if winrust_common::frame::buttons(mem, hwnd, cw, APP.with_borrow(|a| CAP * a.dpi / 96), t.bg) || motion::BUSY.get() {
+            motion::frame(hwnd, 9);
+        }
         BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp as _);
@@ -1384,23 +1563,29 @@ enum Act {
     Arr(i32, i32),
     Wifi(wifi::Net),
     Adapter(String),
+    Rail,
+    Bar(u8, u16, Option<String>), // section, row, and the name when it wants a second click
 }
 
 /// The row under client y (device px), None above the rows or past the last one.
 fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
     let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-    if y < p(ROWS_TOP - 8) {
+    if y < p(ROWS_TOP - 4) {
         return None;
     }
     let rows = &a.pages.get(a.page)?.rows;
     row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
 }
 
-fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
+fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
     APP.with_borrow(|a| {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-        if x < p(SIDE) {
-            return row_at(y, p(NAV_TOP), p(NAV_H), a.pages.len()).map(Act::Page);
+        if x < p(side()) {
+            return (0..=NAV.len()).find(|&i| inside(&nav_slot(i, ch, a.dpi), x, y)).map(|i| if i == 0 { Act::Rail } else { Act::Page(NAV[i - 1]) });
+        }
+        let (cl, cr) = col(cw, a.dpi);
+        if x < cl || x >= cr {
+            return None;
         }
         let rows = &a.pages.get(a.page)?.rows;
         match rows.get(row_at_scrolled(a, y)?)? {
@@ -1422,7 +1607,9 @@ fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
-            Row::Info(..) | Row::Header(_) => None,
+            Row::Bar(b) if b.kind == 'c' => Some(Act::Pick(Op::Bar(b.sec, b.row), row_at_scrolled(a, y)?)),
+            Row::Bar(b) => Some(Act::Bar(b.sec, b.row, (b.confirm || b.kind == 'd').then(|| b.label.clone()))),
+            Row::Info(..) | Row::Header(_) | Row::BarPic(_) => None,
         }
     })
 }
@@ -1522,11 +1709,19 @@ unsafe fn goto(hwnd: HWND, i: usize) {
         close_prompt(hwnd);
         APP.with_borrow_mut(|a| {
             (a.pick, a.armed) = (None, None);
-            (a.page, a.scroll, a.hover) = (i, 0, None);
+            (a.page, a.scroll, a.hover, a.entered) = (i, 0, None, motion::now());
+            motion::forget(|k| k >= 1000);
+            if i != SEARCH_PAGE {
+                a.back = i;
+            }
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
             }
         });
+        let ed = APP.with_borrow(|a| a.search) as HWND;
+        if i != SEARCH_PAGE && GetWindowTextLengthW(ed) > 0 {
+            SetWindowTextW(ed, wide("").as_ptr());
+        }
         match i {
             NET_PAGE => {
                 wifi::scan();
@@ -1544,6 +1739,47 @@ unsafe fn goto(hwnd: HWND, i: usize) {
     }
 }
 
+/// Lower case without accents, so "memoria" finds "Memória".
+fn plain(s: &str) -> String {
+    s.to_lowercase().chars().map(|c| match c { 'á' | 'à' | 'â' | 'ã' | 'ä' => 'a', 'é' | 'è' | 'ê' | 'ë' => 'e', 'í' | 'ì' | 'î' | 'ï' => 'i', 'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o', 'ú' | 'ù' | 'û' | 'ü' => 'u', 'ç' => 'c', 'ñ' => 'n', 'ё' => 'е', c => c }).collect()
+}
+
+/// The search field changed: the result page follows it, an empty field goes back.
+unsafe fn search(hwnd: HWND) {
+    unsafe {
+        let (ed, page, back) = APP.with_borrow(|a| (a.search, a.page, a.back));
+        let q = plain(edit_text(ed).trim());
+        if q.is_empty() {
+            if page == SEARCH_PAGE {
+                goto(hwnd, back);
+            }
+            return;
+        }
+        if page != SEARCH_PAGE {
+            let mut none = Some(Vec::new()); // the programs are many and take a while to read
+            let fresh: Vec<_> = [PERSONAL_PAGE, NOTIFY_PAGE, BAR_PAGE].into_iter().filter_map(|i| Some((i, dynamic(i, &mut none)?))).collect();
+            APP.with_borrow_mut(|a| fresh.into_iter().for_each(|(i, r)| a.pages[i].rows = r));
+            goto(hwnd, SEARCH_PAGE);
+        }
+        APP.with_borrow_mut(|a| {
+            let mut rows = Vec::new();
+            for i in NAV {
+                let pg = &a.pages[i];
+                if plain(&pg.title).contains(&q) {
+                    rows.push(Row::Item(pg.title.clone(), String::new(), Cmd::Goto(i, String::new())));
+                }
+                rows.extend(pg.rows.iter().filter_map(label_of).filter(|l| plain(l).contains(&q)).map(|l| Row::Item(l.to_string(), pg.title.clone(), Cmd::Goto(i, l.to_string()))));
+            }
+            if rows.is_empty() {
+                rows.push(Row::Info(t!("Ничего не найдено", "Nothing found", ja: "見つかりません", pt: "Nada encontrado", zh: "未找到", es: "Sin resultados", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Sonuç yok", tw: "找不到").into(), String::new()));
+            }
+            a.pages[SEARCH_PAGE].rows = rows;
+            (a.scroll, a.hover) = (0, None);
+        });
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
 fn once_more(label: &str) -> bool {
     APP.with_borrow_mut(|a| {
         let again = a.armed.as_deref() == Some(label);
@@ -1558,6 +1794,14 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
         let say = |m: String| APP.with_borrow_mut(|a| a.msg = Some(m));
         match cmd {
             // destructive ones need a second click on the same row
+            Cmd::Goto(page, name) => {
+                goto(hwnd, page);
+                let d = APP.with_borrow(|a| {
+                    let i = a.pages[page].rows.iter().position(|r| label_of(r) == Some(name.as_str())).unwrap_or(0);
+                    ((i as i32 - 2) * ROW_H * a.dpi / 96).max(0)
+                });
+                clamp_scroll(hwnd, d);
+            }
             Cmd::Uninstall(c) => {
                 if once_more(label) {
                     say(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
@@ -1623,7 +1867,7 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         ping();
                     }
                     Cmd::PickUpdate(id) => wu::pick(&id),
-                    Cmd::Uninstall(_) | Cmd::BtUnpair(_) => {}
+                    Cmd::Uninstall(_) | Cmd::BtUnpair(_) | Cmd::Goto(..) => {}
                 }
             }
         }
@@ -1659,6 +1903,42 @@ const EM_LIMITTEXT: u32 = 0xC5;
 const EM_SETSEL: u32 = 0xB1;
 const EM_SETMARGINS: u32 = 0xD3;
 static EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+static SEARCH_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The search field: Esc empties it, then leaves it; the hint shows while it is empty.
+unsafe extern "system" fn search_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let old = || CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(SEARCH_PROC.load(std::sync::atomic::Ordering::Relaxed)), h, msg, wp, lp);
+        match msg {
+            WM_KEYDOWN if wp == VK_ESCAPE as usize => {
+                if GetWindowTextLengthW(h) > 0 {
+                    SetWindowTextW(h, wide("").as_ptr());
+                } else {
+                    SetFocus(GetParent(h));
+                }
+                0
+            }
+            WM_KEYDOWN if wp == VK_DOWN as usize || wp == VK_UP as usize => 0,
+            WM_CHAR if wp == 13 || wp == 27 => 0,
+            WM_PAINT | WM_PRINTCLIENT => {
+                let r = old();
+                if GetWindowTextLengthW(h) == 0 {
+                    let dc = if msg == WM_PRINTCLIENT { wp as HDC } else { GetDC(h) };
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(h, &mut rc);
+                    let font = APP.with_borrow(|a| a.fonts[0]);
+                    text(dc, font, t!("Найти параметр", "Find a setting", ja: "設定の検索", pt: "Buscar um ajuste", zh: "查找设置", es: "Buscar un ajuste", de: "Einstellung suchen", fr: "Rechercher un paramètre", tr: "Ayar bul", tw: "尋找設定"), RECT { left: 1, ..rc }, theme().dim, DT_LEFT);
+                    if msg == WM_PAINT {
+                        ReleaseDC(h, dc);
+                    }
+                }
+                r
+            }
+            _ => old(),
+        }
+    }
+}
 
 /// The field's own procedure, which keeps Enter and Esc (a single-line edit only beeps at them) for the window.
 unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1847,7 +2127,7 @@ unsafe fn wifi_click(hwnd: HWND, n: wifi::Net) {
 unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let hit = APP.with_borrow(|a| {
-            (x >= a.dpi * SIDE / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
+            (x >= a.dpi * side() / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
                 Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),
                 _ => None,
             })
@@ -1875,6 +2155,23 @@ unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        let cap = APP.try_with(|a| a.try_borrow().map_or(96, |a| a.dpi)).unwrap_or(96) * CAP / 96;
+        if let Some(r) = winrust_common::frame::proc(hwnd, msg, wp, lp, cap, hwnd) {
+            if msg == WM_NCHITTEST && r == HTCAPTION as isize {
+                let mut q = POINT { x: (lp & 0xFFFF) as i16 as i32, y: (lp >> 16) as i16 as i32 };
+                ScreenToClient(hwnd, &mut q);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let dpi = cap * 96 / CAP;
+                if (0..=NAV.len()).any(|i| inside(&nav_slot(i, rc.bottom, dpi), q.x, q.y)) || inside(&search_box(rc.right, dpi), q.x, q.y) {
+                    return HTCLIENT as isize;
+                }
+            }
+            return r;
+        }
+        if msg == barra::WM_COPYDATA {
+            return barra::answer(lp) as isize;
+        }
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
             frame(hwnd);
@@ -1887,6 +2184,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_GETMINMAXINFO => {
+                let d = winrust_common::window_dpi(hwnd) as i32;
+                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 720 * d / 96, y: 480 * d / 96 };
+                0
+            }
+            WM_COMMAND if (wp >> 16) as u32 == 0x300 /* EN_CHANGE */ && lp == APP.with_borrow(|a| a.search) => {
+                search(hwnd);
+                0
+            }
+            WM_TIMER if wp == 9 => {
+                if SLIDES.with_borrow(|s| s[0].moving()) {
+                    place_search(hwnd);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             0x02E0 => {
                 // WM_DPICHANGED: moved to a monitor with another scale; the fonts and the layout follow it
                 let dpi = winrust_common::dpi_changed(hwnd, wp, lp) as i32;
@@ -1895,11 +2208,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     for f in std::mem::take(&mut a.fonts).into_iter().filter(|&f| f != 0) { DeleteObject(f as _); } // made anew at this size
                 });
                 refresh_fonts();
+                SendMessageW(APP.with_borrow(|a| a.search) as HWND, WM_SETFONT, APP.with_borrow(|a| a.fonts[0]) as usize, 1);
+                place_search(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
             WM_SIZE | WM_SETTINGCHANGE => {
                 clamp_scroll(hwnd, 0);
+                place_search(hwnd);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
                 if ed != 0 {
                     let mut rc: RECT = std::mem::zeroed();
@@ -1913,8 +2229,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CTLCOLOREDIT => {
                 let t = theme();
                 SetTextColor(wp as HDC, t.fg);
-                SetBkColor(wp as HDC, t.bg);
-                let b = CreateSolidBrush(t.bg);
+                let back = if lp == APP.with_borrow(|a| a.search) { t.card } else { t.bg };
+                SetBkColor(wp as HDC, back);
+                let b = CreateSolidBrush(back);
                 let old = APP.with_borrow_mut(|a| std::mem::replace(&mut a.brush, b as isize));
                 if old != 0 {
                     DeleteObject(old as _);
@@ -1973,8 +2290,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_TIMER if wp == 4 => {
-                if APP.with_borrow(|a| a.pick.as_ref().is_none_or(|pk| pk.t0.elapsed().as_millis() > 220)) {
-                    KillTimer(hwnd, 4);
+                if APP.with_borrow(|a| a.pick.as_ref().is_some_and(|pk| pk.t0.elapsed().as_millis() <= 230)) {
+                    winrust_common::motion::frame(hwnd, 4);
                 }
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -2064,9 +2381,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     return 0; // rows under an open list do not light up
                 }
                 let changed = APP.with_borrow_mut(|a| {
-                    let side = a.dpi * SIDE / 96;
-                    let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_))));
-                    std::mem::replace(&mut a.hover, now) != now
+                    let side = a.dpi * side() / 96;
+                    let nav = (x < side).then(|| (0..=NAV.len()).find(|&i| inside(&nav_slot(i, rc.bottom, a.dpi), x, y))).flatten();
+                    let moved = std::mem::replace(&mut a.nav_hover, nav) != nav;
+                    let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_) | Row::BarPic(_))));
+                    std::mem::replace(&mut a.hover, now) != now || moved
                 });
                 if changed {
                     InvalidateRect(hwnd, null(), 0);
@@ -2074,7 +2393,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_MOUSELEAVE => {
-                if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
+                if APP.with_borrow_mut(|a| a.hover.take().is_some() | a.nav_hover.take().is_some()) {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -2123,7 +2442,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         a.msg = None;
                     }
                 });
-                match click((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32, rc.right) {
+                if inside(&search_box(rc.right, APP.with_borrow(|a| a.dpi)), x, y) {
+                    SetFocus(APP.with_borrow(|a| a.search) as HWND);
+                    return 0;
+                }
+                SetFocus(hwnd);
+                match click((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32, rc.right, rc.bottom) {
+                    Some(Act::Rail) => {
+                        let open = !RAIL_OPEN.get();
+                        RAIL_OPEN.set(open);
+                        let m = rail_marker();
+                        let _ = if open { std::fs::remove_file(m) } else { std::fs::create_dir_all(m.parent().unwrap_or(&m)).and_then(|_| std::fs::write(&m, "")) };
+                    }
+                    Some(Act::Bar(s, i, confirm)) => {
+                        if confirm.is_none_or(|l| once_more(&l)) {
+                            barra::act(s, i, -1);
+                        }
+                    }
                     Some(Act::Do(Op::Radio)) => {
                         wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
                         SetTimer(hwnd, 2, 1500, None);
@@ -2227,7 +2562,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     VK_RETURN if APP.with_borrow(|a| a.pending > 0) => finish_confirm(hwnd, true),
                     k @ (VK_UP | VK_DOWN) => {
-                        let to = APP.with_borrow(|a| if k == VK_UP { a.page.saturating_sub(1) } else { (a.page + 1).min(a.pages.len() - 1) });
+                        let to = APP.with_borrow(|a| { let i = NAV.iter().position(|&n| n == a.page).unwrap_or(0); NAV[if k == VK_UP { i.saturating_sub(1) } else { (i + 1).min(NAV.len() - 1) }] });
                         goto(hwnd, to);
                         InvalidateRect(hwnd, null(), 0);
                     }
@@ -2266,8 +2601,16 @@ fn main() {
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 940 * dpi / 96, 620 * dpi / 96, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1040 * dpi / 96, 728 * dpi / 96, null_mut(), null_mut(), inst, null());
         frame(hwnd);
+        if rail_marker().exists() {
+            RAIL_OPEN.set(false);
+            RAIL_NOW.set(RAIL.0 as f32); // no slide on the first paint
+        }
+        let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 10, 10, hwnd, null_mut(), inst, null());
+        SEARCH_PROC.store(SetWindowLongPtrW(ed, GWLP_WNDPROC, search_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
+        APP.with_borrow_mut(|a| a.search = ed as isize);
+        winrust_common::frame::init(hwnd);
         // opened on a monitor with another scale than the main one: start at that one
         let here = winrust_common::window_dpi(hwnd) as i32;
         if here != dpi {
@@ -2275,10 +2618,13 @@ fn main() {
             refresh_fonts();
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(hwnd, &mut r);
-            SetWindowPos(hwnd, null_mut(), r.left, r.top, 940 * here / 96, 620 * here / 96, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, 1040 * here / 96, 728 * here / 96, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
+        SendMessageW(ed, WM_SETFONT, APP.with_borrow(|a| a.fonts[0]) as usize, 0);
+        place_search(hwnd);
+        SetFocus(hwnd);
         goto(hwnd, start); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
         SetTimer(hwnd, 2, 4000, None);
         let mut m: MSG = std::mem::zeroed();

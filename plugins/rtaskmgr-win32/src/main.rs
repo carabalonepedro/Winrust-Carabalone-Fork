@@ -114,7 +114,10 @@ fn main() {
     // Без прав администратора диспетчер не закроет защищённые процессы (Malwarebytes и т.п.): перезапускаемся через
     // задачу планировщика — с правами и без UAC. "--tray" передаём файлом: у задачи нет аргументов.
     let tray_flag = store::dir().join("tray.flag");
-    if !sys::is_admin() {
+    // `--preview` [страница]: посмотреть именно эту сборку. Без него запуск без прав администратора открывает
+    // установленный диспетчер через планировщик и молча выходит, а второй экземпляр поднимает чужое окно.
+    let preview = store::preview();
+    if !preview && !sys::is_admin() {
         if args.iter().any(|a| a == "--tray") {
             let _ = std::fs::create_dir_all(store::dir());
             let _ = std::fs::write(&tray_flag, "");
@@ -128,7 +131,7 @@ fn main() {
     // открытое окно. Из автозагрузки — молча выходим, чтобы вход в систему не открывал окно сам.
     // Мьютекс берём после перезапуска с правами администратора: иначе его держал бы промежуточный процесс.
     let title = t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員");
-    if !single::claim() {
+    if !preview && !single::claim() {
         if !args.iter().any(|a| a == "--tray") && !tray_flag.exists() {
             single::activate_existing(&title);
         }
@@ -138,14 +141,14 @@ fn main() {
     // Мы подменяем системный диспетчер: если упадём, Ctrl+Shift+Esc не должен остаться без ответа.
     // (panic = "abort" всё равно сначала вызывает этот хук.)
     let fallback_args = ifeo.clone().unwrap_or_default();
-    std::panic::set_hook(Box::new(move |info| {
+    if !preview { std::panic::set_hook(Box::new(move |info| {
         let dir = store::dir();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join("crash.log"), format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
         sys::start_real_taskmgr(&fallback_args, true);
-    }));
+    })); }
     let hidden = args.iter().any(|a| a == "--tray") || (sys::is_admin() && std::fs::remove_file(&tray_flag).is_ok()); // запуск из автозагрузки: сразу в трей
-    if bring_running_forward(hidden) {
+    if !preview && bring_running_forward(hidden) {
         return; // одно окно, как у системного диспетчера: каждый Ctrl+Shift+Esc не плодит копии (#172)
     }
     nwg::enable_visual_styles();
@@ -159,7 +162,7 @@ fn main() {
     let cfg = store::load();
     // `taskmgr /0 /startup` (так «Параметры» открывают автозагрузку) — сразу на эту страницу
     let startup_asked = ifeo.as_deref().is_some_and(|a| a.to_lowercase().contains("/startup"));
-    let page = if startup_asked { Page::Startup } else { NAV.get(cfg.view).map_or(Page::Processes, |n| n.0) };
+    let page = if startup_asked { Page::Startup } else if preview { args.get(1).and_then(|a| a.parse().ok()).and_then(|i: usize| NAV.get(i)).map_or(Page::Processes, |n| n.0) } else { NAV.get(cfg.view).map_or(Page::Processes, |n| n.0) };
 
     // иконки из ресурса exe (id 1); если ресурса нет — системная
     let embed = nwg::EmbedResource::load(None).ok();
@@ -183,13 +186,13 @@ fn main() {
         .build(&mut win)
         .unwrap();
     // метка окна: по ней второй запуск находит это окно, не открывая доступ к процессу (UAC-граница)
-    if let Some(h) = win.handle.hwnd() {
+    if !preview && let Some(h) = win.handle.hwnd() {
         single::mark_window(h);
     }
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&win)
-        .placeholder_text(Some(t!("Введите имя, издателя или PID для поиска", "Type a name, publisher or PID to search", ja: "名前、発行元、または PID を入力して検索", pt: "Digite um nome, editor ou PID para pesquisar", zh: "输入名称、发布者或 PID 进行搜索", es: "Escribe un nombre, editor o PID para buscar", de: "Namen, Herausgeber oder PID zum Suchen eingeben", fr: "Saisissez un nom, un éditeur ou un PID pour rechercher", tr: "Aramak için ad, yayıncı veya PID yaz", tw: "輸入名稱、發行者或 PID 以搜尋")))
+        .placeholder_text(Some(t!("Введите имя, издателя или PID для поиска", "Type a name, publisher or PID to search", ja: "名前、発行元、または PID を入力して検索", pt: "Filtrar por nome ou PID", zh: "输入名称、发布者或 PID 进行搜索", es: "Escribe un nombre, editor o PID para buscar", de: "Namen, Herausgeber oder PID zum Suchen eingeben", fr: "Saisissez un nom, un éditeur ou un PID pour rechercher", tr: "Aramak için ad, yayıncı veya PID yaz", tw: "輸入名稱、發行者或 PID 以搜尋")))
         .flags(nwg::TextInputFlags::VISIBLE | nwg::TextInputFlags::TAB_STOP)
         .position((0, 0))
         .size((300, 20))
@@ -214,7 +217,12 @@ fn main() {
 
     let ui = Ui {
         page,
-        nav_open: false,
+        nav_open: store::dir().join("rail-open").exists(),
+        mark: Slide::default(),
+        rail: Slide::default(),
+        strip: (0.0, 0),
+        strip_name: String::new(),
+        entered: 0,
         th: theme(true),
         rows: vec![],
         sel: None,
@@ -251,6 +259,8 @@ fn main() {
         last_tick: Cell::new(Instant::now()),
     });
     app.apply_theme();
+    bare(&app.search);
+    bare(&app.run_input);
     {
         let mut d = app.data.borrow_mut();
         match page {
@@ -263,13 +273,26 @@ fn main() {
 
     // горячая клавиша Ctrl+Alt+T
     let hwnd = app.win.handle.hwnd().unwrap();
-    unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
+    if !preview { unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) }; }
 
     // второй запуск присылает это сообщение: показать окно вместо второго диспетчера задач
     let activate_msg = single::activate_message();
 
     let a = app.clone();
     let _raw = nwg::bind_raw_event_handler(&app.win.handle, 0x10000, move |hwnd, msg, w, l| -> Option<isize> {
+        // своей полосы заголовка нет: её рисует шапка страницы
+        let cap = (draw::CAP_H * a.scale).round() as i32;
+        if let Some(r) = unsafe { winrust_common::frame::proc(hwnd as _, msg, w, l, cap, hwnd as _) } {
+            if msg == WM_NCHITTEST && r == HTCAPTION {
+                let (x, y) = xy(l);
+                let mut p = winapi::shared::windef::POINT { x, y };
+                unsafe { ScreenToClient(hwnd, &mut p) };
+                if a.at_control(p.x, p.y) {
+                    return Some(HTCLIENT);
+                }
+            }
+            return Some(r);
+        }
         match msg {
             WM_PAINT => {
                 a.paint(hwnd);
@@ -278,7 +301,7 @@ fn main() {
             WM_ERASEBKGND => Some(1),
             WM_GETMINMAXINFO => unsafe {
                 let mmi = &mut *(l as *mut MINMAXINFO);
-                mmi.ptMinTrackSize = winapi::shared::windef::POINT { x: (860.0 * a.scale) as i32, y: (560.0 * a.scale) as i32 };
+                mmi.ptMinTrackSize = winapi::shared::windef::POINT { x: (860.0 * a.scale) as i32, y: (600.0 * a.scale) as i32 };
                 Some(0)
             },
             WM_SIZE => {
@@ -316,6 +339,10 @@ fn main() {
                 a.on_key(hwnd, w as u32);
                 None
             }
+            WM_TIMER if w == 78 => {
+                a.invalidate();
+                Some(0)
+            }
             WM_TIMER if w == 77 => {
                 a.on_tip_timer(hwnd);
                 Some(0)
@@ -349,6 +376,7 @@ fn main() {
         }
     })
     .unwrap();
+    unsafe { winrust_common::frame::init(hwnd as _) };
 
     let a = app.clone();
     let _h = nwg::full_bind_event_handler(&app.win.handle, move |evt, data, handle| {
@@ -385,7 +413,7 @@ fn main() {
         }
     });
     // started by a hotkey or another process: Windows may keep it behind the app in front (#272)
-    if app.win.visible() && let Some(h) = app.win.handle.hwnd() {
+    if !preview && app.win.visible() && let Some(h) = app.win.handle.hwnd() {
         winrust_common::fg::force(h as _);
     }
 

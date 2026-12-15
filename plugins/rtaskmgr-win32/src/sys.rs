@@ -246,24 +246,6 @@ pub fn start_real_taskmgr(args: &str, elevate: bool) -> bool {
     }
 }
 
-/// Включена ли тёмная тема приложений в Windows.
-pub fn system_dark() -> bool {
-    let (key, val) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("AppsUseLightTheme"));
-    let (mut data, mut size) = (1u32, 4u32);
-    let rc = unsafe {
-        winapi::um::winreg::RegGetValueW(
-            winapi::um::winreg::HKEY_CURRENT_USER,
-            key.as_ptr(),
-            val.as_ptr(),
-            0x10, // RRF_RT_REG_DWORD
-            null_mut(),
-            &mut data as *mut u32 as *mut _,
-            &mut size,
-        )
-    };
-    rc == 0 && data == 0
-}
-
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmSetWindowAttribute(h: winapi::shared::windef::HWND, attr: u32, v: *const std::ffi::c_void, size: u32) -> i32;

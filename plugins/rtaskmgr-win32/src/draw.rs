@@ -3,32 +3,29 @@ use crate::{app::*, data::*, model::*, ui::*};
 use std::collections::{HashMap, VecDeque};
 use winapi::shared::windef::POINT;
 
-pub const ROW_H: f64 = 28.0;
-pub const NAV_W: f64 = 48.0;
-pub const NAV_W_OPEN: f64 = 220.0;
-pub const BAND_H: f64 = 52.0;
+pub const ROW_H: f64 = 36.0;
+pub const NAV_W: f64 = 64.0;
+pub const NAV_W_OPEN: f64 = 216.0;
+pub const BAND_H: f64 = 64.0;
+pub const CAP_H: f64 = 44.0; // кнопки окна; за эту полосу окно и таскают
+pub const PAD: f64 = 24.0;
 /// Минимальная ширина колонки при перетаскивании границы (логические px).
 pub const COL_MIN: f64 = 48.0;
 /// Максимальная ширина: дальше колонка просто уводит остальные за правый край.
 pub const COL_MAX: f64 = 900.0;
 
-pub fn series_color(i: usize, dark: bool) -> Rgb {
-    let c = [Rgb(10, 132, 255), Rgb(94, 92, 230), Rgb(48, 209, 88), Rgb(255, 159, 10), Rgb(191, 90, 242)][i.min(4)]; // Apple system blue, indigo, green, orange, purple
-    if dark { c } else { c.lerp(Rgb(0, 0, 0), 0.18) }
+/// Один ряд рисуется акцентом, следующие — постоянными цветами графиков.
+pub fn series_color(i: usize, th: &Theme) -> Rgb {
+    [th.accent, th.chart[1], th.chart[2], th.chart[3], th.chart[0]][i.min(4)]
 }
 
 /// График: сетка, заливка под линией и сама линия; самое новое значение — справа.
 pub fn draw_graph(g: &G, r: R, series: &[(&VecDeque<f32>, Rgb)], ymax: f32, grid: bool) {
     let th = g.th;
-    g.fill(r, th.bg.lerp(if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) }, 0.12));
+    g.round(r, g.px(if grid { 8.0 } else { 4.0 }), Some(th.panel), None);
     if grid {
-        let (cols, rows) = (20, 10);
-        let gc = th.border.lerp(th.bg, 0.25);
-        for i in 1..cols {
-            g.vline(r.l + r.w() * i / cols, r.t, r.b, gc);
-        }
-        for i in 1..rows {
-            g.hline(r.l, r.r, r.t + r.h() * i / rows, gc);
+        for i in 1..4 {
+            g.hline(r.l, r.r, r.t + r.h() * i / 4, th.border);
         }
     }
     g.clip(r.inset(1));
@@ -45,39 +42,38 @@ pub fn draw_graph(g: &G, r: R, series: &[(&VecDeque<f32>, Rgb)], ymax: f32, grid
         let mut poly = pts.clone();
         poly.push(POINT { x: pts[n - 1].x, y: r.b });
         poly.push(POINT { x: pts[0].x, y: r.b });
-        g.polygon(&poly, th.bg.lerp(*color, 0.28));
+        g.polygon(&poly, th.panel.lerp(*color, 0.18));
         g.polyline(&pts, *color, g.px(1.5).max(1));
     }
     g.unclip();
-    let first = series.first().map_or(th.border, |s| s.1);
-    g.frame(r, th.bg.lerp(first, 0.75));
 }
 
 impl App {
     // ---------------- боковая панель ----------------
-    pub fn draw_nav(&self, g: &G, ui: &Ui, lay: &Lay) {
+    pub fn draw_nav(&self, g: &G, ui: &mut Ui, lay: &Lay) {
         let th = g.th;
         g.fill(lay.nav, th.nav);
-        g.glyph(lay.nav_toggle, '\u{E700}', th.text, false);
-        if ui.hit == Hit::NavToggle {
-            g.round(lay.nav_toggle.inset(g.px(2.0)), g.px(4.0), Some(th.hover), None);
-            g.glyph(lay.nav_toggle, '\u{E700}', th.text, false);
-        }
+        let names = ((lay.nav.w() - g.px(NAV_W)) as f32 / g.px(NAV_W_OPEN - NAV_W) as f32).clamp(0.0, 1.0);
+        let button = |r: &R, icon: char, label: &str, lit: f32, sel: bool| {
+            let under = th.nav.lerp(th.nav_hover, lit);
+            if !sel && lit > 0.0 {
+                g.round(*r, g.px(6.0), Some(under), None);
+            }
+            let ink = if sel { th.on_accent } else { th.text };
+            g.glyph(R::new(r.l, r.t, r.l + g.px(NAV_W - 20.0), r.b), icon, ink, false);
+            if names > 0.05 {
+                g.text(R::new(r.l + g.px(46.0), r.t, r.r - g.px(8.0), r.b), label, Font::Ui, if sel { th.accent } else { under }.lerp(ink, names));
+            }
+        };
+        let cur = lay.nav_items[NAV.iter().position(|n| n.0 == ui.page).unwrap_or(0)];
+        let y = ui.mark.to(cur.t as f32, winrust_common::motion::MEDIUM).round() as i32;
+        g.round(R::new(cur.l, y, cur.r, y + cur.h()), g.px(6.0), Some(th.accent), None);
+        button(&lay.nav_toggle, '\u{E90C}', t!("Свернуть", "Collapse", pt: "Recolher", es: "Contraer", de: "Einklappen", fr: "Réduire"), hv(1, ui.hit == Hit::NavToggle), false);
         for (i, r) in lay.nav_items.iter().enumerate() {
             let (page, icon, label) = NAV[i];
-            let sel = page == ui.page;
-            let hov = ui.hit == Hit::Nav(i);
-            if sel || hov {
-                g.round(r.inset(g.px(3.0)), g.px(5.0), Some(if sel { th.sel } else { th.hover }), None);
-            }
-            if sel {
-                g.round(R::new(r.l + g.px(3.0), r.t + r.h() / 2 - g.px(8.0), r.l + g.px(6.0), r.t + r.h() / 2 + g.px(8.0)), g.px(2.0), Some(th.accent), None);
-            }
-            let ir = R::new(r.l, r.t, r.l + g.px(NAV_W), r.b);
-            g.glyph(ir, icon, if sel { th.accent } else { th.text }, false);
-            if ui.nav_open {
-                g.text(R::new(r.l + g.px(NAV_W), r.t, r.r - g.px(8.0), r.b), label, Font::Ui, th.text);
-            }
+            // значок светлеет, когда метка уже под ним
+            let sel = page == ui.page && (y - r.t).abs() < r.h() / 2;
+            button(r, icon, label, hv(10 + i as i32, ui.hit == Hit::Nav(i) && page != ui.page), sel);
         }
     }
 
@@ -87,24 +83,58 @@ impl App {
         g.fill(lay.band, th.bg);
         g.text(lay.title, page_title(ui.page), Font::Title, th.text);
         if ui.page_has_search() {
-            g.round(lay.search, g.px(5.0), Some(th.panel), Some(th.border));
-            g.hline(lay.search.l + g.px(5.0), lay.search.r - g.px(5.0), lay.search.b - 1, th.accent.lerp(th.panel, 0.4));
-            g.glyph(R::new(lay.search.r - g.px(32.0), lay.search.t, lay.search.r - g.px(4.0), lay.search.b), '\u{E721}', th.dim, true);
+            g.round(lay.search, g.px(8.0), Some(th.panel), None);
+            g.glyph(R::new(lay.search.l + g.px(8.0), lay.search.t, lay.search.l + g.px(36.0), lay.search.b), '\u{E721}', th.dim, false);
         }
-        for (r, btn, label, glyph) in &lay.buttons {
+        self.draw_buttons(g, ui, d, lay, false, 1.0);
+    }
+
+    /// Кнопки шапки или (strip) полосы действий над выбранной строкой. `k` — насколько полоса уже видна.
+    fn draw_buttons(&self, g: &G, ui: &Ui, d: &Data, lay: &Lay, strip: bool, k: f32) {
+        let th = g.th;
+        let under = if strip { th.bg.lerp(th.sel, k) } else { th.bg };
+        for (r, btn, label, glyph) in lay.buttons.iter().filter(|b| needs_row(b.1) == strip) {
             let enabled = self.btn_enabled(ui, d, *btn);
-            let hov = enabled && ui.hit == Hit::Button(*btn);
-            if hov {
-                g.round(*r, g.px(5.0), Some(th.hover), None);
+            let t = hv(100 + *btn as i32, enabled && ui.hit == Hit::Button(*btn));
+            if t > 0.0 {
+                g.round(*r, g.px(8.0), Some(under.lerp(if strip { th.bg } else { th.hover }, t)), None);
             }
-            let c = if enabled { th.text } else { th.dim.lerp(th.bg, 0.35) };
-            let gr = R::new(r.l + g.px(8.0), r.t, r.l + g.px(30.0), r.b);
-            g.glyph(gr, *glyph, if enabled && *btn == Btn::Efficiency { Rgb(48, 209, 88) } else { c }, true);
-            if !label.is_empty() {
-                g.text(R::new(r.l + g.px(32.0), r.t, r.r - g.px(8.0), r.b), label, Font::Ui, c);
+            let c = under.lerp(th.text, k);
+            if label.is_empty() {
+                g.glyph(*r, *glyph, c, false);
+            } else {
+                g.text_center(*r, label, Font::Semibold, c);
             }
         }
-        g.hline(lay.band.l, lay.band.r, lay.band.b - 1, th.border);
+    }
+
+    /// Полоса действий: выезжает снизу на 12 px, когда выбрана строка.
+    pub fn draw_strip(&self, g: &G, ui: &mut Ui, d: &Data, lay: &Lay) {
+        use winrust_common::motion::*;
+        let on = ui.sel.is_some() && lay.buttons.iter().any(|b| needs_row(b.1));
+        if on && let Some(r) = ui.rows.iter().find(|r| Some(&r.key) == ui.sel.as_ref()) {
+            ui.strip_name = r.cells.first().cloned().unwrap_or_default();
+        }
+        let t = now();
+        ui.strip.0 = step(ui.strip.0, if on { 1.0 } else { 0.0 }, t.saturating_sub(ui.strip.1).min(50) as f32, MEDIUM, OUT);
+        ui.strip.1 = t;
+        let k = enter(ui.strip.0);
+        if ui.strip.0 != if on { 1.0 } else { 0.0 } {
+            BUSY.set(true);
+        }
+        if k <= 0.0 || lay.strip.w() == 0 {
+            return;
+        }
+        let th = g.th;
+        let dy = ((1.0 - k) * g.px(12.0) as f32) as i32;
+        let r = R::new(lay.strip.l, lay.strip.t + dy, lay.strip.r, lay.strip.b + dy);
+        let under = th.bg.lerp(th.sel, k);
+        g.round(r, g.px(8.0), Some(under), None);
+        let right = lay.buttons.iter().filter(|b| needs_row(b.1)).map(|b| b.0.l).min().unwrap_or(r.r);
+        g.text(R::new(r.l + g.px(16.0), r.t, right - g.px(12.0), r.b), &ui.strip_name, Font::Semibold, under.lerp(th.text, k));
+        if on {
+            self.draw_buttons(g, ui, d, lay, true, k);
+        }
     }
 
     // ---------------- таблица ----------------
@@ -119,51 +149,31 @@ impl App {
         let sort = ui.sort_of(page);
         for (i, c) in cols.iter().enumerate() {
             let cell = R::new(xs[i], lay.header.t, xs[i + 1], lay.header.b);
-            let mut fill = None;
-            if let Some(m) = c.metric {
-                let agg = agg_value(d, m);
-                fill = Some(heat(&th, agg, 100.0));
+            let hov = hv(200 + i as i32, ui.hit == Hit::Header(i));
+            if hov > 0.0 {
+                g.round(R::new(cell.l, cell.t, cell.r, cell.b - g.px(1.0)), g.px(4.0), Some(th.bg.lerp(th.hover, hov)), None);
             }
-            if let Some(f) = fill {
-                g.fill(cell, f);
-            }
-            let hov = ui.hit == Hit::Header(i);
-            if hov || sort.0 == i {
-                g.fill(cell, if th.dark { th.heat1.lerp(th.bg, 0.45).lerp(fill.unwrap_or(th.bg), 0.5) } else { th.hover });
-                if let Some(f) = fill.filter(|_| sort.0 != i) {
-                    g.fill(cell, f.lerp(th.text, 0.06));
-                }
-            }
+            let on = sort.0 == i;
+            let (tf, tc) = (if on { Font::Semibold } else { Font::Ui }, if on { th.text } else { th.dim });
+            let pad = if on { g.px(18.0) } else { 0 }; // место для стрелки рядом с названием
             let inner = cell.inset(g.px(8.0));
-            if let Some(m) = c.metric {
-                let val = agg_text(d, m);
-                if page == Page::Processes {
-                    let top = R::new(inner.l, cell.t + g.px(8.0), inner.r, cell.t + g.px(32.0));
-                    g.text_right(top, &val, Font::Big, th.text);
-                    g.text_right(R::new(inner.l, cell.t + g.px(32.0), inner.r, cell.b - g.px(4.0)), c.title, Font::Small, th.dim);
-                } else {
-                    g.text_right(inner, c.title, Font::Semibold, th.text);
-                }
-            } else if c.align == Align::Right {
-                g.text_right(R::new(inner.l, cell.t, inner.r, cell.b - if page == Page::Processes { g.px(4.0) } else { 0 }), c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
+            let line = R::new(inner.l + if i == 0 { g.px(4.0) } else { 0 }, cell.b - g.px(28.0), inner.r, cell.b - g.px(4.0));
+            if let Some(m) = c.metric.filter(|_| page == Page::Processes) {
+                g.text_right(R::new(cell.l, cell.t, inner.r, line.t + g.px(2.0)), &agg_text(d, m), Font::Big, th.text);
+            }
+            let w = g.text_w(c.title, tf);
+            let end = if c.metric.is_some() || c.align == Align::Right {
+                g.text_right(R::new(cell.l, line.t, line.r - pad, line.b), c.title, tf, tc);
+                line.r - pad
             } else {
-                let lr = R::new(inner.l + if i == 0 { g.px(12.0) } else { 0 }, if page == Page::Processes { cell.b - g.px(28.0) } else { cell.t }, inner.r, cell.b - if page == Page::Processes { g.px(2.0) } else { 0 });
-                g.text(lr, c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
-            }
-            if sort.0 == i {
-                let ch = if sort.1 { '\u{E70D}' } else { '\u{E70E}' }; // стрелка вниз/вверх
-                let ar = R::new(cell.l + (cell.w() - g.px(16.0)) / 2, cell.t + g.px(0.0), cell.l + (cell.w() + g.px(16.0)) / 2, cell.t + g.px(12.0));
-                if c.metric.is_some() {
-                    g.glyph(ar, ch, th.text, true);
-                } else {
-                    g.glyph(R::new(cell.r - g.px(24.0), cell.t, cell.r - g.px(4.0), cell.t + g.px(14.0)), ch, th.dim, true);
-                }
-            }
-            if i > 0 {
-                g.vline(cell.l, lay.header.t, lay.header.b, th.border);
+                g.text(R::new(line.l, line.t, line.r - pad, line.b), c.title, tf, tc);
+                (line.l + w).min(line.r - pad)
+            };
+            if on {
+                g.glyph(R::new(end + g.px(4.0), line.t, end + g.px(18.0), line.b), if sort.1 { '\u{E70D}' } else { '\u{E70E}' }, th.text, true);
             }
         }
-        g.hline(lay.header.l, lay.header.r, lay.header.b - 1, th.border);
+        g.hline(xs[0], xs[cols.len()].min(lay.header.r), lay.header.b - 1, th.border);
         // граница, под которой курсор (или которую тянут): тонкая линия акцентом
         if let Hit::ColResize(i) = ui.hit
             && i < lay.col_x.len() {
@@ -179,14 +189,17 @@ impl App {
             let y = area.t + i as i32 * row_h - ui.scroll as i32;
             let selected = ui.sel.as_deref() == Some(row.key.as_str());
             let hovered = matches!(ui.hit, Hit::Row(j) | Hit::Chevron(j) if j == i);
-            let base = if selected { th.sel } else if hovered { th.hover } else { th.bg };
-            g.fill(R::new(area.l, y, xs[cols.len()].min(area.r), y + row_h), base);
+            let lit = hv(1000 + i as i32, hovered);
+            let base = if selected { th.sel } else { th.bg.lerp(th.hover, lit) };
+            g.fill(R::new(xs[0], y, xs[cols.len()].min(area.r), y + row_h), base);
             for (ci, c) in cols.iter().enumerate() {
                 let cell = R::new(xs[ci], y, xs[ci + 1], y + row_h);
                 let mut tc = th.text;
                 if let Some(Some((v, scale))) = row.heat.get(ci) {
                     let h = heat(&th, *v, *scale);
-                    g.fill(cell, if selected { h.lerp(th.text, 0.07) } else if hovered { h.lerp(th.text, 0.04) } else { h });
+                    if h != th.heat0 {
+                        g.fill(cell, if selected { h.lerp(th.sel, 0.35) } else { h.lerp(th.text, 0.05 * lit) });
+                    }
                     if *v < 0.05 {
                         tc = th.dim;
                     }
@@ -207,7 +220,7 @@ impl App {
                         g.icon(if ico != 0 { ico } else { d.res.generic_icon }, x, y + (row_h - sz) / 2, sz);
                         x += sz + g.px(8.0);
                     }
-                    g.text(R::new(x, y, inner.r, y + row_h), text, Font::Ui, th.text);
+                    g.text(R::new(x, y, inner.r, y + row_h), text, if row.depth == 0 { Font::Semibold } else { Font::Ui }, th.text);
                 } else if page == Page::Processes && ci == cols.len() - 1 && row.sev > 0 {
                     let col = match row.sev {
                         3 => th.bad,
@@ -219,11 +232,6 @@ impl App {
                     g.text_right(inner, text, Font::Ui, tc);
                 } else {
                     g.text(inner, text, Font::Ui, tc);
-                }
-            }
-            for ci in 1..cols.len() {
-                if cols[ci].metric.is_some() || cols[ci - 1].metric.is_some() {
-                    g.vline(xs[ci], y, y + row_h, th.border);
                 }
             }
         }
@@ -254,10 +262,11 @@ impl App {
         let w = (lay.body.w() - g.px(48.0)).min(g.px(900.0));
         g.clip(lay.body);
         for h in d.hints() {
-            let th_h = g.wrap_h(&h, Font::Ui, w - g.px(32.0)) + g.px(24.0);
+            let th_h = g.wrap_h(&h, Font::Ui, w - g.px(68.0)) + g.px(24.0);
             let r = R::new(lay.body.l + g.px(24.0), y, lay.body.l + g.px(24.0) + w, y + th_h);
-            g.round(r, g.px(6.0), Some(th.panel), Some(th.border));
-            g.text_wrapped(R::new(r.l + g.px(16.0), r.t + g.px(12.0), r.r - g.px(16.0), r.b - g.px(12.0)), &h, Font::Ui, th.text);
+            g.round(r, g.px(8.0), Some(th.panel), None);
+            g.glyph(R::new(r.l + g.px(8.0), r.t, r.l + g.px(44.0), r.b), '\u{E946}', th.dim, false);
+            g.text_wrapped(R::new(r.l + g.px(52.0), r.t + g.px(12.0), r.r - g.px(16.0), r.b - g.px(12.0)), &h, Font::Ui, th.text);
             y += th_h + g.px(10.0);
         }
         g.unclip();
@@ -268,7 +277,7 @@ impl App {
         let th = g.th;
         g.clip(lay.body);
         for (r, id) in &lay.setting_cards {
-            g.round(*r, g.px(6.0), Some(th.panel), Some(th.border));
+            g.round(*r, g.px(8.0), Some(th.panel), None);
             let (title, desc) = setting_text(*id);
             g.text(R::new(r.l + g.px(16.0), r.t + g.px(8.0), r.r - g.px(220.0), r.t + g.px(30.0)), title, Font::Semibold, th.text);
             g.text(R::new(r.l + g.px(16.0), r.t + g.px(30.0), r.r - g.px(220.0), r.b - g.px(6.0)), desc, Font::Small, th.dim);
@@ -280,18 +289,18 @@ impl App {
                     for (i, s) in seg.iter().enumerate() {
                         let sr = R::new(ctl.l + i as i32 * sw, r.t + g.px(14.0), ctl.l + (i as i32 + 1) * sw, r.b - g.px(14.0));
                         let on = d.cfg.theme as usize == i;
-                        g.round(sr, g.px(4.0), Some(if on { th.accent } else { th.bg }), Some(th.border));
-                        g.text_center(sr, s, Font::Small, if on { if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) } } else { th.text });
+                        g.round(sr, g.px(6.0), Some(if on { th.accent } else { th.bg }), None);
+                        g.text_center(sr, s, Font::Small, if on { th.on_accent } else { th.text });
                     }
                 }
                 _ => {
                     let on = setting_on(*id, d);
                     let enabled = !(*id == SettingId::Etw && !d.is_admin);
                     let t = R::new(ctl.r - g.px(44.0), r.t + r.h() / 2 - g.px(10.0), ctl.r, r.t + r.h() / 2 + g.px(10.0));
-                    g.round(t, g.px(10.0), Some(if on { th.accent } else { th.bg }), Some(if on { th.accent } else { th.dim }));
+                    g.round(t, g.px(10.0), Some(if on { th.accent } else { th.bg }), Some(if on { th.accent } else { th.outline }));
                     let kn = g.px(7.0);
                     let cx = if on { t.r - g.px(11.0) } else { t.l + g.px(11.0) };
-                    g.round(R::new(cx - kn, t.t + g.px(10.0) - kn, cx + kn, t.t + g.px(10.0) + kn), kn, Some(if on { if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) } } else { th.dim }), None);
+                    g.round(R::new(cx - kn, t.t + g.px(10.0) - kn, cx + kn, t.t + g.px(10.0) + kn), kn, Some(if on { th.on_accent } else { th.outline }), None);
                     if !enabled {
                         g.text_right(R::new(ctl.l, r.t, t.l - g.px(10.0), r.b), t!("нужен администратор", "administrator needed", ja: "管理者権限が必要です", pt: "requer administrador", zh: "需要管理员权限", es: "se necesita administrador", de: "Administrator erforderlich", fr: "droits d’administrateur requis", tr: "yönetici izni gerekiyor", tw: "需要系統管理員權限"), Font::Small, th.dim);
                     }
@@ -311,70 +320,72 @@ impl App {
         for (i, r) in lay.perf_items.iter().enumerate() {
             let it = &items[i];
             let sel = sel_idx == i;
-            let hov = ui.hit == Hit::PerfItem(i);
-            if sel || hov {
-                g.round(r.inset(g.px(2.0)), g.px(6.0), Some(if sel { th.sel } else { th.hover }), None);
+            let lit = hv(300 + i as i32, ui.hit == Hit::PerfItem(i));
+            if sel || lit > 0.0 {
+                g.round(*r, g.px(8.0), Some(if sel { th.sel } else { th.bg.lerp(th.hover, lit) }), None);
             }
-            let thumb = R::new(r.l + g.px(10.0), r.t + g.px(10.0), r.l + g.px(10.0) + g.px(72.0), r.b - g.px(10.0));
+            let thumb = R::new(r.l + g.px(10.0), r.t + (r.h() - g.px(36.0)) / 2, r.l + g.px(82.0), r.t + (r.h() + g.px(36.0)) / 2);
             draw_graph(g, thumb, &it.graphs[0].series, it.graphs[0].ymax, false);
-            let tx = thumb.r + g.px(10.0);
-            g.text(R::new(tx, r.t + g.px(10.0), r.r - g.px(6.0), r.t + g.px(30.0)), &it.title, Font::Ui, th.text);
-            g.text(R::new(tx, r.t + g.px(30.0), r.r - g.px(6.0), r.t + g.px(48.0)), &it.line1, Font::Small, th.dim);
-            g.text(R::new(tx, r.t + g.px(46.0), r.r - g.px(6.0), r.t + g.px(64.0)), &it.line2, Font::Small, th.dim);
+            let tx = thumb.r + g.px(12.0);
+            let mid = (r.t + r.b) / 2;
+            g.text(R::new(tx, mid - g.px(20.0), r.r - g.px(6.0), mid), &it.title, Font::Semibold, th.text);
+            let note = if it.line2.is_empty() { it.line1.clone() } else { format!("{}, {}", it.line1, it.line2) };
+            g.text(R::new(tx, mid, r.r - g.px(6.0), mid + g.px(20.0)), &note, Font::Small, th.dim);
         }
-        g.vline(lay.perf_list.r, lay.perf_list.t, lay.perf_list.b, th.border);
 
         let m = lay.perf_main;
         let it = &items[sel_idx];
-        g.text(R::new(m.l, m.t, m.r - g.px(420.0), m.t + g.px(48.0)), &it.big_title, Font::Huge, th.text);
-        g.text_right(R::new(m.r - g.px(420.0), m.t + g.px(10.0), m.r, m.t + g.px(40.0)), &it.device, Font::Big, th.text);
+        g.text(R::new(m.l, m.t, m.r - g.px(420.0), m.t + g.px(32.0)), &it.big_title, Font::Title, th.text);
+        g.text_right(R::new(m.r - g.px(420.0), m.t, m.r, m.t + g.px(32.0)), &it.device, Font::Ui, th.dim);
 
         let frac = match it.layout {
-            GLayout::Single => 0.50,
-            GLayout::Stack => 0.50,
-            GLayout::Grid => 0.56,
+            GLayout::Single => 0.44,
+            GLayout::Stack => 0.46,
+            GLayout::Grid => 0.50,
         };
         let block_h = ((m.h() as f64 * frac) as i32).max(g.px(180.0));
-        let block = R::new(m.l, m.t + g.px(56.0), m.r, m.t + g.px(56.0) + block_h);
+        let block = R::new(m.l, m.t + g.px(36.0), m.r, m.t + g.px(36.0) + block_h);
         self.draw_graph_block(g, it, block);
-        g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.px(20.0)), t!("60 секунд", "60 seconds", ja: "60 秒", pt: "60 segundos", zh: "60 秒", es: "60 segundos", de: "60 Sekunden", fr: "60 secondes", tr: "60 saniye", tw: "60 秒"), Font::Small, th.dim);
-        g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(20.0)), "0", Font::Small, th.dim);
+        g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.px(22.0)), t!("60 секунд", "60 seconds", ja: "60 秒", pt: "60 segundos", zh: "60 秒", es: "60 segundos", de: "60 Sekunden", fr: "60 secondes", tr: "60 saniye", tw: "60 秒"), Font::Small, th.dim);
+        g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(22.0)), "0", Font::Small, th.dim);
         let mut y = block.b + g.px(30.0);
         if let Some((cap, segs)) = &it.composition {
             g.text(R::new(m.l, y, m.r, y + g.px(18.0)), cap, Font::Small, th.dim);
-            let br = R::new(m.l, y + g.px(22.0), m.r, y + g.px(22.0) + g.px(28.0));
-            g.fill(br, th.bg.lerp(th.text, 0.06));
+            let br = R::new(m.l, y + g.px(22.0), m.r, y + g.px(22.0) + g.px(20.0));
+            g.round(br, g.px(4.0), Some(th.panel), None);
             let mut x = br.l;
             for (frac, color) in segs {
                 let w = (br.w() as f32 * frac) as i32;
-                g.fill(R::new(x, br.t, (x + w).min(br.r), br.b), *color);
+                if w > g.px(2.0) { g.round(R::new(x, br.t, (x + w).min(br.r) - g.px(2.0), br.b), g.px(3.0), Some(*color), None); }
                 x += w;
             }
-            g.frame(br, th.border);
             y = br.b + g.px(18.0);
         }
         // крупные показатели слева и перечень сведений справа
-        let colw = g.px(200.0);
-        let cols = it.stat_cols.max(1);
+        // широкое окно: показатели в четыре столбца, сведения под ними
+        let wide = m.w() >= g.px(560.0);
+        let cols = if wide { 4 } else { it.stat_cols.max(1) };
+        let colw = if wide { m.w() / 4 - g.px(20.0) } else { g.px(200.0) };
         let (mut bx, mut by) = (m.l, y);
         for (i, (label, value)) in it.stats.iter().enumerate() {
             if i > 0 && i % cols == 0 {
                 bx = m.l;
-                by += g.px(66.0);
+                by += g.px(58.0);
             }
-            g.text(R::new(bx, by, bx + colw, by + g.px(18.0)), label, Font::Small, th.dim);
-            g.text(R::new(bx, by + g.px(18.0), bx + colw + g.px(10.0), by + g.px(48.0)), value, Font::Big, th.text);
+            g.text(R::new(bx, by, bx + colw, by + g.px(20.0)), label, Font::Small, th.dim);
+            g.text(R::new(bx, by + g.px(20.0), bx + colw + g.px(10.0), by + g.px(46.0)), value, Font::Big, th.text);
             bx += colw + g.px(20.0);
         }
-        // the facts go right of the stats when there is room, otherwise below them: in a narrow window the value
-        // column used to start past the right edge and showed nothing (#170)
-        let stats_r = m.l + cols as i32 * (colw + g.px(20.0)) + g.px(40.0);
-        let (rx, mut ry) = if m.r - stats_r >= g.px(380.0) { (stats_r.max(m.r - g.px(520.0)), y) } else { (m.l, by + g.px(66.0)) };
-        let kw = g.px(230.0).min((m.r - rx) * 3 / 5);
-        for (k, v) in &it.facts {
-            g.text(R::new(rx, ry, rx + kw, ry + g.px(22.0)), k, Font::Small, th.dim);
-            g.text(R::new(rx + kw, ry, m.r, ry + g.px(22.0)), v, Font::Small, th.text);
-            ry += g.px(22.0);
+        // the facts go below in two columns when there is room (one in a narrow window), so no value ever starts past the right edge (#170)
+        let top = by + g.px(62.0);
+        let n = if wide { 2 } else { 1 };
+        let per = it.facts.len().div_ceil(n).max(1);
+        let w = m.w() / n as i32;
+        for (i, (k, v)) in it.facts.iter().enumerate() {
+            let (x, y) = (m.l + (i / per) as i32 * w, top + (i % per) as i32 * g.px(24.0));
+            let kw = g.px(210.0).min(w * 3 / 5);
+            g.text(R::new(x, y, x + kw, y + g.px(24.0)), k, Font::Small, th.dim);
+            g.text(R::new(x + kw, y, x + w - g.px(12.0), y + g.px(24.0)), v, Font::Small, th.text);
         }
     }
 
@@ -382,7 +393,7 @@ impl App {
     fn draw_graph_block(&self, g: &G, it: &PerfItem, r: R) {
         let gap = g.px(10.0);
         let one = |gs: &GraphSpec, rr: R| {
-            let lab = g.px(18.0);
+            let lab = g.px(20.0);
             g.text(R::new(rr.l, rr.t, rr.r - g.px(120.0), rr.t + lab), &gs.label, Font::Small, g.th.dim);
             g.text_right(R::new(rr.r - g.px(160.0), rr.t, rr.r, rr.t + lab), &gs.right, Font::Small, g.th.dim);
             draw_graph(g, R::new(rr.l, rr.t + lab + g.px(2.0), rr.r, rr.b), &gs.series, gs.ymax, true);
@@ -434,7 +445,7 @@ impl App {
             let hov = ui.hit == hit;
             if primary {
                 g.round(r, g.px(5.0), Some(th.accent.lerp(if th.dark { Rgb(255, 255, 255) } else { Rgb(0, 0, 0) }, if hov { 0.18 } else { 0.0 })), None);
-                g.text_center(r, label, Font::Ui, if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) });
+                g.text_center(r, label, Font::Ui, th.on_accent);
             } else {
                 g.round(r, g.px(5.0), Some(if hov { th.hover } else { th.panel }), Some(th.border));
                 g.text_center(r, label, Font::Ui, th.text);
@@ -595,8 +606,8 @@ pub fn conn_name(adapter: &str) -> &'static str {
 }
 
 pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
-    let dark = d.cfg.theme != 0 && (d.cfg.theme == 1 || crate::sys::system_dark());
-    let col = |i| series_color(i, dark);
+    let th = theme(is_dark(d.cfg.theme));
+    let col = |i| series_color(i, &th);
     let s = &d.series;
     let last = |q: &VecDeque<f32>| q.back().copied().unwrap_or(0.0);
     let si = &d.sysinfo;
@@ -727,6 +738,7 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
                 };
                 let title = tf!("Диск {} ({})", "Disk {} ({})", ja: "ディスク {} ({})", pt: "Disco {} ({})", zh: "磁盘 {}（{}）", es: "Disco {} ({})", de: "Datenträger {} ({})", fr: "Disque {} ({})", tw: "磁碟 {}（{}）", dk.number, dk.letters.trim());
                 let xfer_max = dk.s_rd.iter().chain(dk.s_wr.iter()).cloned().fold(1.0f32, f32::max) * 1.15;
+                let title = title.trim_end_matches([' ', '(', ')', '（', '）']).to_string() + if dk.letters.is_empty() { "" } else if title.ends_with('）') { "）" } else { ")" }; // диск без буквы
                 let system = dk.letters.to_uppercase().contains("C:");
                 v.push(PerfItem {
                     kind,

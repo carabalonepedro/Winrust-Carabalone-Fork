@@ -1,5 +1,7 @@
 //! The window: drawing (GDI+ shapes, GDI text), layout, dialogs and the message loop handler.
 use crate::*;
+use crate::face::{label, landscape, logo, tick, what};
+use winrust_common::motion;
 
 // ---------- drawing ----------
 //
@@ -82,21 +84,30 @@ impl Ui {
         DeleteObject(f);
         r.right as f32 / self.s
     }
+    /// Height of `s` wrapped at `w`, logical px.
+    unsafe fn height(&self, s: &str, w: f32, size: f32) -> f32 {
+        let f = self.font(size, 400, winrust_common::style::sans_face());
+        let of = SelectObject(self.dc, f);
+        let mut r = RECT { left: 0, top: 0, right: self.px(w), bottom: 0 };
+        winrust_common::text::draw_text(self.dc, wide(s).as_ptr(), -1, &mut r, DT_CALCRECT | DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+        SelectObject(self.dc, of);
+        DeleteObject(f);
+        r.bottom as f32 / self.s
+    }
 }
 
-// layout, logical px: a setup wizard. A dark header with the accent line under it, the steps on the left, one page at a
-// time on the right, the buttons at the bottom right.
-pub(crate) const WIN_W: f32 = 800.0;
-pub(crate) const WIN_H: f32 = 650.0;
-const HEAD_H: f32 = 64.0;
-const SIDE_W: f32 = 210.0;
+// layout, logical px: the steps on the left over a landscape, one page at a time on the right, its buttons at the bottom right.
+pub(crate) const WIN_W: f32 = 880.0;
+pub(crate) const WIN_H: f32 = 680.0;
+pub(crate) const CAP: f32 = 40.0; // the strip that moves the window
+const SIDE_W: f32 = 248.0;
 const PAD: f32 = 32.0;
 const X0: f32 = SIDE_W + PAD; // left edge of the page
 const X1: f32 = WIN_W - PAD; // right edge of the page
 const FOOT_Y: f32 = WIN_H - 68.0; // the footer's hairline
-pub(crate) const BTN_H: f32 = 34.0;
-const BTN_Y: f32 = WIN_H - 50.0;
-pub(crate) const BTN_W: f32 = 130.0;
+const BTN_H: f32 = 36.0;
+const BTN_Y: f32 = WIN_H - 52.0;
+const TOP: f32 = 120.0; // where a page's content starts, under its title
 pub(crate) const N_READY: usize = {
     let (mut n, mut i) = (0, 0);
     while i < PLUGINS.len() {
@@ -118,12 +129,12 @@ pub(crate) const N_EXTRA: usize = {
     }
     n
 };
-pub(crate) const ROW_H: f32 = 28.0;
-const LIST_TOP: f32 = 180.0; // the custom page's first row
-const EXTRA_SEC_Y: f32 = LIST_TOP + N_READY as f32 * ROW_H + 12.0;
-const EXTRA_TOP: f32 = EXTRA_SEC_Y + 26.0;
-const NOTE_Y: f32 = FOOT_Y - 50.0; // status / the hovered component's description
-const _: () = assert!(EXTRA_TOP + N_EXTRA as f32 * ROW_H <= NOTE_Y, "the custom list runs into the note: make WIN_H taller");
+const ROW_H: f32 = 40.0;
+const LIST_TOP: f32 = 110.0; // the programs page's first row
+const EXTRA_SEC_Y: f32 = LIST_TOP + N_READY as f32 * ROW_H + 6.0;
+const EXTRA_TOP: f32 = EXTRA_SEC_Y + 30.0;
+const NOTE_Y: f32 = FOOT_Y - 48.0; // status / the hovered program's long description
+const _: () = assert!(EXTRA_TOP + N_EXTRA as f32 * ROW_H <= NOTE_Y, "the list runs into the note: make WIN_H taller");
 
 // clickable things
 pub(crate) const ID_MAIN: usize = 0; // the primary button of the page
@@ -144,9 +155,11 @@ const MODE_CARDS: [usize; 3] = [ID_EXPRESS, ID_CUSTOM, ID_SAFE];
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
 
-pub(crate) const HEAD: u32 = rgb(16, 16, 16); // header and title bar
-const SIDE: u32 = rgb(24, 24, 24); // the step list
-const ON_ACCENT: u32 = rgb(12, 12, 12); // text and ticks on the accent colour
+const FRAME: usize = 2; // the timer id of motion::frame
+
+pub(crate) fn light() -> bool { look().0.bg & 255 > 128 }
+fn rail() -> &'static winrust_common::style::Pal { winrust_common::style::look_of(light()).2 } // the step list's colours
+fn on_accent() -> u32 { look().1.on_accent } // text and ticks on the accent colour
 
 thread_local! {
     static PAGE: Cell<u8> = const { Cell::new(0) }; // 0 options, 1 components, 2 working, 3 done
@@ -203,63 +216,25 @@ fn safe_steps() -> (Vec<usize>, bool) {
 /// The running job's steps, (plugin, install?) in order: the progress page reads it.
 pub(crate) static STEPS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
 
-fn primary_box() -> Box4 {
-    [X1 - BTN_W, BTN_Y, X1, BTN_Y + BTN_H]
+thread_local! {
+    static PAGE_AT: Cell<(u64, f32)> = const { Cell::new((0, 0.0)) }; // when the page came, and from which side (px)
+    static OVER_AT: Cell<u64> = const { Cell::new(0) }; // when the dialog or the panel opened
+    static BAR: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // the progress bar
+    static STEP_Y: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // the mark behind the current step
+    static HITS: std::cell::RefCell<Vec<(usize, Box4)>> = const { std::cell::RefCell::new(Vec::new()) }; // what the last paint put where
 }
 
-fn back_box() -> Box4 {
-    let p = primary_box();
-    [p[0] - 10.0 - BTN_W, p[1], p[0] - 10.0, p[3]]
+/// Another page: it slides in from the side it lies on.
+fn go(page: u8) {
+    PAGE_AT.set((motion::now(), if page < PAGE.get() { -12.0 } else { 12.0 }));
+    PAGE.set(page);
+    motion::forget(|k| k >= 1000);
 }
 
-/// "Remove WinRust": plain red text at the bottom left of the first page.
-pub(crate) fn rollback_box(_w: f32) -> Box4 {
-    [X0 - 4.0, BTN_Y, X0 + 170.0, BTN_Y + BTN_H]
-}
-
-/// "Try for 15 minutes": where "Remove WinRust" is once something is installed, a bit wider.
-fn try_box() -> Box4 {
-    [X0 - 4.0, BTN_Y, X0 + 330.0, BTN_Y + BTN_H]
-}
-
-/// The choice cards of the first page, in MODE_CARDS order.
-fn card_box(k: usize) -> Box4 {
-    let t = 206.0 + k as f32 * 104.0;
-    [X0, t, X1, t + 90.0]
-}
-
-/// Row `k` of rows() on the custom page: the first N_READY in the components group, the rest in the extras group.
-pub(crate) fn row_box(k: usize, _w: f32) -> Box4 {
+/// Row `k` of rows(): the programs, then the extras under their own caption. Reaches 12 px past the text on both sides.
+fn row_box(k: usize) -> Box4 {
     let t = if k < N_READY { LIST_TOP + k as f32 * ROW_H } else { EXTRA_TOP + (k - N_READY) as f32 * ROW_H };
-    [X0, t, X1, t + ROW_H]
-}
-
-const NAME_X: f32 = X0 + 54.0; // the name column of a row
-const DESC_X: f32 = X0 + 232.0; // the short description column
-
-/// Settings gear after the name of the plugin that has settings (topbar): (plugin index, box).
-pub(crate) fn gear_box(w: f32) -> Option<(usize, Box4)> {
-    let (k, i) = ready().enumerate().find(|&(_, i)| PLUGINS[i].settings)?;
-    let r = row_box(k, w);
-    Some((i, [DESC_X - 30.0, r[1] + 5.0, DESC_X - 6.0, r[3] - 5.0]))
-}
-
-/// "Select all / none" at the right end of the components caption.
-pub(crate) fn all_box(_w: f32) -> Box4 {
-    [X1 - 160.0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0]
-}
-
-/// On/off switch inside the settings panel's first row.
-pub(crate) fn switch_box(w: f32) -> Box4 {
-    let (d, _, _) = dialog_boxes(w);
-    let mid = d[1] + 72.0 + 32.0;
-    [d[2] - 24.0 - 16.0 - 40.0, mid - 12.0, d[2] - 24.0 - 16.0, mid + 12.0]
-}
-
-/// Second switch row of the settings panel: which shell to install.
-pub(crate) fn shell_switch_box(w: f32) -> Box4 {
-    let b = switch_box(w);
-    [b[0], b[1] + 64.0, b[2], b[3] + 64.0]
+    [X0 - 12.0, t, X1 + 12.0, t + ROW_H]
 }
 
 /// Index of rust-explorer in PLUGINS.
@@ -267,20 +242,12 @@ fn explorer_idx() -> Option<usize> {
     PLUGINS.iter().position(|p| p.name == crate::selection::RUST_EXPLORER)
 }
 
-/// The language drop-down at the right end of the header, and one item of its list.
-pub(crate) fn lang_box(_w: f32) -> Box4 {
-    [X1 - 132.0, 19.0, X1, 45.0]
+/// The language at the foot of the steps, and one item of its list.
+fn lang_box() -> Box4 {
+    [12.0, WIN_H - 48.0, SIDE_W - 12.0, WIN_H - 12.0]
 }
-const LANG_ITEM_H: f32 = 26.0; // one item of the open list
+const LANG_ITEM_H: f32 = 30.0; // one item of the open list
 const LANG_LIST: &str = "WinRustLangList";
-
-/// Dialog panel and its (cancel, ok) buttons.
-pub(crate) fn dialog_boxes(w: f32) -> (Box4, Box4, Box4) {
-    let (dw, dh) = (520.0, 440.0);
-    let (l, t) = ((w - dw) / 2.0, (WIN_H - dh) / 2.0);
-    let (bt, r) = (t + dh - 20.0 - BTN_H, l + dw - 20.0);
-    ([l, t, l + dw, t + dh], [r - BTN_W - 8.0 - BTN_W, bt, r - BTN_W - 8.0, bt + BTN_H], [r - BTN_W, bt, r, bt + BTN_H])
-}
 
 /// Pixels per logical px: the screen's DPI, shrunk so the whole window fits the work area (small screens, big DPI).
 pub(crate) fn scale() -> f32 {
@@ -290,87 +257,119 @@ pub(crate) fn scale() -> f32 {
         ReleaseDC(null_mut(), dc);
         let mut wa: RECT = zeroed();
         if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0) != 0 {
-            let frame = GetSystemMetrics(SM_CYCAPTION) + 2 * GetSystemMetrics(SM_CYFIXEDFRAME) + 8;
-            s = s.min(((wa.bottom - wa.top - frame) as f32 / WIN_H).max(0.5));
+            s = s.min(((wa.bottom - wa.top - 24) as f32 / WIN_H).max(0.5));
         }
         s
     }
 }
 
-/// A button: `kind` 0 = primary (accent), 1 = secondary (outlined), 2 = danger (red), 3 = disabled.
-pub(crate) unsafe fn button(ui: &Ui, b: Box4, label: &str, kind: u8, hot: bool) {
-    let (fill, line, fg, wt) = match kind {
-        0 => (ACCENT, ACCENT, ON_ACCENT, 700),
-        1 => (BG, rgb(120, 120, 120), TEXT, 600),
-        2 => (BAD, BAD, rgb(255, 255, 255), 700),
-        _ => (rgb(52, 52, 52), rgb(52, 52, 52), lerp(DIM, BG, 0.3), 600),
+fn put_hit(id: usize, b: Box4) {
+    HITS.with_borrow_mut(|h| h.push((id, b)));
+}
+
+/// How lit the thing `id` is, 0..1.
+fn lit(id: usize) -> f32 {
+    motion::hover(id as i32, HOVER.get() == Some(id))
+}
+
+/// A button as wide as its text, its right edge at `right`; returns where the next one ends. `kind` 0 = primary, 1 = plain (4 on a dialog),
+/// 2 = danger, 3 = primary that cannot be pressed.
+unsafe fn button(ui: &Ui, id: usize, right: f32, y: f32, text: &str, kind: u8) -> f32 {
+    let (p, t) = look();
+    let b = [right - (ui.width(text, 14.0, 600) + 32.0).max(72.0), y, right, y + BTN_H];
+    let k = if kind == 3 { 0.0 } else { lit(id) };
+    let (fill, fg) = match kind {
+        0 => (lerp(p.accent, t.accent_hover, k), t.on_accent),
+        1 => (lerp(p.hover, p.active, k), p.text),
+        4 => (lerp(p.active, p.line, k), p.text), // plain, on a dialog
+        2 => (lerp(t.bad, p.text, 0.12 * k), t.on_bad),
+        _ => (lerp(p.bg, p.accent, 0.45), lerp(p.bg, t.on_accent, if light() { 1.0 } else { 0.6 })),
     };
-    let (fill, line) = if hot && kind != 3 { (lerp(fill, rgb(255, 255, 255), 0.12), lerp(line, rgb(255, 255, 255), 0.2)) } else { (fill, line) };
-    ui.round(b, 3.0, fill, line);
-    ui.text(&label.to_uppercase(), b, 12.5, wt, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    ui.round(b, 8.0, fill, fill);
+    ui.text(text, b, 14.0, 600, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if kind != 3 { put_hit(id, b); }
+    b[0] - 8.0
+}
+
+/// A bare text that can be clicked, at the left of the footer.
+unsafe fn link(ui: &Ui, id: usize, text: &str, color: u32) {
+    let b = [X0 - 12.0, BTN_Y, X0 + ui.width(text, 14.0, 600) + 12.0, BTN_Y + BTN_H];
+    let f = lerp(bg(), panel(), lit(id));
+    ui.round(b, 8.0, f, f);
+    ui.text(text, b, 14.0, 600, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    put_hit(id, b);
 }
 
 /// The on/off switch of the settings panel.
-unsafe fn switch(ui: &Ui, b: Box4, on: bool, dim: bool) {
-    let track = if on { ACCENT } else { rgb(72, 72, 74) };
-    let track = if dim { lerp(track, PANEL, 0.5) } else { track };
+unsafe fn switch(ui: &Ui, b: Box4, key: i32, on: bool) {
+    let k = motion::level(key, on);
+    let f = lerp(look().1.track, accent(), k);
     let h = b[3] - b[1];
-    ui.round(b, h / 2.0, track, track);
-    let k = h - 4.0;
-    let x = if on { b[2] - 2.0 - k } else { b[0] + 2.0 };
-    ui.round([x, b[1] + 2.0, x + k, b[3] - 2.0], k / 2.0, rgb(255, 255, 255), rgb(255, 255, 255));
+    ui.round(b, h / 2.0, f, f);
+    let d = h - 8.0;
+    let x = b[0] + 4.0 + (b[2] - b[0] - h) * k;
+    let c = lerp(ink(), on_accent(), k);
+    ui.round([x, b[1] + 4.0, x + d, b[3] - 4.0], d / 2.0, c, c);
 }
 
-/// A square check box: accent with a tick when on.
-unsafe fn check(ui: &Ui, b: Box4, on: bool, dim: bool) {
-    let c = if dim { lerp(ACCENT, BG, 0.5) } else { ACCENT };
-    if on {
-        ui.round(b, 2.0, c, c);
-        ui.text_in("\u{E73E}", b, 11.0, 700, ON_ACCENT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, winrust_common::style::icon_face());
-    } else {
-        ui.round(b, 2.0, BG, if dim { BORDER } else { rgb(120, 120, 120) });
+/// A square check box, `k` 0..1 ticked.
+unsafe fn check(ui: &Ui, b: Box4, k: f32, back: u32) {
+    ui.shape(b, 4.0, argb(lerp(look().1.outline, accent(), k), 255));
+    if k < 1.0 {
+        let i = 1.5 + 8.5 * k;
+        ui.shape([b[0] + i, b[1] + i, b[2] - i, b[3] - i], (4.0 - i).max(0.5), argb(back, 255));
+    }
+    if k > 0.5 {
+        ui.text_in("\u{E73E}", b, 12.0, 700, on_accent(), DT_CENTER | DT_VCENTER | DT_SINGLELINE, winrust_common::style::icon_face());
     }
 }
 
-/// A round option button centred on (x, y).
-unsafe fn radio(ui: &Ui, x: f32, y: f32, on: bool) {
-    let r = 9.0;
-    ui.round([x - r, y - r, x + r, y + r], r, BG, if on { ACCENT } else { rgb(120, 120, 120) });
-    if on {
-        ui.round([x - 5.0, y - 5.0, x + 5.0, y + 5.0], 5.0, ACCENT, ACCENT);
-    }
-}
-
-/// The coloured glyph of a component.
-fn tile_color(name: &str) -> u32 {
-    match name {
-        "rust-search" => rgb(10, 132, 255),
-        "rtaskmgr-win32" => rgb(48, 209, 88),
-        "topbar" => rgb(94, 92, 230),
-        "rust-explorer" | "rust-explorer-app" => rgb(255, 159, 10),
-        "wiztree" => rgb(191, 90, 242),
-        "photoview" => rgb(255, 55, 95),
-        "wintools" => rgb(48, 176, 199),
-        "debloat" => rgb(100, 210, 255),
-        _ => rgb(142, 142, 147),
-    }
+/// A round option button centred on (x, y), `k` 0..1 chosen.
+unsafe fn radio(ui: &Ui, x: f32, y: f32, k: f32, back: u32) {
+    let ring = |r: f32, c: u32| ui.shape([x - r, y - r, x + r, y + r], r, argb(c, 255));
+    ring(10.0, lerp(look().1.outline, accent(), k));
+    ring(8.5 - 4.5 * k, if k > 0.0 { lerp(back, on_accent(), k) } else { back });
 }
 
 /// The page's title and the line under it.
-unsafe fn title(ui: &Ui, t: &str, sub: &str) {
-    ui.text(t, [X0, 90.0, X1, 122.0], 22.0, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    ui.text(sub, [X0, 122.0, X1, 144.0], 13.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+unsafe fn title(ui: &Ui, y: f32, t: &str, sub: &str) {
+    ui.text(t, [X0, y, X1, y + 28.0], 20.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    ui.text(sub, [X0, y + 30.0, X1, y + 52.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
 /// The status line (the last job's message, a language switch) or `fallback`, wrapped over two lines above the footer.
 unsafe fn note(ui: &Ui, fallback: &str) {
     let (m, ok) = MSG.lock().unwrap().clone();
-    let (m, fg) = if m.is_empty() { (fallback.to_string(), DIM) } else if ok { (m, GOOD) } else { (m, BAD) };
-    ui.text(&m, [X0, NOTE_Y, X1, FOOT_Y - 8.0], 12.0, 400, fg, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+    let (m, fg) = if m.is_empty() { (fallback.to_string(), dim_ink()) } else if ok { (m, good()) } else { (m, bad()) };
+    ui.text(&m, [X0, NOTE_Y, X1, FOOT_Y - 6.0], 14.0, 400, fg, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+}
+
+/// A program's logo and name at the left of a row.
+unsafe fn who(ui: &Ui, i: usize, y: f32, h: f32) {
+    let side = 28.0;
+    logo(ui.g, PLUGINS[i].name, ui.px(X0), ui.px(y + (h - side) / 2.0), ui.px(side));
+    ui.text(label(PLUGINS[i].name), [X0 + 44.0, y, X0 + 230.0, y + h], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
 fn names(v: &[usize]) -> String {
-    v.iter().map(|&i| PLUGINS[i].name).collect::<Vec<_>>().join(", ")
+    v.iter().map(|&i| label(PLUGINS[i].name)).collect::<Vec<_>>().join(", ")
+}
+
+/// A copy of what `dc` shows in `r`: (dc, bitmap, what was selected).
+unsafe fn shot(dc: HDC, r: &RECT) -> (HDC, HBITMAP, HGDIOBJ) {
+    let m = CreateCompatibleDC(dc);
+    let b = CreateCompatibleBitmap(dc, r.right - r.left, r.bottom - r.top);
+    let o = SelectObject(m, b);
+    BitBlt(m, 0, 0, r.right - r.left, r.bottom - r.top, dc, r.left, r.top, SRCCOPY);
+    (m, b, o)
+}
+unsafe fn drop_shot(s: (HDC, HBITMAP, HGDIOBJ)) {
+    SelectObject(s.0, s.2);
+    DeleteObject(s.1);
+    DeleteDC(s.0);
+}
+const fn fade(k: f32) -> BLENDFUNCTION {
+    BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: (k * 255.0) as u8, AlphaFormat: 0 }
 }
 
 pub(crate) unsafe fn paint(hwnd: HWND) {
@@ -383,323 +382,55 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
     let bmp = CreateCompatibleBitmap(hdc, cw, ch);
     let ob = SelectObject(mem, bmp);
     let s = scale();
-    let bgb = CreateSolidBrush(BG);
+    let bgb = CreateSolidBrush(bg());
     FillRect(mem, &rc, bgb);
     DeleteObject(bgb);
     let mut g = null_mut::<GpGraphics>();
     GdipCreateFromHDC(mem, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let ui = Ui { dc: mem, g, s };
-    let w = cw as f32 / s;
-    let hover = HOVER.get();
-    let hot = |id: usize| hover == Some(id);
-    let icons = winrust_common::style::icon_face();
-    let hair = 1.0 / s;
+    motion::BUSY.set(false);
+    HITS.with_borrow_mut(|h| h.clear());
+
     let page = PAGE.get();
-    let mode = INSTALL_MODE.get();
-
-    // header: the name on the left, the language on the right, the accent line under it
-    ui.shape([0.0, 0.0, w, HEAD_H], 0.0, argb(HEAD, 255));
-    ui.shape([0.0, HEAD_H, w, HEAD_H + 3.0], 0.0, argb(ACCENT, 255));
-    let mark = [PAD - 6.0, 19.0, PAD + 20.0, 45.0];
-    ui.round(mark, 3.0, ACCENT, ACCENT);
-    ui.text("W", mark, 16.0, 800, ON_ACCENT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    ui.text("WinRust", [PAD + 32.0, 0.0, X1, HEAD_H], 20.0, 700, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    let tw = ui.width("WinRust", 20.0, 700);
-    ui.text(t!("Установка", "Setup", ja: "セットアップ", pt: "Instalação", zh: "安装程序", es: "Instalación", fr: "Installation", tr: "Kurulum", tw: "安裝程式", ko: "설치"), [PAD + 40.0 + tw, 0.0, X1 - 140.0, HEAD_H], 16.0, 300, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    let lb = lang_box(w);
-    let open = LANG_OPEN.get().is_some();
-    ui.round(lb, 3.0, if hot(ID_LANG) || open { rgb(40, 40, 40) } else { HEAD }, if open { ACCENT } else { rgb(70, 70, 70) });
-    ui.text(i18n::lang().name(), [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    ui.text_in(if open { "\u{E70E}" } else { "\u{E70D}" }, [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]], 9.0, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER, icons);
-
-    // the steps on the left: the current one lit, the done ones ticked
-    ui.shape([0.0, HEAD_H + 3.0, SIDE_W, WIN_H + 1.0], 0.0, argb(SIDE, 255));
-    let steps_names = [
-        t!("Параметры", "Options", ja: "オプション", pt: "Opções", zh: "选项", es: "Opciones", de: "Optionen", tr: "Seçenekler", tw: "選項", ko: "옵션"),
-        t!("Компоненты", "Components", ja: "コンポーネント", pt: "Componentes", zh: "组件", es: "Componentes", de: "Komponenten", fr: "Composants", tr: "Bileşenler", tw: "元件", ko: "구성 요소"),
-        t!("Установка", "Installing", ja: "インストール", pt: "Instalação", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중"),
-        t!("Готово", "Finish", ja: "完了", pt: "Concluir", zh: "完成", es: "Finalizar", de: "Fertig", fr: "Terminé", tr: "Bitti", tw: "完成", ko: "완료"),
-    ];
-    for (k, label) in steps_names.iter().enumerate() {
-        let y = 100.0 + k as f32 * 46.0;
-        let cur = k as u8 == page;
-        // Express picks the components itself: that step counts as done once it is past
-        let done = (k as u8) < page;
-        if cur {
-            ui.shape([0.0, y, 4.0, y + 38.0], 0.0, argb(ACCENT, 255));
-            ui.shape([4.0, y, SIDE_W, y + 38.0], 0.0, argb(rgb(34, 34, 34), 255));
-        }
-        let c = [22.0, y + 8.0, 44.0, y + 30.0];
-        if done {
-            ui.round(c, 11.0, ACCENT, ACCENT);
-            ui.text_in("\u{E73E}", c, 10.0, 700, ON_ACCENT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
-        } else {
-            let line = if cur { ACCENT } else { rgb(80, 80, 80) };
-            ui.round(c, 11.0, SIDE, line);
-            ui.text(&(k + 1).to_string(), c, 11.0, 600, if cur { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        let fg = if cur { TEXT } else if done { lerp(TEXT, DIM, 0.3) } else { DIM };
-        ui.text(label, [56.0, y, SIDE_W - 8.0, y + 38.0], 13.5, if cur { 600 } else { 400 }, fg, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    page_of(&ui, page, hwnd);
+    // the page slides in over its empty ground; the steps, the buttons and the window's own buttons stay put
+    let (at, from) = PAGE_AT.get();
+    let t = motion::progress(at, 0.0, motion::MEDIUM);
+    if at != 0 && t < 1.0 {
+        motion::BUSY.set(true);
+        let k = motion::enter(t);
+        let r = RECT { left: ui.px(SIDE_W), top: 0, right: cw, bottom: ui.px(FOOT_Y) };
+        let p = shot(mem, &r);
+        let b = CreateSolidBrush(bg());
+        FillRect(mem, &r, b);
+        DeleteObject(b);
+        let dx = ui.px(from * (1.0 - k));
+        let (sx, w) = ((-dx).max(0), r.right - r.left - dx.abs());
+        AlphaBlend(mem, r.left + dx.max(0), 0, w, r.bottom, p.0, sx, 0, w, r.bottom, fade(k));
+        drop_shot(p);
     }
-    ui.text(&update::current(), [20.0, WIN_H - 48.0, SIDE_W - 12.0, WIN_H - 24.0], 12.0, 400, lerp(DIM, SIDE, 0.25), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    ui.shape([SIDE_W, FOOT_Y, w, FOOT_Y + hair], 0.0, argb(BORDER, 255));
-
-    let n = PLUGINS.len();
-    let n_inst = rows().filter(|&i| INSTALLED[i].load(Relaxed)).count();
-    match page {
-        0 => {
-            let sub = if n_inst == 0 {
-                t!("Выберите, как установить WinRust.", "Choose how to install WinRust.", ja: "WinRust のインストール方法を選んでください。", pt: "Escolha como instalar a WinRust.", zh: "请选择 WinRust 的安装方式。", es: "Elige cómo instalar WinRust.", de: "Wählen Sie, wie WinRust installiert werden soll.", fr: "Choisissez comment installer WinRust.", tr: "WinRust'u nasıl kuralım? Direksiyon sende.", tw: "請選擇 WinRust 的安裝方式。", ko: "WinRust 설치 방법을 선택하세요.").to_string()
-            } else {
-                tf!("Установлено компонентов: {}. Выберите, что сделать.", "{} components installed. Choose what to do.", ja: "インストール済みのコンポーネント: {} 個。操作を選んでください。", pt: "{} componentes instalados. Escolha o que fazer.", zh: "已安装 {} 个组件。请选择要执行的操作。", es: "{} componentes instalados. Elige qué hacer.", de: "{} Komponenten installiert. Wählen Sie, was Sie tun möchten.", fr: "{} composants installés. Choisissez l’action à effectuer.", tr: "{} bileşen yüklü. Şimdi ne yapalım?", tw: "已安裝 {} 個元件。請選擇要執行的動作。", n_inst)
-            };
-            title(&ui, t!("Параметры установки", "Installation options", ja: "インストール オプション", pt: "Opções de instalação", zh: "安装选项", es: "Opciones de instalación", de: "Installationsoptionen", fr: "Options d’installation", tr: "Kurulum seçenekleri", tw: "安裝選項", ko: "설치 옵션"), &sub);
-            // the system check
-            let admin = winrust_common::proc::elevated();
-            let checks = [
-                (admin, if admin { t!("Права администратора есть", "Running as administrator", ja: "管理者として実行中", pt: "Executando como administrador", zh: "正以管理员身份运行", es: "Ejecutándose como administrador", de: "Als Administrator ausgeführt", fr: "Exécution en tant qu’administrateur", tr: "Yönetici olarak çalışıyor", tw: "正以系統管理員身分執行", ko: "관리자 권한으로 실행 중") } else { t!("Нет прав администратора: запустите от имени администратора", "Not an administrator: run the installer as administrator", ja: "管理者ではありません: 管理者として実行してください", pt: "Sem direitos de administrador: execute como administrador", zh: "没有管理员权限：请以管理员身份运行", es: "Sin permisos de administrador: ejecuta el instalador como administrador", de: "Kein Administrator: Starten Sie das Setup als Administrator", fr: "Vous n’êtes pas administrateur : relancez l’installeur en tant qu’administrateur", tr: "Yönetici izni yok: kurucuyu yönetici olarak aç", tw: "沒有系統管理員權限：請以系統管理員身分執行安裝程式", ko: "관리자 권한이 없습니다. 설치 프로그램을 관리자 권한으로 실행하세요.") }),
-                (true, t!("Точка восстановления создаётся, если включена защита системы", "A restore point is made if System Protection is on", ja: "システムの保護が有効なら復元ポイントを作成します", pt: "Um ponto de restauração é criado se a Proteção do Sistema estiver ativa", zh: "如果已开启系统保护，将创建还原点", es: "Se crea un punto de restauración si la Protección del sistema está activada", de: "Ein Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist", fr: "Un point de restauration sera créé si la protection du système est activée", tr: "Sistem Koruması açıksa geri yükleme noktası oluşturulur", tw: "如果已開啟系統保護，將會建立還原點", ko: "시스템 보호가 켜져 있으면 복원 지점을 만듭니다.")),
-            ];
-            for (k, (ok, text)) in checks.iter().enumerate() {
-                let y = 156.0 + k as f32 * 22.0;
-                ui.text_in(if *ok { "\u{E73E}" } else { "\u{E711}" }, [X0, y, X0 + 16.0, y + 20.0], 11.0, 700, if *ok { ACCENT } else { BAD }, DT_LEFT | DT_SINGLELINE | DT_VCENTER, icons);
-                ui.text(text, [X0 + 22.0, y, X1, y + 20.0], 12.5, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            }
-            let adds = express_adds();
-            let express_text = if adds.is_empty() {
-                t!("Всё рекомендуемое уже стоит: установленные компоненты обновятся из этой версии, настройки сохранятся.", "Everything recommended is already there: the installed components are updated from this version, settings are kept.", ja: "推奨コンポーネントはすべてインストール済みです。インストール済みのものをこのバージョンで更新し、設定は保持されます。", pt: "Tudo o que é recomendado já está instalado: os componentes instalados são atualizados a partir desta versão, as configurações são mantidas.", zh: "推荐的组件都已安装：将用此版本更新已安装的组件，设置会保留。", es: "Ya está todo lo recomendado: los componentes instalados se actualizan desde esta versión y la configuración se conserva.", de: "Alles Empfohlene ist bereits vorhanden: Die installierten Komponenten werden mit dieser Version aktualisiert, die Einstellungen bleiben erhalten.", fr: "Tout ce qui est recommandé est déjà installé : les composants seront mis à jour avec cette version, sans modifier vos réglages.", tr: "Önerilenlerin hepsi zaten yüklü: bileşenler bu sürümden güncellenecek, ayarların korunacak.", tw: "所有建議的元件均已安裝：將使用此版本更新已安裝的元件，並保留設定。").to_string()
-            } else {
-                tf!("Установит: {}. Проводник и очистка Windows не трогаются, ничего не удаляется.", "Installs {}. Explorer and the Windows clean-up are left alone, nothing is removed.", ja: "インストールするもの: {}。エクスプローラーと Windows のクリーンアップには触れず、何も削除しません。", pt: "Instala: {}. O Explorer e a limpeza do Windows ficam como estão, nada é removido.", zh: "将安装：{}。不动资源管理器和 Windows 清理，也不会删除任何东西。", es: "Instala {}. No toca el Explorador ni la limpieza de Windows, y no quita nada.", de: "Installiert {}. Der Explorer und die Windows-Bereinigung bleiben unangetastet, nichts wird entfernt.", fr: "Installe {}. L’Explorateur et le nettoyage de Windows restent inchangés ; rien n’est supprimé.", tr: "{} yüklenir. Explorer ve Windows temizliği olduğu gibi kalır; hiçbir şey kaldırılmaz.", tw: "將安裝：{}。不會變更檔案總管與 Windows 清理項目，也不會移除任何內容。", names(&adds))
-            };
-            let cards = [
-                (t!("Экспресс (рекомендуется)", "Express (recommended)", ja: "高速 (推奨)", pt: "Expressa (recomendada)", zh: "快速（推荐）", es: "Rápida (recomendada)", de: "Express (empfohlen)", fr: "Express (recommandé)", tr: "Hızlı (önerilen)", tw: "快速（建議）", ko: "빠른 설치(권장)"), express_text),
-                (
-                    t!("Выборочная установка (для опытных)", "Custom (advanced)", ja: "カスタム (上級者向け)", pt: "Personalizada (avançada)", zh: "自定义（高级）", es: "Personalizada (avanzada)", de: "Benutzerdefiniert (für Fortgeschrittene)", fr: "Personnalisée (avancé)", tr: "Özel (gelişmiş)", tw: "自訂（進階）", ko: "사용자 지정(고급)"),
-                    t!("Выберите компоненты сами: в том числе замену Проводника, очистку Windows и удаление того, что уже стоит.", "Pick the components yourself, including the Explorer replacement, the Windows clean-up and removing what is installed.", ja: "コンポーネントを自分で選びます。エクスプローラーの置き換え、Windows のクリーンアップ、インストール済みのものの削除も含みます。", pt: "Escolha os componentes você mesmo, incluindo a substituição do Explorer, a limpeza do Windows e a remoção do que já está instalado.", zh: "自己挑选组件，包括替换资源管理器、清理 Windows 以及移除已安装的组件。", es: "Elige tú los componentes, incluidos el reemplazo del Explorador, la limpieza de Windows y quitar lo instalado.", de: "Wählen Sie die Komponenten selbst aus, einschließlich Explorer-Ersatz, Windows-Bereinigung und Entfernen des Installierten.", fr: "Choisissez vous-même les composants, notamment le remplacement de l’Explorateur, le nettoyage de Windows et la suppression des composants installés.", tr: "Explorer'ın yerini almayı, Windows temizliğini ve kurulu bileşenleri kaldırmayı da içeren seçenekleri kendin seç.", tw: "自行挑選元件，包含替換檔案總管、Windows 清理以及移除已安裝的項目。", ko: "탐색기 교체, Windows 정리, 기존 구성 요소 제거를 포함해 설치할 항목을 직접 선택합니다.").to_string(),
-                ),
-                (
-                    t!("Безопасный режим", "Safe Mode", ja: "セーフ モード", pt: "Modo seguro", zh: "安全模式"),
-                    if ready().any(|i| INSTALLED[i].load(Relaxed) && matches!(PLUGINS[i].name, "rust-search" | "rtaskmgr-win32" | RUST_EXPLORER)) {
-                        t!("Только настройки, анализ дисков и просмотр фото. Уже установленные замены останутся.", "Settings, WinRust Disk and Photo Viewer only. Existing replacements stay installed.", ja: "設定、WinRust Disk、フォト ビューアーのみ。導入済みの置き換えはそのままです。", pt: "Só Configurações, WinRust Disk e Visualizador de Fotos. As substituições já instaladas são mantidas.", zh: "仅安装设置、WinRust Disk 和照片查看器。已安装的替代组件保持原样。").to_string()
-                    } else {
-                        t!("Только настройки, анализ дисков и просмотр фото. Поиск Windows, диспетчер задач и Проводник остаются.", "Settings, WinRust Disk and Photo Viewer. Keeps Windows Search, Task Manager and Explorer.", ja: "設定、WinRust Disk、フォト ビューアー。Windows 検索、タスク マネージャー、エクスプローラーはそのままです。", pt: "Configurações, WinRust Disk e Visualizador de Fotos. Mantém a Pesquisa do Windows, o Gerenciador de Tarefas e o Explorer.", zh: "设置、WinRust Disk 和照片查看器。保留 Windows 搜索、任务管理器和资源管理器。").to_string()
-                    },
-                ),
-            ];
-            for (k, (&id, (head, text))) in MODE_CARDS.iter().zip(&cards).enumerate() {
-                let b = card_box(k);
-                let sel = mode == id;
-                let h = hot(id);
-                ui.round(b, 3.0, if sel { lerp(BG, ACCENT, 0.07) } else if h { rgb(44, 44, 44) } else { PANEL }, if sel { ACCENT } else { BORDER });
-                radio(&ui, b[0] + 24.0, b[1] + 26.0, sel);
-                ui.text(head, [b[0] + 46.0, b[1] + 14.0, b[2] - 16.0, b[1] + 38.0], 15.0, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                ui.text(text, [b[0] + 46.0, b[1] + 40.0, b[2] - 16.0, b[3] - 8.0], 12.5, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
-            }
-            note(&ui, "");
-            if n_inst == 0 {
-                ui.text(t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos sem instalar", zh: "免安装试用 15 分钟", es: "Probar 15 minutos sin instalar", de: "15 Minuten ohne Installation testen", fr: "Essayer pendant 15 minutes sans installer", tr: "Yüklemeden 15 dakika dene", tw: "免安裝試用 15 分鐘", ko: "설치 없이 15분 동안 사용해 보기"), try_box(), 13.0, 600, if hot(ID_TRY) { TEXT } else { ACCENT }, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            }
-            if n_inst > 0 {
-                let rb = rollback_box(w);
-                ui.text(t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거"), rb, 13.0, 400, if hot(ID_ROLLBACK) { lerp(BAD, TEXT, 0.3) } else { BAD }, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            }
-            let update = if mode == ID_SAFE { safe_steps().1 } else { adds.is_empty() && n_inst > 0 };
-            let label = if mode == ID_CUSTOM {
-                t!("Далее", "Next", ja: "次へ", pt: "Avançar", zh: "下一步", es: "Siguiente", de: "Weiter", fr: "Suivant", tr: "İleri", tw: "下一步", ko: "다음")
-            } else if update {
-                t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트")
-            } else {
-                t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치")
-            };
-            button(&ui, primary_box(), label, 0, hot(ID_MAIN));
-        }
-        1 => {
-            title(&ui, t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Instalação personalizada", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"), t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que deve ficar instalado. Desmarcar um componente instalado o remove.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."));
-            ui.text(t!("Компоненты", "Components", ja: "コンポーネント", pt: "Componentes", zh: "组件", es: "Componentes", de: "Komponenten", fr: "Composants", tr: "Bileşenler", tw: "元件", ko: "구성 요소"), [X0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            let all_on = chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY;
-            ui.text(if all_on { t!("Снять все", "Select none", ja: "すべて選択解除", pt: "Desmarcar tudo", zh: "全不选", es: "No seleccionar ninguno", de: "Keine auswählen", fr: "Tout désélectionner", tr: "Seçimleri temizle", tw: "全不選", ko: "모두 선택 해제") } else { t!("Выбрать все", "Select all", ja: "すべて選択", pt: "Selecionar tudo", zh: "全选", es: "Seleccionar todo", de: "Alle auswählen", fr: "Tout sélectionner", tr: "Hepsini seç", tw: "全選", ko: "모두 선택") }, all_box(w), 12.5, 600, if hot(ID_ALL) { TEXT } else { ACCENT }, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            if N_EXTRA > 0 {
-                ui.text(t!("Дополнительно", "Extras", ja: "オプション", pt: "Extras", zh: "附加功能", fr: "Options supplémentaires", tr: "Ekstralar", tw: "附加功能"), [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                ui.text(t!("Только по вашему выбору", "Only when you choose", ja: "選択したときのみ", pt: "Somente quando você escolher", zh: "仅在手动选择时", es: "Solo si tú lo eliges", de: "Nur nach Ihrer Wahl", fr: "Uniquement sur demande", tr: "Yalnızca sen seçersen", tw: "僅於手動選取時"), [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0], 12.0, 400, lerp(DIM, BG, 0.3), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            }
-            let (to_rm, to_add) = diff();
-            let gear = gear_box(w);
-            for (k, i) in rows().enumerate() {
-                let p = &PLUGINS[i];
-                let r = row_box(k, w);
-                let mid = (r[1] + r[3]) / 2.0;
-                if hot(ID_CHECK + i) {
-                    ui.shape(r, 0.0, argb(rgb(44, 44, 44), 255));
-                }
-                ui.shape([r[0], r[3] - hair, r[2], r[3]], 0.0, argb(rgb(48, 48, 48), 255));
-                check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], SELECTED[i].load(Relaxed), false);
-                ui.text_in(p.glyph, [X0 + 32.0, mid - 10.0, X0 + 50.0, mid + 10.0], 14.0, 400, tile_color(p.name), DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
-                ui.text(p.name, [NAME_X, r[1], DESC_X - 34.0, r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                if let Some((_, gb)) = gear.filter(|&(gi, _)| gi == i) {
-                    ui.text_in("\u{E713}", gb, 14.0, 400, if hot(ID_GEAR) { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
-                }
-                let installed = INSTALLED[i].load(Relaxed);
-                let status = if to_rm.contains(&i) {
-                    Some((t!("Будет удалён", "Will be removed", ja: "削除されます", pt: "Será removido", zh: "将被移除", es: "Se quitará", de: "Wird entfernt", fr: "Sera supprimé", tr: "Kaldırılacak", tw: "將會移除"), BAD))
-                } else if to_add.contains(&i) {
-                    Some((t!("Будет установлен", "Will be installed", ja: "インストールされます", pt: "Será instalado", zh: "将被安装", es: "Se instalará", de: "Wird installiert", fr: "Sera installé", tr: "Yüklenecek", tw: "將會安裝"), ACCENT))
-                } else if installed {
-                    Some((if p.bulk { t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝") } else { t!("Применён", "Applied", ja: "適用済み", pt: "Aplicado", zh: "已应用", es: "Aplicado", de: "Angewendet", fr: "Appliqué", tr: "Uygulandı", tw: "已套用") }, DIM))
-                } else {
-                    None
-                };
-                let mut right = r[2] - 8.0;
-                if let Some((st, c)) = status {
-                    let sw = ui.width(st, 12.0, 400);
-                    ui.text(st, [right - sw - 2.0, r[1], right, r[3]], 12.0, 400, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-                    right -= sw + 14.0;
-                }
-                let desc = p.desc.get();
-                let short = desc.split(". ").next().unwrap_or(desc).trim_end_matches('.');
-                ui.text(short, [DESC_X, r[1], right, r[3]], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            }
-            // the hovered component's full description, else the status line
-            match hover.filter(|&h| h >= ID_CHECK).map(|h| h - ID_CHECK) {
-                Some(i) => ui.text(PLUGINS[i].desc.get(), [X0, NOTE_Y, X1, FOOT_Y - 8.0], 12.0, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS),
-                None => note(&ui, t!("Наведите на компонент, чтобы прочитать, что он меняет.", "Point at a component to read what it changes.", ja: "コンポーネントにポインターを合わせると、何が変わるかが表示されます。", pt: "Aponte para um componente para ler o que ele altera.", zh: "将指针移到组件上，即可查看它会更改什么。", es: "Pasa el puntero por un componente para leer qué cambia.", de: "Zeigen Sie auf eine Komponente, um zu lesen, was sie ändert.", fr: "Survolez un composant pour voir les modifications qu’il apporte.", tr: "Neyi değiştirdiğini görmek için bileşenin üzerine gel.", tw: "將游標移至元件上方，即可檢視其變更內容。")),
-            }
-            button(&ui, back_box(), t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "上一步", es: "Atrás", de: "Zurück", fr: "Retour", tr: "Geri", tw: "上一步", ko: "뒤로"), 1, hot(ID_BACK));
-            let (label, kind) = match (to_rm.len(), to_add.len()) {
-                (0, 0) if n_inst == 0 => (t!("Ничего не выбрано", "Nothing selected", ja: "未選択", pt: "Nada selecionado", zh: "未选择", es: "No hay nada seleccionado", de: "Nichts ausgewählt", fr: "Aucun composant sélectionné", tr: "Hiçbir şey seçilmedi", tw: "未選取任何項目").to_string(), 3),
-                (0, 0) => (t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트").to_string(), 0),
-                (0, a) => (tf!("Установить ({a})", "Install ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）"), 0),
-                (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）"), 2),
-                (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}"), 0),
-            };
-            button(&ui, primary_box(), &label, kind, hot(ID_MAIN) && kind != 3);
-        }
-        2 => {
-            let all = REMOVING_ALL.get();
-            title(
-                &ui,
-                if all { t!("Удаление WinRust", "Removing WinRust", ja: "WinRust を削除しています", pt: "Removendo a WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust") } else { t!("Установка WinRust", "Installing WinRust", ja: "WinRust をインストールしています", pt: "Instalando a WinRust", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust") },
-                t!("Не закрывайте окно до конца. Экран может мигнуть, пока меняются части Windows.", "Keep the window open until it finishes. The screen may flicker while Windows parts are swapped.", ja: "完了するまでウィンドウを閉じないでください。Windows の部品を入れ替える間、画面がちらつくことがあります。", pt: "Mantenha a janela aberta até terminar. A tela pode piscar enquanto partes do Windows são trocadas.", zh: "完成之前请不要关闭窗口。替换 Windows 部件时屏幕可能会闪烁。", es: "Deja la ventana abierta hasta que termine. La pantalla puede parpadear mientras se cambian partes de Windows.", de: "Lassen Sie das Fenster geöffnet, bis der Vorgang abgeschlossen ist. Der Bildschirm kann flackern, während Windows-Teile ausgetauscht werden.", fr: "Gardez cette fenêtre ouverte jusqu’à la fin. L’écran peut clignoter pendant le remplacement des composants Windows.", tr: "İşlem bitene kadar pencereyi açık tut. Windows bileşenleri değişirken ekran titreyebilir.", tw: "完成前請勿關閉此視窗。替換 Windows 元件時，螢幕可能會閃爍。"),
-            );
-            let steps = STEPS.lock().unwrap().clone();
-            let job = JOB.load(Relaxed);
-            let pos = steps.iter().position(|&(i, _)| i == job);
-            let total = steps.len().max(1);
-            let bar = [X0, 186.0, X1, 194.0];
-            ui.round(bar, 1.0, rgb(58, 58, 58), rgb(58, 58, 58));
-            let (now_text, frac) = if all || pos.is_none() {
-                // no steps to count: a segment sweeps along the track
-                let t = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1400) as f32 / 1400.0;
-                let (a, b) = ((-0.3 + 1.3 * t).max(0.0), (1.3 * t).min(1.0));
-                let bw = bar[2] - bar[0];
-                ui.round([bar[0] + bw * a, bar[1], bar[0] + bw * b, bar[3]], 1.0, ACCENT, ACCENT);
-                (if all { t!("Возвращаются стандартные части Windows…", "Bringing the stock Windows parts back…", ja: "Windows 標準の部品を戻しています…", pt: "Trazendo de volta as partes originais do Windows…", zh: "正在恢复系统自带的 Windows 部件…", es: "Devolviendo las partes originales de Windows…", de: "Die Standardteile von Windows werden wiederhergestellt …", fr: "Restauration des composants Windows d’origine…", tr: "Windows'un kendi bileşenleri geri getiriliyor…", tw: "正在還原 Windows 原廠元件…").to_string() } else { t!("Подготовка и точка восстановления…", "Preparing and making a restore point…", ja: "準備と復元ポイントの作成中…", pt: "Preparando e criando um ponto de restauração…", zh: "正在准备并创建还原点…", es: "Preparando y creando un punto de restauración…", de: "Vorbereitung und Erstellen eines Wiederherstellungspunkts …", fr: "Préparation et création d’un point de restauration…", tr: "Hazırlanıyor ve geri yükleme noktası oluşturuluyor…", tw: "正在準備並建立還原點…").to_string() }, None)
-            } else {
-                let q = pos.unwrap_or(0);
-                let f = (q as f32 + 0.5) / total as f32;
-                ui.round([bar[0], bar[1], bar[0] + (bar[2] - bar[0]) * f, bar[3]], 1.0, ACCENT, ACCENT);
-                let (i, install) = steps[q];
-                let verb = if install { t!("Устанавливается", "Installing", ja: "インストール中", pt: "Instalando", zh: "正在安装", es: "Instalando", de: "Wird installiert", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除") };
-                (format!("{verb}: {}  ({} / {total})", PLUGINS[i].name, q + 1), Some(f))
-            };
-            ui.text(&now_text, [X0, 160.0, X1 - 60.0, 182.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            if let Some(f) = frac {
-                ui.text(&format!("{}%", (f * 100.0) as u32), [X1 - 60.0, 160.0, X1, 182.0], 13.0, 600, ACCENT, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            }
-            for (k, &(i, install)) in steps.iter().enumerate() {
-                let y = 216.0 + k as f32 * 30.0;
-                let (glyph, gc, word) = match pos {
-                    Some(q) if k < q => ("\u{E73E}", ACCENT, if install { t!("Готово", "Done", ja: "完了", pt: "Pronto", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成") } else { t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除") }),
-                    Some(q) if k == q => ("\u{E768}", ACCENT, if install { t!("Установка…", "Installing…", ja: "インストール中…", pt: "Instalando…", zh: "正在安装…", es: "Instalando…", de: "Installation läuft …", fr: "Installation…", tr: "Yükleniyor…", tw: "正在安裝…") } else { t!("Удаление…", "Removing…", ja: "削除中…", pt: "Removendo…", zh: "正在移除…", es: "Quitando…", de: "Wird entfernt …", fr: "Suppression…", tr: "Kaldırılıyor…", tw: "正在移除…") }),
-                    _ => ("\u{E915}", rgb(90, 90, 90), t!("В очереди", "Queued", ja: "待機中", pt: "Na fila", zh: "已排队", es: "En cola", de: "In der Warteschlange", fr: "En attente", tr: "Sırada", tw: "已排入佇列")),
-                };
-                ui.text_in(glyph, [X0, y, X0 + 18.0, y + 24.0], 11.0, 700, gc, DT_LEFT | DT_SINGLELINE | DT_VCENTER, icons);
-                ui.text(PLUGINS[i].name, [X0 + 26.0, y, X0 + 260.0, y + 24.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                ui.text(word, [X0 + 260.0, y, X1, y + 24.0], 12.5, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            }
-            let _ = n;
-        }
-        _ => {
-            let (msg, ok) = MSG.lock().unwrap().clone();
-            let all = REMOVING_ALL.get();
-            let results = RESULTS.lock().unwrap().clone();
-            let c = [X0, 92.0, X0 + 44.0, 136.0];
-            let col = if ok { ACCENT } else { BAD };
-            ui.round(c, 22.0, col, col);
-            ui.text_in(if ok { "\u{E73E}" } else { "\u{E711}" }, c, 18.0, 700, ON_ACCENT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
-            let head = match (ok, all) {
-                (true, true) => t!("WinRust удалён", "WinRust has been removed", ja: "WinRust を削除しました", pt: "A WinRust foi removida", zh: "WinRust 已移除", es: "WinRust se ha quitado", de: "WinRust wurde entfernt", fr: "WinRust a été désinstallé", tr: "WinRust kaldırıldı", tw: "WinRust 已移除"),
-                (true, false) => t!("Установка WinRust завершена", "WinRust setup has finished", ja: "WinRust のセットアップが完了しました", pt: "A instalação da WinRust terminou", zh: "WinRust 安装已完成", es: "La instalación de WinRust ha terminado", de: "Das WinRust-Setup ist abgeschlossen", fr: "L’installation de WinRust est terminée", tr: "WinRust kurulumu tamamlandı", tw: "WinRust 安裝已完成"),
-                (false, _) => t!("Готово, но не всё получилось", "Finished, but not everything worked", ja: "完了しましたが、一部失敗しました", pt: "Concluído, mas nem tudo funcionou", zh: "已完成，但有部分失败", es: "Terminó, pero no todo funcionó", de: "Abgeschlossen, aber nicht alles hat funktioniert", fr: "Terminé, mais certaines opérations ont échoué", tr: "Bitti ama bazı şeyler yolunda gitmedi", tw: "已完成，但部分項目發生問題"),
-            };
-            ui.text(head, [c[2] + 16.0, 92.0, X1, 118.0], 21.0, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            let sub = if !ok {
-                t!("Ошибка указана ниже. Остальное установлено; можно вернуться к параметрам и повторить.", "The error is shown below. The rest is installed; go back to the options to try again.", ja: "エラーは下に表示されています。それ以外はインストール済みです。オプションに戻って再試行できます。", pt: "O erro aparece abaixo. O resto foi instalado; volte às opções para tentar de novo.", zh: "错误显示在下方。其余部分已安装；可以返回选项重试。", es: "El error se muestra abajo. El resto está instalado; vuelve a las opciones para intentarlo de nuevo.", de: "Der Fehler wird unten angezeigt. Der Rest ist installiert; gehen Sie zurück zu den Optionen, um es erneut zu versuchen.", fr: "L’erreur est indiquée ci-dessous. Le reste est installé ; revenez aux options pour réessayer.", tr: "Hata aşağıda. Diğerleri yüklendi; yeniden denemek için seçeneklere dön.", tw: "錯誤訊息顯示於下方。其餘項目已安裝；您可返回選項畫面重試。")
-            } else if all {
-                t!("Вернулись поиск Windows, стандартный диспетчер задач, панель задач и Проводник.", "Windows Search, the stock Task Manager, the taskbar and Explorer are back.", ja: "Windows 検索、標準のタスク マネージャー、タスクバー、エクスプローラーが戻りました。", pt: "A Pesquisa do Windows, o Gerenciador de Tarefas padrão, a barra de tarefas e o Explorer voltaram.", zh: "Windows 搜索、系统任务管理器、任务栏和资源管理器都已恢复。", es: "Volvieron la Búsqueda de Windows, el Administrador de tareas original, la barra de tareas y el Explorador.", de: "Die Windows-Suche, der Standard-Task-Manager, die Taskleiste und der Explorer sind wieder da.", fr: "La recherche Windows, le Gestionnaire des tâches, la barre des tâches et l’Explorateur sont restaurés.", tr: "Windows Arama, eski Görev Yöneticisi, görev çubuğu ve Explorer geri geldi.", tw: "Windows Search、系統工作管理員、工作列與檔案總管皆已還原。")
-            } else {
-                t!("Компоненты уже работают. Перезагрузка не обязательна.", "The components are already running. No restart is needed.", ja: "コンポーネントはすでに動作しています。再起動は不要です。", pt: "Os componentes já estão funcionando. Não é preciso reiniciar.", zh: "组件已在运行，无需重启。", es: "Los componentes ya están en marcha. No hace falta reiniciar.", de: "Die Komponenten laufen bereits. Ein Neustart ist nicht nötig.", fr: "Les composants sont déjà actifs. Aucun redémarrage n’est nécessaire.", tr: "Bileşenler çalışıyor. Yeniden başlatmana gerek yok.", tw: "元件已在執行中，無須重新啟動。")
-            };
-            ui.text(sub, [c[2] + 16.0, 118.0, X1, 138.0], 12.5, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            if !results.is_empty() {
-                ui.text(t!("Компонент", "Component", ja: "コンポーネント", pt: "Componente", zh: "组件", es: "Componente", de: "Komponente", fr: "Composant", tr: "Bileşen", tw: "元件"), [X0, 166.0, X0 + 260.0, 188.0], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                ui.text(t!("Состояние", "Status", ja: "状態", pt: "Status", zh: "状态", es: "Estado", fr: "État", tr: "Durum", tw: "狀態"), [X0 + 260.0, 166.0, X1, 188.0], 12.0, 700, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-                ui.shape([X0, 190.0, X1, 190.0 + hair], 0.0, argb(BORDER, 255));
-            }
-            for (k, (i, install, err)) in results.iter().enumerate() {
-                let y = 196.0 + k as f32 * 28.0;
-                if y + 26.0 > NOTE_Y {
-                    break;
-                }
-                ui.text(PLUGINS[*i].name, [X0, y, X0 + 260.0, y + 26.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                let (word, c) = match err {
-                    Some(_) => (t!("Ошибка", "Failed", ja: "失敗", pt: "Falhou", zh: "失败", es: "Falló", de: "Fehlgeschlagen", fr: "Échec", tr: "Başarısız", tw: "失敗"), BAD),
-                    None if *install => (t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝"), ACCENT),
-                    None => (t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除"), DIM),
-                };
-                ui.text(word, [X0 + 260.0, y, X1, y + 26.0], 13.0, 600, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            }
-            ui.text(&msg, [X0, NOTE_Y, X1, FOOT_Y - 8.0], 12.0, 400, if ok { DIM } else { BAD }, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
-            button(&ui, back_box(), t!("К параметрам", "Options", ja: "オプション", pt: "Opções", zh: "选项", es: "Opciones", de: "Zu den Optionen", tr: "Seçenekler", tw: "選項"), 1, hot(ID_BACK));
-            button(&ui, primary_box(), t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭", es: "Cerrar", de: "Schließen", fr: "Fermer", tr: "Kapat", tw: "關閉"), 0, hot(ID_MAIN));
-        }
+    ui.shape([SIDE_W, FOOT_Y, WIN_W, FOOT_Y + 1.0 / s], 0.0, argb(border(), 255));
+    foot(&ui, page);
+    steps(&ui, page);
+    let cap = ui.px(CAP);
+    if winrust_common::frame::buttons_in(mem, hwnd, cw, cap, bg(), look().0, look().1) {
+        motion::BUSY.set(true);
     }
 
-    // confirmation dialog over the dimmed window
-    let dialog = DIALOG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.text.clone(), d.ok.clone(), d.danger)));
-    if let Some((title, text, ok_label, danger)) = dialog {
-        ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
-        let (d, cancel, okb) = dialog_boxes(w);
-        ui.round(d, 4.0, PANEL, BORDER);
-        ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(if danger { BAD } else { ACCENT }, 255));
-        ui.text(&title, [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        ui.text(&text, [d[0] + 24.0, d[1] + 60.0, d[2] - 24.0, cancel[1] - 14.0], 12.5, 400, DIM, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
-        button(&ui, cancel, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消"), 1, hot(ID_CANCEL));
-        button(&ui, okb, &ok_label, if danger { 2 } else { 0 }, hot(ID_OK));
-    }
-
-    // settings panel of a plugin (topbar: OneDrive switch, which shell)
-    if let Some(i) = SETTINGS.get() {
-        ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
-        let (d, _, closeb) = dialog_boxes(w);
-        ui.round(d, 4.0, PANEL, BORDER);
-        ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(ACCENT, 255));
-        ui.text(&tf!("Настройки {}", "{} settings", ja: "{} の設定", pt: "Configurações de {}", zh: "{} 设置", es: "Configuración de {}", de: "{}-Einstellungen", fr: "Paramètres de {}", tr: "{} ayarları", tw: "{} 設定", PLUGINS[i].name), [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 128.0];
-        let inner = rgb(56, 56, 56);
-        ui.round(group, 3.0, inner, inner);
-        ui.shape([group[0] + 16.0, group[1] + 64.0, group[2], group[1] + 64.0 + hair], 0.0, argb(rgb(72, 72, 74), 255));
-        let rows = [
-            (t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作"), od_hidden(), switch_box(w)),
-            (t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Substituir o Explorer", zh: "替换资源管理器", es: "Reemplazar el Explorador", de: "Explorer ersetzen", fr: "Remplacer l’Explorateur", tr: "Explorer'ın yerini al", tw: "替換檔案總管"), t!("Оболочкой становится rust-explorer", "rust-explorer becomes the shell", ja: "rust-explorer がシェルになります", pt: "O rust-explorer passa a ser o shell", zh: "rust-explorer 将成为外壳", es: "rust-explorer pasa a ser el shell", de: "rust-explorer wird zur Shell", fr: "rust-explorer devient l’environnement de bureau", tr: "rust-explorer sistem kabuğu olur", tw: "rust-explorer 將成為系統殼層"), explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed)), shell_switch_box(w)),
-        ];
-        for (k, (name, note, on, sw)) in rows.into_iter().enumerate() {
-            let t = group[1] + k as f32 * 64.0;
-            ui.text(name, [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0], 14.0, 500, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            ui.text(note, [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            switch(&ui, sw, on, false);
+    let open = DIALOG.with_borrow(|d| d.is_some()) || SETTINGS.get().is_some();
+    if open {
+        // over the dimmed window; what lies under it no longer answers
+        HITS.with_borrow_mut(|h| h.clear());
+        let t = motion::progress(OVER_AT.get(), 0.0, motion::MEDIUM);
+        let before = (t < 1.0).then(|| shot(mem, &rc));
+        ui.shape([0.0, 0.0, WIN_W + 1.0, WIN_H + 1.0], 0.0, argb(0, 130));
+        over(&ui, 8.0 * (1.0 - motion::enter(t)));
+        if let Some(p) = before {
+            motion::BUSY.set(true);
+            AlphaBlend(mem, 0, 0, cw, ch, p.0, 0, 0, cw, ch, fade(1.0 - motion::enter(t)));
+            drop_shot(p);
         }
-        button(&ui, closeb, t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成"), 0, hot(ID_CANCEL));
     }
 
     GdipDeleteGraphics(g);
@@ -708,6 +439,355 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+    if motion::BUSY.get() {
+        motion::frame(hwnd, FRAME);
+    }
+}
+
+/// The left side: the name, the four steps, the language.
+unsafe fn steps(ui: &Ui, page: u8) {
+    let r = rail();
+    let icons = winrust_common::style::icon_face();
+    ui.shape([-1.0, -1.0, SIDE_W, WIN_H + 1.0], 0.0, argb(r.bg, 255));
+    landscape(ui.dc, ui.g, SIDE_W, WIN_H, ui.s, r.bg, light());
+    logo(ui.g, "", ui.px(26.0), ui.px(26.0), ui.px(36.0));
+    ui.text("WinRust", [76.0, 24.0, SIDE_W - 8.0, 64.0], 19.0, 600, r.text, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    let names = [
+        t!("Параметры", "Options", ja: "オプション", pt: "Como instalar", zh: "选项", es: "Opciones", de: "Optionen", tr: "Seçenekler", tw: "選項", ko: "옵션"),
+        t!("Компоненты", "Components", ja: "コンポーネント", pt: "Programas", zh: "组件", es: "Componentes", de: "Komponenten", fr: "Composants", tr: "Bileşenler", tw: "元件", ko: "구성 요소"),
+        t!("Установка", "Installing", ja: "インストール", pt: "Instalação", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중"),
+        t!("Готово", "Finish", ja: "完了", pt: "Pronto", zh: "完成", es: "Finalizar", de: "Fertig", fr: "Terminé", tr: "Bitti", tw: "完成", ko: "완료"),
+    ];
+    let row = |k: f32| 92.0 + k * 44.0;
+    let mut mark = STEP_Y.get();
+    let y = mark.to(row(page as f32), motion::MEDIUM);
+    STEP_Y.set(mark);
+    ui.shape([12.0, y, SIDE_W - 12.0, y + 44.0], 6.0, argb(r.hover, 255));
+    for (k, text) in names.iter().enumerate() {
+        let y = row(k as f32);
+        let cur = k as u8 == page;
+        let on = motion::level(900 + k as i32, k as u8 <= page);
+        let c = [24.0, y + 10.0, 48.0, y + 34.0];
+        let f = lerp(look().1.track, accent(), on);
+        ui.round(c, 12.0, f, f);
+        ui.text(&(k + 1).to_string(), c, 14.0, 600, lerp(ink(), on_accent(), on), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        ui.text(text, [60.0, y, SIDE_W - 16.0, y + 44.0], 15.0, if cur { 600 } else { 400 }, if cur { r.text } else { r.dim }, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    let fg = if light() { ink() } else { rgb(255, 255, 255) };
+    let ver = tf!("Версия {}", "Version {}", ja: "バージョン {}", pt: "Versão {}", zh: "版本 {}", es: "Versión {}", tr: "Sürüm {}", tw: "版本 {}", ko: "버전 {}", env!("CARGO_PKG_VERSION"));
+    let lb = lang_box();
+    let k = lit(ID_LANG).max(if LANG_OPEN.get().is_some() { 1.0 } else { 0.0 });
+    ui.shape(lb, 6.0, argb(fg, (34.0 * k) as u8));
+    ui.text(&ver, [24.0, lb[1], 130.0, lb[3]], 14.0, 400, fg, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    ui.text(i18n::lang().name(), [120.0, lb[1], lb[2] - 28.0, lb[3]], 14.0, 400, fg, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    ui.text_in(if LANG_OPEN.get().is_some() { "\u{E70D}" } else { "\u{E70E}" }, [lb[2] - 24.0, lb[1], lb[2] - 12.0, lb[3]], 10.0, 400, fg, DT_CENTER | DT_SINGLELINE | DT_VCENTER, icons);
+    if !BUSY.load(Relaxed) { put_hit(ID_LANG, lb); }
+}
+
+/// The page's buttons.
+unsafe fn foot(ui: &Ui, page: u8) {
+    let right = WIN_W - 24.0;
+    let n_inst = rows().filter(|&i| INSTALLED[i].load(Relaxed)).count();
+    match page {
+        0 => {
+            if n_inst == 0 {
+                link(ui, ID_TRY, t!("Попробовать 15 минут без установки", "Try for 15 minutes without installing", ja: "インストールせずに 15 分間試す", pt: "Testar por 15 minutos", zh: "免安装试用 15 分钟", es: "Probar 15 minutos sin instalar", de: "15 Minuten ohne Installation testen", fr: "Essayer pendant 15 minutes sans installer", tr: "Yüklemeden 15 dakika dene", tw: "免安裝試用 15 分鐘", ko: "설치 없이 15분 동안 사용해 보기"), ink());
+            } else {
+                link(ui, ID_ROLLBACK, t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover o WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거"), bad());
+            }
+            let mode = INSTALL_MODE.get();
+            let update = if mode == ID_SAFE { safe_steps().1 } else { express_adds().is_empty() && n_inst > 0 };
+            let text = if mode == ID_CUSTOM {
+                t!("Далее", "Next", ja: "次へ", pt: "Escolher", zh: "下一步", es: "Siguiente", de: "Weiter", fr: "Suivant", tr: "İleri", tw: "下一步", ko: "다음")
+            } else if update {
+                t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트")
+            } else {
+                t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치")
+            };
+            button(ui, ID_MAIN, right, BTN_Y, text, 0);
+        }
+        1 => {
+            let (to_rm, to_add) = diff();
+            let (text, kind) = match (to_rm.len(), to_add.len()) {
+                (0, 0) if n_inst == 0 => (t!("Ничего не выбрано", "Nothing selected", ja: "未選択", pt: "Nada marcado", zh: "未选择", es: "No hay nada seleccionado", de: "Nichts ausgewählt", fr: "Aucun composant sélectionné", tr: "Hiçbir şey seçilmedi", tw: "未選取任何項目").to_string(), 3),
+                (0, 0) => (t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트").to_string(), 0),
+                (0, 1) => (tf!("Установить: {}", "Install {} program", ja: "インストール ({})", pt: "Instalar {} programa", zh: "安装（{}）", es: "Instalar {} programa", de: "{} Programm installieren", fr: "Installer {} programme", tr: "{} program yükle", tw: "安裝（{}）", 1), 0),
+                (0, a) => (tf!("Установить: {}", "Install {} programs", ja: "インストール ({})", pt: "Instalar {} programas", zh: "安装（{}）", es: "Instalar {} programas", de: "{} Programme installieren", fr: "Installer {} programmes", tr: "{} program yükle", tw: "安裝（{}）", a), 0),
+                (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）"), 2),
+                (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}"), 0),
+            };
+            let x = button(ui, ID_MAIN, right, BTN_Y, &text, kind);
+            button(ui, ID_BACK, x, BTN_Y, t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "上一步", es: "Atrás", de: "Zurück", fr: "Retour", tr: "Geri", tw: "上一步", ko: "뒤로"), 1);
+        }
+        2 => {
+            let text = if REMOVING_ALL.get() { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除") } else { t!("Установка", "Installing", ja: "インストール", pt: "Instalando", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중") };
+            button(ui, ID_MAIN, right, BTN_Y, text, 3);
+        }
+        _ => {
+            let x = button(ui, ID_MAIN, right, BTN_Y, t!("Закрыть", "Close", ja: "閉じる", pt: "Fechar", zh: "关闭", es: "Cerrar", de: "Schließen", fr: "Fermer", tr: "Kapat", tw: "關閉"), 0);
+            button(ui, ID_BACK, x, BTN_Y, t!("В начало", "Start over", ja: "最初に戻る", pt: "Voltar ao início", zh: "返回开始", es: "Volver al inicio", de: "Zum Anfang", fr: "Retour au début", tr: "Başa dön", tw: "回到開始"), 1);
+        }
+    }
+}
+
+unsafe fn page_of(ui: &Ui, page: u8, hwnd: HWND) {
+    let icons = winrust_common::style::icon_face();
+    let hair = 1.0 / ui.s;
+    let n_inst = rows().filter(|&i| INSTALLED[i].load(Relaxed)).count();
+    match page {
+        0 => {
+            let sub = if n_inst == 0 {
+                t!("Передумать можно в любой момент: удаление WinRust вернёт всё как было в Windows.", "You can change your mind later: removing WinRust brings everything of Windows back.", pt: "Dá para mudar de ideia depois: remover o WinRust traz de volta tudo do Windows.", es: "Puedes cambiar de idea después: quitar WinRust devuelve todo lo de Windows.", de: "Sie können es sich später anders überlegen: Beim Entfernen von WinRust kommt alles von Windows zurück.", fr: "Vous pourrez changer d’avis : désinstaller WinRust rétablit tout Windows.").to_string()
+            } else {
+                tf!("Установлено компонентов: {}. Выберите, что сделать.", "{} components installed. Choose what to do.", ja: "インストール済みのコンポーネント: {} 個。操作を選んでください。", pt: "{} programas instalados. Escolha o que fazer.", zh: "已安装 {} 个组件。请选择要执行的操作。", es: "{} componentes instalados. Elige qué hacer.", de: "{} Komponenten installiert. Wählen Sie, was Sie tun möchten.", fr: "{} composants installés. Choisissez l’action à effectuer.", tr: "{} bileşen yüklü. Şimdi ne yapalım?", tw: "已安裝 {} 個元件。請選擇要執行的動作。", n_inst)
+            };
+            title(ui, 50.0, t!("Параметры установки", "Installation options", ja: "インストール オプション", pt: "Como você quer instalar?", zh: "安装选项", es: "Opciones de instalación", de: "Installationsoptionen", fr: "Options d’installation", tr: "Kurulum seçenekleri", tw: "安裝選項", ko: "설치 옵션"), &sub);
+            let adds = express_adds();
+            let express = if adds.is_empty() {
+                t!("Всё рекомендуемое уже стоит: установленные компоненты обновятся из этой версии, настройки сохранятся.", "Everything recommended is already there: the installed components are updated from this version, settings are kept.", ja: "推奨コンポーネントはすべてインストール済みです。インストール済みのものをこのバージョンで更新し、設定は保持されます。", pt: "Tudo o que é recomendado já está aqui. Os programas instalados são atualizados e as configurações ficam.", zh: "推荐的组件都已安装：将用此版本更新已安装的组件，设置会保留。", es: "Ya está todo lo recomendado: los componentes instalados se actualizan desde esta versión y la configuración se conserva.", de: "Alles Empfohlene ist bereits vorhanden: Die installierten Komponenten werden mit dieser Version aktualisiert, die Einstellungen bleiben erhalten.", fr: "Tout ce qui est recommandé est déjà installé : les composants seront mis à jour avec cette version, sans modifier vos réglages.", tr: "Önerilenlerin hepsi zaten yüklü: bileşenler bu sürümden güncellenecek, ayarların korunacak.", tw: "所有建議的元件均已安裝：將使用此版本更新已安裝的元件，並保留設定。").to_string()
+            } else {
+                tf!("Установит: {}. Проводник и очистка Windows не трогаются, ничего не удаляется.", "Installs {}. Explorer and the Windows clean-up are left alone, nothing is removed.", ja: "インストールするもの: {}。エクスプローラーと Windows のクリーンアップには触れず、何も削除しません。", pt: "{}. O Explorador do Windows continua e nada é removido.", zh: "将安装：{}。不动资源管理器和 Windows 清理，也不会删除任何东西。", es: "Instala {}. No toca el Explorador ni la limpieza de Windows, y no quita nada.", de: "Installiert {}. Der Explorer und die Windows-Bereinigung bleiben unangetastet, nichts wird entfernt.", fr: "Installe {}. L’Explorateur et le nettoyage de Windows restent inchangés ; rien n’est supprimé.", tr: "{} yüklenir. Explorer ve Windows temizliği olduğu gibi kalır; hiçbir şey kaldırılmaz.", tw: "將安裝：{}。不會變更檔案總管與 Windows 清理項目，也不會移除任何內容。", names(&adds))
+            };
+            let cards = [
+                (t!("Экспресс (рекомендуется)", "Express (recommended)", ja: "高速 (推奨)", pt: "Recomendada", zh: "快速（推荐）", es: "Rápida (recomendada)", de: "Express (empfohlen)", fr: "Express (recommandé)", tr: "Hızlı (önerilen)", tw: "快速（建議）", ko: "빠른 설치(권장)"), express),
+                (t!("Выборочная установка (для опытных)", "Custom (advanced)", ja: "カスタム (上級者向け)", pt: "Escolher programas", zh: "自定义（高级）", es: "Personalizada (avanzada)", de: "Benutzerdefiniert (für Fortgeschrittene)", fr: "Personnalisée (avancé)", tr: "Özel (gelişmiş)", tw: "自訂（進階）", ko: "사용자 지정(고급)"), t!("Выберите компоненты сами: в том числе замену Проводника, очистку Windows и удаление того, что уже стоит.", "Pick the components yourself, including the Explorer replacement, the Windows clean-up and removing what is installed.", ja: "コンポーネントを自分で選びます。エクスプローラーの置き換え、Windows のクリーンアップ、インストール済みのものの削除も含みます。", pt: "Você marca um por um, inclusive o Explorador e a limpeza do Windows. Também serve para remover.", zh: "自己挑选组件，包括替换资源管理器、清理 Windows 以及移除已安装的组件。", es: "Elige tú los componentes, incluidos el reemplazo del Explorador, la limpieza de Windows y quitar lo instalado.", de: "Wählen Sie die Komponenten selbst aus, einschließlich Explorer-Ersatz, Windows-Bereinigung und Entfernen des Installierten.", fr: "Choisissez vous-même les composants, notamment le remplacement de l’Explorateur, le nettoyage de Windows et la suppression des composants installés.", tr: "Explorer'ın yerini almayı, Windows temizliğini ve kurulu bileşenleri kaldırmayı da içeren seçenekleri kendin seç.", tw: "自行挑選元件，包含替換檔案總管、Windows 清理以及移除已安裝的項目。", ko: "탐색기 교체, Windows 정리, 기존 구성 요소 제거를 포함해 설치할 항목을 직접 선택합니다.").to_string()),
+                (
+                    t!("Только отдельные программы", "Stand-alone programs only", pt: "Só os programas avulsos", es: "Solo los programas sueltos", de: "Nur eigenständige Programme", fr: "Programmes autonomes seulement"),
+                    if ready().any(|i| INSTALLED[i].load(Relaxed) && matches!(PLUGINS[i].name, "rust-search" | "rtaskmgr-win32" | RUST_EXPLORER)) {
+                        t!("Параметры, Карта диска и Фотографии. Уже установленные замены останутся.", "Settings, Disk Map and Photos. Replacements that are already there stay.", pt: "Configurações, Mapa do Disco e Fotos. O que já foi trocado continua instalado.", es: "Configuración, Mapa del disco y Fotos. Lo que ya se cambió sigue instalado.", de: "Einstellungen, Datenträgerkarte und Fotos. Bereits Ersetztes bleibt installiert.", fr: "Paramètres, Carte du disque et Photos. Les remplacements déjà installés restent.")
+                    } else {
+                        t!("Параметры, Карта диска и Фотографии. В Windows ничего не заменяется.", "Settings, Disk Map and Photos. Nothing of Windows is replaced.", pt: "Configurações, Mapa do Disco e Fotos. Nada do Windows é trocado.", es: "Configuración, Mapa del disco y Fotos. No se cambia nada de Windows.", de: "Einstellungen, Datenträgerkarte und Fotos. Nichts von Windows wird ersetzt.", fr: "Paramètres, Carte du disque et Photos. Rien de Windows n’est remplacé.")
+                    }.to_string(),
+                ),
+            ];
+            for (k, (&id, (head, text))) in MODE_CARDS.iter().zip(&cards).enumerate() {
+                let t = TOP + k as f32 * 102.0;
+                let b = [X0, t, X1, t + 92.0];
+                let on = motion::level(1000 + id as i32, INSTALL_MODE.get() == id);
+                let fill = lerp(panel(), look().0.active, lit(id));
+                if on > 0.0 {
+                    ui.shape(b, 8.0, argb(lerp(fill, accent(), on), 255));
+                    let i = 2.0 * on;
+                    ui.shape([b[0] + i, b[1] + i, b[2] - i, b[3] - i], 8.0 - i, argb(lerp(fill, bg(), on), 255));
+                } else {
+                    ui.shape(b, 8.0, argb(fill, 255));
+                }
+                radio(ui, b[0] + 26.0, b[1] + 27.0, on, lerp(fill, bg(), on));
+                ui.text(head, [b[0] + 52.0, b[1] + 14.0, b[2] - 16.0, b[1] + 38.0], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                ui.text(text, [b[0] + 52.0, b[1] + 39.0, b[2] - 16.0, b[3] - 8.0], 14.0, 400, dim_ink(), DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+                put_hit(id, b);
+            }
+            let admin = winrust_common::proc::elevated();
+            let checks = [
+                (admin, if admin { t!("Права администратора есть", "Running as administrator", ja: "管理者として実行中", pt: "Aberto como administrador", zh: "正以管理员身份运行", es: "Ejecutándose como administrador", de: "Als Administrator ausgeführt", fr: "Exécution en tant qu’administrateur", tr: "Yönetici olarak çalışıyor", tw: "正以系統管理員身分執行", ko: "관리자 권한으로 실행 중") } else { t!("Нет прав администратора: запустите от имени администратора", "Not an administrator: run the installer as administrator", ja: "管理者ではありません: 管理者として実行してください", pt: "Sem permissão de administrador: abra o instalador como administrador", zh: "没有管理员权限：请以管理员身份运行", es: "Sin permisos de administrador: ejecuta el instalador como administrador", de: "Kein Administrator: Starten Sie das Setup als Administrator", fr: "Vous n’êtes pas administrateur : relancez l’installeur en tant qu’administrateur", tr: "Yönetici izni yok: kurucuyu yönetici olarak aç", tw: "沒有系統管理員權限：請以系統管理員身分執行安裝程式", ko: "관리자 권한이 없습니다. 설치 프로그램을 관리자 권한으로 실행하세요.") }),
+                (true, t!("Точка восстановления создаётся, если включена защита системы", "A restore point is made if System Protection is on", ja: "システムの保護が有効なら復元ポイントを作成します", pt: "O Windows cria um ponto de restauração antes, se a Proteção do Sistema estiver ligada", zh: "如果已开启系统保护，将创建还原点", es: "Se crea un punto de restauración si la Protección del sistema está activada", de: "Ein Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist", fr: "Un point de restauration sera créé si la protection du système est activée", tr: "Sistem Koruması açıksa geri yükleme noktası oluşturulur", tw: "如果已開啟系統保護，將會建立還原點", ko: "시스템 보호가 켜져 있으면 복원 지점을 만듭니다.")),
+            ];
+            for (k, (ok, text)) in checks.iter().enumerate() {
+                let y = TOP + 320.0 + k as f32 * 26.0;
+                ui.text_in(if *ok { "\u{E73E}" } else { "\u{E711}" }, [X0, y, X0 + 16.0, y + 22.0], 13.0, 400, if *ok { good() } else { bad() }, DT_CENTER | DT_SINGLELINE | DT_VCENTER, icons);
+                ui.text(text, [X0 + 26.0, y, X1 + 16.0, y + 22.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            }
+            note(ui, "");
+        }
+        1 => {
+            title(ui, 50.0, t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Quais programas?", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"), t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que você quer usar. Desmarcar um que já está instalado remove o programa.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."));
+            let all_on = chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY;
+            let text = if all_on { t!("Снять все", "Select none", ja: "すべて選択解除", pt: "Desmarcar todos", zh: "全不选", es: "No seleccionar ninguno", de: "Keine auswählen", fr: "Tout désélectionner", tr: "Seçimleri temizle", tw: "全不選", ko: "모두 선택 해제") } else { t!("Выбрать все", "Select all", ja: "すべて選択", pt: "Marcar todos", zh: "全选", es: "Seleccionar todo", de: "Alle auswählen", fr: "Tout sélectionner", tr: "Hepsini seç", tw: "全選", ko: "모두 선택") };
+            let ab = [X1 - ui.width(text, 14.0, 600) - 12.0, 48.0, X1 + 12.0, 78.0];
+            let f = lerp(bg(), panel(), lit(ID_ALL));
+            ui.round(ab, 6.0, f, f);
+            ui.text(text, ab, 14.0, 600, ink(), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            put_hit(ID_ALL, ab);
+            if N_EXTRA > 0 {
+                ui.shape([X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + hair], 0.0, argb(border(), 255));
+                ui.text(t!("Только по вашему выбору", "Only when you choose", ja: "選択したときのみ", pt: "Só se você quiser", zh: "仅在手动选择时", es: "Solo si tú lo eliges", de: "Nur nach Ihrer Wahl", fr: "Uniquement sur demande", tr: "Yalnızca sen seçersen", tw: "僅於手動選取時"), [X0, EXTRA_SEC_Y + 7.0, X1, EXTRA_TOP], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            }
+            let (to_rm, _) = diff();
+            for (k, i) in rows().enumerate() {
+                let (p, r) = (&PLUGINS[i], row_box(k));
+                let back = lerp(bg(), panel(), lit(ID_CHECK + i));
+                ui.round(r, 6.0, back, back);
+                put_hit(ID_CHECK + i, r);
+                who(ui, i, r[1], ROW_H);
+                let (text, c) = if to_rm.contains(&i) { (t!("Будет удалён", "Will be removed", ja: "削除されます", pt: "Será removido", zh: "将被移除", es: "Se quitará", de: "Wird entfernt", fr: "Sera supprimé", tr: "Kaldırılacak", tw: "將會移除"), bad()) } else { (what(p.name), dim_ink()) };
+                ui.text(text, [X0 + 234.0, r[1], X1 - 32.0, r[3]], 14.0, 400, c, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                let y = r[1] + (ROW_H - 20.0) / 2.0;
+                check(ui, [X1 - 20.0, y, X1, y + 20.0], motion::level(1100 + i as i32, SELECTED[i].load(Relaxed)), back);
+                if p.settings {
+                    let gb = [X0 + 196.0, r[1] + 6.0, X0 + 224.0, r[3] - 6.0];
+                    let f = lerp(back, look().0.active, lit(ID_GEAR));
+                    ui.round(gb, 6.0, f, f);
+                    ui.text_in("\u{E713}", gb, 14.0, 400, ink(), DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
+                    put_hit(ID_GEAR, gb);
+                }
+            }
+            // the hovered program's full description, else the status line
+            match HOVER.get().filter(|&h| h >= ID_CHECK).map(|h| h - ID_CHECK) {
+                Some(i) => ui.text(PLUGINS[i].desc.get(), [X0, NOTE_Y, X1, FOOT_Y - 6.0], 14.0, 400, dim_ink(), DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS),
+                None => note(ui, ""),
+            }
+        }
+        2 => working(ui),
+        _ => done(ui, hwnd),
+    }
+}
+
+unsafe fn working(ui: &Ui) {
+    let icons = winrust_common::style::icon_face();
+    let all = REMOVING_ALL.get();
+    title(
+        ui,
+        50.0,
+        if all { t!("Удаление WinRust", "Removing WinRust", ja: "WinRust を削除しています", pt: "Removendo o WinRust", zh: "正在移除 WinRust", es: "Quitando WinRust", de: "WinRust wird entfernt", fr: "Désinstallation de WinRust", tr: "WinRust kaldırılıyor", tw: "正在移除 WinRust") } else { t!("Установка WinRust", "Installing WinRust", ja: "WinRust をインストールしています", pt: "Instalando", zh: "正在安装 WinRust", es: "Instalando WinRust", de: "WinRust wird installiert", fr: "Installation de WinRust", tr: "WinRust yükleniyor", tw: "正在安裝 WinRust") },
+        t!("Не закрывайте окно до конца. Экран может мигнуть, пока меняются части Windows.", "Keep the window open until it finishes. The screen may flicker while Windows parts are swapped.", ja: "完了するまでウィンドウを閉じないでください。Windows の部品を入れ替える間、画面がちらつくことがあります。", pt: "Deixe esta janela aberta. A tela pode piscar enquanto partes do Windows são trocadas.", zh: "完成之前请不要关闭窗口。替换 Windows 部件时屏幕可能会闪烁。", es: "Deja la ventana abierta hasta que termine. La pantalla puede parpadear mientras se cambian partes de Windows.", de: "Lassen Sie das Fenster geöffnet, bis der Vorgang abgeschlossen ist. Der Bildschirm kann flackern, während Windows-Teile ausgetauscht werden.", fr: "Gardez cette fenêtre ouverte jusqu’à la fin. L’écran peut clignoter pendant le remplacement des composants Windows.", tr: "İşlem bitene kadar pencereyi açık tut. Windows bileşenleri değişirken ekran titreyebilir.", tw: "完成前請勿關閉此視窗。替換 Windows 元件時，螢幕可能會閃爍。"),
+    );
+    let steps = STEPS.lock().unwrap().clone();
+    let pos = steps.iter().position(|&(i, _)| i == JOB.load(Relaxed));
+    let bar = [X0, TOP + 28.0, X1, TOP + 34.0];
+    let track = look().1.track;
+    ui.round(bar, 3.0, track, track);
+    let w = bar[2] - bar[0];
+    let line = [X0, TOP, X1, TOP + 22.0];
+    match pos.filter(|_| !all) {
+        // no steps to count: a segment sweeps along the track
+        None => {
+            let t = if motion::enabled() { motion::BUSY.set(true); (motion::now() % 1400) as f32 / 1400.0 } else { 0.5 };
+            let (a, b) = ((-0.3 + 1.3 * t).max(0.0), (1.3 * t).min(1.0));
+            ui.round([bar[0] + w * a, bar[1], bar[0] + w * b, bar[3]], 3.0, accent(), accent());
+            ui.text(if all { t!("Возвращаются стандартные части Windows…", "Bringing the stock Windows parts back…", ja: "Windows 標準の部品を戻しています…", pt: "Trazendo de volta as partes do Windows…", zh: "正在恢复系统自带的 Windows 部件…", es: "Devolviendo las partes originales de Windows…", de: "Die Standardteile von Windows werden wiederhergestellt …", fr: "Restauration des composants Windows d’origine…", tr: "Windows'un kendi bileşenleri geri getiriliyor…", tw: "正在還原 Windows 原廠元件…") } else { t!("Подготовка и точка восстановления…", "Preparing and making a restore point…", ja: "準備と復元ポイントの作成中…", pt: "Preparando e criando um ponto de restauração…", zh: "正在准备并创建还原点…", es: "Preparando y creando un punto de restauración…", de: "Vorbereitung und Erstellen eines Wiederherstellungspunkts …", fr: "Préparation et création d’un point de restauration…", tr: "Hazırlanıyor ve geri yükleme noktası oluşturuluyor…", tw: "正在準備並建立還原點…") }, line, 14.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        Some(q) => {
+            let mut slide = BAR.get();
+            let f = slide.to((q as f32 + 0.5) / steps.len() as f32, motion::LONG);
+            BAR.set(slide);
+            ui.round([bar[0], bar[1], bar[0] + (w * f).max(6.0), bar[3]], 3.0, accent(), accent());
+            ui.text(label(PLUGINS[steps[q].0].name), line, 14.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            ui.text(&tf!("{} из {}", "{} of {}", pt: "{} de {}", es: "{} de {}", de: "{} von {}", fr: "{} sur {}", ja: "{} / {}", zh: "{} / {}", tr: "{} / {}", tw: "{} / {}", ko: "{} / {}", q + 1, steps.len()), line, 14.0, 400, dim_ink(), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        }
+    }
+    let row = ((FOOT_Y - 8.0 - TOP - 48.0) / steps.len().max(1) as f32).min(40.0);
+    for (k, &(i, install)) in steps.iter().enumerate() {
+        let y = TOP + 48.0 + k as f32 * row;
+        who(ui, i, y, row);
+        let past = motion::level(1200 + i as i32, pos.is_some_and(|q| k < q));
+        let (word, c) = if past > 0.5 {
+            (if install { t!("Готово", "Done", ja: "完了", pt: "Pronto", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成") } else { t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除") }, dim_ink())
+        } else if pos == Some(k) {
+            (if install { t!("Установка", "Installing", ja: "インストール", pt: "Instalando", zh: "安装", es: "Instalando", de: "Installation", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝", ko: "설치 중") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除") }, ink())
+        } else {
+            (t!("В очереди", "Queued", ja: "待機中", pt: "Na fila", zh: "已排队", es: "En cola", de: "In der Warteschlange", fr: "En attente", tr: "Sırada", tw: "已排入佇列"), dim_ink())
+        };
+        ui.text(word, [X0 + 250.0, y, X1 - 30.0, y + row], 14.0, 400, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        if past > 0.0 {
+            let dy = 4.0 * (1.0 - past);
+            ui.text_in("\u{E73E}", [X1 - 18.0, y + dy, X1, y + row + dy], 13.0, 400, lerp(bg(), good(), past), DT_CENTER | DT_SINGLELINE | DT_VCENTER, icons);
+        }
+    }
+}
+
+unsafe fn done(ui: &Ui, _hwnd: HWND) {
+    let icons = winrust_common::style::icon_face();
+    let (msg, ok) = MSG.lock().unwrap().clone();
+    let all = REMOVING_ALL.get();
+    let results = RESULTS.lock().unwrap().clone();
+    let c = [X0, 60.0, X0 + 64.0, 124.0];
+    let col = if ok { accent() } else { bad() };
+    ui.round(c, 8.0, col, col);
+    if ok {
+        let t = motion::progress(PAGE_AT.get().0, motion::QUICK, motion::LONG);
+        if t < 1.0 { motion::BUSY.set(true); }
+        tick(ui.g, c, ui.s, on_accent(), motion::enter(t));
+    } else {
+        ui.text_in("\u{E711}", c, 26.0, 400, look().1.on_bad, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
+    }
+    let head = match (ok, all) {
+        (true, true) => t!("WinRust удалён", "WinRust has been removed", ja: "WinRust を削除しました", pt: "O WinRust foi removido", zh: "WinRust 已移除", es: "WinRust se ha quitado", de: "WinRust wurde entfernt", fr: "WinRust a été désinstallé", tr: "WinRust kaldırıldı", tw: "WinRust 已移除"),
+        (true, false) => t!("Установка WinRust завершена", "WinRust setup has finished", ja: "WinRust のセットアップが完了しました", pt: "O WinRust está pronto", zh: "WinRust 安装已完成", es: "La instalación de WinRust ha terminado", de: "Das WinRust-Setup ist abgeschlossen", fr: "L’installation de WinRust est terminée", tr: "WinRust kurulumu tamamlandı", tw: "WinRust 安裝已完成"),
+        (false, _) => t!("Готово, но не всё получилось", "Finished, but not everything worked", ja: "完了しましたが、一部失敗しました", pt: "Terminou, mas nem tudo deu certo", zh: "已完成，但有部分失败", es: "Terminó, pero no todo funcionó", de: "Abgeschlossen, aber nicht alles hat funktioniert", fr: "Terminé, mais certaines opérations ont échoué", tr: "Bitti ama bazı şeyler yolunda gitmedi", tw: "已完成，但部分項目發生問題"),
+    };
+    let sub = if !ok {
+        t!("Ошибка указана ниже. Остальное установлено; можно вернуться к параметрам и повторить.", "The error is shown below. The rest is installed; go back to the options to try again.", ja: "エラーは下に表示されています。それ以外はインストール済みです。オプションに戻って再試行できます。", pt: "O erro está abaixo. O resto foi instalado. Volte ao início para tentar de novo.", zh: "错误显示在下方。其余部分已安装；可以返回选项重试。", es: "El error se muestra abajo. El resto está instalado; vuelve a las opciones para intentarlo de nuevo.", de: "Der Fehler wird unten angezeigt. Der Rest ist installiert; gehen Sie zurück zu den Optionen, um es erneut zu versuchen.", fr: "L’erreur est indiquée ci-dessous. Le reste est installé ; revenez aux options pour réessayer.", tr: "Hata aşağıda. Diğerleri yüklendi; yeniden denemek için seçeneklere dön.", tw: "錯誤訊息顯示於下方。其餘項目已安裝；您可返回選項畫面重試。")
+    } else if all {
+        t!("Вернулись поиск Windows, стандартный диспетчер задач, панель задач и Проводник.", "Windows Search, the stock Task Manager, the taskbar and Explorer are back.", ja: "Windows 検索、標準のタスク マネージャー、タスクバー、エクスプローラーが戻りました。", pt: "A pesquisa, o Gerenciador de Tarefas, a barra e o Explorador do Windows voltaram.", zh: "Windows 搜索、系统任务管理器、任务栏和资源管理器都已恢复。", es: "Volvieron la Búsqueda de Windows, el Administrador de tareas original, la barra de tareas y el Explorador.", de: "Die Windows-Suche, der Standard-Task-Manager, die Taskleiste und der Explorer sind wieder da.", fr: "La recherche Windows, le Gestionnaire des tâches, la barre des tâches et l’Explorateur sont restaurés.", tr: "Windows Arama, eski Görev Yöneticisi, görev çubuğu ve Explorer geri geldi.", tw: "Windows Search、系統工作管理員、工作列與檔案總管皆已還原。")
+    } else {
+        t!("Компоненты уже работают. Перезагрузка не обязательна.", "The components are already running. No restart is needed.", ja: "コンポーネントはすでに動作しています。再起動は不要です。", pt: "Os programas já estão funcionando. Não precisa reiniciar.", zh: "组件已在运行，无需重启。", es: "Los componentes ya están en marcha. No hace falta reiniciar.", de: "Die Komponenten laufen bereits. Ein Neustart ist nicht nötig.", fr: "Les composants sont déjà actifs. Aucun redémarrage n’est nécessaire.", tr: "Bileşenler çalışıyor. Yeniden başlatmana gerek yok.", tw: "元件已在執行中，無須重新啟動。")
+    };
+    title(ui, 146.0, head, sub);
+    let top = 216.0;
+    let has = |n: &str| PLUGINS.iter().zip(&INSTALLED).any(|(p, i)| p.name == n && i.load(Relaxed));
+    let bar = has("topbar");
+    let tips: Vec<(&str, &str)> = [
+        ("rtaskmgr-win32", if bar { t!("Ctrl+Shift+Esc или правый клик по панели", "Ctrl+Shift+Esc, or right-click the taskbar", pt: "Ctrl+Shift+Esc ou botão direito na barra", es: "Ctrl+Mayús+Esc o clic derecho en la barra") } else { t!("В меню «Пуск»", "In the Start menu", pt: "No menu Iniciar", es: "En el menú Inicio") }),
+        ("rust-search", t!("Alt+Пробел, где угодно", "Alt+Space, anywhere", pt: "Alt+Espaço, em qualquer lugar", es: "Alt+Espacio, en cualquier lugar")),
+        ("rust-settings", if bar { t!("Win+I. Цвета, панель и анимация", "Win+I. Colours, taskbar and motion", pt: "Win+I. Cores, barra e animações", es: "Win+I. Colores, barra y animaciones") } else { t!("В меню «Пуск»", "In the Start menu", pt: "No menu Iniciar", es: "En el menú Inicio") }),
+    ].into_iter().filter(|&(n, _)| has(n)).collect();
+    if ok && !all && !tips.is_empty() && results.iter().any(|r| r.1) {
+        for (k, (n, text)) in tips.iter().enumerate() {
+            let y = top + k as f32 * 74.0;
+            ui.shape([X0, y, X1, y + 66.0], 8.0, argb(panel(), 255));
+            logo(ui.g, n, ui.px(X0 + 16.0), ui.px(y + 15.0), ui.px(36.0));
+            ui.text(label(n), [X0 + 68.0, y + 11.0, X1 - 16.0, y + 33.0], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            ui.text(text, [X0 + 68.0, y + 33.0, X1 - 16.0, y + 55.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        ui.text(&msg, [X0, top + tips.len() as f32 * 74.0 + 10.0, X1, FOOT_Y - 8.0], 14.0, 400, dim_ink(), DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+        return;
+    }
+    // what each step did, and under it what went wrong
+    let text_h = if ok { 44.0 } else { 100.0 };
+    let row = ((FOOT_Y - text_h - top) / results.len().max(1) as f32).min(40.0);
+    for (k, (i, install, err)) in results.iter().enumerate() {
+        let y = top + k as f32 * row;
+        who(ui, *i, y, row);
+        let (word, c) = match err {
+            Some(_) => (t!("Ошибка", "Failed", ja: "失敗", pt: "Falhou", zh: "失败", es: "Falló", de: "Fehlgeschlagen", fr: "Échec", tr: "Başarısız", tw: "失敗"), bad()),
+            None if *install => (t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝"), dim_ink()),
+            None => (t!("Удалён", "Removed", ja: "削除済み", pt: "Removido", zh: "已移除", es: "Quitado", de: "Entfernt", fr: "Supprimé", tr: "Kaldırıldı", tw: "已移除"), dim_ink()),
+        };
+        ui.text(word, [X0 + 250.0, y, X1, y + row], 14.0, 400, c, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    }
+    ui.text(&msg, [X0, top + results.len() as f32 * row + 8.0, X1, FOOT_Y - 8.0], 14.0, 400, if ok { dim_ink() } else { bad() }, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+}
+
+/// The confirmation, or the taskbar's settings, `dy` px below its place.
+unsafe fn over(ui: &Ui, dy: f32) {
+    let frame = |h: f32| {
+        let t = ((WIN_H - h) / 2.0).max(16.0) + dy;
+        let d = [(WIN_W - 560.0) / 2.0, t, (WIN_W + 560.0) / 2.0, t + h];
+        ui.round(d, 10.0, look().1.menu, border());
+        d
+    };
+    let head = |d: Box4, text: &str| ui.text(text, [d[0] + 24.0, d[1] + 20.0, d[2] - 24.0, d[1] + 48.0], 18.0, 600, ink(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let Some(i) = SETTINGS.get() else {
+        let Some((title, text, ok, danger)) = DIALOG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.text.clone(), d.ok.clone(), d.danger))) else { return };
+        let flags = DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL;
+        let room = WIN_H - 32.0 - 58.0 - 80.0;
+        // long warnings get smaller letters rather than a cut
+        let (size, h) = [14.0, 13.0, 12.0].into_iter().map(|z| (z, ui.height(&text, 512.0, z))).find(|&(_, h)| h <= room).unwrap_or((12.0, room));
+        let d = frame(58.0 + h + 80.0);
+        head(d, &title);
+        ui.text(&text, [d[0] + 24.0, d[1] + 58.0, d[2] - 24.0, d[1] + 60.0 + h], size, 400, dim_ink(), flags | DT_END_ELLIPSIS);
+        let y = d[3] - 24.0 - BTN_H;
+        let x = button(ui, ID_OK, d[2] - 24.0, y, &ok, if danger { 2 } else { 0 });
+        button(ui, ID_CANCEL, x, y, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消", es: "Cancelar", de: "Abbrechen", fr: "Annuler", tr: "İptal", tw: "取消"), 4);
+        return;
+    };
+    let d = frame(58.0 + 136.0 + 80.0);
+    head(d, &tf!("{}: настройка", "{} settings", ja: "{} の設定", pt: "Configurações da {}", zh: "{} 设置", es: "Configuración de {}", de: "{}-Einstellungen", fr: "Paramètres : {}", tr: "{} ayarları", tw: "{} 設定", label(PLUGINS[i].name)));
+    let rows = [
+        (ID_SWITCH, t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作"), od_hidden()),
+        (ID_SHELL, t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Trocar o Explorador do Windows", zh: "替换资源管理器", es: "Reemplazar el Explorador", de: "Explorer ersetzen", fr: "Remplacer l’Explorateur", tr: "Explorer'ın yerini al", tw: "替換檔案總管"), t!("Папки и рабочий стол будут WinRust", "Folders and the desktop become WinRust's", pt: "As pastas e a área de trabalho passam a ser do WinRust", es: "Las carpetas y el escritorio pasan a ser de WinRust"), explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed))),
+    ];
+    for (k, (id, name, note, on)) in rows.into_iter().enumerate() {
+        let t = d[1] + 60.0 + k as f32 * 68.0;
+        let b = [d[0] + 12.0, t, d[2] - 12.0, t + 64.0];
+        let f = lerp(look().1.menu, panel(), lit(id));
+        ui.round(b, 6.0, f, f);
+        ui.text(name, [b[0] + 12.0, t + 10.0, b[2] - 70.0, t + 32.0], 15.0, 600, ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        ui.text(note, [b[0] + 12.0, t + 32.0, b[2] - 70.0, t + 54.0], 14.0, 400, dim_ink(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        switch(ui, [b[2] - 52.0, t + 22.0, b[2] - 12.0, t + 42.0], 1300 + id as i32, on);
+        put_hit(id, b);
+    }
+    button(ui, ID_CANCEL, d[2] - 24.0, d[3] - 24.0 - BTN_H, t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成"), 0);
 }
 
 // ---------- window ----------
@@ -727,67 +807,14 @@ pub(crate) struct Dialog {
 }
 thread_local! { pub(crate) static DIALOG: std::cell::RefCell<Option<Dialog>> = const { std::cell::RefCell::new(None) }; }
 
-/// Clickable thing under the cursor (ID_*). While a panel is up only its buttons count; while a job runs nothing does.
-pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
-    let (x, y) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
-    let mut rc: RECT = zeroed();
+/// Clickable thing under the cursor (ID_*), as the last paint laid them out; the topmost one counts. While a job runs nothing does.
+fn hit(lp: isize) -> Option<usize> {
     let s = scale();
-    GetClientRect(hwnd, &mut rc);
-    let w = rc.right as f32 / s;
-    let inside = |b: Box4| x >= b[0] * s && x <= b[2] * s && y >= b[1] * s && y <= b[3] * s;
-    if SETTINGS.get().is_some() {
-        let (_, _, closeb) = dialog_boxes(w);
-        return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(shell_switch_box(w)) { Some(ID_SHELL) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
-    }
-    if DIALOG.with_borrow(|d| d.is_some()) {
-        let (_, cancel, ok) = dialog_boxes(w);
-        return if inside(ok) { Some(ID_OK) } else if inside(cancel) { Some(ID_CANCEL) } else { None };
-    }
+    let (x, y) = ((lp & 0xFFFF) as i16 as f32 / s, ((lp >> 16) & 0xFFFF) as i16 as f32 / s);
     if BUSY.load(Relaxed) {
         return None;
     }
-    if inside(lang_box(w)) {
-        return Some(ID_LANG);
-    }
-    let n_inst = rows().any(|i| INSTALLED[i].load(Relaxed));
-    match PAGE.get() {
-        0 => {
-            for (k, &id) in MODE_CARDS.iter().enumerate() {
-                if inside(card_box(k)) {
-                    return Some(id);
-                }
-            }
-            if n_inst && inside(rollback_box(w)) {
-                return Some(ID_ROLLBACK);
-            }
-            if !n_inst && inside(try_box()) {
-                return Some(ID_TRY);
-            }
-            inside(primary_box()).then_some(ID_MAIN)
-        }
-        1 => {
-            if gear_box(w).is_some_and(|(_, b)| inside(b)) {
-                return Some(ID_GEAR);
-            }
-            if inside(all_box(w)) {
-                return Some(ID_ALL);
-            }
-            if let Some(i) = rows().enumerate().find_map(|(k, i)| inside(row_box(k, w)).then_some(i)) {
-                return Some(ID_CHECK + i);
-            }
-            if inside(back_box()) {
-                return Some(ID_BACK);
-            }
-            (inside(primary_box()) && !(diff() == (vec![], vec![]) && !n_inst)).then_some(ID_MAIN)
-        }
-        3 => {
-            if inside(back_box()) {
-                return Some(ID_BACK);
-            }
-            inside(primary_box()).then_some(ID_MAIN)
-        }
-        _ => None,
-    }
+    HITS.with_borrow(|h| h.iter().rev().find(|(_, b)| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]).map(|h| h.0))
 }
 
 /// Runs `job` off the UI thread; its Ok/Err text becomes the status line and the done page follows. `which` = plugin
@@ -799,9 +826,11 @@ pub(crate) fn start(hwnd: HWND, which: usize, job: impl FnOnce() -> Result<Strin
     RESULTS.lock().unwrap().clear();
     MSG.lock().unwrap().0.clear();
     HOVER.set(None);
-    PAGE.set(2);
+    let mut empty = motion::Slide::NEW;
+    empty.to(0.0, motion::LONG);
+    BAR.set(empty);
+    go(2);
     unsafe {
-        SetTimer(hwnd, 1, 40, None); // the progress page animates while it waits
         InvalidateRect(hwnd, null(), 0);
     }
     let h = hwnd as isize;
@@ -816,10 +845,20 @@ pub(crate) fn start(hwnd: HWND, which: usize, job: impl FnOnce() -> Result<Strin
     });
 }
 
+/// WINRUST_LOOK=1..5: the window on a later page with made-up steps, to look at it without installing anything.
+pub(crate) fn sample(page: u8) {
+    let v: Vec<(usize, bool)> = ready().map(|i| (i, true)).collect();
+    JOB.store(v[2].0, Relaxed);
+    if page == 2 { *STEPS.lock().unwrap() = v.clone(); }
+    *RESULTS.lock().unwrap() = v.iter().map(|&(i, on)| (i, on, (page == 4 && i == v[1].0).then(String::new))).collect();
+    if page == 4 { *MSG.lock().unwrap() = ("Busca: acesso negado.".into(), false); }
+    REMOVING_ALL.set(page == 5);
+    PAGE.set(match page { 4 => 3, 5 => 2, p => p.min(3) });
+}
+
 /// The job ended (WM_DONE): the done page.
 pub(crate) unsafe fn finished(hwnd: HWND) {
-    KillTimer(hwnd, 1);
-    PAGE.set(3);
+    go(3);
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -848,11 +887,11 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
         match r {
             Ok(_) => {
                 warned |= !WARN.lock().unwrap().is_empty(); // each step clears the list first
-                if install { added.push(PLUGINS[i].name) } else { removed.push(PLUGINS[i].name) }
+                if install { added.push(label(PLUGINS[i].name)) } else { removed.push(label(PLUGINS[i].name)) }
                 RESULTS.lock().unwrap().push((i, install, None));
             }
             Err(e) => {
-                failed.push(format!("{}: {e}", PLUGINS[i].name));
+                failed.push(format!("{}: {e}", label(PLUGINS[i].name)));
                 RESULTS.lock().unwrap().push((i, install, Some(e)));
             }
         }
@@ -876,6 +915,7 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
 
 pub(crate) unsafe fn ask(hwnd: HWND, d: Dialog) {
     DIALOG.set(Some(d));
+    OVER_AT.set(motion::now());
     HOVER.set(None);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -935,7 +975,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
         }
         (0, ID_MAIN) if INSTALL_MODE.get() == ID_CUSTOM => {
             MSG.lock().unwrap().0.clear();
-            PAGE.set(1);
+            go(1);
             HOVER.set(None);
             repaint();
         }
@@ -963,18 +1003,19 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             repaint();
         }
         (0, ID_ROLLBACK) => ask(hwnd, Dialog {
-            title: t!("Удалить WinRust?", "Remove WinRust?", ja: "WinRust を削除しますか?", pt: "Remover a WinRust?", zh: "移除 WinRust？", es: "¿Quitar WinRust?", de: "WinRust entfernen?", fr: "Désinstaller WinRust ?", tr: "WinRust kaldırılsın mı?", tw: "要移除 WinRust 嗎？").into(),
+            title: t!("Удалить WinRust?", "Remove WinRust?", ja: "WinRust を削除しますか?", pt: "Remover o WinRust?", zh: "移除 WinRust？", es: "¿Quitar WinRust?", de: "WinRust entfernen?", fr: "Désinstaller WinRust ?", tr: "WinRust kaldırılsın mı?", tw: "要移除 WinRust 嗎？").into(),
             text: t!("Все компоненты будут удалены. Вернутся поиск Windows, стандартный диспетчер задач, панель задач и обычный Проводник.", "All components will be removed. Windows Search, the stock Task Manager, the taskbar and regular Explorer come back.", ja: "すべてのコンポーネントが削除されます。Windows 検索、標準のタスク マネージャー、タスクバー、通常のエクスプローラーが元に戻ります。", pt: "Todos os componentes serão removidos. A Pesquisa do Windows, o Gerenciador de Tarefas padrão, a barra de tarefas e o Explorer comum voltam.", zh: "所有组件都将被移除。Windows 搜索、系统自带的任务管理器、任务栏和常规资源管理器都会恢复。", es: "Se quitarán todos los componentes. Vuelven la Búsqueda de Windows, el Administrador de tareas original, la barra de tareas y el Explorador normal.", de: "Alle Komponenten werden entfernt. Die Windows-Suche, der Standard-Task-Manager, die Taskleiste und der normale Explorer kommen zurück.", fr: "Tous les composants seront supprimés. La recherche Windows, le Gestionnaire des tâches, la barre des tâches et l’Explorateur seront restaurés.", tr: "Tüm bileşenler kaldırılacak. Windows Arama, yerleşik Görev Yöneticisi, görev çubuğu ve normal Explorer geri gelecek.", tw: "所有元件都將被移除。Windows Search、系統內建的工作管理員、工作列與標準檔案總管將會還原。").into(),
             ok: t!("Удалить всё", "Remove all", ja: "すべて削除", pt: "Remover tudo", zh: "全部移除", es: "Quitar todo", de: "Alles entfernen", fr: "Tout supprimer", tr: "Hepsini kaldır", tw: "全部移除").into(),
             danger: true,
             act: Act::Rollback,
         }),
         (1, ID_BACK) => {
-            PAGE.set(0);
+            go(0);
             HOVER.set(None);
             repaint();
         }
         (1, ID_GEAR) => {
+            OVER_AT.set(motion::now());
             SETTINGS.set(PLUGINS.iter().position(|p| p.settings));
             HOVER.set(None);
             repaint();
@@ -993,7 +1034,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             repaint();
         }
         (1, ID_MAIN) if diff() == (vec![], vec![]) => ask(hwnd, Dialog {
-            title: t!("Обновить WinRust?", "Update WinRust?", ja: "WinRust を更新しますか?", pt: "Atualizar a WinRust?", zh: "更新 WinRust？", es: "¿Actualizar WinRust?", de: "WinRust aktualisieren?", fr: "Mettre WinRust à jour ?", tr: "WinRust güncellensin mi?", tw: "要更新 WinRust 嗎？").into(),
+            title: t!("Обновить WinRust?", "Update WinRust?", ja: "WinRust を更新しますか?", pt: "Atualizar o WinRust?", zh: "更新 WinRust？", es: "¿Actualizar WinRust?", de: "WinRust aktualisieren?", fr: "Mettre WinRust à jour ?", tr: "WinRust güncellensin mi?", tw: "要更新 WinRust 嗎？").into(),
             text: t!("Установленные компоненты будут переустановлены из этой версии установщика. Настройки сохранятся.", "The installed components will be reinstalled from this version of the installer. Settings are kept.", ja: "インストール済みのコンポーネントを、このバージョンのインストーラーから再インストールします。設定は保持されます。", pt: "Os componentes instalados serão reinstalados a partir desta versão do instalador. As configurações são mantidas.", zh: "已安装的组件将用此版本的安装程序重新安装。设置会被保留。", es: "Los componentes instalados se reinstalarán desde esta versión del instalador. La configuración se conserva.", de: "Die installierten Komponenten werden mit dieser Version des Installationsprogramms neu installiert. Die Einstellungen bleiben erhalten.", fr: "Les composants installés seront réinstallés depuis cette version de l’installeur. Vos réglages seront conservés.", tr: "Kurulu bileşenler kurucunun bu sürümünden yeniden yüklenecek. Ayarların korunacak.", tw: "已安裝的元件將使用此版本的安裝程式重新安裝，並保留所有設定。").into(),
             ok: t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트").into(),
             danger: false,
@@ -1013,7 +1054,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             }
             // what the big ones change gets its own warning
             for &i in add.iter().filter(|&&i| PLUGINS[i].name == RUST_EXPLORER || !PLUGINS[i].bulk) {
-                text.push_str(&format!("\n\n{}: {}", PLUGINS[i].name, PLUGINS[i].warn.get()));
+                text.push_str(&format!("\n\n{}: {}", label(PLUGINS[i].name), PLUGINS[i].warn.get()));
             }
             if !add.is_empty() {
                 text.push_str(t!("\n\nБез точки восстановления компоненты, меняющие Windows, не ставятся: включите защиту системы.", "\n\nComponents that change Windows are not installed without a restore point: turn on System Protection first.", pt: "\n\nComponentes que alteram o Windows não são instalados sem um ponto de restauração: ative antes a Proteção do Sistema."));
@@ -1030,7 +1071,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
         (3, ID_BACK) => {
             reset_selection();
             MSG.lock().unwrap().0.clear();
-            PAGE.set(0);
+            go(0);
             HOVER.set(None);
             repaint();
         }
@@ -1044,8 +1085,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
 thread_local! { static LANG_OPEN: Cell<Option<HWND>> = const { Cell::new(None) }; } // the open language list
 thread_local! { static LANG_PARENT: Cell<Option<HWND>> = const { Cell::new(None) }; } // the window it belongs to
 thread_local! { static LANG_HOVER: Cell<usize> = const { Cell::new(usize::MAX) }; }
-thread_local! { static LANG_ANIM: Cell<Option<(std::time::Instant, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
-const LANG_ANIM_MS: f32 = 160.0;
+thread_local! { static LANG_ANIM: Cell<Option<(u64, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
 pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
 const LANGS: [i18n::Lang; 12] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh, i18n::Lang::Cs, i18n::Lang::Es, i18n::Lang::De, i18n::Lang::Fr, i18n::Lang::Tr, i18n::Lang::ZhTw, i18n::Lang::Ko];
 
@@ -1070,10 +1110,10 @@ unsafe fn paint_lang_list(h: HWND) {
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let s = lang_scale();
-    let bg = CreateSolidBrush(PANEL);
+    let bg = CreateSolidBrush(look().1.menu);
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
-    let border = CreateSolidBrush(BORDER);
+    let border = CreateSolidBrush(border());
     FillRect(dc, &RECT { right: rc.right, bottom: (s as i32).max(1), ..rc }, border);
     FillRect(dc, &RECT { left: rc.left, top: rc.bottom - (s as i32).max(1), right: rc.right, bottom: rc.bottom }, border);
     FillRect(dc, &RECT { left: rc.left, top: rc.top, right: (s as i32).max(1), bottom: rc.bottom }, border);
@@ -1082,24 +1122,24 @@ unsafe fn paint_lang_list(h: HWND) {
     let pad = (4.0 * s) as i32;
     let ih = (LANG_ITEM_H * s) as i32;
     let hover = LANG_HOVER.get();
-    let font = CreateFontW(-(13.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
+    let font = CreateFontW(-(14.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
     for (i, l) in LANGS.iter().enumerate() {
         let r = RECT { left: (4.0 * s) as i32, top: pad + ih * i as i32, right: rc.right - (4.0 * s) as i32, bottom: pad + ih * (i as i32 + 1) };
         if i == hover {
-            let b = CreateSolidBrush(lerp(PANEL, TEXT, 0.1));
+            let b = CreateSolidBrush(look().0.hover);
             FillRect(dc, &r, b);
             DeleteObject(b);
         }
         let cur = *l == i18n::lang();
         let f = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, if cur { ACCENT } else { TEXT });
-        let mut tr = r;
+        SetTextColor(dc, if cur { accent() } else { ink() });
+        let mut tr = RECT { left: r.left + (10.0 * s) as i32, right: r.right - (10.0 * s) as i32, ..r };
         winrust_common::text::draw_text(dc, wide(l.name()).as_ptr(), -1, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         if cur {
             let icon = CreateFontW(-(12.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::icon_face()).as_ptr());
             let fi = SelectObject(dc, icon);
-            let mut tr = r;
+            let mut tr = RECT { right: r.right - (10.0 * s) as i32, ..r };
             winrust_common::text::draw_text(dc, wide("\u{E73E}").as_ptr(), -1, &mut tr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             SelectObject(dc, fi);
             DeleteObject(icon);
@@ -1155,16 +1195,13 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_TIMER => {
-            // opening animation: fades in while sliding down into place, ease-out
+            // opens upwards from its box: 8 px and a fade
             if let Some((t0, x, y)) = LANG_ANIM.get() {
-                let t = (t0.elapsed().as_secs_f32() * 1000.0 / LANG_ANIM_MS).min(1.0);
-                let e = 1.0 - (1.0 - t).powi(3);
+                let t = motion::progress(t0, 0.0, motion::MEDIUM);
+                let e = motion::enter(t);
                 SetLayeredWindowAttributes(h, 0, (255.0 * e) as u8, LWA_ALPHA);
-                SetWindowPos(h, null_mut(), x, y - (8.0 * lang_scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                if t >= 1.0 {
-                    KillTimer(h, 1);
-                    LANG_ANIM.set(None);
-                }
+                SetWindowPos(h, null_mut(), x, y + (8.0 * lang_scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if t >= 1.0 { LANG_ANIM.set(None) } else { motion::frame(h, 1) }
             }
             0
         }
@@ -1190,18 +1227,19 @@ pub(crate) unsafe fn open_lang_list(hwnd: HWND) {
     let cls = wide(LANG_LIST);
     let wc = WNDCLASSW { lpfnWndProc: Some(lang_list_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: cls.as_ptr(), ..zeroed() };
     RegisterClassW(&wc);
-    let b = lang_box(WIN_W);
-    let mut pt = POINT { x: (b[0] * s) as i32, y: (b[3] * s) as i32 + 2 };
-    ClientToScreen(hwnd, &mut pt);
+    let b = lang_box();
     let w = ((b[2] - b[0]) * s) as i32;
     let h = ((LANG_ITEM_H * LANGS.len() as f32 + 8.0) * s) as i32;
+    let mut pt = POINT { x: (b[0] * scale()) as i32, y: (b[1] * scale()) as i32 - h - 4 };
+    ClientToScreen(hwnd, &mut pt);
     let list = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, cls.as_ptr(), null(), WS_POPUP, pt.x, pt.y, w, h, null_mut(), null_mut(), hi, null());
     LANG_HOVER.set(usize::MAX);
     LANG_PARENT.set(Some(hwnd));
     LANG_OPEN.set(Some(list));
     SetLayeredWindowAttributes(list, 0, 0, LWA_ALPHA);
-    LANG_ANIM.set(Some((std::time::Instant::now(), pt.x, pt.y)));
-    SetTimer(list, 1, 10, None);
+    LANG_ANIM.set(Some((motion::now(), pt.x, pt.y)));
+    DwmSetWindowAttribute(list, 33, &3u32 as *const u32 as *const _, 4); // small round corners
+    motion::frame(list, 1);
     ShowWindow(list, SW_SHOW);
     SetForegroundWindow(list);
     InvalidateRect(hwnd, null(), 0); // the caret points up while the list is open
@@ -1216,7 +1254,7 @@ pub(crate) fn lang_changed(hwnd: HWND, written: bool) {
                 "Язык изменён во всех программах WinRust.",
                 "Language changed in every WinRust program.",
                 ja: "すべての WinRust プログラムの言語を変更しました。",
-                pt: "Idioma alterado em todos os programas da WinRust.",
+                pt: "Idioma alterado em todos os programas do WinRust.",
                 zh: "所有 WinRust 程序的语言都已切换。", es: "Idioma cambiado en todos los programas de WinRust.", de: "Die Sprache wurde in allen WinRust-Programmen geändert.", fr: "La langue a été changée dans tous les programmes WinRust.", tr: "Dil bütün WinRust programlarında değiştirildi.", tw: "所有 WinRust 程式的語言均已切換。", ko: "모든 WinRust 프로그램의 언어가 변경되었습니다."
             ),
             true,
@@ -1238,11 +1276,15 @@ pub(crate) fn lang_changed(hwnd: HWND, written: bool) {
 }
 
 pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let cap = (CAP * scale()) as i32;
+    if let Some(r) = winrust_common::frame::proc(hwnd, msg, wp, lp, cap, hwnd) {
+        return r;
+    }
     match msg {
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE => {
-            let h = hit(hwnd, lp);
+            let h = hit(lp);
             if h != HOVER.get() {
                 HOVER.set(h);
                 InvalidateRect(hwnd, null(), 0);
@@ -1259,7 +1301,7 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONUP => {
-            if let Some(i) = hit(hwnd, lp) {
+            if let Some(i) = hit(lp) {
                 click(hwnd, i);
             }
         }
@@ -1275,8 +1317,8 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         },
         WM_LANG_DONE => lang_changed(hwnd, wp != 0),
         WM_DONE => finished(hwnd),
-        WM_TIMER if wp == 1 => {
-            InvalidateRect(hwnd, null(), 0); // the progress page's animation
+        WM_TIMER if wp == FRAME => {
+            InvalidateRect(hwnd, null(), 0); // something is still moving
         }
         WM_CLOSE if BUSY.load(Relaxed) => {} // closing mid-install would leave the system half-changed
         WM_DESTROY => {

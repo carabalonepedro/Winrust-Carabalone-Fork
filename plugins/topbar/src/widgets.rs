@@ -16,7 +16,21 @@ fn file() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|a| PathBuf::from(a).join(r"WinRust\widgets.txt"))
 }
 
-static OWN: Mutex<Vec<String>> = Mutex::new(Vec::new()); // the built-in ones, left of the mods'
+static OWN: Mutex<Vec<Gauge>> = Mutex::new(Vec::new()); // the built-in ones, left of the mods'
+
+/// A built-in one: a ring and a number, and the usage panel behind it.
+#[derive(Clone, PartialEq)]
+struct Gauge {
+    key: i32, // GAUGE_MEM, GAUGE_CPU or the one between (Claude)
+    name: &'static str,
+    pct: Option<i32>,
+}
+
+impl Gauge {
+    fn text(&self) -> String {
+        self.pct.map_or(format!("{} —", self.name), |p| format!("{} {p}%", self.name))
+    }
+}
 static TIMES: Mutex<(u64, u64)> = Mutex::new((0, 0)); // (idle, total) processor time at the last look
 
 /// Percent busy between two (idle, total) readings.
@@ -25,7 +39,7 @@ fn busy(was: (u64, u64), now: (u64, u64)) -> u64 {
     if total == 0 { 0 } else { (total.saturating_sub(idle) * 100 + total / 2) / total }
 }
 
-fn own() -> Vec<String> {
+fn own() -> Vec<Gauge> {
     use windows_sys::Win32::System::{SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX}, Threading::GetSystemTimes};
     let mut v = Vec::new();
     if crate::opt(Opt::CpuWidget) != 0 {
@@ -35,23 +49,25 @@ fn own() -> Vec<String> {
         let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
         let now = (n(&t[0]), n(&t[1]) + n(&t[2])); // kernel time includes the idle time
         let was = std::mem::replace(&mut *TIMES.lock().unwrap(), now);
-        v.push(format!("CPU {}%", busy(was, now)));
+        v.push(Gauge { key: GAUGE_CPU, name: "CPU", pct: Some(busy(was, now) as i32) });
     }
     if crate::opt(Opt::MemWidget) != 0 {
         let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
         m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         unsafe { GlobalMemoryStatusEx(&mut m) };
-        v.push(format!("RAM {}%", m.dwMemoryLoad));
+        v.push(Gauge { key: GAUGE_MEM, name: t!("ОЗУ", "RAM", pt: "Memória", es: "Memoria"), pct: Some(m.dwMemoryLoad as i32) });
     }
     if crate::opt(Opt::ClaudeWidget) != 0 {
         crate::claude::tick(unsafe { now_ms() });
-        v.extend(crate::claude::text());
+        if let Some(u) = crate::claude::usage() {
+            v.push(Gauge { key: GAUGE_MEM - 1, name: "Claude", pct: u.most().map(|p| p.round() as i32) });
+        }
     }
     v
 }
 
 fn texts() -> Vec<String> {
-    let mut v = OWN.lock().unwrap().clone();
+    let mut v: Vec<String> = OWN.lock().unwrap().iter().map(Gauge::text).collect();
     v.extend(TEXTS.lock().unwrap().iter().cloned());
     v
 }
@@ -85,17 +101,13 @@ fn parse(s: &str) -> Vec<String> {
 
 const PAD: i32 = 10; // inside a pill, each side
 const GAP: i32 = 4;
+const RING: i32 = 26; // the ring before a gauge's text, with its air
 
 /// The widest a built-in pill can get: a percentage is 0..100, so "CPU 100%" needs the room "CPU 9%" gets as well.
-fn sample(s: &str) -> &str {
-    if s.starts_with("CPU ") {
-        "CPU 100%"
-    } else if s.starts_with("RAM ") {
-        "RAM 100%"
-    } else if s.starts_with("Claude ") {
-        "Claude 5h 100% · 7d 100%"
-    } else {
-        s // a mod's own text: no pattern to widen it to, the latch below keeps it from wobbling
+fn sample(s: &str) -> String {
+    match s.rsplit_once(' ') {
+        Some((name, n)) if n == "—" || n.strip_suffix('%').is_some_and(|n| n.parse::<u32>().is_ok()) => format!("{name} 100%"),
+        _ => s.into(), // a mod's own text: no pattern to widen it to, the latch below keeps it from wobbling
     }
 }
 
@@ -105,13 +117,14 @@ static SLOTS: Mutex<(i32, Vec<i32>)> = Mutex::new((0, Vec::new()));
 /// Pill widths for these texts: whole digit cells, and never smaller than a pill has already been in this run, so a value
 /// that gains or loses a digit (or a mod that rewrites its text) cannot resize anything on the bar.
 fn slots(dc: HDC, f: HFONT, t: &[String]) -> Vec<i32> {
+    let own = OWN.lock().unwrap().len();
     let cell = unsafe { text_size(dc, f, "0").0.max(1) };
     let mut g = SLOTS.lock().unwrap();
     if g.0 != cell || g.1.len() != t.len() {
         *g = (cell, vec![0; t.len()]); // another scale or face, or another set of widgets: measure afresh
     }
     for (i, s) in t.iter().enumerate() {
-        let want = unsafe { text_size(dc, f, sample(s)).0 } + 2 * sc(PAD);
+        let want = unsafe { text_size(dc, f, &sample(s)).0 } + 2 * sc(PAD) + if i < own { sc(RING) } else { 0 };
         let want = (want + cell - 1) / cell * cell; // a digit more is a whole cell, never half of one
         if want > g.1[i] {
             g.1[i] = want;
@@ -127,30 +140,87 @@ pub(crate) fn width() -> i32 {
         return 0;
     }
     unsafe {
-        let [_, f_small, _, _] = bar_fonts();
+        let [f_txt, ..] = bar_fonts();
         let dc = CreateCompatibleDC(null_mut());
-        let w: i32 = slots(dc, f_small, &t).iter().map(|w| w + sc(GAP)).sum::<i32>() + sc(GAP);
+        let w: i32 = slots(dc, f_txt, &t).iter().map(|w| w + sc(GAP)).sum::<i32>() + sc(GAP);
         DeleteDC(dc);
         w
     }
 }
 
-pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
+/// Each pill's (left, right) from the strip's left edge.
+fn spans() -> Vec<(i32, i32)> {
+    let t = texts();
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let ws = slots(dc, bar_fonts()[0], &t);
+        DeleteDC(dc);
+        ws.iter().scan(sc(GAP), |x, w| { let l = *x; *x += w + sc(GAP); Some((l, l + w)) }).collect()
+    }
+}
+
+/// The gauge at `x` from the strip's left edge; a mod's text is text only.
+pub(crate) fn hit(x: i32) -> i32 {
+    let own = OWN.lock().unwrap().clone();
+    spans().iter().zip(&own).find(|((l, r), _)| x >= *l && x < *r).map_or(NONE, |(_, g)| g.key)
+}
+
+pub(crate) fn centre(key: i32) -> i32 {
+    let i = OWN.lock().unwrap().iter().position(|g| g.key == key).unwrap_or(0);
+    spans().get(i).map_or(0, |(l, r)| (l + r) / 2)
+}
+
+pub(crate) fn tip(key: i32) -> String {
+    match key {
+        GAUGE_MEM => t!("Память: что её занимает", "Memory: see what uses it", pt: "Memória: veja quem está usando", es: "Memoria: qué la usa", de: "Speicher: was ihn belegt", fr: "Mémoire : ce qui l’utilise").into(),
+        GAUGE_CPU => t!("Процессор: что его занимает", "Processor: see what uses it", pt: "Processador: veja quem está usando", es: "Procesador: qué lo usa", de: "Prozessor: was ihn belegt", fr: "Processeur : ce qui l’utilise").into(),
+        _ => crate::claude::usage().map_or(String::new(), |u| crate::claude::label(&u)),
+    }
+}
+
+pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
     let t = texts();
     if t.is_empty() || vert() {
         return;
     }
-    let [_, f_small, _, _] = bar_fonts();
-    let ws = slots(dc, f_small, &t); // the widths `width()` gave the layout: a pill keeps its size when it is repainted
-    let mut x = x0 + sc(GAP);
-    let (pt, pb) = (top + sc(4), bot - sc(4));
-    for (i, s) in t.iter().enumerate() {
-        let w = ws.get(i).copied().unwrap_or(0);
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
-        SelectObject(dc, f_small);
-        text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
-        x += w + sc(GAP);
+    let own = OWN.lock().unwrap().clone();
+    let [f_txt, _, _, f_bold] = bar_fonts();
+    let (pt, pb) = (top + sc(2), bot - sc(2));
+    let p = pal();
+    for (i, (s, (l, r))) in t.iter().zip(spans()).enumerate() {
+        let rc = RECT { left: x0 + l, top: pt, right: x0 + r, bottom: pb };
+        let Some(g) = own.get(i) else {
+            fill(dc, rc, mix(p.bg, p.hover, 0.8), sc(8));
+            SelectObject(dc, f_txt);
+            text(dc, s, rc, p.text, DT_CENTER);
+            continue;
+        };
+        let open = fly::usage_open() == Some(match g.key { GAUGE_MEM => 0, GAUGE_CPU => 1, _ => 2 });
+        let lit = hv(g.key, hot == g.key || open);
+        let down = press_t(g.key);
+        if lit > 0.01 || down > 0.0 {
+            fill(dc, rc, mix(mix(p.bg, p.hover, lit), p.active, down), sc(12));
+        }
+        let full = g.pct.is_some_and(|v| v >= 90);
+        let ink = if full { bad() } else { mix(mix(p.dim, p.text, 0.35), p.text, lit) };
+        let share = glide(g.key, g.pct.unwrap_or(0) as f32 / 100.0);
+        usage::gauge(dc, rc.left + sc(PAD) + sc(9), (pt + pb) / 2, share, mix(p.bg, p.text, 0.22), ink);
+        SelectObject(dc, if full { f_bold } else { f_txt });
+        text(dc, s, RECT { left: rc.left + sc(PAD + RING), ..rc }, ink, DT_LEFT);
     }
+    if motion::BUSY.take() {
+        BUSY.set(true);
+    }
+}
+
+/// The ring goes to its new value instead of jumping.
+fn glide(key: i32, v: f32) -> f32 {
+    thread_local! { static AT: Cell<[motion::Slide; 3]> = const { Cell::new([motion::Slide::NEW; 3]) }; }
+    let mut a = AT.get();
+    let i = (GAUGE_MEM - key).clamp(0, 2) as usize;
+    let x = a[i].to(v, motion::LONG);
+    AT.set(a);
+    x
 }
 
 #[cfg(test)]
@@ -173,7 +243,8 @@ mod tests {
     fn a_built_in_pill_is_measured_at_its_widest() {
         // 9% and 100% must be the same pill: the layout takes its width, so the value must not move the tray
         assert_eq!(super::sample("CPU 9%"), "CPU 100%");
-        assert_eq!(super::sample("RAM 7%"), "RAM 100%");
+        assert_eq!(super::sample("Memória 7%"), "Memória 100%");
+        assert_eq!(super::sample("Claude —"), "Claude 100%");
         assert_eq!(super::sample("CPU 100%"), "CPU 100%");
         assert_eq!(super::sample("12:30"), "12:30"); // a mod's own text is taken as it is
     }

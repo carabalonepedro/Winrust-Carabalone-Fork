@@ -77,7 +77,7 @@ fn find_pair(names: &WindowsLooks, themes: &[Theme]) -> Option<[Look; 2]> {
     Some([find(names.light.as_str())?, find(names.dark.as_str())?])
 }
 
-fn windows_is_light() -> bool {
+pub(super) fn windows_is_light() -> bool {
     crate::reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme").unwrap_or(1) != 0
 }
 
@@ -101,7 +101,11 @@ pub(super) fn reload() -> bool {
 pub fn refresh_windows_look() -> bool {
     let mut state = STATE.lock().unwrap();
     let before = state.active();
-    if before.is_none() { return false; }
+    if before.is_none() {
+        // no saved pair: the built-in one (Style::Auto) follows Windows by itself
+        let light = windows_is_light();
+        return super::chosen_by_hand() == Style::Auto && super::LIGHT.swap(light, super::Relaxed) != light;
+    }
     state.light = windows_is_light();
     state.active() != before
 }

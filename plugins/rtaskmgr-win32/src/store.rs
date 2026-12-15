@@ -40,7 +40,15 @@ impl Default for Settings {
     }
 }
 
+/// Запущены с `--preview`: посмотреть эту сборку, не трогая установленный диспетчер и его настройки.
+pub fn preview() -> bool {
+    std::env::args().nth(1).is_some_and(|a| a == "--preview")
+}
+
 pub fn dir() -> PathBuf {
+    if preview() {
+        return std::env::temp_dir().join("rtaskmgr-preview");
+    }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("rtaskmgr")
 }

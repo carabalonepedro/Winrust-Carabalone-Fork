@@ -22,6 +22,8 @@ e os créditos originais continuam aqui. Este fork não é do autor original nem
 | Pastas recentes | Nada | Seção na barra lateral |
 | Marca "veio da internet" | Perdida ao extrair ZIP/7z | Repassada aos arquivos extraídos |
 | WSL | Distros no painel lateral | Também: "Abrir no Linux (WSL)", terminal na própria distro, VS Code no lado Linux, `wsl` no Executar |
+| Visual | Estilo de cada programa | Zinco (claro) e Brasa (escuro) em todos, com os mesmos tempos de animação e um logo por programa |
+| Notificações | Só os avisos | Painel por dia e programa, com "Não perturbe" por tempo |
 | IA | Nada | `winrust-mcp`, abaixo |
 
 ## winrust-mcp: ponte local para IA

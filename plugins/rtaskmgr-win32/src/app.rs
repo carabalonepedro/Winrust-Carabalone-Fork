@@ -11,6 +11,7 @@ use winapi::shared::windef::{HMENU, HWND};
 use winapi::um::winuser::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(i32)]
 pub enum Btn {
     RunTask,
     EndTask,
@@ -23,6 +24,20 @@ pub enum Btn {
     RuleDelete,
     BoostOn,
     BoostOff,
+}
+
+/// Действия над выбранной строкой: они живут в полосе снизу, а не в шапке.
+pub fn needs_row(b: Btn) -> bool {
+    !matches!(b, Btn::RunTask | Btn::More)
+}
+
+/// Тема диспетчера: своя светлая / тёмная или та же, что у всего WinRust.
+pub fn is_dark(theme: u8) -> bool {
+    match theme {
+        0 => false,
+        1 => true,
+        _ => !winrust_common::style::style().light(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -57,6 +72,7 @@ pub struct Lay {
     pub search: R,
     pub buttons: Vec<(R, Btn, &'static str, char)>,
     pub body: R,
+    pub strip: R, // полоса действий над выбранной строкой
     pub header: R,
     pub rows_area: R,
     pub col_x: Vec<i32>,
@@ -77,6 +93,11 @@ pub struct Lay {
 pub struct Ui {
     pub page: Page,
     pub nav_open: bool,
+    pub mark: Slide,          // метка страницы на панели
+    pub rail: Slide,          // ширина панели
+    pub strip: (f32, u64),    // полоса действий: насколько видна, когда считали
+    pub strip_name: String,
+    pub entered: u64,         // когда открыли страницу
     pub th: Theme,
     pub rows: Vec<Row>,
     pub sel: Option<String>,
@@ -205,29 +226,34 @@ fn page_buttons(p: Page) -> Vec<(Btn, &'static str, char)> {
 
 impl App {
     // ================= раскладка =================
-    pub fn compute_layout(&self, g: &G, ui: &Ui, d: &Data, w: i32, h: i32) -> Lay {
+    pub fn compute_layout(&self, g: &G, ui: &mut Ui, d: &Data, w: i32, h: i32) -> Lay {
         let s = g.s;
         let px = |v: f64| (v * s).round() as i32;
-        let nav_w = px(if ui.nav_open { NAV_W_OPEN } else { NAV_W });
+        let nav_w = ui.rail.to(px(if ui.nav_open && w >= px(1000.0) { NAV_W_OPEN } else { NAV_W }) as f32, winrust_common::motion::MEDIUM).round() as i32;
+        let ui = &*ui;
         let nav = R::new(0, 0, nav_w, h);
-        let nav_toggle = R::new(0, px(6.0), px(NAV_W), px(6.0 + 44.0));
-        let nav_items: Vec<R> = (0..NAV.len()).map(|i| R::new(0, px(56.0 + i as f64 * 44.0), nav_w, px(56.0 + i as f64 * 44.0 + 44.0))).collect();
+        let item = |y: i32| R::new(px(10.0), y, nav_w - px(10.0), y + px(40.0));
+        let nav_toggle = item(px(12.0));
+        // «Параметры» отдельно внизу, остальные подряд
+        let mut k = 0;
+        let nav_items: Vec<R> = NAV.iter().map(|n| if n.0 == Page::Settings { item(h - px(52.0)) } else { k += 1; item(px(12.0 + k as f64 * 44.0)) }).collect();
         let band = R::new(nav_w, 0, w, px(BAND_H));
-        let title = R::new(band.l + px(20.0), 0, band.l + px(320.0), band.b);
-        // кнопки справа налево
+        let pad = px(PAD);
+        let title = R::new(band.l + pad, px(12.0), band.l + px(264.0), px(52.0));
+        // кнопки справа налево: в шапке — до кнопок окна, остальные — в полосе над выбранной строкой
+        let strip = if page_buttons(ui.page).iter().any(|b| needs_row(b.0)) { R::new(nav_w + pad, h - px(68.0), w - pad, h - px(16.0)) } else { R::new(0, 0, 0, 0) };
         let mut buttons = vec![];
-        let mut right = band.r - px(12.0);
+        let mut right = band.r - px(winrust_common::frame::BTN_W as f64) * 3 - px(16.0);
+        let mut right_s = strip.r - px(8.0);
         for (btn, label, glyph) in page_buttons(ui.page).into_iter().rev() {
-            let bw = if label.is_empty() { px(36.0) } else { g.text_w(label, Font::Ui) + px(48.0) };
-            let r = R::new(right - bw, px(10.0), right, px(10.0 + 32.0));
-            buttons.push((r, btn, label, glyph));
-            right -= bw + px(4.0);
+            let bw = if label.is_empty() { px(36.0) } else { g.text_w(label, Font::Semibold) + px(28.0) };
+            let (x, y) = if needs_row(btn) { (&mut right_s, strip.t + px(8.0)) } else { (&mut right, px(14.0)) };
+            buttons.push((R::new(*x - bw, y, *x, y + px(36.0)), btn, label, glyph));
+            *x -= bw + px(4.0);
         }
         buttons.reverse();
-        let btn_left = buttons.first().map_or(band.r, |b| b.0.l);
-        let sw = px(440.0).min((btn_left - title.l - px(220.0)).max(px(160.0)));
-        let sx = (band.l + btn_left) / 2 - sw / 2 + px(60.0);
-        let search = R::new(sx.max(title.l + px(190.0)), px(10.0), (sx.max(title.l + px(190.0))) + sw, px(10.0 + 32.0));
+        let sl = (title.l + g.text_w(page_title(ui.page), Font::Title) + pad).max(band.l + px(200.0));
+        let search = R::new(sl, px(12.0), (sl + px(280.0)).min(right - px(12.0)).max(sl + px(120.0)), px(52.0));
         let body = R::new(nav_w, band.b, w, h);
         let mut lay = Lay {
             client: R::new(0, 0, w, h),
@@ -238,6 +264,7 @@ impl App {
             title,
             search,
             buttons,
+            strip,
             body,
             header: R::new(0, 0, 0, 0),
             rows_area: R::new(0, 0, 0, 0),
@@ -256,27 +283,30 @@ impl App {
         };
         if ui.has_table() {
             let cols = columns(ui.page);
-            let hh = px(if ui.page == Page::Processes { 56.0 } else { 36.0 });
+            let hh = px(if ui.page == Page::Processes { 60.0 } else { 36.0 });
             lay.header = R::new(body.l, body.t, body.r, body.t + hh);
+            let (left, width) = (body.l + pad, body.w() - 2 * pad);
             lay.rows_area = R::new(body.l, body.t + hh, body.r, body.b);
             let fixed: f64 = (0..cols.len()).map(|i| col_width(&d.cfg, ui.page, i, cols[i].w)).sum();
-            let rest = (body.w() as f64 - fixed * s).max(px(140.0) as f64);
-            let mut x = body.l;
+            // широкое окно отдаёт лишнее первой колонке
+            let extra = if cols.iter().any(|c| c.w == 0.0) { 0.0 } else { (width as f64 - fixed * s).max(0.0) };
+            let rest = (width as f64 - fixed * s).max(px(140.0) as f64);
+            let mut x = left;
             lay.col_x.push(x);
             for (i, c) in cols.iter().enumerate() {
                 let w = col_width(&d.cfg, ui.page, i, c.w);
-                x += if c.w == 0.0 { rest as i32 } else { px(w) };
+                x += if c.w == 0.0 { rest as i32 } else { px(w) + if i == 0 { extra as i32 } else { 0 } };
                 lay.col_x.push(x);
             }
             lay.vbar = lay.rows_area;
         }
         match ui.page {
             Page::Performance => {
-                lay.perf_list = R::new(body.l, body.t, body.l + px(268.0), body.b);
+                lay.perf_list = R::new(body.l + pad, body.t, body.l + pad + px(232.0), body.b);
                 let n = perf_kinds(d).len().max(1) as i32;
-                let item_h = px(76.0).min((body.h() - px(16.0)) / n); // при множестве устройств пункты сжимаются
-                lay.perf_items = (0..n).map(|i| R::new(lay.perf_list.l + px(6.0), body.t + px(8.0) + i * item_h, lay.perf_list.r - px(6.0), body.t + px(8.0) + (i + 1) * item_h)).collect();
-                lay.perf_main = R::new(lay.perf_list.r + px(24.0), body.t + px(16.0), body.r - px(24.0), body.b - px(12.0));
+                let item_h = px(60.0).min((body.h() - px(16.0)) / n); // при множестве устройств пункты сжимаются
+                lay.perf_items = (0..n).map(|i| R::new(lay.perf_list.l, body.t + px(8.0) + i * item_h, lay.perf_list.r, body.t + px(8.0) + (i + 1) * item_h)).collect();
+                lay.perf_main = R::new(lay.perf_list.r + px(24.0), body.t + px(8.0), body.r - px(24.0), body.b - px(12.0));
             }
             Page::Settings => {
                 let ids = [SettingId::Theme, SettingId::Tray, SettingId::Autostart, SettingId::Etw, SettingId::GpuTemp];
@@ -308,9 +338,10 @@ impl App {
         match ui.page {
             Page::Insights => {
                 let w = (lay.body.w() - g.px(48.0)).min(g.px(900.0));
-                d.hints().iter().map(|h| (g.wrap_h(h, Font::Ui, w - g.px(32.0)) + g.px(34.0)) as f64).sum::<f64>() + g.px(32.0) as f64
+                d.hints().iter().map(|h| (g.wrap_h(h, Font::Ui, w - g.px(68.0)) + g.px(34.0)) as f64).sum::<f64>() + g.px(32.0) as f64
             }
-            _ => ui.rows.len() as f64 * g.px(ROW_H) as f64,
+            // под полосой действий остаётся место, чтобы докрутить до последней строки
+            _ => (ui.rows.len() as f64 * g.px(ROW_H) as f64) + if ui.sel.is_some() && lay.strip.w() > 0 { g.px(84.0) as f64 } else { 0.0 },
         }
     }
 
@@ -331,7 +362,8 @@ impl App {
                 let bmp = winapi::um::wingdi::CreateCompatibleBitmap(hdc, w, h);
                 let old = winapi::um::wingdi::SelectObject(mem, bmp as *mut _);
                 let g = G { dc: mem, s: self.scale, th: ui.th, fonts: &self.fonts };
-                let lay = self.compute_layout(&g, &ui, &d, w, h);
+                BUSY.set(false);
+                let lay = self.compute_layout(&g, &mut ui, &d, w, h);
                 // прокрутка не должна выходить за содержимое
                 let area_h = if ui.has_table() { lay.rows_area.h() } else { lay.body.h() } as f64;
                 let max_scroll = (self.content_height(&g, &ui, &lay, &d) - area_h).max(0.0);
@@ -343,8 +375,17 @@ impl App {
                     Page::Settings => self.draw_settings(&g, &ui, &d, &lay),
                     _ => self.draw_table(&g, &ui, &d, &lay),
                 }
+                self.draw_strip(&g, &mut ui, &d, &lay);
+                // новая страница подъезжает на 12 px и проявляется
+                let b = lay.body;
+                let page = windows_sys::Win32::Foundation::RECT { left: b.l, top: b.t, right: b.r, bottom: b.b };
+                winrust_common::frame::page_in(mem as _, page, ui.th.bg.c(), ui.entered, g.px(12.0));
                 self.draw_band(&g, &ui, &d, &lay);
-                self.draw_nav(&g, &ui, &lay);
+                self.draw_nav(&g, &mut ui, &lay);
+                let (p, tok, _) = looks(ui.th.dark);
+                if winrust_common::frame::buttons_in(mem as _, hwnd as _, w, g.px(CAP_H), p.bg, p, &tok) {
+                    BUSY.set(true);
+                }
                 self.draw_overlay(&g, &ui, lay.client);
                 self.draw_run_dialog(&g, &ui, &lay);
                 winapi::um::wingdi::BitBlt(hdc, 0, 0, w, h, mem, 0, 0, winapi::um::wingdi::SRCCOPY);
@@ -368,6 +409,9 @@ impl App {
             }
             EndPaint(hwnd, &ps);
         }
+        if BUSY.get() {
+            winrust_common::motion::frame(hwnd as _, 78);
+        }
         drop(ui);
         self.place_search();
         self.place_run_input();
@@ -383,8 +427,8 @@ impl App {
         if self.search_rect.get() != r || self.search.visible() != show {
             self.search_rect.set(r);
             let lg = |v: i32| (v as f64 / s).round() as i32;
-            self.search.set_position(lg(r.l) + 10, lg(r.t) + 7);
-            self.search.set_size((lg(r.w()) - 44).max(40) as u32, 20);
+            self.search.set_position(lg(r.l) + 42, lg(r.t) + 6);
+            self.search.set_size((lg(r.w()) - 54).max(40) as u32, 28);
             self.search.set_visible(show);
         }
     }
@@ -458,8 +502,8 @@ impl App {
         if self.run_rect.get() != r || self.run_input.visible() != show {
             self.run_rect.set(r);
             let lg = |v: i32| (v as f64 / s).round() as i32;
-            self.run_input.set_position(lg(r.l) + 2, lg(r.t) + 4);
-            self.run_input.set_size((lg(r.w()) - 4).max(40) as u32, 22);
+            self.run_input.set_position(lg(r.l) + 2, lg(r.t) + 1);
+            self.run_input.set_size((lg(r.w()) - 4).max(40) as u32, 28);
             self.run_input.set_visible(show);
         }
     }
@@ -487,8 +531,12 @@ impl App {
         if let Some(i) = lay.nav_items.iter().position(|r| r.contains(x, y)) {
             return Hit::Nav(i);
         }
-        if lay.band.contains(x, y) {
-            return lay.buttons.iter().find(|b| b.0.contains(x, y)).map_or(Hit::None, |b| Hit::Button(b.1));
+        if lay.nav.contains(x, y) {
+            return Hit::None;
+        }
+        let strip = ui.sel.is_some() && lay.strip.contains(x, y);
+        if strip || lay.band.contains(x, y) {
+            return lay.buttons.iter().find(|b| needs_row(b.1) == strip && b.0.contains(x, y)).map_or(Hit::None, |b| Hit::Button(b.1));
         }
         match ui.page {
             Page::Performance => lay.perf_items.iter().position(|r| r.contains(x, y)).map_or(Hit::None, Hit::PerfItem),
@@ -528,6 +576,11 @@ impl App {
             }
             _ => Hit::None,
         }
+    }
+
+    /// Есть ли в этой точке окна что нажать (иначе за шапку окно таскают).
+    pub fn at_control(&self, x: i32, y: i32) -> bool {
+        self.ui.try_borrow().is_ok_and(|ui| ui.run || self.hit_test(&ui, x, y) != Hit::None)
     }
 
     pub fn btn_enabled(&self, ui: &Ui, d: &Data, b: Btn) -> bool {
@@ -650,6 +703,8 @@ impl App {
             Hit::NavToggle => {
                 let mut ui = self.ui.borrow_mut();
                 ui.nav_open = !ui.nav_open;
+                let mark = store::dir().join("rail-open");
+                let _ = if ui.nav_open { std::fs::create_dir_all(store::dir()).and_then(|_| std::fs::write(mark, "")) } else { std::fs::remove_file(mark) };
             }
             Hit::Nav(i) => self.go_page(NAV[i].0),
             Hit::Button(b) => self.on_button(hwnd, b),
@@ -836,6 +891,8 @@ impl App {
                 return;
             }
             ui.page = p;
+            ui.entered = winrust_common::motion::now();
+            ui.strip.0 = 0.0;
             ui.scroll = 0.0;
             ui.sel = None;
             ui.search.clear();
@@ -908,6 +965,10 @@ impl App {
             self.toast(&msg);
             self.tray.show(&msg, Some(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員")), None, None);
         }
+        // сменили стиль WinRust — диспетчер перекрашивается сразу
+        if theme(is_dark(self.data.borrow().cfg.theme)) != self.ui.borrow().th {
+            self.apply_theme();
+        }
         if self.hidden() {
             return; // the table, the page lists and the repaint wait until the window is shown
         }
@@ -964,7 +1025,7 @@ impl App {
                 let items = self.more_menu();
                 let r = self.ui.borrow().lay.as_ref().and_then(|l| l.buttons.iter().find(|x| x.1 == Btn::More).map(|x| x.0));
                 if let Some(r) = r {
-                    let (x, y) = self.to_screen(hwnd, r.r - 220, r.b + 2);
+                    let (x, y) = self.to_screen(hwnd, r.r - (220.0 * self.scale) as i32, r.b + 2);
                     if let Some(a) = self.show_menu(hwnd, &items, x, y) {
                         self.do_act(a);
                     }
@@ -1383,14 +1444,7 @@ impl App {
 
     // ================= окно, тема, настройки =================
     pub fn apply_theme(&self) {
-        let dark = {
-            let d = self.data.borrow();
-            match d.cfg.theme {
-                0 => false,
-                1 => true,
-                _ => sys::system_dark(),
-            }
-        };
+        let dark = is_dark(self.data.borrow().cfg.theme);
         let th = theme(dark);
         self.ui.borrow_mut().th = th;
         if let Some(h) = self.win.handle.hwnd() {
@@ -1517,6 +1571,38 @@ fn build_menu(items: &[MI], acts: &mut Vec<Act>) -> HMENU {
 }
 
 /// Тёмные/светлые системные меню (недокументированные функции uxtheme: 135 — SetPreferredAppMode, 136 — FlushMenuThemes).
+/// nwg ставит полям ввода WS_BORDER, и Windows рисует рамку по краю самой области. Своя уже нарисована вокруг: эту закрашиваем.
+pub fn bare(edit: &nwg::TextInput) {
+    use winapi::shared::minwindef::{LPARAM, LRESULT, UINT, WPARAM};
+    unsafe extern "system" fn over(h: HWND, m: UINT, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        unsafe {
+            if m == WM_NCPAINT {
+                let dc = GetWindowDC(h);
+                let mut r = std::mem::zeroed();
+                GetWindowRect(h, &mut r);
+                let r = winapi::shared::windef::RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
+                FrameRect(dc, &r, SendMessageW(GetParent(h), WM_CTLCOLOREDIT, dc as usize, h as isize) as _);
+                ReleaseDC(h, dc);
+                return 0;
+            }
+            let r = winapi::um::commctrl::DefSubclassProc(h, m, w, l);
+            if matches!(m, WM_PAINT | WM_PRINTCLIENT | WM_SETFOCUS | WM_KILLFOCUS) {
+                let dc = if m == WM_PRINTCLIENT { w as _ } else { GetDC(h) };
+                let mut c = std::mem::zeroed();
+                GetClientRect(h, &mut c);
+                FrameRect(dc, &c, SendMessageW(GetParent(h), WM_CTLCOLOREDIT, dc as usize, h as isize) as _);
+                if m != WM_PRINTCLIENT {
+                    ReleaseDC(h, dc);
+                }
+            }
+            r
+        }
+    }
+    if let Some(h) = edit.handle.hwnd() {
+        unsafe { winapi::um::commctrl::SetWindowSubclass(h, Some(over), 7, 0) };
+    }
+}
+
 pub fn set_menu_theme(dark: bool) {
     use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryW};
     unsafe {

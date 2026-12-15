@@ -6,7 +6,7 @@ const KEPT: usize = 30;
 const STAY: Duration = Duration::from_secs(3); // folders only passed through on the way are not remembered
 
 fn file() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\recent-folders.txt") }
-fn allowed() -> bool { winrust_common::reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs").unwrap_or(1) != 0 }
+pub fn allowed() -> bool { winrust_common::reg::get_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs").unwrap_or(1) != 0 }
 
 thread_local! { static HERE: RefCell<Option<(PathBuf, Option<Instant>)>> = const { RefCell::new(None) }; } // None inside: already noted
 
@@ -25,7 +25,7 @@ fn put_first(v: &mut Vec<PathBuf>, dir: &Path) {
 
 /// A network folder, also as a drive letter: not looked for, as a computer that is off would hold up the window, and a
 /// Linux one would be started.
-fn far(p: &Path) -> bool {
+pub fn far(p: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     let s = p.to_string_lossy();
     s.starts_with(r"\\") || s.get(..2).is_some_and(|d| unsafe { GetDriveTypeW(super::w(&format!("{d}\\")).as_ptr()) } == 4) // DRIVE_REMOTE

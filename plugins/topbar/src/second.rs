@@ -306,6 +306,7 @@ unsafe fn paint(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
+    let _ink = BarInk::new();
     let alpha = bar_alpha();
     let dc = CreateCompatibleDC(wdc);
     let (bmp, bits) = back_buffer(wdc, cr.right, cr.bottom, alpha < 255);

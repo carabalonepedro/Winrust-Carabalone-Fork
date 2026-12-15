@@ -83,7 +83,7 @@ fn media() -> Option<crate::quick::Media> {
     crate::quick::MEDIA.lock().ok().and_then(|m| m.clone())
 }
 fn now() -> u64 {
-    unsafe { GetTickCount64() }
+    motion::now()
 }
 
 /// A fullscreen game, video or presentation, as Windows itself reports it (QUNS_BUSY / D3D fullscreen / presentation).
@@ -195,7 +195,7 @@ pub(crate) unsafe fn update() {
     if notch() {
         crate::openbot::start(h as isize); // OpenBot's island, if it runs: the notch makes room for it
     }
-    SetTimer(h, TIMER, FRAME_MS, None); // step() fades it in or out and slows the timer when it rests
+    motion::frame(h, TIMER); // step() fades it in or out and slows the timer when it rests
 }
 
 /// Reads the media session on a worker thread (WinRT calls wait); one at a time.
@@ -639,20 +639,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             if !on() && alpha == 0.0 {
                 KillTimer(h, TIMER); // switched off: nothing runs until update() is called again
             } else {
-                SetTimer(h, TIMER, ms, None);
+                if ms == FRAME_MS {
+                    motion::frame(h, TIMER);
+                    SetTimer(h, TIMER, IDLE_MS, None); // the clock keeps going once the frames stop
+                } else {
+                    SetTimer(h, TIMER, ms, None);
+                }
             }
             0
         }
         crate::openbot::WM_PEER => {
-            SetTimer(h, TIMER, FRAME_MS, None); // OpenBot's pill moved or changed: follow it now
+            motion::frame(h, TIMER); // OpenBot's pill moved or changed: follow it now
             0
         }
         WM_MEDIA => {
-            SetTimer(h, TIMER, FRAME_MS, None); // the new track (and its 3 s peek) at once
+            motion::frame(h, TIMER); // the new track (and its 3 s peek) at once
             0
         }
         WM_MOUSEMOVE => {
-            SetTimer(h, TIMER, FRAME_MS, None); // react at once
+            motion::frame(h, TIMER); // react at once
             0
         }
         WM_LBUTTONDOWN => {
@@ -666,7 +671,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     s.folded = false;
                 }),
             }
-            SetTimer(h, TIMER, FRAME_MS, None);
+            motion::frame(h, TIMER);
             0
         }
         WM_RBUTTONUP => {
@@ -676,7 +681,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 s.peek_until = 0;
                 s.hover = false;
             });
-            SetTimer(h, TIMER, FRAME_MS, None);
+            motion::frame(h, TIMER);
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -693,7 +698,7 @@ pub(crate) unsafe fn wake() {
     let h = ST.with_borrow(|s| s.hwnd);
     if !h.is_null() {
         retop(h);
-        SetTimer(h, TIMER, FRAME_MS, None);
+        motion::frame(h, TIMER);
     }
 }
 

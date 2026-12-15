@@ -203,6 +203,19 @@ pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
     true
 }
 
+const MOVE: usize = 2; // timer id of the preview's movement
+thread_local! {
+    static PV_MOVE: Cell<(u64, (i32, i32), (i32, i32))> = const { Cell::new((0, (0, 0), (0, 0))) }; // since when, from, to
+}
+
+/// Where the moving preview is now.
+fn pv_at() -> (i32, i32) {
+    let (t0, a, b) = PV_MOVE.get();
+    let t = motion::enter(motion::progress(t0, 0.0, motion::MEDIUM));
+    let at = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
+    (at(a.0, b.0), at(a.1, b.1))
+}
+
 unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let pad = sc(GAP);
     let (scw, sch) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
@@ -213,13 +226,20 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let mut ids = old.2;
     unregister(pv, &mut ids);
     winrust_common::round_corners(pv, w, h, rr(18), false);
-    if vert() {
+    let was = (IsWindowVisible(pv) != 0).then(|| { let mut r: RECT = zeroed(); GetWindowRect(pv, &mut r); (r.left, r.top) });
+    let to = if vert() {
         let y = (cx - h / 2).min(sch - h - sc(4)).max(sc(4));
-        SetWindowPos(pv, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        (side_x(w), y)
     } else {
         let x = (cx - w / 2).min(scw - w - sc(4)).max(sc(4));
-        SetWindowPos(pv, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
+        (x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) })
+    };
+    // a new preview rises 8 px from the bar; one that is already up slides over to the other button
+    let from = was.map_or_else(|| if vert() { to } else { (to.0, to.1 + if at_top() { -sc(8) } else { sc(8) }) }, |(x, _)| if vert() { to } else { (x, to.1) });
+    PV_MOVE.set((now_ms(), from, to));
+    let (x, y) = pv_at();
+    SetWindowPos(pv, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    motion::frame(pv, MOVE);
     let ids = register(pv, &wins, &rects);
     PV.set((wins, rects, ids, None));
     InvalidateRect(pv, null(), 0);
@@ -237,10 +257,12 @@ mod peek {
         static SHOWN: Cell<HWND> = const { Cell::new(null_mut()) };
         static RESTING: Cell<(usize, u64)> = const { Cell::new((usize::MAX, 0)) }; // card under the pointer, since when
     }
-    const DELAY_MS: u64 = 500;
+    const DELAY_MS: u64 = 300;
 
-    /// One line per peek turned on or off, in %LOCALAPPDATA%\WinRust\peek.log (the last 100): what DWM answered and why.
+    /// With WINRUST_PEEK_LOG set: one line per peek turned on or off, in %LOCALAPPDATA%\WinRust\peek.log (the last 100): what DWM answered and why.
     pub(super) fn log(line: &str) {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("WINRUST_PEEK_LOG").is_some());
+        if !*ON { return; } // the whole file was written again for every card the pointer crossed
         let Some(f) = std::env::var_os("LOCALAPPDATA").map(|a| std::path::PathBuf::from(a).join(r"WinRust\peek.log")) else { return };
         let old = std::fs::read_to_string(&f).unwrap_or_default();
         let mut lines: Vec<&str> = old.lines().collect();
@@ -362,6 +384,13 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             } else {
                 hide_preview();
                 bring(w);
+            }
+        }
+        WM_TIMER if wp == MOVE => {
+            let (x, y) = pv_at();
+            SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if motion::progress(PV_MOVE.get().0, 0.0, motion::MEDIUM) < 1.0 && IsWindowVisible(hwnd) != 0 {
+                motion::frame(hwnd, MOVE);
             }
         }
         WM_TIMER if wp == 1 => {

@@ -3,7 +3,7 @@
 // Click a folder: go in. Right click / Backspace: up. Click a file: show it in Explorer. Tab: next drive. F5: rescan. Esc: quit.
 // Needs admin (raw volume); starts itself elevated (UAC) when it is not.
 // shortcuts: one level of the tree at a time, the 300 biggest items; a folder's own index size is not counted (see common/src/mft.rs).
-use winrust_common::{t, tf};
+use winrust_common::{frame, motion, t, tf};
 use winrust_common::mft::*;
 use std::{cell::RefCell, collections::HashMap, ptr::{null, null_mut}};
 use windows_sys::Win32::{
@@ -19,8 +19,14 @@ const WM_DONE: u32 = WM_APP + 1; // lparam = Box<Result<Tree, String>>
 const DRIVE_FIXED: u32 = 3;
 const MAX_CELLS: usize = 300;
 
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    r as u32 | (g as u32) << 8 | (b as u32) << 16
+const CAP: i32 = 44; // the strip with the path, which also moves the window
+const FRAME: usize = 1;
+
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    [0, 8, 16].into_iter().fold(0, |v, k| {
+        let (x, y) = ((a >> k & 255) as f32, (b >> k & 255) as f32);
+        v | ((x + (y - x) * t).round() as u32) << k
+    })
 }
 
 struct Tree {
@@ -43,6 +49,26 @@ fn build(recs: HashMap<u32, Rec>) -> Tree {
     Tree { recs, tot, kids }
 }
 
+fn sample() -> Tree {
+    let mut recs = HashMap::new();
+    let mut add = |id, parent, name: &str, gb: f64| recs.insert(id, Rec { parent, name: name.into(), dir: gb == 0.0, alloc: (gb * 1e9) as u64, logical: 0 });
+    add(ROOT, ROOT, ".", 0.0);
+    for (i, (name, files)) in [
+        ("Users", &[("video.mp4", 61.0), ("photos.zip", 22.0), ("mail.pst", 9.0)][..]),
+        ("Windows", &[("system.dll", 24.0), ("fonts.ttf", 3.0)]),
+        ("Program Files", &[("app.exe", 30.0), ("data.bin", 11.0)]),
+        ("Games", &[("world.pak", 48.0), ("sound.pak", 12.0)]),
+    ].into_iter().enumerate() {
+        let dir = 100 * (i as u32 + 1);
+        add(dir, ROOT, name, 0.0);
+        files.iter().enumerate().for_each(|(k, (n, gb))| _ = add(dir + 1 + k as u32, dir, n, *gb));
+    }
+    for (i, (n, gb)) in [("pagefile.sys", 16.0), ("hiberfil.sys", 12.0), ("backup.iso", 8.0), ("notes.txt", 2.5), ("log.csv", 1.5)].into_iter().enumerate() {
+        add(50 + i as u32, ROOT, n, gb);
+    }
+    build(recs)
+}
+
 #[derive(Default)]
 struct App {
     tree: Option<Tree>,
@@ -53,6 +79,8 @@ struct App {
     hot: Option<usize>,
     dpi: i32,
     font: isize,
+    bold: isize,
+    since: u64, // this folder has been shown since
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App { drive: 'C', cur: ROOT, dpi: 96, ..Default::default() }) }
 
@@ -109,16 +137,20 @@ fn squarify(items: &[(u32, u64)], (mut x, mut y, mut w, mut h): (f64, f64, f64, 
     out
 }
 
-/// Stable colour per extension / folder name (folders darker than files).
+/// Stable colour per extension / folder name, out of the look's own: folders are quiet, files take a chart colour.
 fn color(name: &str, dir: bool) -> u32 {
+    let (p, tok) = (winrust_common::style::pal(), winrust_common::style::tok());
     let key = if dir { name } else { name.rsplit_once('.').map_or("", |e| e.1) };
-    let hue = (key.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b.to_ascii_lowercase() as u32)) % 360) as f64;
-    let (s, v) = if dir { (0.28, 0.36) } else { (0.42, 0.66) }; // muted: the map reads calm, the labels stay legible
-    let f = |n: f64| {
-        let k = (n + hue / 60.0) % 6.0;
-        ((v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0) as u8
-    };
-    rgb(f(5.0), f(3.0), f(1.0))
+    let n = key.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b.to_ascii_lowercase() as u32));
+    let hue = tok.chart[(n % 4) as usize];
+    let step = (n / 4 % 3) as f32;
+    if dir { mix(mix(p.bg, p.active, 0.8), hue, 0.06 + 0.05 * step) } else { mix(p.bg, hue, 0.62 + 0.16 * step) }
+}
+
+/// The writing that reads best on `c`.
+fn ink(c: u32) -> u32 {
+    let light = (c & 255) as f32 * 0.299 + (c >> 8 & 255) as f32 * 0.587 + (c >> 16 & 255) as f32 * 0.114;
+    if light > 112.0 { 0x1a_1a_1a } else { 0xff_ff_ff }
 }
 
 fn fixed_drives() -> Vec<char> {
@@ -128,7 +160,7 @@ fn fixed_drives() -> Vec<char> {
 
 fn rescan(hwnd: HWND, drive: char) {
     APP.with_borrow_mut(|a| {
-        (a.tree, a.drive, a.cur, a.hot, a.cells) = (None, drive, ROOT, None, vec![]);
+        (a.tree, a.drive, a.cur, a.hot, a.cells, a.since) = (None, drive, ROOT, None, vec![], motion::now());
         a.status = tf!("Чтение MFT диска {drive}: ...", "Reading the MFT of {drive}: ...", ja: "ドライブ {drive}: の MFT を読み込んでいます...", pt: "Lendo a MFT de {drive}: ...", zh: "正在读取 {drive}: 的 MFT…", es: "Leyendo la MFT de {drive}: ...", de: "MFT von {drive} wird gelesen: ...", fr: "Lecture de la MFT de {drive}…", tr: "{drive} sürücüsünün MFT'si okunuyor: ...", tw: "正在讀取 {drive}: 的 MFT…");
     });
     unsafe { InvalidateRect(hwnd, null(), 0) };
@@ -157,7 +189,7 @@ unsafe fn paint(hwnd: HWND) {
         let old = SelectObject(mem, bmp);
         APP.with_borrow_mut(|a| {
             let k = a.dpi as f64 / 96.0;
-            let (top, bot) = ((44.0 * k) as i32, (30.0 * k) as i32);
+            let (top, bot) = ((CAP as f64 * k) as i32, (36.0 * k) as i32);
             let fill = |r: &RECT, c: u32| {
                 let b = CreateSolidBrush(c);
                 FillRect(mem, r, b);
@@ -165,6 +197,7 @@ unsafe fn paint(hwnd: HWND) {
             };
             let pal = winrust_common::style::pal();
             fill(&rc, pal.bg);
+            let fade = if a.since == 0 { 1.0 } else { motion::enter(motion::progress(a.since, 0.0, motion::QUICK)) };
             SelectObject(mem, a.font as _);
             SetBkMode(mem, TRANSPARENT as _);
             let text = |s: &str, mut r: RECT, c: u32, fmt: u32| {
@@ -186,32 +219,55 @@ unsafe fn paint(hwnd: HWND) {
                 for (n, (c, id)) in a.cells.iter().enumerate() {
                     let rec = &t.recs[id];
                     let inner = RECT { left: c.left + 1, top: c.top + 1, right: c.right - 1, bottom: c.bottom - 1 };
-                    fill(&inner, color(&rec.name, rec.dir));
-                    if a.hot == Some(n) {
-                        let b = CreateSolidBrush(rgb(255, 255, 255));
-                        FrameRect(mem, &inner, b);
+                    let lit = motion::hover(*id as i32, a.hot == Some(n));
+                    let face = color(&rec.name, rec.dir);
+                    let face = mix(face, ink(face), 0.14 * lit);
+                    let round = (8.0 * k) as i32; // a corner's diameter
+                    if inner.right - inner.left > 3 * round && inner.bottom - inner.top > 3 * round {
+                        let (b, pen) = (CreateSolidBrush(face), CreatePen(PS_SOLID as _, 1, mix(face, pal.text, lit)));
+                        let (b0, p0) = (SelectObject(mem, b as _), SelectObject(mem, pen as _));
+                        RoundRect(mem, inner.left, inner.top, inner.right, inner.bottom, round, round);
+                        SelectObject(mem, b0);
+                        SelectObject(mem, p0);
                         DeleteObject(b as _);
+                        DeleteObject(pen as _);
+                    } else {
+                        fill(&inner, face);
                     }
                     if inner.right - inner.left > (70.0 * k) as i32 && inner.bottom - inner.top > (34.0 * k) as i32 {
-                        let r = RECT { left: inner.left + 6, top: inner.top + 4, right: inner.right - 4, bottom: inner.bottom - 2 };
-                        text(&format!("{}\n{}", rec.name, human(t.tot[id])), r, rgb(255, 255, 255), DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        let e = |v: f64| (v * k) as i32;
+                        let r = RECT { left: inner.left + e(8.0), top: inner.top + e(6.0), right: inner.right - e(6.0), bottom: inner.bottom - e(2.0) };
+                        text(&format!("{}\n{}", rec.name, human(t.tot[id])), r, ink(face), DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
                     }
                 }
                 let size = if a.cur == ROOT { t.tot.values().max().copied().unwrap_or(0) } else { t.tot.get(&a.cur).copied().unwrap_or(0) };
                 head = format!("{head}    {}", human(size));
+                frame::veil(mem, RECT { left: 0, top, right: w, bottom: h - bot }, pal.bg, fade);
                 foot = match a.hot.and_then(|n| a.cells.get(n)) {
                     Some((_, id)) => format!("{}    {}", path_of(&t.recs, *id, a.drive).0, human(t.tot[id])),
                     None => t!("Щелчок: открыть папку / показать файл    Ctrl+щелчок: открыть в проводнике    ПКМ, Backspace: вверх    Tab: диск    F5: обновить", "Click: open folder / show file    Ctrl+click: reveal in Explorer    Right click, Backspace: up    Tab: drive    F5: rescan", ja: "クリック: フォルダーを開く / ファイルを表示    Ctrl+クリック: エクスプローラーで開く    右クリック、Backspace: 上へ    Tab: ドライブ    F5: 再スキャン", pt: "Clique: abrir pasta / mostrar arquivo    Ctrl+clique: abrir no Explorer    Botão direito, Backspace: subir    Tab: unidade    F5: examinar", zh: "单击：打开文件夹 / 定位文件    Ctrl+单击：在资源管理器中定位    右键、Backspace：上一层    Tab：磁盘    F5：重新扫描", es: "Clic: abrir carpeta / mostrar archivo    Ctrl+clic: mostrar en el Explorador    Clic derecho, Retroceso: subir    Tab: unidad    F5: volver a analizar", fr: "Clic : ouvrir le dossier / afficher le fichier    Ctrl+clic : afficher dans l’Explorateur    Clic droit, Retour arrière : remonter    Tab : lecteur    F5 : réanalyser").into(),
                 };
             }
-            text(&head, RECT { left: (12.0 * k) as i32, top: 0, right: w - 12, bottom: top }, pal.accent, one);
-            text(&foot, RECT { left: (12.0 * k) as i32, top: h - bot, right: w - 12, bottom: h }, pal.dim, one);
+            if fade < 1.0 { motion::BUSY.set(true); }
+            if a.tree.is_none() {
+                // reading, or why it could not
+                text(&a.status, RECT { left: (48.0 * k) as i32, top, right: w - (48.0 * k) as i32, bottom: h - bot }, pal.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                foot.clear();
+            }
+            SelectObject(mem, a.bold as _);
+            text(&head, RECT { left: (16.0 * k) as i32, top: 0, right: w - ((3 * frame::BTN_W + 12) as f64 * k) as i32, bottom: top }, pal.text, one);
+            SelectObject(mem, a.font as _);
+            if frame::buttons(mem, hwnd, w, top, pal.bg) { motion::BUSY.set(true); }
+            text(&foot, RECT { left: (16.0 * k) as i32, top: h - bot, right: w - (16.0 * k) as i32, bottom: h }, pal.dim, one);
         });
         BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp as _);
         DeleteDC(mem);
         EndPaint(hwnd, &ps);
+        if motion::BUSY.take() {
+            motion::frame(hwnd, FRAME);
+        }
     }
 }
 
@@ -219,10 +275,26 @@ fn up(hwnd: HWND) {
     APP.with_borrow_mut(|a| {
         if let (Some(t), true) = (&a.tree, a.cur != ROOT) {
             a.cur = t.recs.get(&a.cur).map_or(ROOT, |r| r.parent);
-            a.hot = None;
+            (a.hot, a.since) = (None, motion::now());
         }
     });
     unsafe { InvalidateRect(hwnd, null(), 0) };
+}
+
+/// The writing at a screen's scale.
+unsafe fn fonts(dpi: i32) {
+    let face = wide(winrust_common::style::sans_face());
+    let f = |weight| unsafe { CreateFontW(-(14 * dpi / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) } as isize;
+    let new = (dpi, f(400), f(600));
+    let old = APP.with_borrow_mut(|a| {
+        let old = (a.font, a.bold);
+        (a.dpi, a.font, a.bold) = new;
+        old
+    });
+    unsafe {
+        DeleteObject(old.0 as _);
+        DeleteObject(old.1 as _);
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -233,11 +305,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
+        let cap = APP.with_borrow(|a| CAP * a.dpi / 96);
+        if let Some(r) = frame::proc(hwnd, msg, wp, lp, cap, hwnd) {
+            return r;
+        }
         match msg {
+            WM_TIMER if wp == FRAME => {
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            0x02A3 => {
+                // WM_MOUSELEAVE
+                if APP.with_borrow_mut(|a| a.hot.take()).is_some() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_CREATE => {
-                let dpi = winrust_common::window_dpi(hwnd) as i32;
-                let f = CreateFontW(-(15 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
-                APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
+                fonts(winrust_common::window_dpi(hwnd) as i32);
                 0
             }
             WM_PAINT => {
@@ -247,14 +332,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_ERASEBKGND => 1,
             0x02E0 => {
                 // WM_DPICHANGED: moved to a monitor with another scale; the font is made again at it
-                let dpi = winrust_common::dpi_changed(hwnd, wp, lp) as i32;
-                let f = CreateFontW(-(15 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
-                let old = APP.with_borrow_mut(|a| {
-                    let old = a.font;
-                    (a.dpi, a.font) = (dpi, f as isize);
-                    old
-                });
-                DeleteObject(old as _);
+                fonts(winrust_common::dpi_changed(hwnd, wp, lp) as i32);
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
@@ -262,7 +340,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 match *Box::from_raw(lp as *mut Result<Tree, String>) {
                     Ok(t) => APP.with_borrow_mut(|a| {
                         a.status = String::new();
-                        a.tree = Some(t);
+                        (a.tree, a.since) = (Some(t), motion::now());
                     }),
                     Err(e) => APP.with_borrow_mut(|a| a.status = e),
                 }
@@ -276,6 +354,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     std::mem::replace(&mut a.hot, n) != n
                 });
                 if changed {
+                    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    TrackMouseEvent(&mut t);
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -288,7 +368,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let path = path_of(&t.recs, id, a.drive).0;
                     if t.recs[&id].dir && !ctrl {
                         // Click: open folder
-                        (a.cur, a.hot) = (id, None);
+                        (a.cur, a.hot, a.since) = (id, None, motion::now());
                         None
                     } else {
                         // Ctrl+Click: reveal in Explorer
@@ -386,7 +466,8 @@ fn main() {
         }
         let has = |f: &str| args.iter().any(|a| a == f);
         let drive = args.iter().find(|a| a.len() == 2 && a.ends_with(':')).and_then(|a| a.chars().next()).filter(char::is_ascii_alphabetic).map_or('C', |c| c.to_ascii_uppercase());
-        if IsUserAnAdmin() == 0 {
+        let preview = has("--preview"); // a made-up drive, for pictures of the window: nothing is read
+        if !preview && IsUserAnAdmin() == 0 {
             // raw volume access needs admin. Asked for once at most: on a PC that elevates without a prompt, a copy that
             // could not be raised started the next one forever (the cursor spun, nothing opened)
             let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
@@ -412,7 +493,13 @@ fn main() {
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
         title_bar(hwnd);
-        rescan(hwnd, drive);
+        frame::init(hwnd);
+        if preview {
+            APP.with_borrow_mut(|a| (a.drive, a.tree, a.since) = (drive, Some(sample()), motion::now()));
+            InvalidateRect(hwnd, null(), 0);
+        } else {
+            rescan(hwnd, drive);
+        }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);

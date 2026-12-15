@@ -1,0 +1,304 @@
+//! The bar's settings as pages of this window. The bar keeps them and knows what each does; here they are only shown: the
+//! rows come from its hidden window as text (topbar's settings.rs, `rows_text`), a click goes back as a section and a row.
+use super::*;
+
+pub const WM_COPYDATA: u32 = 0x4A;
+const ASK: usize = 0x5752;
+const DO: u32 = 0x8000 + 1; // WM_APP + 1, to the bar's window
+
+#[repr(C)]
+struct Cds {
+    dw: usize,
+    cb: u32,
+    p: *const u8,
+}
+
+#[derive(Clone)]
+pub struct BarRow {
+    pub sec: u8,
+    pub row: u16,
+    pub kind: char, // h caption, r one of several, t switch, c list, a action, d action that takes something away
+    pub now: i32,
+    pub swatch: Option<u32>,
+    pub confirm: bool,
+    pub label: String,
+    pub hint: String,
+    pub opts: Vec<String>,
+}
+
+thread_local! {
+    static ANSWER: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LOOK: std::cell::Cell<[u8; 7]> = const { std::cell::Cell::new([0, 1, 0, 0, 1, 1, 1]) }; // edge, size, icons left, Start left, CPU, memory, Claude
+}
+
+fn window() -> HWND {
+    unsafe { FindWindowW(wide("WinRustBarRows").as_ptr(), null()) }
+}
+
+/// The bar's answer, sent while `ask` waits.
+pub fn answer(lp: LPARAM) -> bool {
+    let Some(cd) = (unsafe { (lp as *const Cds).as_ref() }) else { return false };
+    if cd.dw != ASK || cd.p.is_null() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(cd.p, cd.cb as usize) }).into_owned();
+    ANSWER.set(Some(text));
+    true
+}
+
+fn parse(text: &str) -> Vec<BarRow> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [sec, row, kind, now, swatch, confirm, label, hint, opts] = f[..] else { return None };
+            Some(BarRow {
+                sec: sec.parse().ok()?,
+                row: row.parse().ok()?,
+                kind: kind.chars().next()?,
+                now: now.parse().ok()?,
+                swatch: swatch.parse::<i64>().ok().filter(|v| *v >= 0).map(|v| v as u32),
+                confirm: confirm == "1",
+                label: label.into(),
+                hint: hint.into(),
+                opts: opts.split('\x1f').filter(|o| !o.is_empty()).map(String::from).collect(),
+            })
+        })
+        .collect()
+}
+
+/// None while the bar is not running (or an older one is).
+fn ask() -> Option<Vec<BarRow>> {
+    let (bar, me) = (window(), MAIN.load(std::sync::atomic::Ordering::Relaxed));
+    if bar.is_null() || me == 0 {
+        return None;
+    }
+    ANSWER.set(None);
+    let cd = Cds { dw: ASK, cb: 0, p: null() };
+    unsafe { SendMessageTimeoutW(bar, WM_COPYDATA, me as usize, &cd as *const _ as isize, SMTO_ABORTIFHUNG, 1500, null_mut()) };
+    let text = ANSWER.take()?;
+    if let Some(p) = text.lines().next().filter(|l| l.starts_with("P\t")) {
+        let mut look = LOOK.get();
+        for (v, t) in look.iter_mut().zip(p.split('\t').skip(1)) {
+            *v = t.parse().unwrap_or(0);
+        }
+        LOOK.set(look);
+    }
+    Some(parse(&text))
+}
+
+fn pick(all: &[BarRow], want: &[(u8, usize)]) -> Vec<Row> {
+    let mut out = Vec::new();
+    for &(sec, n) in want {
+        let mut g = usize::MAX; // the group's number: each caption starts one
+        for r in all.iter().filter(|r| r.sec == sec) {
+            if r.kind == 'h' {
+                g = g.wrapping_add(1);
+            }
+            if n == usize::MAX || n == g {
+                out.push(if r.kind == 'h' { Row::Header(r.label.clone()) } else { Row::Bar(r.clone()) });
+            }
+        }
+    }
+    out
+}
+
+/// The wanted groups (section, the group's number in it; MAX = the whole section). Nothing while the bar is closed, or a
+/// line that says so.
+pub fn groups(want: &[(u8, usize)], say: bool) -> Vec<Row> {
+    match ask() {
+        Some(all) => pick(&all, want),
+        None if say => vec![Row::Info(
+            t!("Панель WinRust не запущена", "The WinRust bar is not running", ja: "WinRust のバーは実行されていません", pt: "A barra do WinRust não está aberta", zh: "WinRust 任务栏未运行", es: "La barra de WinRust no está en ejecución", de: "Die WinRust-Leiste läuft nicht", fr: "La barre WinRust n’est pas lancée", tr: "WinRust çubuğu çalışmıyor", tw: "WinRust 工作列未執行").into(),
+            String::new(),
+        )],
+        None => Vec::new(),
+    }
+}
+
+/// The bar's page: its picture, what it measures, where it is, what it shows, how windows behave, the island, the defaults.
+pub fn rows() -> Vec<Row> {
+    let list = groups(&[(3, 2), (2, usize::MAX), (3, 0), (3, 1), (4, 0), (4, 1), (5, usize::MAX), (7, usize::MAX)], true);
+    if list.len() < 2 {
+        return list;
+    }
+    (0..3).map(Row::BarPic).chain(list).collect()
+}
+
+fn find(a: &App, sec: u8, row: u16) -> Option<&BarRow> {
+    a.pages.get(a.page)?.rows.iter().find_map(|r| match r {
+        Row::Bar(b) if b.sec == sec && b.row == row => Some(b),
+        _ => None,
+    })
+}
+
+pub fn choices(sec: u8, row: u16) -> Option<(Vec<String>, Option<usize>)> {
+    APP.with_borrow(|a| find(a, sec, row).map(|b| (b.opts.clone(), usize::try_from(b.now).ok())))
+}
+
+/// Does the row (`chip` -1) or takes one of its choices. The bar answers with WM_REFRESH when it is done.
+pub fn act(sec: u8, row: u16, chip: isize) {
+    let bar = window();
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(bar, &mut pid);
+        AllowSetForegroundWindow(pid); // the colour dialog is the bar's
+        PostMessageW(bar, DO, (sec as usize) << 16 | row as usize, chip);
+    }
+}
+
+/// The bar as it is set now, in a little landscape: slot `k` of three.
+pub unsafe fn picture(dc: HDC, r: RECT, k: u8, t: &Theme, a: &App, p: &dyn Fn(i32) -> i32) {
+    unsafe {
+        let [body, _, icon, _, strong, icon_s] = a.fonts;
+        let [edge, size, left, start_left, cpu, mem, claude] = LOOK.get();
+        let b = winrust_common::style::bar_pal();
+        let tok = winrust_common::style::tok();
+        let top = r.top - p(ROW_H * k as i32);
+        let all = RECT { left: r.left, top, right: r.right, bottom: top + p(ROW_H * 3) };
+        let rad = if t.square { 0 } else { p(16) };
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+        shape(dc, all, t.bg, 0);
+        let sky = mix(t.accent, t.dim, 0.75);
+        shape(dc, all, mix(t.bg, sky, 0.55), rad);
+        let w = all.right - all.left;
+        hill(dc, RECT { left: all.left - w / 8, top: all.top + p(46), right: all.right + w / 5, bottom: all.bottom + p(300) }, mix(t.bg, sky, 0.46));
+        let h = p([40, 48, 56][size.min(2) as usize]);
+        let upright = edge >= 2;
+        let bar = match edge {
+            1 => RECT { bottom: all.top + h, ..all },
+            2 => RECT { right: all.left + h, ..all },
+            3 => RECT { left: all.right - h, ..all },
+            _ => RECT { top: all.bottom - h, ..all },
+        };
+        shape(dc, bar, b.bg, if upright { 0 } else { rad });
+        // square where it meets the landscape
+        match edge {
+            1 => shape(dc, RECT { top: bar.top + h / 2, ..bar }, b.bg, 0),
+            0 => shape(dc, RECT { bottom: bar.bottom - h / 2, ..bar }, b.bg, 0),
+            _ => {}
+        }
+        let start = |c: (i32, i32)| {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (x, y) = (c.0 - p(8) + dx * p(9), c.1 - p(8) + dy * p(9));
+                shape(dc, RECT { left: x, top: y, right: x + p(7), bottom: y + p(7) }, b.accent, 0);
+            }
+        };
+        let at = |c: (i32, i32)| RECT { left: c.0 - p(16), top: c.1 - p(16), right: c.0 + p(16), bottom: c.1 + p(16) };
+        let apps = ["\u{E8B7}", "\u{E774}", "\u{E8BD}"];
+        if upright {
+            let x = (bar.left + bar.right) / 2;
+            start((x, bar.top + p(24)));
+            for (i, g) in apps.iter().take(2).enumerate() {
+                text(dc, icon, g, at((x, bar.top + p(60 + 36 * i as i32))), b.text, DT_CENTER);
+            }
+            text(dc, icon_s, "\u{E767}", at((x, bar.bottom - p(24))), b.text, DT_CENTER);
+        } else {
+            let y = (bar.top + bar.bottom) / 2;
+            let pitch = p(48);
+            let mid = (bar.left + bar.right) / 2;
+            // the gauges hold the left end, so left-aligned buttons come after them
+            let mut x = bar.left + p(12);
+            if start_left == 1 {
+                start((x + p(12), y));
+                x += p(40);
+            }
+            for (on, name, v) in [(cpu, "CPU", 12), (mem, t!("Память", "Memory", pt: "Memória", es: "Memoria"), 41), (claude, "Claude", 38)] {
+                if on == 0 {
+                    continue;
+                }
+                ring(dc, x + p(9), y, p(9), p(3), v as f32 / 100.0, b.text, tok.track);
+                let s = format!("{name} {v}%");
+                let w = text_width(dc, body, &s);
+                text(dc, body, &s, RECT { left: x + p(26), right: x + p(28) + w, ..bar }, b.dim, DT_LEFT);
+                x += p(26 + 18) + w;
+            }
+            let n = 3 + (start_left == 0) as i32;
+            let mut c = if left == 1 { x + p(12) } else { (mid - pitch * (n - 1) / 2).max(x + p(16)) };
+            if start_left == 0 {
+                start((c, y));
+                c += pitch;
+            }
+            for (i, g) in apps.iter().enumerate() {
+                text(dc, icon, g, at((c, y)), b.text, DT_CENTER);
+                if i != 1 {
+                    let w = p(if i == 0 { 18 } else { 6 });
+                    shape(dc, RECT { left: c - w / 2, top: bar.bottom - p(6), right: c + w / 2, bottom: bar.bottom - p(3) }, if i == 0 { b.accent } else { b.dim }, p(3));
+                }
+                if i == 2 {
+                    let br = RECT { left: c + p(1), top: y - p(18), right: c + p(27), bottom: y - p(1) };
+                    shape(dc, br, tok.badge, p(17));
+                    text(dc, strong, "95", br, tok.on_badge, DT_CENTER);
+                }
+                c += pitch;
+            }
+            let clock = "11:08";
+            let cw = text_width(dc, strong, clock);
+            text(dc, strong, clock, RECT { right: bar.right - p(12), ..bar }, b.text, DT_RIGHT);
+            text(dc, icon_s, "\u{E767}", RECT { right: bar.right - p(24) - cw, ..bar }, b.text, DT_RIGHT);
+            text(dc, icon_s, "\u{E701}", RECT { right: bar.right - p(54) - cw, ..bar }, b.text, DT_RIGHT);
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
+unsafe fn hill(dc: HDC, r: RECT, color: u32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    unsafe {
+        let (mut g, mut b) = (null_mut(), null_mut());
+        if GdipCreateFromHDC(dc, &mut g) != 0 {
+            return;
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipCreateSolidFill(0xFF00_0000 | (color & 255) << 16 | (color & 0xFF00) | (color >> 16 & 255), &mut b);
+        GdipFillEllipseI(g, b.cast(), r.left, r.top, r.right - r.left, r.bottom - r.top);
+        GdipDeleteBrush(b.cast());
+        GdipDeleteGraphics(g);
+    }
+}
+
+/// A little round gauge.
+#[allow(clippy::too_many_arguments)]
+unsafe fn ring(dc: HDC, cx: i32, cy: i32, rad: i32, w: i32, v: f32, color: u32, track: u32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    unsafe {
+        let mut g = null_mut();
+        if GdipCreateFromHDC(dc, &mut g) != 0 {
+            return;
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let argb = |c: u32| 0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
+        let (x, y, d) = ((cx - rad) as f32 + w as f32 / 2.0, (cy - rad) as f32 + w as f32 / 2.0, (rad * 2 - w) as f32);
+        for (c, sweep) in [(track, 360.0), (color, 360.0 * v)] {
+            let mut pen = null_mut();
+            GdipCreatePen1(argb(c), w as f32, UnitPixel, &mut pen);
+            GdipDrawArc(g, pen, x, y, d, d, -90.0, sweep);
+            GdipDeletePen(pen);
+        }
+        GdipDeleteGraphics(g);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: &str = "P\t1\t2\t0\t1\t1\t0\t1\n3\t0\th\t-1\t-1\t0\tA\t\t\n3\t1\tt\t1\t-1\t0\tB\tnote\t\n3\t2\th\t-1\t-1\t0\tC\t\t\n3\t3\tc\t1\t255\t1\tD\t\tx\x1fy\n";
+
+    #[test]
+    fn rows_come_back_from_text_and_junk_is_dropped() {
+        let v = parse(TEXT);
+        assert_eq!(v.len(), 4);
+        assert_eq!((v[1].kind, v[1].now, v[1].hint.as_str(), v[1].swatch), ('t', 1, "note", None));
+        assert_eq!((v[3].opts.len(), v[3].swatch, v[3].confirm), (2, Some(255), true));
+        assert!(parse("x\ty\n\n3\t0").is_empty());
+    }
+
+    #[test]
+    fn groups_are_counted_by_their_captions() {
+        let v = parse(TEXT);
+        assert_eq!(pick(&v, &[(3, 1)]).len(), 2);
+        assert_eq!(pick(&v, &[(3, usize::MAX)]).len(), 4);
+        assert!(pick(&v, &[(2, 0)]).is_empty());
+    }
+}

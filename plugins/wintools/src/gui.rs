@@ -98,6 +98,7 @@ pub fn run(main: HWND, keys: &[(bool, u16, usize)]) {
         ShowWindow(main, SW_SHOW);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) { continue; }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             if m.message == WM_KEYDOWN && GetAncestor(m.hwnd, GA_ROOT) == main {
                 if let Some(k) = keys.iter().find(|k| k.0 == ctrl && k.1 as usize == m.wParam) {
@@ -291,6 +292,7 @@ pub fn prompt(owner: HWND, title: &str, initial: &str) -> Option<String> {
         send(edit, EM_SETSEL, 0, -1);
         let mut m: MSG = std::mem::zeroed();
         while PROMPT.get() == 0 && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) { continue; }
             if IsDialogMessageW(h, &m) == 0 {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);

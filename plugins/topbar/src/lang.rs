@@ -272,6 +272,21 @@ pub(crate) unsafe fn stop() {
     LANG_WORK.lock().unwrap().take();
 }
 
+/// The timer's look. Only a Chinese keyboard changes its label with the layout standing still (Shift turns the mode), so only
+/// that one is asked twelve times a second; any other is a comparison of two numbers, four times a second.
+pub(crate) unsafe fn watch_lang(bar: HWND) {
+    let target = lang_target();
+    let layout = GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut()));
+    let moody = layout as usize & 0x3ff == LANG_CHINESE as usize;
+    let every = if moody { 80 } else { 250 };
+    if LANG_EVERY.replace(every) != every {
+        SetTimer(bar, LANG_TIMER, every, None);
+    }
+    if moody || LANG_SOURCE.get() != Some((target as isize, layout as isize)) {
+        refresh_lang();
+    }
+}
+
 pub(crate) unsafe fn refresh_lang() {
     if LANG_BUSY.swap(true, Relaxed) {
         return;
@@ -301,6 +316,7 @@ pub(crate) unsafe fn lang_ready(bar: HWND) {
 
 thread_local! {
     pub(crate) static LANG_LABEL: RefCell<String> = const { RefCell::new(String::new()) };
+    static LANG_EVERY: Cell<u32> = const { Cell::new(80) }; // ms between looks (LANG_TIMER, set in main)
     static LANG_SOURCE: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
     pub(crate) static SIG: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; // (hash of the last painted state, ticks since the last repaint)
 }

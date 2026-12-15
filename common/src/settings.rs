@@ -331,6 +331,7 @@ fn own_page(uri: &str) -> Option<&'static str> {
         "ms-settings:about" => Some("about"),
         // the page of our own: Windows' needs Explorer lent as the shell, which flickers and takes seconds
         "ms-settings:notifications" => Some("notifications"),
+        "ms-settings:taskbar" => Some("taskbar"), // the WinRust bar's page
         _ => None,
     }
 }
@@ -340,6 +341,11 @@ fn own_page(uri: &str) -> Option<&'static str> {
 fn own_exe() -> Option<std::path::PathBuf> {
     let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join("rust-settings").join("rust-settings.exe");
     exe.is_file().then_some(exe)
+}
+
+/// Is rust-settings installed?
+pub fn has_own() -> bool {
+    own_exe().is_some()
 }
 
 /// A second call while the first still waits is harmless.

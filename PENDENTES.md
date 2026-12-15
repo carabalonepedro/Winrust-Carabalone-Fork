@@ -4,6 +4,21 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Visual novo (Zinco claro, Brasa escuro)
+- **Feito:** o desenho aprovado está nos programas: barra e painéis, explorador, Configurações, gerenciador de tarefas, mapa do disco, fotos, ferramentas, busca e instalador. Cada programa tem o seu logo (`tools/icons/make.py` gera todos).
+  - **Movimento:** uma tabela só de tempos e curvas para todos, no ritmo do monitor (`common/src/motion.rs`).
+  - **Explorador:** caminho clicável, trilho lateral que recolhe e tela inicial.
+  - **Barra:** rosca de uso, central, calendário, ícones ocultos, volume e painel de notificações com "Não perturbe" por tempo (`usage.rs`, `volume.rs` e `notes.rs` em `plugins/topbar/src`).
+  - **Configurações:** a janela da barra virou a página Barra.
+- **Ao instalar:** o visual muda para automático (Zinco no modo claro, Brasa no escuro). O atual fica guardado como o modelo "Antes do novo visual".
+- **Testado em área invisível:** fotos das telas e cliques nos painéis. **Falta ver na tela:** a barra inteira funcionando, 125 % e 150 %, encaixar e maximizar janelas, instalar de verdade, a página Barra mudando a barra, e o mapa do disco numa unidade real.
+- **Não feito do desenho:** o menu Iniciar largo (664 px) só ganhou as cores e formas novas; arrastar ícones da bandeja continua como era; o painel de notificações usa um ícone genérico em vez do ícone de cada programa.
+
+### Gasto da barra parada
+- **Medido na versão instalada (15/12/2026):** 5,3 % de um núcleo com o PC em uso: 2,6 % numa thread (pela análise, a consulta do idioma a cada 80 ms), 1,25 % em outra (a leitura da lista de notificações, 84 ms de processador a cada 4 s, pela análise) e 1,15 % na principal.
+- **Feito:** o idioma só é consultado quando o teclado muda (no chinês, sempre); a lista de notificações só é lida depois que o Windows grava no banco delas, e uma vez por minuto; a posição da ilha do OpenBot vem numa pergunta só.
+- **Falta:** medir a versão nova depois de instalada. A meta é menos de 1 %.
+
 ### Abrir pastas com atalhos e rolar a lista (rust-explorer)
 - **Causa:** o ícone de cada atalho ou programa era lido do disco durante o desenho da lista (0,7 s numa Área de Trabalho com 31 atalhos), e cada texto era redesenhado do zero a cada passo da rolagem (uns 45 ms por tela).
 - **Feito:** os ícones próprios são lidos em outra thread; até chegarem aparece o ícone do tipo, e nas próximas vezes o que já foi lido (`icon_now` e `start_icons` em `plugins/rust-explorer/src/main.rs`). Os textos das linhas ficam guardados como imagem, até 12 MB (`draw_text_kept` em `common/src/text.rs`): uns 5 ms por tela.
@@ -69,7 +84,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Falta ver na tela.**
 
 ### Widget "Limites do Claude"
-- **Visto na tela:** funciona. O visual dos widgets entra na revisão de design.
+- **Visto na tela:** funciona. O visual novo falta ver na tela.
 - **Feito:** a chave em Configurações da barra > Widgets mostra `Claude 5h 12% · 7d 49%` com o login do Claude Code. Consulta a cada 5 min e nunca renova o token.
 - **Limite:** o endereço de uso (`/api/oauth/usage`) não é documentado e pode mudar.
 
@@ -81,13 +96,14 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 ## A fazer
 
 ### Selos de notificação
-- **Feito:** o ícone de cada app mostra o selo que o próprio app manda para a barra (o WhatsApp põe as mensagens não lidas), como no Windows: um número até "99+" ou um ponto. A barra lê, só para leitura, o banco onde o Windows guarda esses selos (`wpndatabase.db`) a cada 4 s.
-- **Visto na tela:** funciona (WhatsApp 95). O desenho está apagado demais: entra na revisão de design.
+- **Feito:** o ícone de cada app mostra o selo que o próprio app manda para a barra (o WhatsApp põe as mensagens não lidas), como no Windows: um número até "99+" ou um ponto. A barra lê, só para leitura, o banco onde o Windows guarda esses selos (`wpndatabase.db`). Desde 15/12/2026 ela percebe a mudança em até 0,25 s (antes, até 4 s).
+- **Falta:** selos que programas comuns, fora da Loja, desenham sobre o próprio ícone (`SetOverlayIcon`) não passam por esse banco e ainda não aparecem.
+- **Visto na tela:** a versão anterior funcionou (WhatsApp 95). **Falta ver na tela** o desenho novo.
 - **Limite:** só apps da Store mandam selo assim. Apps comuns que usam `SetOverlayIcon` falam com a barra do Explorer e ainda não aparecem.
 
 ### Mostrar a janela ao passar o mouse na miniatura (peek)
 - **Feito:** com o mouse parado meio segundo numa miniatura, a janela aparece na tela e as outras ficam transparentes. Passar para outra troca na hora; sair ou clicar desfaz. Usa a mesma chamada do DWM que o Explorer (exportação 113 do dwmapi.dll, tipo 3).
-- **Visto na tela:** funciona (a espera de meio segundo recomeçava a cada 150 ms; corrigido). O visual ficou ruim e entra na revisão de design.
+- **Visto na tela:** funciona (a espera de meio segundo recomeçava a cada 150 ms; corrigido). O efeito do Windows (as outras janelas como vidro) ficou feio. **Falta:** trocar pelo próprio desenho da barra (camada escurecida com `DwmRegisterThumbnail`).
 
 ### Fundo do pedido de confirmação (UAC)
 - **Pedido:** quando o UAC pede confirmação, o fundo fica todo preto. No Windows, a tela atrás fica escurecida e translúcida.
@@ -110,18 +126,10 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Falta, só com mais de um monitor de escalas diferentes** (o PC tem um só, 1920×1080 a 100 %):
   - A barra, o gerenciador de tarefas, o wintools e o instalador ainda usam a escala do sistema.
   - Na barra, cada monitor tem a sua barra, mas a escala é uma só para todas.
-- **Rótulos da área de trabalho:** usam GDI+ suavizado numa camada transparente. Passar para DirectWrite exige tratar o canal de transparência; fica para a revisão de design.
+- **Rótulos da área de trabalho:** usam GDI+ suavizado numa camada transparente. Passar para DirectWrite exige tratar o canal de transparência; ainda não feito.
 
 ### Atualização automática da versão oficial
 - **Conferido:** já está desligada. O fork não tem atualizador, e ao instalar apaga a tarefa `WinRust-update` do original, que rodava como SYSTEM. No PC ela não existe.
-
-### Revisão de design (depois de implementar tudo)
-- **Tela inicial (Home) do explorador:** pedida para o redesign, com pastas recentes, fixados e o que mais couber. A lista de recentes já existe (`src/recents.rs`, guarda 30).
-- **Instalador:** as mudanças nele entram nesta mesma etapa. A definir com o usuário o que mudar.
-- **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.
-- **Widgets:** CPU, memória, Limites do Claude e os dos mods.
-- **Prévia da janela (peek):** funciona, mas o efeito do Windows (as outras janelas como vidro) ficou feio. Rever a transição, as miniaturas e talvez trocar pelo próprio desenho da barra (camada escurecida com `DwmRegisterThumbnail`).
-- **Selos dos apps:** hoje usam a cor de destaque, com pouco contraste. Rever cor, tamanho e borda junto com o resto (referência: o selo vermelho do Windows 11).
 
 ## Resíduos no PC do usuário (não precisam de código)
 - **Backup antigo do DoSvc:** a instalação anterior deixou os valores `DoSvc=2` e `DoSvcState=4` em `HKLM\SOFTWARE\plugin-launcher\rust-explorer`. Eles são inofensivos: ao desinstalar, restauram o valor que o serviço já tem. A versão nova não grava mais esses valores quando o Windows recusa a mudança.

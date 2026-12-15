@@ -9,6 +9,7 @@
 extern crate winrust_common;
 use winrust_common as i18n;
 mod cli;
+mod face;
 mod install;
 mod selection;
 mod ui;
@@ -43,14 +44,16 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const BG: u32 = rgb(32, 32, 32); // a dark setup wizard: charcoal page, near-black header, one lime accent
-const PANEL: u32 = rgb(40, 40, 40);
-const BORDER: u32 = rgb(62, 62, 62);
-const TEXT: u32 = rgb(240, 240, 240);
-const DIM: u32 = rgb(160, 160, 160);
-const ACCENT: u32 = rgb(118, 185, 0);
-const GOOD: u32 = winrust_common::style::GOOD;
-const BAD: u32 = winrust_common::style::BAD;
+// the fork's own pair, light or dark like Windows
+fn bg() -> u32 { look().0.bg }
+fn panel() -> u32 { look().0.hover }
+fn border() -> u32 { look().0.line }
+fn ink() -> u32 { look().0.text }
+fn dim_ink() -> u32 { look().0.dim }
+fn accent() -> u32 { look().0.accent }
+fn good() -> u32 { look().1.good }
+fn bad() -> u32 { look().1.bad }
+use winrust_common::style::own_look as look;
 const WM_DONE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported by windows-sys under the enabled features
 
@@ -75,7 +78,6 @@ struct Plugin {
     actions: Option<(fn() -> Result<(), String>, fn() -> Result<(), String>)>, // (install, uninstall); None = stub
     settings: bool, // shows a gear button that opens the plugin's settings panel
     bulk: bool, // visible in the window and eligible for bulk install; false = command line only
-    glyph: &'static str, // Segoe MDL2 Assets icon
 }
 const PLUGINS: &[Plugin] = &[
     Plugin {
@@ -86,17 +88,15 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((install, uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E721}", // search
     },
     Plugin {
         name: "rtaskmgr-win32",
         desc: Tr("Диспетчер задач на Rust, в меню Пуск. Стандартный диспетчер Windows остаётся как есть.", "A task manager in Rust, in the Start menu. Windows' own Task Manager stays as it is.", "Rust 製のタスク マネージャー (スタート メニュー)。Windows のタスク マネージャーはそのまま残ります。", "Um gerenciador de tarefas em Rust, no menu Iniciar. O Gerenciador de Tarefas do Windows continua como está.", "用 Rust 写的任务管理器，在开始菜单中。Windows 自带的任务管理器保持不变。"),
-        warn: Tr("Ставится в Program Files\\rtaskmgr и в меню Пуск. Ctrl+Shift+Esc по-прежнему открывает диспетчер Windows.", "Goes to Program Files\\rtaskmgr and the Start menu. Ctrl+Shift+Esc still opens Windows' Task Manager.", "Program Files\\rtaskmgr とスタート メニューに入ります。Ctrl+Shift+Esc は引き続き Windows のタスク マネージャーを開きます。", "Vai para Program Files\\rtaskmgr e para o menu Iniciar. Ctrl+Shift+Esc continua abrindo o Gerenciador de Tarefas do Windows.", "安装到 Program Files\\rtaskmgr 和开始菜单。Ctrl+Shift+Esc 仍然打开 Windows 任务管理器。"),
+        warn: Tr("Ставится в Program Files\\rtaskmgr и в меню «Пуск». Ctrl+Shift+Esc открывает его, пока работает Панель; без неё открывается диспетчер Windows.", "Goes to Program Files\\rtaskmgr and the Start menu. Ctrl+Shift+Esc opens it while the Taskbar runs; without it, Windows' own opens.", "Program Files\\rtaskmgr とスタート メニューに入ります。タスク バーの実行中は Ctrl+Shift+Esc で開きます。それ以外では Windows 標準のものが開きます。", "Fica em Program Files\\rtaskmgr e no menu Iniciar. Ctrl+Shift+Esc abre este enquanto a Barra estiver ativa; sem ela, abre o do Windows.", "安装到 Program Files\\rtaskmgr 和开始菜单。任务栏运行时 Ctrl+Shift+Esc 会打开它；否则打开 Windows 自带的。"),
         installed: tm_installed,
         actions: Some((tm_install, tm_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E9D9}", // diagnostic
     },
     Plugin {
         name: "topbar",
@@ -106,7 +106,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((bar_install, bar_uninstall)),
         settings: true,
         bulk: true,
-        glyph: "\u{E700}", // menu
     },
     Plugin {
         name: RUST_EXPLORER,
@@ -116,7 +115,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((rx_install, rx_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E8B7}", // folder
     },
     Plugin {
         name: "wiztree",
@@ -126,7 +124,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((wz_install, wz_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{EDA2}", // hard drive
     },
     Plugin {
         name: "photoview",
@@ -136,7 +133,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((pv_install, pv_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E91B}", // picture
     },
     Plugin {
         name: "rust-settings",
@@ -146,7 +142,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((st_install, st_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E713}", // settings
     },
     Plugin {
         name: "rust-explorer-app",
@@ -156,7 +151,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((files_install, files_uninstall)),
         settings: false,
         bulk: false, // an extra: never part of "express" or "install everything"
-        glyph: "\u{E8B7}", // folder
     },
     Plugin {
         name: "wintools",
@@ -166,7 +160,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((wt_install, wt_uninstall)),
         settings: false,
         bulk: false, // new and barely tried: only on request
-        glyph: "\u{E71D}", // apps
     },
     Plugin {
         name: "debloat",
@@ -176,7 +169,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((db_install, db_uninstall)),
         settings: false,
         bulk: false, // changes system behaviour: only on request, never as part of "install everything"
-        glyph: "\u{EA18}", // shield
     },
 ];
 
@@ -211,12 +203,23 @@ fn main() {
         RegisterClassW(&wc);
         let s = ui::scale();
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: (WIN_W * s) as i32, bottom: (WIN_H * s) as i32 };
-        AdjustWindowRect(&mut r, style, 0);
+        let (w, h) = ((WIN_W * s) as i32, (WIN_H * s) as i32);
+        winrust_common::frame::FIXED.set(true);
         let title = wide("WinRust");
-        let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), hi, null());
-        DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
-        DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
+        let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, w, h, null_mut(), null_mut(), hi, null());
+        winrust_common::frame::init(hwnd);
+        // the frame Windows keeps at the sides and the bottom comes on top; in the middle of the work area
+        let (mut c, mut o, mut wa): (RECT, RECT, RECT) = (zeroed(), zeroed(), zeroed());
+        GetClientRect(hwnd, &mut c);
+        GetWindowRect(hwnd, &mut o);
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
+        let (ow, oh) = (w + (o.right - o.left) - c.right, h + (o.bottom - o.top) - c.bottom);
+        SetWindowPos(hwnd, null_mut(), (wa.left + wa.right - ow) / 2, ((wa.top + wa.bottom - oh) / 2).max(wa.top), ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+        DwmSetWindowAttribute(hwnd, 20, &(!ui::light() as i32) as *const i32 as *const _, 4); // the frame's dark or light look
+        if let Some(page) = env::var("WINRUST_LOOK").ok().and_then(|v| v.parse().ok()) {
+            ui::sample(page);
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);

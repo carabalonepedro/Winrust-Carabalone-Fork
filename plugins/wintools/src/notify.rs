@@ -28,8 +28,11 @@ fn quiet_flag() -> Option<PathBuf> {
     Some(history()?.with_file_name("notifications.quiet"))
 }
 
+/// The bar writes when it ends (seconds since 1970); empty or 0 is until switched off.
 fn quiet() -> bool {
-    quiet_flag().is_some_and(|p| p.exists())
+    let Some(s) = quiet_flag().and_then(|p| std::fs::read_to_string(p).ok()) else { return false };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    s.trim().parse().map_or(true, |t: u64| t == 0 || t > now)
 }
 
 /// (body, what the Open button opens).
@@ -79,8 +82,8 @@ fn open_target(h: HWND, target: &str) {
 
 const WIDTH: i32 = 364;
 const LIFE_MS: f32 = 6500.0;
-const IN_MS: f32 = 300.0;
-const OUT_MS: f32 = 200.0;
+const IN_MS: f32 = winrust_common::motion::MEDIUM;
+const OUT_MS: f32 = winrust_common::motion::OUT;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -117,6 +120,7 @@ struct Card {
     shown: f32, // ms on screen without the pointer over it
     x: i32,
     y: i32,
+    fall: winrust_common::motion::Slide, // down to its place when a card below leaves
     hover: bool,
     hot: Hot,
     rounded: bool, // Windows 11 rounds and borders it; elsewhere a border is drawn
@@ -201,8 +205,29 @@ fn leave(h: HWND) {
         _ => false,
     });
     if started {
+        unsafe { KillTimer(h, 1) };
+        winrust_common::motion::frame(h, 1);
         set_layered(h, true, 255);
     }
+}
+
+/// Where this card belongs: on the next one below it, or at the bottom of the screen once that one is gone.
+fn resting(h: HWND, y: i32) -> i32 {
+    let class = w("wintools-toast");
+    let mut area: RECT = unsafe { std::mem::zeroed() };
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) };
+    let (mut floor, mut other) = (area.bottom, null_mut());
+    loop {
+        other = unsafe { FindWindowExW(null_mut(), other, class.as_ptr(), null()) };
+        if other.is_null() {
+            break;
+        }
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        if other != h && unsafe { GetWindowRect(other, &mut r) } != 0 && r.top > y {
+            floor = floor.min(r.top);
+        }
+    }
+    floor - px(12) - client(h).1
 }
 
 fn tick(h: HWND) {
@@ -216,8 +241,11 @@ fn tick(h: HWND) {
     match phase {
         Phase::In => {
             let t = if moving { anim::ease(ms / IN_MS) } else { 1.0 };
-            place((1.0 - t) * 56.0, t);
-            if t >= 1.0 {
+            place((1.0 - t) * 24.0, t);
+            if t < 1.0 {
+                winrust_common::motion::frame(h, 1);
+            } else {
+                unsafe { SetTimer(h, 1, 30, None) }; // the line that counts the time left
                 // plain again, so Windows 11 rounds the corners
                 set_layered(h, false, 255);
                 CARD.with_borrow_mut(|c| {
@@ -235,6 +263,15 @@ fn tick(h: HWND) {
                 (c.shown, c.last) = (c.shown + dt, Instant::now());
                 c.shown >= LIFE_MS
             });
+            let to = resting(h, y);
+            let now = CARD.with_borrow_mut(|c| c.as_mut().map_or(y, |c| {
+                c.y = c.fall.to(to.max(c.y) as f32, winrust_common::motion::MEDIUM).round() as i32;
+                c.y
+            }));
+            if now != y {
+                unsafe { SetWindowPos(h, null_mut(), x, now, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+                winrust_common::motion::frame(h, 1);
+            }
             let (cx, cy) = client(h);
             unsafe { InvalidateRect(h, &RECT { left: 0, top: cy - px(3), right: cx, bottom: cy }, 0) };
             if done {
@@ -243,9 +280,12 @@ fn tick(h: HWND) {
         }
         Phase::Out => {
             let t = if moving { (ms / OUT_MS).min(1.0) } else { 1.0 };
-            place(t * t * 28.0, 1.0 - t);
+            let q = winrust_common::motion::leave(t);
+            place(q * 24.0, 1.0 - q);
             if t >= 1.0 {
                 unsafe { DestroyWindow(h) };
+            } else {
+                winrust_common::motion::frame(h, 1);
             }
         }
     }
@@ -340,14 +380,17 @@ fn toast(title: &str, body: &str, open: Option<String>) {
         y = area.bottom - gap - geo.height;
     }
     let now = Instant::now();
-    CARD.set(Some(Card { title: title.into(), body: body.into(), open, geo, phase: Phase::In, since: now, last: now, shown: 0.0, x, y, hover: false, hot: Hot::None, rounded }));
+    let mut fall = winrust_common::motion::Slide::NEW;
+    fall.to(y as f32, 0.0);
+    CARD.set(Some(Card { fall, title: title.into(), body: body.into(), open, geo, phase: Phase::In, since: now, last: now, shown: 0.0, x, y, hover: false, hot: Hot::None, rounded }));
     unsafe {
         SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
-        SetWindowPos(h, HWND_TOPMOST, x + px(56), y, px(WIDTH), geo.height, SWP_NOACTIVATE);
+        SetWindowPos(h, HWND_TOPMOST, x + px(24), y, px(WIDTH), geo.height, SWP_NOACTIVATE);
         ShowWindow(h, SW_SHOWNOACTIVATE);
-        SetTimer(h, 1, 15, None);
+        winrust_common::motion::frame(h, 1);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) { continue; }
             DispatchMessageW(&m);
         }
     }
@@ -401,6 +444,7 @@ thread_local! {
     static LIST: Cell<isize> = const { Cell::new(0) };
     static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static HOT: Cell<u8> = const { Cell::new(0) }; // 1 the switch, 2 clear
+    static KNOB_T: Cell<u64> = const { Cell::new(0) }; // when it last moved
     static KNOB: Cell<f32> = const { Cell::new(0.0) }; // 0 off .. 1 on, moving towards quiet()
 }
 
@@ -423,7 +467,7 @@ fn paint_centre(h: HWND, dc: HDC, r: RECT) {
     let ui = Font::new("Segoe UI", 10, 400);
     draw::text(dc, t!("Уведомления", "Notifications"), RECT { left: px(24), top: px(14), right: r.right - px(24), bottom: px(62) }, p.text, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     draw::text(dc, t!("Не беспокоить", "Do not disturb"), RECT { left: px(24), right: pill.left - px(10), ..area }, p.text, &ui, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    let k = KNOB.get();
+    let k = winrust_common::motion::blade(KNOB.get());
     let mix = anim::mix;
     let tall = pill.bottom - pill.top;
     draw::round(dc, &pill, tall, mix(p.bg, p.accent, k), Some(mix(p.dim, p.accent, k)));
@@ -502,20 +546,21 @@ fn toggle_quiet(h: HWND) {
             let _ = std::fs::write(p, b"");
         }
     }
-    unsafe { SetTimer(h, 3, 15, None) };
+    KNOB_T.set(winrust_common::motion::now());
+    winrust_common::motion::frame(h, 3);
 }
 
 fn knob_step(h: HWND) {
     let target = if quiet() { 1.0 } else { 0.0 };
-    let step = if anim::enabled() { 15.0 / 160.0 } else { 1.0 };
-    let k = KNOB.get();
-    let k = if target > k { (k + step).min(target) } else { (k - step).max(target) };
+    let now = winrust_common::motion::now();
+    let dt = now.saturating_sub(KNOB_T.replace(now)) as f32;
+    let k = winrust_common::motion::step(KNOB.get(), target, dt, winrust_common::motion::QUICK, winrust_common::motion::QUICK);
     KNOB.set(k);
     let (area, ..) = controls(h);
     unsafe {
         InvalidateRect(h, &area, 0);
-        if k == target {
-            KillTimer(h, 3);
+        if k != target {
+            winrust_common::motion::frame(h, 3);
         }
     }
 }

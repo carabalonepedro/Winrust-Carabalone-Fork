@@ -2,6 +2,7 @@
 use std::ptr::null_mut;
 use winapi::shared::windef::{HBRUSH, HDC, HFONT, HGDIOBJ, POINT, RECT};
 use winapi::um::{wingdi::*, winuser::*};
+use winrust_common::style::{Pal, Tokens};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -17,11 +18,12 @@ impl Rgb {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     pub dark: bool,
     pub bg: Rgb,       // фон страницы и таблицы
     pub nav: Rgb,      // боковая панель
+    pub nav_hover: Rgb,
     pub panel: Rgb,    // плашки, поле поиска
     pub text: Rgb,
     pub dim: Rgb,      // приглушённый текст
@@ -33,45 +35,48 @@ pub struct Theme {
     pub heat1: Rgb, // … до большого
     pub warn: Rgb,
     pub bad: Rgb,
+    pub good: Rgb,
+    pub on_accent: Rgb, // текст поверх акцента
+    pub outline: Rgb,   // выключенный переключатель
+    pub chart: [Rgb; 4], // ЦП, память, диск, сеть
+}
+
+/// Цвета выбранного стиля WinRust; если в настройках диспетчера выбрана другая яркость — Zinco или Brasa.
+pub fn looks(dark: bool) -> (&'static Pal, Tokens, &'static Pal) {
+    use winrust_common::style::*;
+    if style().light() != dark { return (pal(), tok(), bar_pal()) }
+    let (p, t, r) = look_of(!dark);
+    (p, *t, r)
 }
 
 pub fn theme(dark: bool) -> Theme {
-    if dark {
-        Theme {
-            dark,
-            bg: Rgb(22, 22, 24),
-            nav: Rgb(28, 28, 31),
-            panel: Rgb(36, 36, 40),
-            text: Rgb(245, 245, 247),
-            dim: Rgb(142, 142, 147),
-            border: Rgb(46, 46, 50),
-            sel: Rgb(44, 44, 49),
-            hover: Rgb(33, 33, 37),
-            accent: Rgb(10, 132, 255),
-            heat0: Rgb(16, 34, 60),
-            heat1: Rgb(20, 98, 196),
-            warn: Rgb(255, 214, 10),
-            bad: Rgb(255, 69, 58),
-        }
-    } else {
-        Theme {
-            dark,
-            bg: Rgb(251, 251, 253),
-            nav: Rgb(242, 242, 247),
-            panel: Rgb(255, 255, 255),
-            text: Rgb(29, 29, 31),
-            dim: Rgb(110, 110, 115),
-            border: Rgb(229, 229, 234),
-            sel: Rgb(229, 229, 234),
-            hover: Rgb(238, 238, 242),
-            accent: Rgb(0, 113, 227),
-            heat0: Rgb(232, 241, 253),
-            heat1: Rgb(102, 166, 240),
-            warn: Rgb(178, 110, 0),
-            bad: Rgb(215, 0, 21),
-        }
+    let (p, t, rail) = looks(dark);
+    let c = |v: u32| Rgb(v as u8, (v >> 8) as u8, (v >> 16) as u8);
+    let (bg, accent) = (c(p.bg), c(p.accent));
+    Theme {
+        dark,
+        bg,
+        nav: c(rail.bg),
+        nav_hover: c(rail.hover),
+        panel: c(p.hover),
+        text: c(p.text),
+        dim: c(p.dim),
+        border: c(p.line),
+        sel: c(p.active),
+        hover: c(p.hover),
+        accent,
+        on_accent: c(t.on_accent),
+        outline: c(t.outline),
+        heat0: bg,
+        heat1: bg.lerp(accent, if dark { 0.46 } else { 0.32 }),
+        good: c(t.good),
+        warn: c(t.warn),
+        bad: c(t.bad),
+        chart: t.chart.map(c),
     }
 }
+
+pub use winrust_common::motion::{BUSY, Slide, hover as hv};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct R {
@@ -109,13 +114,12 @@ pub enum Font {
     Semibold, // заголовки колонок/разделов
     Title,    // заголовок страницы
     Big,      // крупные числа
-    Huge,     // заголовок ресурса на странице «Производительность»
     Icons,    // значки (Segoe Fluent Icons)
     IconsSm,
 }
 
 pub struct Fonts {
-    f: [HFONT; 8],
+    f: [HFONT; 7],
 }
 
 fn mk(face: &str, px: i32, weight: i32) -> HFONT {
@@ -134,12 +138,11 @@ impl Fonts {
         let p = |x: f64| (x * s).round() as i32;
         Fonts {
             f: [
-                mk(winrust_common::style::sans_face(), p(13.0), 400),
-                mk(winrust_common::style::sans_face(), p(12.0), 400),
-                mk(winrust_common::style::sans_face(), p(13.0), 600),
-                mk(winrust_common::style::sans_face(), p(22.0), 600),
-                mk(winrust_common::style::sans_face(), p(20.0), 400),
-                mk(winrust_common::style::sans_face(), p(30.0), 300),
+                mk(winrust_common::style::sans_face(), p(14.0), 400),
+                mk(winrust_common::style::sans_face(), p(14.0), 400),
+                mk(winrust_common::style::sans_face(), p(14.0), 600),
+                mk(winrust_common::style::sans_face(), p(20.0), 600),
+                mk(winrust_common::style::sans_face(), p(18.0), 600),
                 mk(icon_face(), p(16.0), 400),
                 mk(icon_face(), p(13.0), 400),
             ],
@@ -175,14 +178,6 @@ impl<'a> G<'a> {
         unsafe {
             let b = CreateSolidBrush(c.c());
             FillRect(self.dc, &r.rc(), b);
-            DeleteObject(b as HGDIOBJ);
-        }
-    }
-
-    pub fn frame(&self, r: R, c: Rgb) {
-        unsafe {
-            let b = CreateSolidBrush(c.c());
-            FrameRect(self.dc, &r.rc(), b);
             DeleteObject(b as HGDIOBJ);
         }
     }

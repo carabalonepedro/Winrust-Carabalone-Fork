@@ -1,6 +1,7 @@
 // Own flyouts instead of the stock Windows ones: Start (search + all apps + power), Wi-Fi, volume, battery
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 use super::*;
+use windows_sys::Win32::Graphics::GdiPlus::{GdipDrawLines, GdipFillPolygon, PointF};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Condvar, Mutex, OnceLock, mpsc,
@@ -14,6 +15,8 @@ pub enum Kind {
     Cal,
     Start,
     Menu, // right-click menu of the bar
+    Ntf,  // every notification (notes.rs)
+    Use,  // what uses the memory, the processor and Claude's limits (usage.rs)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,6 +44,8 @@ enum Act {
     Note(u32), // dismiss this notification
     NoteOpen(u32), // read it in full (#339)
     NoteClear,
+    NoteAll, // the panel with all of them
+    Ntf(crate::notes::Hit),
     App(usize), // index into the filtered list
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
@@ -48,6 +53,7 @@ enum Act {
     Store,      // the mod store banner, at the top of Start's app list
     AllApps,    // Start: "All apps ›" on the hub, "‹ Back" on the list of every app
     Recent(usize), // Start's Recommended: a file opened lately
+    Use(crate::usage::Hit),
 }
 
 /// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
@@ -298,6 +304,9 @@ thread_local! {
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
     static MENU_X: Cell<i32> = const { Cell::new(0) };
+    static USE_X: Cell<i32> = const { Cell::new(0) }; // the gauge the usage panel stands over
+    static CAL_T: Cell<(u64, i32)> = const { Cell::new((0, 0)) }; // the month changed then, 1 forward, -1 back
+    static VOL_AT: Cell<[motion::Slide; 2]> = const { Cell::new([motion::Slide::NEW; 2]) }; // where the two slider knobs are drawn
     static CONFIRM: Cell<i32> = const { Cell::new(-1) };
     static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
     static FIN_TOP: Cell<bool> = const { Cell::new(false) }; // fixed top rather than fixed bottom on resize
@@ -457,7 +466,7 @@ fn month_title(y: i32, m: i32) -> String {
 }
 
 /// Weekday initials of the calendar's first row, Monday first.
-fn weekday_initials() -> [&'static str; 7] {
+pub(crate) fn weekday_initials() -> [&'static str; 7] {
     [
         t!("Пн", "Mo", ja: "月", pt: "seg", zh: "一", es: "Lu", fr: "Lu", tr: "Pt", tw: "一"),
         t!("Вт", "Tu", ja: "火", pt: "ter", zh: "二", es: "Ma", de: "Di", fr: "Ma", tr: "Sa", tw: "二"),
@@ -784,6 +793,31 @@ pub fn start_pin(path: &str) -> bool {
 
 pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
+}
+
+/// The tab of the usage panel, while it is open.
+pub(crate) fn usage_open() -> Option<u8> {
+    is_open(Kind::Use).then(crate::usage::tab)
+}
+
+/// A click on a gauge of the bar, centred at `x`: its tab. The open panel only changes tab; its own gauge closes it.
+pub(crate) fn usage(tab: u8, x: i32) {
+    if usage_open().is_some_and(|t| t != tab) {
+        crate::usage::click(crate::usage::Hit::Tab(tab));
+        unsafe {
+            invalidate();
+            repaint_bar();
+        }
+        return;
+    }
+    let (dk, t) = DEACT.get();
+    if dk == Some(Kind::Use) && unsafe { now_ms() }.saturating_sub(t) < 400 && crate::usage::tab() != tab {
+        DEACT.set((None, 0)); // the click took the focus away and closed it, but asks for another tab
+    }
+    USE_X.set(x);
+    crate::usage::set_tab(tab);
+    toggle_click(Kind::Use);
+    unsafe { repaint_bar() };
 }
 
 pub fn has_text_input() -> bool {
@@ -1180,15 +1214,22 @@ unsafe fn wifi_join(n: &Net, pass: &str) {
 
 // ---------- geometry ----------
 
-const CAL_H: i32 = 340; // the month
+const CAL_H: i32 = 366; // the month, up to the line under it
 const REM_ROWS: usize = 3; // the reminders of the picked day that fit under the month
-const REM_H: i32 = 76 + 30 * REM_ROWS as i32 + 8; // the reminders: title, input, rows
+const REM_H: i32 = 40 + 30 * REM_ROWS as i32 + 56; // the reminders: title, rows, input
 const NOTE_Y: i32 = CAL_H + REM_H; // the notifications start below the reminders
-const NOTES_H: i32 = 40 + 56 * crate::notif::ROWS as i32 + 8; // the notifications below it (#126)
+const NOTES_H: i32 = 46 + 52 * crate::notif::ROWS as i32 + 8; // the notifications below it (#126)
 
 /// The dismiss button of notification row `i`.
 fn note_x(w: i32, i: i32) -> RECT {
-    r(w - 48, NOTE_Y + 48 + 56 * i, w - 20, NOTE_Y + 76 + 56 * i)
+    r(w - 52, NOTE_Y + 56 + 52 * i, w - 22, NOTE_Y + 86 + 52 * i)
+}
+
+/// The square of grid place `i` (0..42) of the month.
+fn day_box(w: i32, i: i32) -> RECT {
+    let cx = 20 + ((w - 40) * (2 * (i % 7) + 1)) / 14;
+    let y = 114 + 40 * (i / 7);
+    r(cx - 19, y, cx + 19, y + 38)
 }
 
 /// Monday-first column of the 1st, and the days in month `m` of year `y`.
@@ -1211,9 +1252,9 @@ fn pick_day() -> (i32, i32, i32) {
 }
 
 /// The input pill, its Add button, and the delete button of reminder row `i`.
-fn rem_input(w: i32) -> RECT { r(16, CAL_H + 38, w - 72, CAL_H + 68) }
-fn rem_add(w: i32) -> RECT { r(w - 66, CAL_H + 38, w - 16, CAL_H + 68) }
-fn rem_del(w: i32, i: i32) -> RECT { r(w - 44, CAL_H + 74 + 30 * i, w - 18, CAL_H + 100 + 30 * i) }
+fn rem_input(w: i32) -> RECT { r(20, NOTE_Y - 54, w - 20, NOTE_Y - 14) }
+fn rem_add(w: i32) -> RECT { r(w - 60, NOTE_Y - 54, w - 20, NOTE_Y - 14) }
+fn rem_del(w: i32, i: i32) -> RECT { r(w - 52, CAL_H + 40 + 30 * i, w - 22, CAL_H + 68 + 30 * i) }
 
 /// Adds what is typed as a reminder for the picked day (Enter / the Add button).
 fn rem_commit() {
@@ -1232,11 +1273,13 @@ fn rem_commit() {
 
 fn size(k: Kind) -> (i32, i32) {
     match k {
-        Kind::Quick => (360, SL_TOP + 44 * sliders() + OUTPUT_H + 12 + (MEDIA_H - 8) + 12 + 48),
-        Kind::Cal => (330, CAL_H + REM_H + NOTES_H),
+        Kind::Quick => (432, media_top() + MEDIA_H + 52),
+        Kind::Cal => (372, CAL_H + REM_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (560, start_h()),
         Kind::Menu => (MENU_W.get(), menu_rows().1),
+        Kind::Use => crate::usage::SIZE,
+        Kind::Ntf => crate::notes::SIZE,
     }
 }
 
@@ -1283,7 +1326,7 @@ fn wifi_rows() -> (Vec<(i32, i32)>, Option<i32>, i32) {
 }
 
 /// Quick settings: how many slider rows (volume, plus brightness on a laptop).
-const TILES: u8 = 9; // a 3x3 grid
+const TILES: u8 = 9; // Wi-Fi (id 0) has the card on top; the other eight stand in two columns
 
 // the tiles can be dragged into another order (#166)
 thread_local! {
@@ -1309,20 +1352,9 @@ fn parse_order(s: &str) -> [u8; TILES as usize] {
     std::array::from_fn(|i| v[i])
 }
 
-// One quick-settings tile: 104 x 84, and the 8 px gap between tiles.
-const TILE_W: i32 = 104;
-const TILE_H: i32 = 84;
-const TILE_LABEL_W: i32 = TILE_W - 12 - 4; // a tile's name: from its left padding to just short of its edge
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum LabelFit {
-    One(i32), // one line at this size (13 or 12 px)
-    Two,      // two lines at 12 px
-}
-
-fn label_fit(w13: i32, w12: i32, room: i32) -> LabelFit {
-    if w13 <= room { LabelFit::One(13) } else if w12 <= room { LabelFit::One(12) } else { LabelFit::Two }
-}
+// One quick-settings tile: 196 x 56, and the 8 px gap between tiles.
+const TILE_W: i32 = 196;
+const TILE_H: i32 = 56;
 const TILE_DX: i32 = TILE_W + 8;
 const TILE_DY: i32 = TILE_H + 8;
 
@@ -1352,17 +1384,22 @@ fn set_order(o: [u8; TILES as usize]) {
 
 /// Top left of grid place `p`, in unscaled pixels.
 fn slot(p: usize) -> (i32, i32) {
-    (16 + TILE_DX * (p % 3) as i32, 16 + TILE_DY * (p / 3) as i32)
+    (16 + TILE_DX * (p % 2) as i32, TILES_Y + TILE_DY * (p / 2) as i32)
+}
+
+/// The place of a tile in this order: Wi-Fi is not in the grid, whatever the saved order says.
+fn place_of(o: &[u8; TILES as usize], id: u8) -> usize {
+    o.iter().filter(|&&x| x != 0).position(|&x| x == id).unwrap_or(0)
 }
 
 /// Top left of a tile, in unscaled pixels.
 fn tile_at(id: u8) -> (i32, i32) {
-    slot(order().iter().position(|&x| x == id).unwrap_or(0))
+    slot(place_of(&order(), id))
 }
 
 /// The tile whose place is under client point `x, y`.
 fn tile_under(x: i32, y: i32) -> Option<u8> {
-    (0..TILES).find(|&i| {
+    (1..TILES).find(|&i| {
         let (l, t) = tile_at(i);
         let rc = r(l, t, l + TILE_W, t + TILE_H);
         x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
@@ -1399,7 +1436,7 @@ unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
                 (l as f32 + (x - dx) as f32 / s, tp as f32 + (y - dy) as f32 / s)
             }
             _ => {
-                let (l, tp) = slot(o.iter().position(|&x| x as usize == id).unwrap_or(0));
+                let (l, tp) = slot(place_of(&o, id as u8));
                 (l as f32, tp as f32)
             }
         };
@@ -1417,14 +1454,20 @@ unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
     TILE_POS.set(pos);
     pos.map(|(x, y)| (x.round() as i32, y.round() as i32))
 }
-const SL_TOP: i32 = 16 + TILE_DY * 3 + 4; // the sliders' first row, under the tiles
-const OUTPUT_H: i32 = 36;
-const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
+const WIFI_H: i32 = 128; // the Wi-Fi card on top
+const TILES_Y: i32 = 16 + WIFI_H + 8;
+const SL_TOP: i32 = TILES_Y + TILE_DY * 4 + 8; // the sliders' first row, inside their card
+const OUTPUT_H: i32 = 40;
+const MEDIA_H: i32 = 60; // the player card under the sliders
+
+fn media_top() -> i32 {
+    SL_TOP + 40 * sliders() + OUTPUT_H + 6 + 8
+}
 
 /// The player card: under the sliders, above the footer.
 fn media_card(w: i32) -> RECT {
-    let t = SL_TOP + 44 * sliders() + OUTPUT_H + 12;
-    r(16, t, w - 16, t + MEDIA_H - 8)
+    let t = media_top();
+    r(16, t, w - 16, t + MEDIA_H)
 }
 
 fn sliders() -> i32 {
@@ -1472,50 +1515,53 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
     let (w, h) = size(k);
     match k {
         Kind::Quick => {
-            // a 3x3 grid of tiles; Wi-Fi, Bluetooth and the hotspot have a round "more" button in the corner (found first: act_at searches backwards)
-            let mut v = vec![];
-            for i in 0..TILES {
+            // the Wi-Fi card opens the list of networks; its switch lies on it (act_at searches backwards)
+            let mut v = vec![(r(16, 16, w - 16, 16 + WIFI_H), Act::WifiMore), (r(w - 112, 34, w - 72, 60), Act::Tile(0))];
+            for i in 1..TILES {
                 let (tl, tt) = tile_at(i);
                 v.push((r(tl, tt, tl + TILE_W, tt + TILE_H), Act::Tile(i)));
+                // Bluetooth and the hotspot have a page of their own behind an arrow
                 if let Some(a) = more(i) {
-                    v.push((r(tl + 66, tt + 8, tl + 96, tt + 38), a));
+                    v.push((r(tl + TILE_W - 32, tt + 10, tl + TILE_W - 4, tt + TILE_H - 10), a));
                 }
             }
             let mc = media_card(w);
             for j in 0..3u8 {
-                let x = mc.right - sc(16 + 40 * (3 - j as i32));
-                v.push((RECT { left: x, top: mc.top + sc(10), right: x + sc(36), bottom: mc.bottom - sc(10) }, Act::Media(j)));
+                let x = mc.right - sc(6 + 40 * (3 - j as i32));
+                v.push((RECT { left: x, top: mc.top + sc(12), right: x + sc(36), bottom: mc.bottom - sc(12) }, Act::Media(j)));
             }
             let mut y = SL_TOP;
+            v.push((r(24, y, 62, y + 40), Act::Mute));
+            v.push((r(60, y, w - 54, y + 40), Act::VolSlide));
             if BRIGHT.get() >= 0 {
-                v.push((r(64, y, w - 24, y + 40), Act::BrightSlide));
-                y += 44;
+                y += 40;
+                v.push((r(60, y, w - 54, y + 40), Act::BrightSlide));
             }
-            v.push((r(24, y, 60, y + 40), Act::Mute));
-            v.push((r(64, y, w - 24, y + 40), Act::VolSlide));
-            v.push((r(24, y + 44, w - 24, y + 44 + OUTPUT_H), Act::Outputs));
-            v.push((r(w - 54, h - 50, w - 14, h - 10), Act::Settings("ms-settings:")));
+            v.push((r(24, y + 41, w - 24, y + 39 + OUTPUT_H), Act::Outputs));
+            v.push((r(w - 50, h - 46, w - 14, h - 10), Act::Settings("ms-settings:")));
             v
         }
         Kind::Cal => {
-            let mut v = vec![(r(w - 84, 10, w - 52, 42), Act::CalPrev), (r(w - 48, 10, w - 16, 42), Act::CalNext), (r(16, 10, w - 100, 42), Act::CalToday)];
+            let mut v = vec![(r(w - 104, 22, w - 68, 54), Act::CalPrev), (r(w - 60, 22, w - 24, 54), Act::CalNext), (r(16, 56, w - 20, 82), Act::CalToday)];
             let (y, m) = CAL.get();
             let (first, dim) = cal_grid(y, m);
-            v.extend((1..=dim).map(|d| {
-                let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
-                (r(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row), Act::CalDay(d))
-            }));
-            v.push((rem_add(w), Act::RemAdd));
+            v.extend((1..=dim).map(|d| (day_box(w, first + d - 1), Act::CalDay(d))));
+            if REM_TEXT.with_borrow(|t| !t.is_empty()) {
+                v.push((rem_add(w), Act::RemAdd));
+            }
             v.extend((0..crate::rem::on_day(pick_day()).len().min(REM_ROWS)).map(|i| (rem_del(w, i as i32), Act::RemDel(i))));
+            v.push((r(12, NOTE_Y + 14, w - 130, NOTE_Y + 44), Act::NoteAll));
             if let Some(list) = crate::notif::LIST.lock().unwrap().as_ref().filter(|l| !l.is_empty()) {
-                v.push((r(w - 110, NOTE_Y + 6, w - 16, NOTE_Y + 34), Act::NoteClear));
+                v.push((r(w - 120, NOTE_Y + 14, w - 16, NOTE_Y + 44), Act::NoteClear));
                 v.extend(list.iter().take(crate::notif::ROWS).enumerate().flat_map(|(i, n)| {
-                    let top = NOTE_Y + 40 + 56 * i as i32;
-                    [(r(14, top, w - 14, top + 50), Act::NoteOpen(n.id)), (note_x(w, i as i32), Act::Note(n.id))]
+                    let top = NOTE_Y + 46 + 52 * i as i32;
+                    [(r(12, top, w - 12, top + 50), Act::NoteOpen(n.id)), (note_x(w, i as i32), Act::Note(n.id))]
                 }));
             }
             v
         }
+        Kind::Ntf => crate::notes::rects().into_iter().map(|(r, h)| (r, Act::Ntf(h))).collect(),
+        Kind::Use => crate::usage::rects().into_iter().map(|(r, h)| (r, Act::Use(h))).collect(),
         Kind::Wifi => {
             let rows = wifi_rows().0;
             let mut v: Vec<_> = rows.iter().enumerate().map(|(i, &(t, b))| (r(12, t, w - 12, b), Act::Net(i))).collect();
@@ -1582,7 +1628,11 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
 }
 
 fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
-    rects(k).into_iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    rects(k).into_iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).or_else(|| {
+        // a slice is not a box
+        if k != Kind::Use { return None; }
+        crate::usage::ring_at(x, y).map(|h| (r(0, 0, 0, 0), Act::Use(h)))
+    })
 }
 
 // ---------- open / close ----------
@@ -1646,7 +1696,7 @@ const MW: i32 = 272; // narrowest menu width
 thread_local! { static MENU_W: Cell<i32> = const { Cell::new(MW) }; } // the open menu's width: its longest row fits
 
 /// Width of `s` in the menu's font, in unscaled units.
-fn text_w(s: &str, px: i32, weight: i32) -> i32 {
+pub(crate) fn text_w(s: &str, px: i32, weight: i32) -> i32 {
     if s.is_empty() { return 0; }
     unsafe {
         let dc = GetDC(null_mut());
@@ -1765,8 +1815,7 @@ pub fn context_menu(x: i32) {
             }
             0 => open(&wide("ms-settings:")),
             1 => open(&wide("ms-settings:personalization")),
-            // with rtaskmgr-win32 installed this is our task manager; a full path because explorer.exe does not search PATH
-            2 => open(&wide(&format!(r"{}\System32\taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())))),
+            2 => crate::run::open_task_manager(),
             3 => open_cleaner(),
             99 => crate::open_purge(),
             // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
@@ -1783,6 +1832,7 @@ pub fn close() {
     FLY.set(None);
     START_HW.store(0, Relaxed);
     READ_TARGET.store(0, Relaxed);
+    crate::usage::closed();
     if h.is_null() {
         return;
     }
@@ -1791,8 +1841,8 @@ pub fn close() {
         kill_ghost();
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
-        KillTimer(h, 2);
-        SetTimer(h, 3, 15, None);
+        motion::cancel(h, 2);
+        motion::frame(h, 3);
     }
 }
 
@@ -1810,8 +1860,8 @@ unsafe fn kill_ghost() {
 }
 
 fn opening_opacity(now: u64) -> f32 {
-    let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
-    1.0 - (1.0 - t).powi(3)
+    if !motion::enabled() { return 1.0; }
+    motion::enter(now.saturating_sub(T0.get()) as f32 / motion::MEDIUM)
 }
 
 /// One frame of a flyout fade: opening rises up from the bar while fading in, closing fades out while sinking back down.
@@ -1819,23 +1869,23 @@ unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
     let (g, gt0, gpos) = GHOST.get();
     if hw == g {
-        let t = (now.saturating_sub(gt0) as f32 / 150.0).min(1.0);
-        let q = t * t;
+        let t = motion::progress(gt0, 0.0, motion::OUT);
+        let q = motion::leave(t);
         SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
-        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(10) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(12) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             kill_ghost();
+        } else {
+            motion::frame(hw, 3);
         }
     } else if hw == FH.get() {
         let p = opening_opacity(now);
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
-        SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if now.saturating_sub(T0.get()) >= 220 {
-            KillTimer(hw, 3);
+        SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(12) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if p < 1.0 {
+            motion::frame(hw, 3);
         }
-    } else {
-        KillTimer(hw, 3);
     }
 }
 
@@ -1891,7 +1941,7 @@ unsafe fn resize_state_panel(hw: HWND, k: Kind) {
     let (x, y) = FIN.get();
     let y = if FIN_TOP.get() { y } else { y + r.bottom - h };
     FIN.set((x, y));
-    let offset = ((1.0 - opening_opacity(now_ms())) * sc(14) as f32) as i32;
+    let offset = ((1.0 - opening_opacity(now_ms())) * sc(12) as f32) as i32;
     SetWindowPos(hw, null_mut(), x, y + offset, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     winrust_common::round_corners(hw, w, h, rr(16), false);
 }
@@ -1951,6 +2001,7 @@ pub fn toggle(k: Kind) {
                 crate::quick::refresh();
             }
             Kind::Cal => crate::notif::refresh(),
+            Kind::Ntf => crate::notes::opened(),
             Kind::Start => {
                 VIEW.set(0);
                 PIN_PAGE.set(0);
@@ -1968,6 +2019,7 @@ pub fn toggle(k: Kind) {
         let x = if vert() { side_x(w) } else { match k {
             Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
+            Kind::Use => (USE_X.get() - w / 2).min(sw - w - sc(8)).max(sc(8)),
             _ => sw - w - sc(8),
         } };
         let class = wide("topbar_fly");
@@ -1999,18 +2051,23 @@ pub fn toggle(k: Kind) {
             // The fade changes only opacity and position. Draw Start before it begins.
             RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
         }
+        if k == Kind::Use {
+            crate::usage::opened(hw);
+        }
+        VOL_AT.set([motion::Slide::NEW; 2]);
+        CAL_T.set((0, 0));
         force_fg(hw);
-        if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal) {
+        if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal | Kind::Ntf) {
             SetTimer(hw, 1, 1000, None);
         }
-        SetTimer(hw, 3, 15, None);
+        motion::frame(hw, 3);
     }
 }
 
 // ---------- actions ----------
 
 unsafe fn slide(a: Act, x: i32, rect: RECT) {
-    let f = ((x - rect.left - sc(8)) as f32 / (rect.right - rect.left - sc(16)) as f32).clamp(0.0, 1.0);
+    let f = ((x - rect.left - sc(10)) as f32 / (rect.right - rect.left - sc(20)) as f32).clamp(0.0, 1.0); // as track() draws it
     if a == Act::VolSlide {
         set_volume((f * 100.0).round() as i32);
     } else {
@@ -2221,6 +2278,12 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 crate::quick::media(j);
             }
         }
+        Act::Use(h) => {
+            if crate::usage::click(h) {
+                close();
+            }
+            repaint_bar(); // the gauge of the open tab stays lit
+        }
         Act::Mute => toggle_mute(),
         Act::Outputs => output_menu(),
         Act::Menu(i) => {
@@ -2253,14 +2316,19 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             m += if a == Act::CalNext { 1 } else { -1 };
             (y, m) = if m < 1 { (y - 1, 12) } else if m > 12 { (y + 1, 1) } else { (y, m) };
             CAL.set((y, m));
+            CAL_T.set((now_ms(), if a == Act::CalNext { 1 } else { -1 }));
         }
-        Act::Note(id) => crate::notif::dismiss(id),
+        Act::Note(id) => crate::notif::dismiss(vec![id]),
+        Act::NoteAll => toggle(Kind::Ntf),
+        Act::Ntf(h) => crate::notes::click(h),
         Act::NoteOpen(id) => crate::notif::open(id),
         Act::NoteClear => crate::notif::clear(),
         Act::CalToday => {
             let mut t: SYSTEMTIME = zeroed();
             GetLocalTime(&mut t);
-            CAL.set((t.wYear as i32, t.wMonth as i32));
+            let (was, now) = (CAL.get(), (t.wYear as i32, t.wMonth as i32));
+            CAL.set(now);
+            if was != now { CAL_T.set((now_ms(), if was < now { 1 } else { -1 })); }
             SELDAY.set((0, 0, 0));
         }
         Act::CalDay(d) => {
@@ -2365,15 +2433,71 @@ pub use winrust_common::power::sleep_now;
 
 // ---------- painting ----------
 
-/// A slider: a thick rounded track filled in the accent up to `frac`, and a white knob with a soft shadow.
+/// A slider: a 4 px track filled in the accent up to `frac`, and a knob with a ring of the card around it.
 unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
-    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(3));
-    fill(dc, RECT { left: l, top: m - th, right: rr, bottom: m + th }, mix(card(), pal().text, 0.12), 2 * th);
+    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(2));
+    fill(dc, RECT { left: l, top: m - th, right: rr, bottom: m + th }, tok().track, 2 * th);
     let x = l + ((rr - l) as f32 * frac.clamp(0.0, 1.0)) as i32;
     fill(dc, RECT { left: l, top: m - th, right: x.max(l + 2 * th), bottom: m + th }, pal().accent, 2 * th);
-    let kr = sc(10);
-    fill(dc, RECT { left: x - kr - 1, top: m - kr, right: x + kr + 1, bottom: m + kr + sc(2) }, mix(card(), 0, 0.22), 2 * kr + 2);
-    fill(dc, RECT { left: x - kr, top: m - kr, right: x + kr, bottom: m + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, 2 * kr);
+    let dot = |d: i32, c: u32| fill(dc, RECT { left: x - d, top: m - d, right: x + d, bottom: m + d }, c, 2 * d);
+    dot(sc(13), card());
+    dot(sc(9), pal().accent);
+}
+
+/// A switch: the track takes the accent and the knob glides across.
+pub(crate) unsafe fn switch(dc: HDC, rc: RECT, on: bool, key: i32) {
+    let l = motion::level(key, on);
+    let h = rc.bottom - rc.top;
+    fill(dc, rc, mix(tok().outline, pal().accent, l), h);
+    let mid = inset(rc, sc(2).max(1));
+    if l < 1.0 {
+        fill(dc, mid, mix(card(), pal().accent, l), h - 2 * sc(2).max(1));
+    }
+    let d = (h / 2 - sc(5)).max(3);
+    let x = rc.left + h / 2 + ((rc.right - rc.left - h) as f32 * l) as i32;
+    let y = (rc.top + rc.bottom) / 2;
+    fill(dc, RECT { left: x - d, top: y - d, right: x + d, bottom: y + d }, mix(pal().dim, on_accent(), l), 2 * d);
+}
+
+/// The last minute of the network as a line with its area filled: the down and the up together, the newest at the right.
+unsafe fn traffic_line(dc: HDC, rc: RECT, v: &[crate::usage::Traffic]) {
+    let top = v.iter().map(|t| t.down + t.up).fold(1.0f32, f32::max); // never under 1 Mb/s: silence is a flat line
+    let (w, h) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+    let base = rc.bottom as f32 - 1.0;
+    let at = |i: usize| {
+        let x = rc.right as f32 - (v.len() - 1 - i) as f32 * w / 59.0;
+        (x, base - (v[i].down + v[i].up) / top * (h - sc(4) as f32))
+    };
+    fill(dc, RECT { top: rc.bottom - 1, ..rc }, mix(card(), pal().text, 0.12), 0);
+    if v.len() < 2 { return; }
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let argb = crate::usage::argb(pal().accent);
+    let mut pts: Vec<PointF> = (0..v.len()).map(at).map(|(x, y)| PointF { X: x, Y: y }).collect();
+    let mut pen: *mut GpPen = null_mut();
+    GdipCreatePen1(argb, sc(2) as f32, UnitPixel, &mut pen);
+    GdipDrawLines(g, pen, pts.as_ptr(), pts.len() as i32);
+    GdipDeletePen(pen);
+    pts.push(PointF { X: rc.right as f32, Y: base });
+    pts.push(PointF { X: pts[0].X, Y: base });
+    let mut br: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(argb & 0x00FF_FFFF | 0x2C00_0000, &mut br);
+    GdipFillPolygon(g, br as *mut GpBrush, pts.as_ptr(), pts.len() as i32, FillModeAlternate);
+    GdipDeleteBrush(br as *mut GpBrush);
+    GdipDeleteGraphics(g);
+}
+
+/// "Hoje é terça-feira, 15 de dezembro", as Windows' language writes a date.
+unsafe fn today_line() -> String {
+    let mut t: SYSTEMTIME = zeroed();
+    GetLocalTime(&mut t);
+    let mut b = [0u16; 80];
+    let pt = winrust_common::lang!() == winrust_common::Lang::Pt;
+    let pic = wide("dddd, d 'de' MMMM");
+    let n = GetDateFormatW(0x0400, if pt { 0 } else { 2 }, &t, if pt { pic.as_ptr() } else { null() }, b.as_mut_ptr(), 80).max(1) as usize - 1;
+    let d = String::from_utf16_lossy(&b[..n]).replace("-feira", "");
+    tf!("Сегодня {d}", "Today is {d}", pt: "Hoje é {d}", es: "Hoy es {d}", de: "Heute ist {d}", fr: "Aujourd’hui, {d}", ja: "今日は{d}", zh: "今天是{d}")
 }
 
 /// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
@@ -2384,21 +2508,6 @@ unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
     }
     fill(dc, rc, if light { mix(pal().bg, pal().line, 0.9) } else { mix(base, pal().text, 0.07) }, rad);
     fill(dc, RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 }, base, rad - 2);
-}
-
-/// The hairline edge of a card: the light style draws a line, the dark one lifts the base a little.
-fn edge(base: u32) -> u32 {
-    if style().light() { mix(pal().bg, pal().line, 0.9) } else { mix(base, pal().text, 0.07) }
-}
-
-/// A raised rounded surface with an explicit edge: the tiles of the quick panel turn their edge accent-coloured
-/// when the switch is on.
-unsafe fn panel(dc: HDC, rc: RECT, base: u32, edge: u32, rad: i32) {
-    if style().light() {
-        fill(dc, RECT { top: rc.top + sc(1), bottom: rc.bottom + sc(2), ..rc }, mix(pal().bg, pal().dim, 0.16), rad);
-    }
-    fill(dc, rc, edge, rad);
-    fill(dc, inset(rc, 1), base, (rad - 2).max(2));
 }
 
 fn inset(rc: RECT, d: i32) -> RECT {
@@ -2463,10 +2572,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
     fill(dc, inset(cr, 1), pal().bg, sc(16));
     winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_txt, f_small, f_glyph, f_title, f_big) = (font(&face, 13, 400), font(&face, 12, 400), font(&gface, 16, 400), font(&face, 15, 600), font(&face, 34, 600));
-    let (f_semi, f_head, f_gs, f_label, f_tiny) = (font(&face, 13, 600), font(&face, 18, 700), font(&gface, 11, 400), font(&face, 12, 600), font(&face, 11, 400));
+    motion::BUSY.set(false);
+    let (f_txt, f_small, f_glyph, f_title) = (fnt(14, 400, false), fnt(13, 400, false), fnt(16, 400, true), fnt(15, 600, false));
+    let (f_semi, f_gs) = (fnt(14, 600, false), fnt(11, 400, true));
     let card = card();
     let of = SelectObject(dc, f_txt);
     let (w, h) = size(k);
@@ -2480,275 +2588,345 @@ unsafe fn paint(hw: HWND, k: Kind) {
         Kind::Quick => {
             let rs = rects(k);
             let q = WIFI.get();
-            let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
-            let wsub = match (q >= 0, ssid) {
-                (true, Some(s)) => s,
-                (true, None) => t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線").into(),
-                _ if NETS.with_borrow(|n| n.is_empty()) => t!("Выключен", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉").into(),
-                _ => t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into(),
+            let text_of = |on: Option<bool>, she: bool| match (on, she) {
+                // she: the Portuguese name of the switch is feminine
+                (Some(true), true) => t!("Вкл.", "On", pt: "Ligada", ja: "オン", zh: "开", es: "Activado", de: "Ein", fr: "Activé", tr: "Açık", tw: "開啟"),
+                (Some(true), false) => t!("Вкл.", "On", pt: "Ligado", ja: "オン", zh: "开", es: "Activado", de: "Ein", fr: "Activé", tr: "Açık", tw: "開啟"),
+                (Some(false), true) => t!("Выкл.", "Off", pt: "Desligada", ja: "オフ", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉"),
+                (Some(false), false) => t!("Выкл.", "Off", pt: "Desligado", ja: "オフ", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉"),
+                (None, _) => t!("Недоступно", "Not available", pt: "Indisponível", es: "No disponible", de: "Nicht verfügbar", fr: "Indisponible"),
             };
+            // the Wi-Fi card: the network, its switch, the way to the list and the last minute
+            let wc = r(16, 16, w - 16, 16 + WIFI_H);
+            fill(dc, wc, card, sc(16));
+            g(Act::WifiMore, wc, card, mix(card, pal().text, 0.03), sc(16));
+            let on = q >= 0;
+            let name = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
+            let (head, sub) = match net() {
+                Link::Wifi(q) => (name.unwrap_or_else(|| "Wi‑Fi".into()), match arcs_lit(q) {
+                    3 => t!("Подключено, сильный сигнал", "Connected, strong signal", pt: "Conectada, sinal forte", es: "Conectada, señal fuerte", de: "Verbunden, starkes Signal", fr: "Connecté, signal fort"),
+                    2 => t!("Подключено, средний сигнал", "Connected, fair signal", pt: "Conectada, sinal médio", es: "Conectada, señal media", de: "Verbunden, mittleres Signal", fr: "Connecté, signal moyen"),
+                    _ => t!("Подключено, слабый сигнал", "Connected, weak signal", pt: "Conectada, sinal fraco", es: "Conectada, señal débil", de: "Verbunden, schwaches Signal", fr: "Connecté, signal faible"),
+                }),
+                Link::NoInternet(_) => (name.unwrap_or_else(|| "Wi‑Fi".into()), t!("Подключено, но интернета нет", "Connected, no internet", pt: "Conectada, sem internet", es: "Conectada, sin internet", de: "Verbunden, kein Internet", fr: "Connecté, sans internet")),
+                Link::Cable => (t!("Кабель", "Cable", pt: "Cabo de rede", es: "Cable de red", de: "Netzwerkkabel", fr: "Câble réseau").into(), t!("В интернете по кабелю", "Online over the cable", pt: "Conectado pelo cabo", es: "Conectado por cable", de: "Online über Kabel", fr: "Connecté par câble")),
+                Link::Offline => ("Wi‑Fi".into(), t!("Нет подключения", "Not connected", pt: "Sem conexão", es: "Sin conexión", de: "Nicht verbunden", fr: "Non connecté")),
+            };
+            if matches!(net(), Link::Cable) {
+                SelectObject(dc, fnt(18, 400, true));
+                text(dc, "\u{E839}", r(28, 32, 56, 60), pal().accent, DT_CENTER);
+            } else {
+                wifi_glyph(dc, sc(42), sc(45), sc(20), if on { arcs_lit(q) } else { 0 }, if on { pal().accent } else { pal().text }, mix(card, pal().text, 0.3), if q < 0 { 1 } else { 0 });
+            }
+            SelectObject(dc, fnt(15, 600, false));
+            text(dc, &head, r(64, 26, w - 120, 47), pal().text, DT_LEFT);
+            SelectObject(dc, f_txt);
+            text(dc, sub, r(64, 46, w - 120, 66), pal().dim, DT_LEFT);
+            switch(dc, r(w - 112, 37, w - 72, 59), on || NETS.with_borrow(|n| !n.is_empty()), 713_000);
+            SelectObject(dc, fnt(12, 400, true));
+            let way = motion::hover(713_010, over == Some(Act::WifiMore));
+            text(dc, "\u{E76C}", r(w - 58, 32, w - 26, 64), mix(pal().dim, pal().text, way), DT_CENTER);
+            let tr = crate::usage::traffic();
+            traffic_line(dc, r(30, 72, w - 30, 110), &tr);
+            let last = tr.last().copied().unwrap_or_default();
+            let rate = |v: f32| crate::usage::decimal(v as f64, if v < 10.0 && v >= 0.05 { 1 } else { 0 });
+            let mut x = 30;
+            for (arrow, v) in [("↓", last.down), ("↑", last.up)] {
+                SelectObject(dc, f_txt);
+                text(dc, arrow, r(x, 114, x + 14, 136), pal().dim, DT_LEFT);
+                let n = rate(v);
+                let nw = text_size(dc, f_semi, &n).0;
+                SelectObject(dc, f_semi);
+                let at = sc(x + 12);
+                text(dc, &n, RECT { left: at, top: sc(114), right: at + nw + sc(6), bottom: sc(136) }, pal().text, DT_LEFT);
+                SelectObject(dc, f_txt);
+                text(dc, "Mb/s", RECT { left: at + nw + sc(4), top: sc(114), right: at + nw + sc(60), bottom: sc(136) }, pal().text, DT_LEFT);
+                x += 92;
+            }
+            text(dc, t!("последняя минута", "last minute", pt: "último minuto", es: "último minuto", de: "letzte Minute", fr: "dernière minute"), r(w - 170, 114, w - 30, 136), pal().dim, DT_RIGHT);
+            // the switches
             let QuickState { access: acc, saver: eco, night_light: night } = QUICK_CACHE.get();
-            let (bt, air) = (crate::quick::bluetooth(), crate::quick::airplane());
-            let onoff = |b: Option<bool>| match b {
-                Some(true) => t!("Вкл.", "On", ja: "オン", pt: "Ligado", zh: "开", es: "Activado", de: "Ein", fr: "Activé", tr: "Açık", tw: "開啟").to_string(),
-                Some(false) => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉").to_string(),
-                None => t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无", es: "Ninguno", de: "Keine", fr: "Aucun", tr: "Yok", tw: "無").to_string(),
-            };
-            let hot = crate::quick::hotspot();
-            let states = [q >= 0, bt == Some(true), air == Some(true), acc, eco, false, hot == Some(true), night == Some(true), false];
-            let tiles = [
-                ("\u{E701}", "Wi‑Fi".to_string(), wsub),
-                ("\u{E702}", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙", tw: "藍牙").to_string(), onoff(bt)),
-                ("\u{E709}", t!("Авиарежим", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式", es: "Modo avión", de: "Flugzeugmodus", fr: "Mode avion", tr: "Uçak modu", tw: "飛航模式").to_string(), onoff(air)),
-                ("\u{E776}", t!("Спец. возможности", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能", es: "Accesibilidad", de: "Barrierefreiheit", fr: "Accessibilité", tr: "Erişilebilirlik", tw: "協助工具").to_string(), onoff(Some(acc))),
-                ("\u{E945}", t!("Экономия энергии", "Energy saver", ja: "省エネ", pt: "Economia de energia", zh: "节能模式", es: "Modo ahorro", de: "Energiesparmodus", fr: "Économiseur d’énergie", tr: "Enerji tasarrufu", tw: "省電模式").to_string(), onoff(Some(eco))),
-                ("\u{E7F0}", t!("Субтитры", "Live captions", ja: "ライブ キャプション", pt: "Legendas ao vivo", zh: "实时字幕", es: "Subtítulos", de: "Live-Untertitel", fr: "Sous-titres en direct", tr: "Canlı altyazılar", tw: "即時字幕").to_string(), String::new()),
-                ("\u{E704}", t!("Точка доступа", "Mobile hotspot", ja: "モバイル ホットスポット", pt: "Hotspot móvel", zh: "移动热点", es: "Zona Wi-Fi", de: "Mobiler Hotspot", fr: "Point d’accès mobile", tr: "Mobil erişim noktası", tw: "行動熱點").to_string(), onoff(hot)),
-                ("\u{E708}", t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式", es: "Luz nocturna", de: "Nachtlicht", fr: "Éclairage nocturne", tr: "Gece ışığı", tw: "夜間光線", ko: "야간 모드").to_string(), onoff(night)),
-                ("\u{E7F4}", t!("Проецировать", "Project", ja: "表示", pt: "Projetar", zh: "投影", es: "Proyectar", de: "Projizieren", fr: "Projeter", tr: "Yansıt", tw: "投影").to_string(), String::new()),
+            let (bt, air, spot) = (crate::quick::bluetooth(), crate::quick::airplane(), crate::quick::hotspot());
+            let states = [false, bt == Some(true), air == Some(true), acc, eco, false, spot == Some(true), night == Some(true), false];
+            let tiles: [(&str, &str, &str); TILES as usize] = [
+                ("", "", ""),
+                ("\u{E702}", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙", tw: "藍牙"), text_of(bt, false)),
+                ("\u{E709}", t!("Авиарежим", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式", es: "Modo avión", de: "Flugzeugmodus", fr: "Mode avion", tr: "Uçak modu", tw: "飛航模式"), text_of(Some(air == Some(true)), false)),
+                ("\u{E776}", t!("Спец. возможности", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能", es: "Accesibilidad", de: "Barrierefreiheit", fr: "Accessibilité", tr: "Erişilebilirlik", tw: "協助工具"), if acc { text_of(Some(true), true) } else { t!("Открыть", "Open options", pt: "Abrir opções", es: "Abrir opciones", de: "Optionen öffnen", fr: "Ouvrir les options") }),
+                ("\u{E945}", t!("Экономия энергии", "Energy saver", ja: "省エネ", pt: "Economia de energia", zh: "节能模式", es: "Modo ahorro", de: "Energiesparmodus", fr: "Économiseur d’énergie", tr: "Enerji tasarrufu", tw: "節能模式"), text_of(Some(eco), true)),
+                ("\u{E7F0}", t!("Субтитры", "Live captions", ja: "ライブ キャプション", pt: "Legendas ao vivo", zh: "实时字幕", es: "Subtítulos", de: "Live-Untertitel", fr: "Sous-titres en direct", tr: "Canlı altyazılar", tw: "即時輔助字幕"), t!("Вкл. или выкл.", "Turn on or off", pt: "Ligar ou desligar", es: "Activar o desactivar", de: "Ein- oder ausschalten", fr: "Activer ou non")),
+                ("\u{E704}", t!("Точка доступа", "Mobile hotspot", ja: "モバイル ホットスポット", pt: "Hotspot móvel", zh: "移动热点", es: "Zona Wi-Fi", de: "Mobiler Hotspot", fr: "Point d’accès mobile", tr: "Mobil erişim noktası", tw: "行動熱點"), text_of(spot, false)),
+                ("\u{E708}", t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式", es: "Luz nocturna", de: "Nachtlicht", fr: "Éclairage nocturne", tr: "Gece ışığı", tw: "夜間光線"), text_of(Some(night == Some(true)), true)),
+                ("\u{E7F4}", t!("Проецировать", "Project", ja: "表示", pt: "Projetar", zh: "投影", es: "Proyectar", de: "Projizieren", fr: "Projeter", tr: "Yansıt", tw: "投影"), t!("Выбрать экран", "Choose the screen", pt: "Escolher a tela", es: "Elegir la pantalla", de: "Anzeige wählen", fr: "Choisir l’écran")),
             ];
             let drawn = tiles_drawn();
             let lifted = TILE_GRAB.get().filter(|&g| dragging(g)).map(|g| g.0 as usize);
             // the dragged tile last, so it passes over the others
-            let mut ids: Vec<usize> = (0..tiles.len()).filter(|&i| Some(i) != lifted).collect();
-            ids.extend(lifted);
+            let mut ids: Vec<usize> = (1..tiles.len()).filter(|&i| Some(i) != lifted).collect();
+            ids.extend(lifted.filter(|&i| i > 0));
             for i in ids {
-                let (glyph, label, sub) = &tiles[i];
+                let (glyph, label, sub) = tiles[i];
                 let (tl, tt) = drawn[i];
                 let full = r(tl, tt, tl + TILE_W, tt + TILE_H);
                 if lifted == Some(i) {
                     // lifted off the grid: a soft shadow under it
-                    fill(dc, RECT { left: full.left - sc(2), top: full.top + sc(4), right: full.right + sc(2), bottom: full.bottom + sc(8) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(20));
+                    fill(dc, RECT { left: full.left - sc(2), top: full.top + sc(4), right: full.right + sc(2), bottom: full.bottom + sc(8) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(16));
                 }
-                let on = states[i];
-                // the whole tile takes a hint of the accent when the switch is on, and its edge follows suit
-                let base = if on { mix(card, pal().accent, 0.2) } else { card };
-                panel(dc, full, base, if on { mix(base, pal().accent, 0.6) } else { edge(base) }, sc(20));
-                g(Act::Tile(i as u8), inset(full, 2), base, mix(base, pal().text, 0.05), sc(18));
-                // the round icon badge: lit in the accent when on
-                let badge = r(tl + 10, tt + 10, tl + 44, tt + 44);
-                fill(dc, badge, if on { pal().accent } else { mix(base, pal().text, 0.12) }, sc(34));
-                let ink = if on { on_accent() } else { pal().text };
-                if i == 0 {
-                    // the same arcs as the bar: lit by the signal, a cross when not connected
-                    wifi_glyph(dc, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2 - sc(1), sc(16), if q >= 0 { arcs_lit(q) } else { 0 }, ink, mix(ink, if on { pal().accent } else { card }, 0.55), if q < 0 { 1 } else { 0 });
-                } else {
-                    SelectObject(dc, f_glyph);
-                    text(dc, glyph, badge, ink, DT_CENTER);
-                }
+                fill(dc, full, card, sc(16));
+                g(Act::Tile(i as u8), full, card, mix(card, pal().text, 0.05), sc(16));
+                let lit = motion::level(713_100 + i as i32, states[i]);
+                let plate = r(tl + 10, tt + 11, tl + 44, tt + 45);
+                fill(dc, plate, mix(mix(card, pal().text, 0.07), pal().accent, lit), sc(16));
+                SelectObject(dc, f_glyph);
+                text(dc, glyph, plate, mix(pal().text, on_accent(), lit), DT_CENTER);
+                let end = if more(i as u8).is_some() { TILE_W - 32 } else { TILE_W - 6 };
+                // a long name takes a size smaller rather than lose its end
+                let room = sc(end - 54);
+                SelectObject(dc, if text_size(dc, f_semi, label).0 <= room { f_semi } else { fnt(13, 600, false) });
+                text(dc, label, r(tl + 54, tt + 9, tl + end, tt + 29), pal().text, DT_LEFT);
+                SelectObject(dc, f_txt);
+                text(dc, sub, r(tl + 54, tt + 28, tl + end, tt + 48), pal().dim, DT_LEFT);
                 if let Some(m) = more(i as u8) {
-                    // the corner button is quiet until the pointer is on it
-                    let mr = r(tl + 66, tt + 8, tl + 96, tt + 38);
-                    if over == Some(m) {
-                        g(m, mr, base, mix(base, pal().text, 0.12), sc(28));
-                    }
+                    let mr = r(tl + TILE_W - 32, tt + 10, tl + TILE_W - 4, tt + TILE_H - 10);
+                    g(m, mr, card, mix(card, pal().text, 0.1), sc(12));
                     SelectObject(dc, f_gs);
-                    text(dc, "\u{E76C}", mr, if over == Some(m) { pal().text } else { mix(pal().text, base, 0.45) }, DT_CENTER);
-                }
-                // a long name ("Economia de energia") first takes a size smaller, then two lines; with two lines the state
-                // line goes, the tile's colour already says on or off
-                let fits = |f| {
-                    // measured as drawn: the same font and DirectWrite, so no other measure can disagree
-                    SelectObject(dc, f);
-                    let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    let w = wide(label);
-                    winrust_common::text::draw_text(dc, w.as_ptr(), -1, &mut cr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                    cr.right - cr.left
-                };
-                match label_fit(fits(f_semi), fits(f_label), sc(TILE_LABEL_W)) {
-                    LabelFit::One(px) => {
-                        SelectObject(dc, if px == 13 { f_semi } else { f_label });
-                        text(dc, label.as_str(), r(tl + 12, tt + 47, tl + 12 + TILE_LABEL_W, tt + 63), pal().text, DT_LEFT);
-                        if !sub.is_empty() {
-                            SelectObject(dc, f_tiny);
-                            text(dc, sub, r(tl + 12, tt + 62, tl + 12 + TILE_LABEL_W, tt + 76), pal().dim, DT_LEFT);
-                        }
-                    }
-                    LabelFit::Two => {
-                        SelectObject(dc, f_label);
-                        SetTextColor(dc, pal().text);
-                        let mut lr = r(tl + 12, tt + 46, tl + 12 + TILE_LABEL_W, tt + TILE_H - 4);
-                        let w = wide(label);
-                        winrust_common::text::draw_text(dc, w.as_ptr(), -1, &mut lr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
-                    }
+                    text(dc, "\u{E76C}", mr, if over == Some(m) { pal().text } else { pal().dim }, DT_CENTER);
                 }
             }
             // sliders sit together on one card
-            let n = sliders();
-            panel(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n + OUTPUT_H), card, edge(card), sc(24));
-            let mut y = SL_TOP;
+            fill(dc, r(16, SL_TOP - 8, w - 16, media_top() - 8), card, sc(16));
+            let mut at = VOL_AT.get();
             let b = BRIGHT.get();
+            let mut slider = |i: usize, y: i32, v: i32, act: Act| {
+                let to = v.max(0) as f32 / 100.0;
+                // under the finger the knob is where the finger is; a wheel or a key sends it there
+                let f = if DRAG.get() as usize == i + 1 { at[i] = motion::Slide::NEW; at[i].to(to, 1.0) } else { at[i].to(to, motion::QUICK) };
+                track(dc, rs.iter().find(|(_, a)| *a == act).unwrap().0, f);
+                SelectObject(dc, fnt(15, 400, false));
+                text(dc, &v.max(0).to_string(), r(w - 60, y, w - 28, y + 40), pal().text, DT_RIGHT);
+            };
+            slider(0, SL_TOP, if muted { 0 } else { vol }, Act::VolSlide);
             if b >= 0 {
+                slider(1, SL_TOP + 40, b, Act::BrightSlide);
                 SelectObject(dc, f_glyph);
-                text(dc, "\u{E706}", r(24, y, 60, y + 40), mix(pal().dim, pal().text, 0.5), DT_CENTER);
-                track(dc, rs.iter().find(|(_, a)| *a == Act::BrightSlide).unwrap().0, b as f32 / 100.0);
-                y += 44;
+                text(dc, "\u{E706}", r(24, SL_TOP + 40, 62, SL_TOP + 80), pal().text, DT_CENTER);
             }
-            g(Act::Mute, r(24, y + 2, 60, y + 38), card, mix(card, pal().text, 0.08), sc(36));
-            SelectObject(dc, f_glyph);
-            text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 60, y + 40), if muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-            track(dc, rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 });
+            VOL_AT.set(at);
+            g(Act::Mute, r(26, SL_TOP + 3, 60, SL_TOP + 37), card, mix(card, pal().text, 0.08), sc(16));
+            crate::volume::speaker(dc, sc(43), sc(SL_TOP + 20), sc(19), vol, muted, if muted { bad() } else { pal().text }, mix(card, pal().text, 0.3), 713_020);
             let row = rs.iter().find(|(_, a)| *a == Act::Outputs).unwrap().0;
-            g(Act::Outputs, row, card, mix(card, pal().text, 0.08), sc(12));
+            g(Act::Outputs, row, card, mix(card, pal().text, 0.06), sc(12));
             SelectObject(dc, f_txt);
+            let out = t!("Вывод", "Output", pt: "Saída", es: "Salida", de: "Ausgabe", fr: "Sortie");
+            let ow = text_size(dc, f_txt, out).0;
+            text(dc, out, RECT { left: row.left + sc(14), ..row }, pal().dim, DT_LEFT);
+            SelectObject(dc, fnt(15, 400, false));
             OUTPUT_NAME.with_borrow(|name| {
                 let label = if name.is_empty() { output_title() } else { name.as_str() };
-                text(dc, label, RECT { left: row.left + sc(10), right: row.right - sc(36), ..row }, pal().text, DT_LEFT | DT_END_ELLIPSIS);
+                text(dc, label, RECT { left: row.left + sc(28) + ow, right: row.right - sc(36), ..row }, pal().text, DT_LEFT | DT_END_ELLIPSIS);
             });
-            SelectObject(dc, f_glyph);
+            SelectObject(dc, f_gs);
             text(dc, "\u{E76C}", RECT { left: row.right - sc(36), ..row }, pal().dim, DT_CENTER);
             // the player: what plays now, previous / play-pause / next
             let mc = media_card(w);
-            panel(dc, mc, card, edge(card), sc(24));
+            fill(dc, mc, card, sc(16));
             let m = crate::quick::MEDIA.lock().unwrap().clone();
-            let tr = RECT { left: mc.left + sc(16), top: mc.top + sc(9), right: mc.right - sc(16 + 40 * 3 + 4), bottom: mc.top + sc(29) };
-            SelectObject(dc, f_semi);
+            let tr = RECT { left: mc.left + sc(14), top: mc.top + sc(11), right: mc.right - sc(6 + 40 * 3 + 4), bottom: mc.top + sc(31) };
             match &m {
                 Some(m) => {
-                    text(dc, if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "未命名") } else { m.title.as_str() }, tr, pal().text, DT_LEFT | DT_END_ELLIPSIS);
-                    SelectObject(dc, f_small);
-                    text(dc, &m.artist, RECT { top: tr.bottom, bottom: tr.bottom + sc(18), ..tr }, pal().dim, DT_LEFT | DT_END_ELLIPSIS);
+                    SelectObject(dc, fnt(15, 600, false));
+                    text(dc, if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题", es: "Sin título", de: "Ohne Titel", fr: "Sans titre", tr: "Başlıksız", tw: "無標題") } else { &m.title }, tr, pal().text, DT_LEFT | DT_END_ELLIPSIS);
+                    SelectObject(dc, f_txt);
+                    text(dc, &m.artist, RECT { top: tr.bottom, bottom: tr.bottom + sc(20), ..tr }, pal().dim, DT_LEFT | DT_END_ELLIPSIS);
                 }
-                None => text(dc, t!("Ничего не воспроизводится", "Nothing playing", ja: "再生中のメディアはありません", pt: "Nada em reprodução", zh: "没有正在播放的内容", es: "Nada en reproducción", de: "Keine Wiedergabe", fr: "Aucune lecture en cours", tr: "Bir şey çalmıyor", tw: "目前沒有播放任何內容"), RECT { bottom: mc.bottom - sc(9), ..tr }, pal().dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE),
+                None => {
+                    SelectObject(dc, f_txt);
+                    text(dc, t!("Ничего не воспроизводится", "Nothing playing", ja: "再生中のメディアはありません", pt: "Nada tocando", zh: "没有正在播放的内容", es: "Nada en reproducción", de: "Keine Wiedergabe", fr: "Aucune lecture", tr: "Çalan bir şey yok", tw: "沒有播放中的內容"), RECT { top: mc.top, bottom: mc.bottom, ..tr }, pal().dim, DT_LEFT);
+                }
             }
             SelectObject(dc, f_glyph);
             let playing = m.as_ref().is_some_and(|m| m.playing);
-            // with a track playing, the play / pause button is the one lit control of the card
-            if let Some((rc, _)) = rs.iter().find(|(_, a)| *a == Act::Media(1)) {
-                if playing {
-                    let (cx, cy) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
-                    let d = sc(15);
-                    fill(dc, RECT { left: cx - d, top: cy - d, right: cx + d, bottom: cy + d }, pal().accent, 2 * d);
-                }
-            }
             for (rc, a) in rs.iter().filter(|(_, a)| matches!(a, Act::Media(_))) {
                 let Act::Media(j) = *a else { continue };
-                if m.is_some() && !(playing && j == 1) {
-                    g(*a, *rc, card, mix(card, pal().text, 0.08), sc(36));
+                if m.is_some() {
+                    g(*a, *rc, card, mix(card, pal().text, 0.08), sc(16));
                 }
                 let glyph = match j { 0 => "\u{E892}", 2 => "\u{E893}", _ if playing => "\u{E769}", _ => "\u{E768}" };
-                let ink = match (m.is_some(), playing && j == 1) {
-                    (false, _) => pal().dim,
-                    (true, true) => on_accent(),
-                    (true, false) => pal().text,
-                };
-                text(dc, glyph, *rc, ink, DT_CENTER);
+                text(dc, glyph, *rc, if m.is_some() { pal().text } else { mix(card, pal().text, 0.35) }, DT_CENTER);
             }
-            // footer: the battery in a pill, the settings gear in a circle
+            // footer: the battery where there is one, else how the switches move; the settings gear
             let (pct, ac) = BAT.get();
+            let mut left = 18;
             if pct >= 0 {
-                let pill = r(16, h - 48, 102, h - 12);
-                panel(dc, pill, card, edge(card), sc(36));
                 SelectObject(dc, f_glyph);
-                text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(26, h - 48, 50, h - 12), if ac { GOOD } else if pct <= 15 { BAD } else { pal().text }, DT_CENTER);
+                text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(18, h - 46, 42, h - 10), if ac { good() } else if pct <= 15 { bad() } else { pal().text }, DT_CENTER);
                 SelectObject(dc, f_semi);
-                text(dc, &format!("{pct}%"), r(54, h - 48, 98, h - 12), pal().text, DT_LEFT);
+                text(dc, &format!("{pct}%"), r(48, h - 46, 92, h - 10), pal().text, DT_LEFT);
+                left = 100;
             }
-            let gear = r(w - 54, h - 50, w - 14, h - 10);
-            let hg = over == Some(Act::Settings("ms-settings:"));
-            panel(dc, gear, card, edge(card), sc(40));
-            g(Act::Settings("ms-settings:"), inset(gear, 1), card, if hg { mix(card, pal().accent, 0.18) } else { mix(card, pal().text, 0.08) }, sc(38));
+            SelectObject(dc, f_txt);
+            text(dc, t!("Кнопки можно перетаскивать", "Drag the buttons to reorder them", pt: "Arraste os botões para mudar a ordem", es: "Arrastra los botones para ordenarlos", de: "Schalter zum Ordnen ziehen", fr: "Glissez les boutons pour les ordonner"), r(left, h - 46, w - 60, h - 10), pal().dim, DT_LEFT);
+            let gear = r(w - 50, h - 46, w - 14, h - 10);
+            g(Act::Settings("ms-settings:"), gear, pal().bg, pal().hover, sc(16));
             SelectObject(dc, f_glyph);
-            text(dc, "\u{E713}", gear, if hg { pal().accent } else { pal().text }, DT_CENTER);
+            text(dc, "\u{E713}", gear, pal().text, DT_CENTER);
         }
         Kind::Cal => {
             let (y, m) = CAL.get();
-            SelectObject(dc, f_title);
-            text(dc, &month_title(y, m), r(16, 10, w - 100, 42), pal().text, DT_LEFT);
-            SelectObject(dc, f_glyph);
-            text(dc, "\u{E70E}", r(w - 84, 10, w - 52, 42), pal().text, DT_CENTER);
-            text(dc, "\u{E70D}", r(w - 48, 10, w - 16, 42), pal().text, DT_CENTER);
-            SelectObject(dc, f_small);
+            let bg = pal().bg;
+            // another month comes from where the wheel went: 12 px, and the numbers light up on the way
+            let (t0, way) = CAL_T.get();
+            let e = if t0 == 0 { 1.0 } else { motion::enter(motion::progress(t0, 0.0, motion::MEDIUM)) };
+            if e < 1.0 {
+                BUSY.set(true);
+            }
+            let dy = ((1.0 - e) * sc(12) as f32) as i32 * way;
+            SelectObject(dc, fnt(20, 600, false));
+            text(dc, &month_title(y, m), r(20, 20, w - 108, 54), pal().text, DT_LEFT);
+            for (a, glyph, x) in [(Act::CalPrev, "\u{E70E}", w - 104), (Act::CalNext, "\u{E70D}", w - 60)] {
+                let b = r(x, 22, x + 36, 54);
+                g(a, b, bg, pal().hover, sc(16));
+                SelectObject(dc, fnt(12, 400, true));
+                text(dc, glyph, b, pal().text, DT_CENTER);
+            }
+            let n = crate::rem::now();
+            SelectObject(dc, f_txt);
+            if (n.0, n.1) == (y, m) {
+                text(dc, &today_line(), r(20, 56, w - 20, 82), pal().dim, DT_LEFT);
+            } else {
+                let l = motion::hover(714_000, over == Some(Act::CalToday));
+                text(dc, t!("Вернуться к сегодня", "Back to today", pt: "Voltar para hoje", es: "Volver a hoy", de: "Zurück zu heute", fr: "Revenir à aujourd’hui"), r(20, 56, w - 20, 82), mix(pal().accent, pal().text, l * 0.4), DT_LEFT);
+            }
             for (i, d) in weekday_initials().iter().enumerate() {
-                text(dc, d, r(18 + 42 * i as i32, 54, 60 + 42 * i as i32, 78), pal().dim, DT_CENTER);
+                let c = day_box(w, i as i32);
+                text(dc, d, RECT { top: sc(86), bottom: sc(112), left: c.left - sc(4), right: c.right + sc(4) }, pal().dim, DT_CENTER);
             }
             let (first, dim) = cal_grid(y, m);
-            let n = crate::rem::now();
+            let before = cal_grid(if m == 1 { y - 1 } else { y }, if m == 1 { 12 } else { m - 1 }).1;
             let picked = pick_day();
-            SelectObject(dc, f_txt);
-            for d in 1..=dim {
-                let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
-                let cell = r(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row);
-                let today = (n.0, n.1, n.2) == (y, m, d);
-                if today {
-                    fill(dc, cell, pal().accent, sc(18));
-                } else if picked == (y, m, d) {
-                    fill(dc, cell, mix(pal().bg, pal().text, 0.14), sc(18)); // the day the reminders below are for
-                } else {
-                    g(Act::CalDay(d), cell, pal().bg, mix(pal().bg, pal().text, 0.07), sc(18));
+            for i in 0..42 {
+                let d = i - first + 1;
+                let b = day_box(w, i);
+                let cell = RECT { top: b.top + dy, bottom: b.bottom + dy, ..b };
+                if d < 1 || d > dim {
+                    // the neighbours' days, so every month has the same six rows
+                    SelectObject(dc, fnt(15, 400, false));
+                    text(dc, &if d < 1 { before + d } else { d - dim }.to_string(), cell, mix(bg, pal().dim, 0.75 * e), DT_CENTER);
+                    continue;
                 }
-                text(dc, &d.to_string(), cell, if today { pal().bg } else { pal().text }, DT_CENTER);
+                let today = (n.0, n.1, n.2) == (y, m, d);
+                let (here, full) = (picked == (y, m, d), mix(bg, pal().accent, e));
+                if here {
+                    // a ring around the day the reminders below are for
+                    fill(dc, cell, if today { full } else { mix(bg, pal().dim, e) }, sc(14));
+                    fill(dc, inset(cell, sc(2)), bg, sc(11));
+                } else if !today {
+                    g(Act::CalDay(d), b, bg, pal().hover, sc(14));
+                }
+                if today {
+                    fill(dc, inset(cell, sc(4)), full, sc(8));
+                }
+                let ink = if today { on_accent() } else { pal().text };
+                SelectObject(dc, fnt(15, if today { 600 } else { 400 }, false));
+                text(dc, &d.to_string(), cell, mix(if today { full } else { bg }, ink, e), DT_CENTER);
                 if !crate::rem::on_day((y, m, d)).is_empty() {
-                    let (cx, by) = ((cell.left + cell.right) / 2, cell.bottom - sc(7)); // a dot: something is set for this day
-                    fill(dc, RECT { left: cx - sc(2), top: by, right: cx + sc(2), bottom: by + sc(4) }, if today { pal().bg } else { pal().accent }, sc(4));
+                    // a dash: something is set for this day
+                    let (cx, by) = ((cell.left + cell.right) / 2, cell.bottom - sc(8));
+                    fill(dc, RECT { left: cx - sc(3), top: by, right: cx + sc(3), bottom: by + sc(3) }, if today { on_accent() } else { tok().badge }, sc(3));
                 }
             }
             // reminders for the picked day
-            fill(dc, r(16, CAL_H - 2, w - 16, CAL_H - 1), pal().line, 0);
-            SelectObject(dc, f_semi);
+            fill(dc, r(20, CAL_H, w - 20, CAL_H + 1), pal().line, 0);
+            SelectObject(dc, fnt(15, 600, false));
             let rems = crate::rem::on_day(picked);
-            text(dc, &format!("{} · {} {}", t!("Напоминания", "Reminders", ja: "リマインダー", pt: "Lembretes", zh: "提醒"), picked.2, month_title(picked.0, picked.1)), r(20, CAL_H + 6, w - 20, CAL_H + 34), pal().text, DT_LEFT);
-            let (inp, add) = (rem_input(w), rem_add(w));
-            fill(dc, inp, mix(card, pal().text, 0.06), sc(10));
-            SelectObject(dc, f_small);
-            let typed = REM_TEXT.with_borrow(|t| t.clone());
-            let inner = RECT { left: inp.left + sc(10), right: inp.right - sc(8), ..inp };
-            if typed.is_empty() {
-                text(dc, t!("Напр. 15:30 позвонить — Enter", "e.g. 15:30 call mum, then Enter", ja: "例: 15:30 電話 — Enter", pt: "ex.: 15:30 ligar — Enter", zh: "例如 15:30 打电话，回车"), inner, pal().dim, DT_LEFT);
+            let title = if (n.0, n.1, n.2) == picked {
+                t!("Напоминания на сегодня", "Today's reminders", pt: "Lembretes de hoje", es: "Recordatorios de hoy", de: "Erinnerungen heute", fr: "Rappels du jour", ja: "今日のリマインダー", zh: "今天的提醒").to_string()
             } else {
-                text(dc, &format!("{typed}|"), inner, pal().text, DT_LEFT);
-            }
-            fill(dc, add, pal().accent, sc(10)); // g() only paints while hovered, so the button itself is drawn first
-            g(Act::RemAdd, add, pal().accent, mix(pal().accent, pal().text, 0.25), sc(10));
-            text(dc, t!("Добавить", "Add", ja: "追加", pt: "Add", zh: "添加"), add, pal().bg, DT_CENTER);
-            if REM_PAST.get() {
-                text(dc, t!("Это время уже прошло: выберите другое", "That time has already passed: pick a later one", ja: "その時刻は過ぎています: 後の時刻を指定してください", pt: "Esse horário já passou: escolha um mais tarde", zh: "该时间已过：请选择之后的时间"), r(20, CAL_H + 74, w - 20, CAL_H + 100), WARN, DT_LEFT);
+                let (d, mo) = (picked.2, picked.1);
+                tf!("Напоминания на {d:02}.{mo:02}", "Reminders for {mo}/{d}", pt: "Lembretes de {d:02}/{mo:02}", es: "Recordatorios del {d:02}/{mo:02}", de: "Erinnerungen am {d:02}.{mo:02}.", fr: "Rappels du {d:02}/{mo:02}")
+            };
+            text(dc, &title, r(20, CAL_H + 12, w - 60, CAL_H + 38), pal().text, DT_LEFT);
+            if rems.len() > REM_ROWS {
+                SelectObject(dc, f_txt);
+                text(dc, &format!("+{}", rems.len() - REM_ROWS), r(w - 80, CAL_H + 12, w - 24, CAL_H + 38), pal().dim, DT_RIGHT);
             }
             for (i, rm) in rems.iter().take(REM_ROWS).enumerate() {
-                let top = CAL_H + 74 + 30 * i as i32;
-                fill(dc, rem_del(w, i as i32), mix(card, pal().text, 0.08), sc(13)); // the delete button, visible without hover
-                text(dc, &format!("{:02}:{:02}", rm.at.3, rm.at.4), r(20, top, 64, top + 26), pal().accent, DT_LEFT);
-                text(dc, &rm.text, r(66, top, w - 48, top + 26), pal().text, DT_LEFT);
+                let top = CAL_H + 40 + 30 * i as i32;
+                SelectObject(dc, f_txt);
+                text(dc, &format!("{:02}:{:02}", rm.at.3, rm.at.4), r(22, top, 70, top + 28), pal().dim, DT_LEFT);
+                SelectObject(dc, fnt(15, 400, false));
+                text(dc, &rm.text, r(74, top, w - 56, top + 28), pal().text, DT_LEFT);
                 let x = rem_del(w, i as i32);
-                g(Act::RemDel(i), x, pal().bg, mix(pal().bg, pal().text, 0.12), sc(13));
+                g(Act::RemDel(i), x, bg, pal().hover, sc(12));
                 SelectObject(dc, f_gs);
-                text(dc, "\u{E711}", x, pal().dim, DT_CENTER);
-                SelectObject(dc, f_small);
+                text(dc, "\u{E711}", x, pal().text, DT_CENTER);
             }
-            if rems.len() > REM_ROWS {
-                text(dc, &format!("+{}", rems.len() - REM_ROWS), r(20, CAL_H + 74 + 30 * REM_ROWS as i32 - 4, w - 20, CAL_H + REM_H), pal().dim, DT_RIGHT);
+            if rems.is_empty() {
+                SelectObject(dc, f_txt);
+                text(dc, t!("Ничего не запланировано", "Nothing set for this day", pt: "Nada marcado para este dia", es: "Nada para este día", de: "Nichts für diesen Tag", fr: "Rien ce jour-là"), r(20, CAL_H + 40, w - 20, CAL_H + 68), pal().dim, DT_LEFT);
+            }
+            let inp = rem_input(w);
+            fill(dc, inp, card, sc(16));
+            SelectObject(dc, fnt(12, 400, true));
+            text(dc, "\u{E710}", RECT { right: inp.left + sc(44), ..inp }, pal().dim, DT_CENTER);
+            SelectObject(dc, fnt(15, 400, false));
+            let typed = REM_TEXT.with_borrow(|t| t.clone());
+            let inner = RECT { left: inp.left + sc(42), right: inp.right - sc(44), ..inp };
+            if REM_PAST.get() {
+                text(dc, t!("Это время уже прошло", "That time has already passed", ja: "その時刻は過ぎています", pt: "Esse horário já passou", zh: "该时间已过", es: "Esa hora ya pasó", de: "Diese Zeit ist schon vorbei", fr: "Cette heure est déjà passée"), inner, bad(), DT_LEFT);
+            } else if typed.is_empty() {
+                text(dc, t!("15:30 позвонить маме", "15:30 call mum", ja: "15:30 電話する", pt: "15:30 ligar para a oficina", zh: "15:30 打电话", es: "15:30 llamar al taller", de: "15:30 anrufen", fr: "15:30 appeler"), inner, pal().dim, DT_LEFT);
+            } else {
+                text(dc, &format!("{typed}|"), inner, pal().text, DT_LEFT);
+                let add = inset(rem_add(w), sc(5));
+                g(Act::RemAdd, add, card, pal().active, sc(12));
+                SelectObject(dc, f_glyph);
+                text(dc, "\u{E73E}", add, pal().accent, DT_CENTER); // Enter does the same
             }
             // notifications
-            fill(dc, r(16, NOTE_Y - 2, w - 16, NOTE_Y - 1), pal().line, 0);
-            SelectObject(dc, f_semi);
-            text(dc, t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", tr: "Bildirimler", tw: "通知", ko: "알림"), r(20, NOTE_Y + 6, w - 120, NOTE_Y + 34), pal().text, DT_LEFT);
+            fill(dc, r(20, NOTE_Y, w - 20, NOTE_Y + 1), pal().line, 0);
+            SelectObject(dc, fnt(15, 600, false));
+            let all = t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", tr: "Bildirimler", tw: "通知", ko: "알림");
+            let l = motion::hover(714_001, over == Some(Act::NoteAll));
+            let end = 20 + text_w(all, 15, 600) * 100 / sc(100).max(1);
+            text(dc, all, r(20, NOTE_Y + 14, w - 124, NOTE_Y + 44), pal().text, DT_LEFT);
+            SelectObject(dc, fnt(10, 400, true));
+            text(dc, "\u{E76C}", r(end + 8, NOTE_Y + 15, end + 24, NOTE_Y + 45), mix(pal().dim, pal().text, l), DT_LEFT);
             let list = crate::notif::LIST.lock().unwrap().clone();
             match list.as_deref() {
                 Some([_, ..]) => {
-                    let clear = r(w - 110, NOTE_Y + 6, w - 16, NOTE_Y + 34);
-                    g(Act::NoteClear, clear, pal().bg, pal().hover, sc(8));
-                    SelectObject(dc, f_small);
-                    text(dc, t!("Очистить", "Clear all", ja: "すべて消去", pt: "Limpar tudo", zh: "全部清除", es: "Borrar todo", de: "Alle löschen", fr: "Tout effacer", tr: "Hepsini temizle", tw: "全部清除"), clear, pal().dim, DT_CENTER);
+                    let clear = r(w - 120, NOTE_Y + 14, w - 16, NOTE_Y + 44);
+                    g(Act::NoteClear, clear, bg, pal().hover, sc(12));
+                    SelectObject(dc, f_txt);
+                    text(dc, t!("Очистить", "Clear all", ja: "すべて消去", pt: "Limpar tudo", zh: "全部清除", es: "Borrar todo", de: "Alle löschen", fr: "Tout effacer", tr: "Hepsini temizle", tw: "全部清除"), clear, pal().text, DT_CENTER);
                     for (i, n) in list.iter().flatten().take(crate::notif::ROWS).enumerate() {
-                        let top = NOTE_Y + 40 + 56 * i as i32;
-                        g(Act::NoteOpen(n.id), r(14, top, w - 14, top + 50), card, mix(card, pal().text, 0.06), sc(10));
-                        SelectObject(dc, f_label);
-                        text(dc, &n.app, r(24, top + 6, w - 56, top + 24), pal().text, DT_LEFT);
-                        SelectObject(dc, f_small);
-                        text(dc, &n.text, r(24, top + 26, w - 56, top + 44), pal().dim, DT_LEFT);
+                        let top = NOTE_Y + 46 + 52 * i as i32;
+                        g(Act::NoteOpen(n.id), r(12, top, w - 12, top + 50), bg, mix(bg, pal().hover, 0.7), sc(12));
+                        SelectObject(dc, f_glyph);
+                        text(dc, "\u{E8BD}", r(18, top, 46, top + 50), pal().text, DT_CENTER);
+                        SelectObject(dc, f_semi);
+                        text(dc, &n.app, r(56, top + 5, w - 58, top + 25), pal().text, DT_LEFT);
+                        SelectObject(dc, f_txt);
+                        text(dc, &n.text, r(56, top + 25, w - 58, top + 45), pal().dim, DT_LEFT);
                         let x = note_x(w, i as i32);
-                        g(Act::Note(n.id), x, card, mix(card, pal().text, 0.12), sc(14));
+                        g(Act::Note(n.id), x, bg, pal().hover, sc(12));
                         SelectObject(dc, f_gs);
-                        text(dc, "\u{E711}", x, pal().dim, DT_CENTER);
+                        text(dc, "\u{E711}", x, pal().text, DT_CENTER);
                     }
                 }
                 other => {
-                    SelectObject(dc, f_small);
-                    let msg = if other.is_some() { t!("Новых уведомлений нет", "No new notifications", ja: "新しい通知はありません", pt: "Nenhuma notificação nova", zh: "没有新通知", es: "No hay notificaciones nuevas", de: "Keine neuen Benachrichtigungen", fr: "Aucune nouvelle notification", tr: "Yeni bildirim yok", tw: "沒有新通知") } else { t!("Windows не отдаёт уведомления", "Windows does not share notifications", ja: "Windows が通知を共有していません", pt: "O Windows não compartilha as notificações", zh: "Windows 未提供通知", es: "Windows no comparte las notificaciones", de: "Windows gibt keine Benachrichtigungen weiter", fr: "Windows ne partage pas les notifications", tr: "Windows bildirimleri paylaşmıyor", tw: "Windows 未提供通知") };
-                    text(dc, msg, r(16, NOTE_Y + 72, w - 16, NOTE_Y + 100), pal().dim, DT_CENTER);
+                    SelectObject(dc, f_txt);
+                    let msg = if other.is_some() {
+                        t!("Новых уведомлений нет", "No new notifications", ja: "新しい通知はありません", pt: "Nenhuma notificação nova", zh: "没有新通知", es: "No hay notificaciones nuevas", de: "Keine neuen Benachrichtigungen", fr: "Aucune nouvelle notification", tr: "Yeni bildirim yok", tw: "沒有新通知")
+                    } else {
+                        t!("Windows пока не показал уведомления", "Windows has not shared them yet", pt: "O Windows ainda não liberou as notificações", es: "Windows aún no las comparte", de: "Windows gibt sie noch nicht frei", fr: "Windows ne les partage pas encore")
+                    };
+                    text(dc, msg, r(20, NOTE_Y + 46, w - 20, NOTE_Y + 74), pal().dim, DT_LEFT);
                 }
             }
         }
+        Kind::Ntf => crate::notes::paint(dc, match over { Some(Act::Ntf(h)) => Some(h), _ => None }),
+        Kind::Use => crate::usage::paint(dc, match over { Some(Act::Use(h)) => Some(h), _ => None }),
         Kind::Wifi => {
             let on = NETS.with_borrow(|n| !n.is_empty()) || WIFI.get() >= 0;
             let state = net();
@@ -2763,7 +2941,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             } else {
                 match state {
                     Link::Wifi(_) => None,
-                    Link::NoInternet(_) => Some((t!("Подключено, но интернета нет", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet", es: "Conectado, sin internet", de: "Verbunden, kein Internet", fr: "Connecté, sans accès à Internet", tr: "Bağlı, internet yok", tw: "已連線，沒有網際網路").to_string(), WARN)),
+                    Link::NoInternet(_) => Some((t!("Подключено, но интернета нет", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet", es: "Conectado, sin internet", de: "Verbunden, kein Internet", fr: "Connecté, sans accès à Internet", tr: "Bağlı, internet yok", tw: "已連線，沒有網際網路").to_string(), warn())),
                     Link::Cable => Some((t!("Интернет по кабелю", "Online over a cable", ja: "有線でオンライン", pt: "Online por cabo", zh: "有线联网", es: "En línea por cable", de: "Online über Kabel", fr: "Connecté par câble", tr: "Kablolu bağlantı çevrimiçi", tw: "有線網路連線").into(), pal().dim)),
                     Link::Offline if on => Some((t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into(), pal().dim)),
                     Link::Offline => Some((t!("Выключен", "Turned off", ja: "オフ", pt: "Desligado", zh: "已关闭", es: "Apagado", de: "Ausgeschaltet", fr: "Désactivé", tr: "Kapatıldı", tw: "已關閉").into(), pal().dim)),
@@ -2850,8 +3028,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     }
                     for (i, n) in nets.iter().enumerate() {
                         let rc = rs[i].0;
-                        // rows fade in one after another when the panel opens
-                        let t = ease(((age - 40.0 * i as f32) / 220.0).clamp(0.0, 1.0));
+                        // rows fade in together when the panel opens
+                        let t = ease((age / motion::MEDIUM).clamp(0.0, 1.0));
                         if t < 1.0 {
                             BUSY.set(true);
                         }
@@ -2876,14 +3054,14 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         } else if n.connected {
                             let q = conn.map(|c| c.0).unwrap_or(n.q);
                             match conn {
-                                _ if !online => (t!("Подключено, без интернета", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet", es: "Conectado, sin internet", de: "Verbunden, kein Internet", fr: "Connecté, sans accès à Internet", tr: "Bağlı, internet yok", tw: "已連線，沒有網際網路").into(), WARN),
+                                _ if !online => (t!("Подключено, без интернета", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet", es: "Conectado, sin internet", de: "Verbunden, kein Internet", fr: "Connecté, sans accès à Internet", tr: "Bağlı, internet yok", tw: "已連線，沒有網際網路").into(), warn()),
                                 // under the pointer the line shows the link details instead
                                 Some((_, _, rx, tx)) if open => (format!("↓{rx} ↑{tx} {} · {}", t!("Мбит/с", "Mbps", ja: "Mbps", pt: "Mbps", zh: "Mbps", de: "Mbit/s", fr: "Mbit/s"), auth_name(n.auth)), pal().dim),
                                 Some((_, phy, ..)) => (format!("{} · {phy} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線")), pal().dim),
                                 None => (format!("{} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線")), pal().dim),
                             }
                         } else if !n.secure {
-                            (t!("Открытая сеть", "Open network", ja: "オープン ネットワーク", pt: "Rede aberta", zh: "开放网络", es: "Red abierta", de: "Offenes Netzwerk", fr: "Réseau ouvert", tr: "Açık ağ", tw: "開放式網路").into(), WARN)
+                            (t!("Открытая сеть", "Open network", ja: "オープン ネットワーク", pt: "Rede aberta", zh: "开放网络", es: "Red abierta", de: "Offenes Netzwerk", fr: "Réseau ouvert", tr: "Açık ağ", tw: "開放式網路").into(), warn())
                         } else if saved {
                             (t!("Сохранена", "Saved", ja: "保存済み", pt: "Salva", zh: "已保存", es: "Guardada", de: "Gespeichert", fr: "Enregistré", tr: "Kaydedildi", tw: "已儲存").into(), pal().dim)
                         } else {
@@ -2911,9 +3089,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         if n.connected {
                             if open {
                                 if let Some(&(ob, _)) = rs.iter().find(|(_, a)| *a == Act::NetOff) {
-                                    g(Act::NetOff, ob, card, mix(card, BAD, 0.14), ob.bottom - ob.top);
+                                    g(Act::NetOff, ob, card, mix(card, bad(), 0.14), ob.bottom - ob.top);
                                     SelectObject(dc, f_semi);
-                                    text(dc, t!("Отключиться", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線"), ob, if hot(Act::NetOff) { BAD } else { pal().dim }, DT_CENTER);
+                                    text(dc, t!("Отключиться", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線"), ob, if hot(Act::NetOff) { bad() } else { pal().dim }, DT_CENTER);
                                 }
                             } else {
                                 SelectObject(dc, f_glyph);
@@ -2945,7 +3123,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             // the right-click menu unfolds downward from where it was opened
             if let Some((ssid, mx, my, t0)) = CTX.with_borrow(|c| c.clone()) {
                 let items = ctx_items(&ssid);
-                let t = ease((now_ms().saturating_sub(t0) as f32 / 150.0).min(1.0));
+                let t = motion::enter(motion::progress(t0, 0.0, motion::MEDIUM));
                 if t < 1.0 {
                     BUSY.set(true);
                 }
@@ -2957,9 +3135,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     if ir.bottom > mr.bottom - sc(4) {
                         break; // still unfolding
                     }
-                    g(*a, *ir, card, if *what == 2 { mix(card, BAD, 0.12) } else { mix(card, pal().text, 0.06) }, sc(8));
+                    g(*a, *ir, card, if *what == 2 { mix(card, bad(), 0.12) } else { mix(card, pal().text, 0.06) }, sc(8));
                     SelectObject(dc, f_txt);
-                    text(dc, label, RECT { left: ir.left + sc(12), ..*ir }, if *what == 2 { BAD } else { pal().text }, DT_LEFT);
+                    text(dc, label, RECT { left: ir.left + sc(12), ..*ir }, if *what == 2 { bad() } else { pal().text }, DT_LEFT);
                 }
             }
         }
@@ -2990,10 +3168,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     if it.sep {
                         fill(dc, RECT { left: rc.left + sc(6), top: rc.top - sc(5), right: rc.right - sc(6), bottom: rc.top - sc(5) + 1 }, pal().line, 0);
                     }
-                    let col = if it.danger { BAD } else { pal().text };
+                    let col = if it.danger { bad() } else { pal().text };
                     // the row stays lit while the pointer is on its ×
                     let lit = hot(*a) || hot(Act::MenuClose(i));
-                    glow(dc, rc.top * 4096 + rc.left + 1_000_000, lit, *rc, pal().bg, if it.danger { mix(pal().bg, BAD, 0.22) } else { pal().hover }, sc(8));
+                    glow(dc, rc.top * 4096 + rc.left + 1_000_000, lit, *rc, pal().bg, if it.danger { mix(pal().bg, bad(), 0.22) } else { pal().hover }, sc(8));
                     // plain text rows: a window's own icon is the only picture; the current choice gets an accent dot
                     let mut lx = rc.left + sc(14);
                     if !it.icon.is_null() {
@@ -3003,9 +3181,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     let mut rx = rc.right - sc(14);
                     if let Some(&(xr, xa)) = rs.iter().find(|(_, b)| *b == Act::MenuClose(i)) {
                         if lit {
-                            g(xa, xr, pal().hover, mix(pal().hover, BAD, 0.3), sc(6));
+                            g(xa, xr, pal().hover, mix(pal().hover, bad(), 0.3), sc(6));
                             SelectObject(dc, f_gs);
-                            text(dc, "\u{E711}", xr, if hot(xa) { BAD } else { pal().dim }, DT_CENTER);
+                            text(dc, "\u{E711}", xr, if hot(xa) { bad() } else { pal().dim }, DT_CENTER);
                         }
                         rx = xr.left - sc(6);
                     }
@@ -3024,7 +3202,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             });
         }
         Kind::Start => {
-            surface(dc, r(20, 20, w - 20, 56), card, sc(36));
+            fill(dc, r(20, 20, w - 20, 56), card, sc(16));
             SelectObject(dc, f_glyph);
             text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
             SelectObject(dc, f_txt);
@@ -3099,7 +3277,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
                         if hub() {
                             // a pinned app: its icon over its name, as Windows' grid
-                            g(*a, *rc, pal().bg, pal().hover, sc(8));
+                            g(*a, *rc, pal().bg, pal().hover, sc(16));
                             let px = icon_px();
                             let ic = app_icon(&app.path);
                             if !ic.is_null() {
@@ -3120,7 +3298,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             BUSY.set(BUSY.get() || pulse > 0.0);
                             fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
                         }
-                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
+                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(16));
                         if sel {
                             fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
                         }
@@ -3152,15 +3330,16 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         SelectObject(dc, f_txt);
                     }
                     Act::AllApps => {
-                        g(*a, *rc, mix(pal().bg, card, 0.6), pal().hover, sc(8));
-                        SelectObject(dc, f_small);
+                        let b = RECT { left: rc.left + sc(20), ..*rc };
+                        g(*a, b, card, pal().active, sc(16));
+                        SelectObject(dc, f_semi);
                         let label = if hub() { t!("Все приложения ›", "All apps ›", pt: "Todos os apps ›", es: "Todas las aplicaciones ›") } else { t!("‹ Назад", "‹ Back", pt: "‹ Voltar", es: "‹ Atrás") };
-                        text(dc, label, *rc, pal().text, DT_CENTER);
+                        text(dc, label, b, pal().text, DT_CENTER);
                         SelectObject(dc, f_txt);
                     }
                     Act::Recent(i) => {
                         let Some(file) = RECENT.lock().unwrap().get(i).cloned() else { continue };
-                        g(*a, *rc, pal().bg, pal().hover, sc(8));
+                        g(*a, *rc, pal().bg, pal().hover, sc(16));
                         let px = icon_px();
                         let ic = app_icon(&file.path);
                         if !ic.is_null() {
@@ -3175,7 +3354,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     }
                     Act::Power(p) => {
                         let armed = CONFIRM.get() == p as i32;
-                        glow(dc, rc.top * 4096 + rc.left + 1_000_000, armed || hot(*a), *rc, pal().bg, if armed { BAD } else { pal().hover }, sc(8));
+                        glow(dc, rc.top * 4096 + rc.left + 1_000_000, armed || hot(*a), *rc, pal().bg, if armed { bad() } else { pal().hover }, sc(8));
                         SelectObject(dc, f_glyph);
                         text(dc, ["\u{E72E}", "\u{E708}", "\u{E777}", "\u{E7E8}"][p as usize], *rc, pal().text, DT_CENTER);
                     }
@@ -3196,16 +3375,11 @@ unsafe fn paint(hw: HWND, k: Kind) {
 
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_gs, f_label] {
-        DeleteObject(f);
-    }
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hw, 2, 16, None); // next animation frame
-    } else {
-        KillTimer(hw, 2);
+    if BUSY.get() || motion::BUSY.get() {
+        motion::frame(hw, 2); // next animation frame
     }
     EndPaint(hw, &ps);
 }
@@ -3266,11 +3440,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_TIMER => {
-            if k == Kind::Cal {
+            if matches!(k, Kind::Cal | Kind::Ntf) {
                 crate::notif::refresh();
             }
             if k == Kind::Quick {
                 QUICK_READ.with_borrow_mut(|slot| slot.requested = true);
+                crate::usage::net_tick(); // the bar counts too; whoever comes first in a second does
             }
             if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
                 NET_READ.with_borrow_mut(|slot| slot.requested = true);
@@ -3291,6 +3466,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     slide(a, x, rc);
                 }
             }
+            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hw, dwHoverTime: 0 };
+            TrackMouseEvent(&mut tme);
             let o = act_at(k, x, y).map(|a| a.1);
             if OVER.replace(o) != o || DRAG.get() != 0 {
                 InvalidateRect(hw, null(), 0);
@@ -3316,6 +3493,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RBUTTONUP => {
             match (k, act_at(k, x, y)) {
                 (Kind::Start, Some((_, Act::App(i)))) => app_menu(hw, i, x, y),
+                (Kind::Quick, Some((_, Act::Tile(0) | Act::WifiMore))) => {
+                    toggle(Kind::Wifi);
+                    return 0;
+                }
                 (Kind::Start, Some((_, Act::Power(2)))) => {
                     let mut at = POINT { x, y };
                     ClientToScreen(hw, &mut at);
@@ -3367,8 +3548,22 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             }
         }
+        WM_MOUSELEAVE => {
+            if OVER.replace(None).is_some() {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
         WM_MOUSEWHEEL => {
-            if k == Kind::Start && hub() {
+            if k == Kind::Cal {
+                run_act(if (wp >> 16) as i16 > 0 { Act::CalPrev } else { Act::CalNext }, r(0, 0, 0, 0), 0);
+                InvalidateRect(hw, null(), 0);
+            } else if k == Kind::Ntf {
+                crate::notes::wheel((wp >> 16) as i16 > 0);
+                InvalidateRect(hw, null(), 0);
+            } else if k == Kind::Quick {
+                add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 });
+                InvalidateRect(hw, null(), 0);
+            } else if k == Kind::Start && hub() {
                 // the hub's wheel turns the pages of pinned apps
                 let up = (wp >> 16) as i16 > 0;
                 let pages = pin_count().div_ceil(PIN_COLS * PIN_ROWS).max(1);
@@ -3379,6 +3574,17 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(start_rows())) });
                 InvalidateRect(hw, null(), 0);
             }
+        }
+        WM_KEYDOWN if k == Kind::Cal && matches!(wp as u16, VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT) => {
+            run_act(if matches!(wp as u16, VK_LEFT | VK_PRIOR) { Act::CalPrev } else { Act::CalNext }, r(0, 0, 0, 0), 0);
+            InvalidateRect(hw, null(), 0);
+        }
+        WM_KEYDOWN if k == Kind::Use && matches!(wp as u16, VK_LEFT | VK_RIGHT) => {
+            let n = crate::usage::rects().iter().filter(|r| matches!(r.1, crate::usage::Hit::Tab(_))).count() as u8;
+            let t = crate::usage::tab();
+            crate::usage::click(crate::usage::Hit::Tab(if wp as u16 == VK_LEFT { t.saturating_sub(1) } else { (t + 1).min(n - 1) }));
+            InvalidateRect(hw, null(), 0);
+            repaint_bar();
         }
         WM_KEYDOWN if k == Kind::Start && !hub() && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
@@ -3602,7 +3808,7 @@ mod tests {
             let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(), WS_POPUP | WS_VISIBLE, -32000, -32000, 100, 100, null_mut(), null_mut(), GetModuleHandleW(null()), null());
             assert!(!hwnd.is_null());
             FH.set(hwnd);
-            FLY.set(Some(Kind::Quick));
+            FLY.set(Some(Kind::Wifi)); // not Quick: its wheel is the volume, the real one
             SCROLL.set(2);
             ValidateRect(hwnd, null());
             proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
@@ -3672,17 +3878,5 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
-    }
-}
-
-#[cfg(test)]
-mod tile_label_tests {
-    use super::*;
-
-    #[test]
-    fn long_names_get_smaller_then_two_lines() {
-        assert_eq!(label_fit(70, 65, TILE_LABEL_W), LabelFit::One(13));
-        assert_eq!(label_fit(90, 82, TILE_LABEL_W), LabelFit::One(12));
-        assert_eq!(label_fit(130, 120, TILE_LABEL_W), LabelFit::Two);
     }
 }
