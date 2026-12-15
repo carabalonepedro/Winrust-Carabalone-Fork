@@ -54,7 +54,12 @@ pub fn carry(archive: &Path, out: &Path) -> Result<(), String> {
 fn give(p: &Path, text: &str) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if m.is_symlink() { return Ok(()); }
-    if m.is_dir() { return fs::read_dir(p)?.try_for_each(|e| give(&e?.path(), text)); }
+    if m.is_dir() {
+        // one that cannot be marked must not leave the others without: the first error comes after all of them
+        let mut done = Ok(());
+        for e in fs::read_dir(p)? { done = done.and(e.and_then(|e| give(&e.path(), text))); }
+        return done;
+    }
     let (perm, locked) = (m.permissions(), m.permissions().readonly());
     if locked { let mut w = perm.clone(); w.set_readonly(false); fs::set_permissions(p, w)?; }
     let done = match fs::write(stream(p), text) {

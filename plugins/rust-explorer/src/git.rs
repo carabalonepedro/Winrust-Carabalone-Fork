@@ -124,9 +124,12 @@ fn linked(p: &Path, root: &Path) -> bool {
     way.iter().rev().any(|a| a.symlink_metadata().is_ok_and(|m| m.is_symlink()))
 }
 
-/// Nothing directly in this folder is a link; `deep`: nor further down.
+/// Nothing directly in this folder is a link; `deep`: nor further down. No such folder is fine, one that cannot be read is not.
 fn no_links(dir: &Path, deep: bool) -> bool {
-    fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_type().is_ok_and(|t| !t.is_symlink() && (!deep || !t.is_dir() || no_links(&e.path(), true))))
+    match fs::read_dir(dir) {
+        Ok(mut all) => all.all(|e| e.is_ok_and(|e| e.file_type().is_ok_and(|t| !t.is_symlink() && (!deep || !t.is_dir() || no_links(&e.path(), true))))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The folder's `.git` (a folder, or a worktree's or submodule's file that names one) is whole and leads to nowhere on
@@ -157,7 +160,7 @@ fn config_text(at: &Path) -> Option<(PathBuf, Vec<Vec<u8>>)> {
     if !head.strip_prefix("ref:").is_some_and(|r| r.trim_start_matches([' ', '\t']).starts_with("refs/")) && !(matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())) { return None; }
     let common = pointer(&read(dir.join("commondir"))?)?;
     let common = if common.is_empty() { dir.clone() } else { dir.join(common) };
-    if !sound(&common) || (windows && !(["objects", r"objects\info", r"objects\pack", "info"].iter().all(|d| no_links(&common.join(d), false)) && no_links(&common.join("refs"), true))) { return None; }
+    if !sound(&common) || (windows && !(["objects", "refs", "reftable", "info"].iter().all(|d| no_links(&common.join(d), true)) && no_links(&dir.join("refs"), true))) { return None; }
     if !common.join("objects").is_dir() || !common.join("refs").is_dir() { return None; }
     // objects kept in other repositories: each of those may name more, in ways of writing only git knows
     if String::from_utf8_lossy(&read(common.join(r"objects\info\alternates"))?).lines().any(|l| !l.trim().is_empty() && !l.starts_with('#')) { return None; }
@@ -359,9 +362,16 @@ fn trusted_in(list: &str, root: &str) -> Option<bool> {
 /// The user switched git on for this repository: itself, or a folder above, which does not count for one that was downloaded.
 fn trusted(root: &Path) -> bool {
     match trusted_in(&fs::read_to_string(trust_file()).unwrap_or_default(), &root.to_string_lossy()) {
-        Some(itself) => itself || linux(root) || { let c = root.join(".git").join("config"); !linked(&c, root) && !super::zone::untrusted(&c) },
+        Some(itself) => itself || linux(root) || ours(root),
         None => false,
     }
+}
+
+/// Not downloaded, as far as its files tell. One whose `.git` is only a file that leads elsewhere does not tell.
+fn ours(root: &Path) -> bool {
+    let dot = root.join(".git");
+    let real = |p: &Path, dir: bool| p.symlink_metadata().is_ok_and(|m| !m.is_symlink() && m.is_dir() == dir);
+    real(&dot, true) && ["HEAD", "config"].iter().all(|f| real(&dot.join(f), false) && !super::zone::untrusted(&dot.join(f))) && !super::zone::untrusted(&dot.join("config.worktree"))
 }
 
 fn set_trust(root: &Path, how: i32) -> std::io::Result<()> {
@@ -761,6 +771,23 @@ mod tests {
         assert_eq!((t(r"d:\dev\one"), t(r"D:\Dev\One\sub"), t(r"D:\Dev"), t(r"D:\Dev\Onemore")), (Some(true), None, None, None));
         assert_eq!((t(r"D:\work\a\b"), t(r"D:\Work"), t(r"D:\Workshop")), (Some(false), Some(false), None));
         assert_eq!(trusted_in("", r"D:\x"), None);
+    }
+
+    #[test]
+    fn a_downloaded_repository_is_not_ours() {
+        let root = env::temp_dir().join(format!("rx-git-ours-{}", std::process::id()));
+        let dot = root.join(".git");
+        fs::create_dir_all(&dot).unwrap();
+        fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!ours(&root)); // no config: nothing to go by
+        fs::write(dot.join("config"), "").unwrap();
+        assert!(ours(&root));
+        fs::write(format!("{}:Zone.Identifier", dot.join("config").display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        assert!(!ours(&root));
+        fs::remove_dir_all(&dot).unwrap();
+        fs::write(&dot, "gitdir: elsewhere\n").unwrap();
+        assert!(!ours(&root));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

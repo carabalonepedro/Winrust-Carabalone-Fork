@@ -4,6 +4,11 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Botão direito rápido no explorador
+- **Causa da lentidão:** o Windows espera um programa auxiliar de cada app que põe item no menu (Copilot, Acrobat, OneDrive). Eram uns 2 segundos por clique com a janela congelada, porque os auxiliares fecham depois de poucos segundos sem uso.
+- **Feito:** o menu abre na hora com os itens comuns e os do WinRust. Os itens dos outros programas (WinRAR, OneDrive, Kaspersky, Enviar para, Compartilhar) ficam em **Mais opções**, montados em outra thread enquanto o menu já está aberto. Shift + botão direito abre o menu inteiro de uma vez, como antes (e com a espera). Código: `sh::quick` e `sh::Full` em `plugins/rust-explorer/src/main.rs`. Vale também para a área de trabalho.
+- **Testado sem janela:** abrir, fechar antes de terminar de carregar e escolher um item do Windows. **Falta ver na tela:** o submenu Mais opções, WinRAR e Enviar para dentro dele, Abrir com e Propriedades.
+
 ### Correções da revisão de código (15/12/2026)
 - **Feito:** "Extrair aqui" de dentro de um ZIP repassa a marca da internet; cores e ícones da bandeja voltam mesmo ao padrão; pasta recente em unidade de rede desligada não trava a janela; interruptores por app em Notificações; letras das Configurações ao mudar de monitor com outra escala; entalhe só segue o OpenBot da tela principal; abrir um Recomendado não trava a barra; grade de fixados vazia depois de desafixar; selo no app errado; sobras da versão oficial (`purge.exe`, `*.exe.old`) saem na instalação; cinco ajustes na ponte `winrust-mcp`.
 - **Falta ver na tela:** os interruptores de Notificações, a troca de monitor com escalas diferentes e os Recomendados.
@@ -15,7 +20,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - Menu da pasta > Git: commit, preparar tudo, pull, push, fetch, histórico, página do repositório, trocar de ramo. Menu do arquivo: alterações, histórico, preparar ou tirar do commit.
   - No WSL, commit e histórico abrem num terminal, porque as janelas do Git do Windows não abrem repositórios do Linux.
 - **Segurança:** o Git vem **desligado** e só roda onde você ligar: clique em "Git desligado aqui" na barra de status, ou menu da pasta > Git. Dá para ligar num repositório só ou em tudo dentro de uma pasta (a de cima, por exemplo `D:\Dev`). Sem isso o explorador só vê que existe um `.git`, sem chamar o Git. Motivo: os arquivos de um repositório conseguem fazer até um `git status` rodar programa, de mais jeitos do que dá para listar.
-  - Ligar uma pasta inteira não vale para repositório com a marca de baixado da internet: esse precisa ser ligado um a um.
+  - Ligar uma pasta inteira não vale para repositório com a marca de baixado da internet, nem para submódulos e worktrees: esses precisam ser ligados um a um.
   - Nos ligados ainda valem as checagens de antes: configuração conferida fora do repositório, repositórios aninhados e submódulos conferidos, nada é baixado sozinho. Ficam sem Git os que têm `[include]` na própria configuração, os feitos com `git clone --shared` ou `--reference` e os de pastas de rede. Com mais de 20 mil pastas novas, os arquivos novos deixam de ser marcados.
   - A lista fica em `%APPDATA%\rust-explorer\git-folders.txt`.
 - **Testado:** repositório com armadilhas e repositório de verdade no Ubuntu. **Falta ver na tela:** cores, menus, commit, pull, push e troca de ramo.

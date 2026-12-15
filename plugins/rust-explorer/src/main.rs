@@ -425,6 +425,14 @@ const MENU_CODE: u32 = 0x9007;
 const MENU_CMD_ADMIN: u32 = 0x9008;
 const MENU_PS_ADMIN: u32 = 0x9009;
 const MENU_WSL: u32 = 0x900A;
+const MENU_OPEN: u32 = 0x9020;
+const MENU_OPEN_WITH: u32 = 0x9021;
+const MENU_RUNAS: u32 = 0x9022;
+const MENU_CUT: u32 = 0x9023;
+const MENU_COPY: u32 = 0x9024;
+const MENU_PASTE: u32 = 0x9025;
+const MENU_DELETE: u32 = 0x9026;
+const MENU_PROPS: u32 = 0x9027;
 
 /// True while the window shows the inside of a .zip: read-only, its rows are no files on disk.
 fn in_zip() -> bool { zipx::split_zip(&cur_dir()).is_some() }
@@ -526,9 +534,12 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
             // next to the archive, in a new folder named after it; no progress yet (shortcut: fire and forget)
             let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
             let out = jobs::free_name(parent, &stem.to_string_lossy(), true);
+            let to = h as usize;
             std::thread::spawn(move || {
-                let _ = zipx::extract_some(&arc, &names, &out);
-                if out.exists() { let _ = zone::carry(&arc, &out); } // also what came out before an error
+                let done = zipx::extract_some(&arc, &names, &out).map(drop).map_err(|e| e.to_string());
+                let marked = if out.exists() { zone::carry(&arc, &out) } else { Ok(()) }; // also what came out before an error
+                let m = Box::into_raw(Box::new(done.and(marked).err()));
+                if unsafe { PostMessageW(to as HWND, WM_JOB, m as usize, 0) } == 0 { drop(unsafe { Box::from_raw(m) }); }
             });
         }
         _ => {}
@@ -609,6 +620,38 @@ fn open_code(what: &Path) {
     let _ = c.spawn();
 }
 
+fn runs_as_admin(p: &Path) -> bool {
+    p.extension().and_then(|x| x.to_str()).is_some_and(|x| ["exe", "bat", "cmd", "msi", "com", "lnk"].iter().any(|k| x.eq_ignore_ascii_case(k))) && p.is_file()
+}
+
+fn run_as_admin(h: HWND, p: &Path) {
+    let (file, dir, to) = (w(&p.to_string_lossy()), w(&p.parent().unwrap_or(p).to_string_lossy()), h as usize);
+    // Windows asks on its own desktop; our window does not wait for the answer
+    std::thread::spawn(move || unsafe {
+        sh::init();
+        ShellExecuteW(to as HWND, w("runas").as_ptr(), file.as_ptr(), ptr::null(), dir.as_ptr(), SW_SHOWNORMAL);
+    });
+}
+
+/// What the menu shows at once. Id 0: a line. The programs' own entries follow under "More options" (sh::quick).
+fn quick_items<'a>(paths: &[PathBuf], extra: &[(u32, &'a str)], rename: (u32, &'a str)) -> Vec<(u32, &'a str)> {
+    let mut v = vec![];
+    let (one, files) = (paths.len() == 1, paths.iter().all(|p| !p.is_dir()));
+    if one || files && paths.len() <= 15 { v.push((MENU_OPEN, t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"))); }
+    if one && files { v.push((MENU_OPEN_WITH, t!("Открыть с помощью…", "Open with…", pt: "Abrir com…", es: "Abrir con…"))); }
+    if one && runs_as_admin(&paths[0]) { v.push((MENU_RUNAS, t!("Запуск от имени администратора", "Run as administrator", pt: "Executar como administrador", es: "Ejecutar como administrador"))); }
+    v.push((0, ""));
+    if !extra.is_empty() { v.extend_from_slice(extra); v.push((0, "")); }
+    v.push((MENU_CUT, t!("Вырезать", "Cut", pt: "Recortar", es: "Cortar")));
+    v.push((MENU_COPY, t!("Копировать", "Copy", pt: "Copiar", es: "Copiar")));
+    if one && !files && sh::can_paste() { v.push((MENU_PASTE, t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上"))); }
+    v.push((0, ""));
+    if one && !jobs::busy() { v.push(rename); }
+    v.push((MENU_DELETE, t!("Удалить", "Delete", pt: "Excluir", es: "Eliminar")));
+    v.push((MENU_PROPS, t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容")));
+    v
+}
+
 /// The shell menu for the selection, with our "Compress to ZIP" / "Extract here" on top.
 fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     if zipx::split_zip(dir).is_some() { return zip_menu(h, paths); }
@@ -625,13 +668,28 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
         extra.insert(0, (MENU_EXTRACT, t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處")));
     }
     // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
-    if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"))); }
+    let rename = (MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"));
     if !desk() && !ui::searching() { extra.extend(git::file_items(paths)); }
     let pin = match paths { [path] => ui::pin_action(path), _ => None };
     if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
-    let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
-    let picked = sh::show(h, paths, extra, at);
+    if jobs::busy() { extra.clear(); }
+    let picked = if paths.iter().any(sh::is_portable) {
+        sh::show(h, paths, &[], at)
+    } else if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+        // Shift: the whole shell menu at once, however long its programs take
+        if paths.len() == 1 && !jobs::busy() { extra.push(rename); }
+        sh::show(h, paths, &extra, at)
+    } else {
+        sh::quick(h, paths, &quick_items(paths, &extra, rename), at)
+    };
     match picked {
+        Ok(sh::MenuChoice::Custom(MENU_OPEN)) => for p in paths { unsafe { activate(h, p.clone(), p.is_dir()); } },
+        Ok(sh::MenuChoice::Custom(MENU_OPEN_WITH)) => sh::open_with(h, &paths[0]),
+        Ok(sh::MenuChoice::Custom(MENU_RUNAS)) => run_as_admin(h, &paths[0]),
+        Ok(sh::MenuChoice::Custom(id @ (MENU_CUT | MENU_COPY))) => if let Err(e) = sh::clip_set(h, paths, id == MENU_CUT) { warn(h, &e.message()); },
+        Ok(sh::MenuChoice::Custom(MENU_PASTE)) => { paste(h, &paths[0]); reload(h); }
+        Ok(sh::MenuChoice::Custom(MENU_DELETE)) => { let _ = sh::fileop(h, sh::Op::Delete, paths, &dir.to_path_buf()); reload(h); }
+        Ok(sh::MenuChoice::Custom(MENU_PROPS)) => sh::props(paths),
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
         Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(here),
         Ok(sh::MenuChoice::Custom(MENU_WSL)) => open_wsl(here),
@@ -1891,6 +1949,7 @@ mod sh {
     /// Forward popup initialization and drawing back to the Shell, including dynamic submenus.
     /// The opt-in palette also needs the V3 result for native menu mnemonics.
     pub fn menu_msg(m: u32, wp: usize, lp: isize) -> Option<isize> {
+        if let Some(r) = full_msg(m, wp, lp) { return r; }
         let handled = if matches!(m, super::WM_DRAWITEM | super::WM_MEASUREITEM) { 1 } else { 0 };
         MENU_MESSAGES.with_borrow(|c| unsafe {
             match c.as_ref()? {
@@ -1936,7 +1995,9 @@ mod sh {
     }
 
     /// Replace the Shell's Home pin verbs without changing its other command IDs.
-    fn hide_shell_pins(cm: &IContextMenu, menu: HMENU) {
+    fn hide_shell_pins(cm: &IContextMenu, menu: HMENU) { hide_verbs(cm, menu, &["pintohome", "unpinfromhome"]); }
+
+    fn hide_verbs(cm: &IContextMenu, menu: HMENU, verbs: &[&str]) {
         unsafe {
             for pos in (0..GetMenuItemCount(Some(menu)).max(0)).rev() {
                 let id = GetMenuItemID(menu, pos);
@@ -1945,7 +2006,7 @@ mod sh {
                 if cm.GetCommandString((id - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_err() { continue; }
                 let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
                 let verb = String::from_utf16_lossy(&verb[..end]);
-                if verb.eq_ignore_ascii_case("pintohome") || verb.eq_ignore_ascii_case("unpinfromhome") {
+                if verbs.iter().any(|v| verb.eq_ignore_ascii_case(v)) {
                     let _ = DeleteMenu(menu, pos as u32, MF_BYPOSITION);
                 }
             }
@@ -1986,6 +2047,202 @@ mod sh {
                 }
             }
         });
+    }
+
+    /// The shell's menu for a selection, put together on a thread of its own. Windows waits for a helper program of every app
+    /// that has an entry there (Copilot, Acrobat, OneDrive...): some two seconds at each right click, with the window frozen.
+    /// The thread owns the menu's COM object, so whatever concerns its entries is sent to it.
+    pub struct Full { to: isize, menu: isize, ready: std::sync::Arc<std::sync::atomic::AtomicBool> }
+
+    const FULL_MSG: u32 = WM_APP + 1; // lp = *mut Ask
+    const FULL_END: u32 = WM_APP + 2; // wp = the id picked (0: none), lp = *mut POINT (boxed)
+    const LOADING: usize = 0x9100;
+    struct Ask { m: u32, wp: usize, lp: isize, out: Option<isize> }
+
+    thread_local! {
+        static FULL: RefCell<Option<Full>> = const { RefCell::new(None) };          // the window's thread
+        static FULL_CM: RefCell<Option<IContextMenu>> = const { RefCell::new(None) }; // the menu's thread
+        static FULL_PICK: RefCell<Option<(usize, POINT)>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn full_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match m {
+                FULL_MSG => {
+                    let ask = &mut *(lp.0 as *mut Ask);
+                    let Some(cm) = FULL_CM.with_borrow(Clone::clone) else { return LRESULT(0) };
+                    let draws = matches!(ask.m, super::WM_DRAWITEM | super::WM_MEASUREITEM);
+                    let mut r = LRESULT(draws as isize);
+                    ask.out = if let Ok(c) = cm.cast::<IContextMenu3>() {
+                        c.HandleMenuMsg2(ask.m, WPARAM(ask.wp), LPARAM(ask.lp), Some(&mut r)).ok().map(|_| if draws { 1 } else { r.0 })
+                    } else if let Ok(c) = cm.cast::<IContextMenu2>() && ask.m != super::WM_MENUCHAR {
+                        c.HandleMenuMsg(ask.m, WPARAM(ask.wp), LPARAM(ask.lp)).ok().map(|_| draws as isize)
+                    } else { None };
+                    LRESULT(1)
+                }
+                // only noted: the query itself may be pumping messages, and it has to come back first
+                FULL_END => { FULL_PICK.set(Some((wp.0, *Box::from_raw(lp.0 as *mut POINT)))); LRESULT(0) }
+                _ => DefWindowProcW(h, m, wp, lp),
+            }
+        }
+    }
+
+    impl Full {
+        pub fn start(h: *mut c_void, paths: &[PathBuf]) -> Option<Full> {
+            use std::sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}, mpsc};
+            let menu = unsafe { CreatePopupMenu().ok()? };
+            let t: Vec<u16> = winrust_common::t!("Загрузка…", "Loading…", pt: "Carregando…", es: "Cargando…").encode_utf16().chain([0]).collect();
+            unsafe { let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING | MF_GRAYED, LOADING, PCWSTR(t.as_ptr())); }
+            let ready = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let (paths, main, menu_id, done) = (paths.to_vec(), h as usize, menu.0 as isize, ready.clone());
+            std::thread::spawn(move || unsafe {
+                init();
+                let cls = WNDCLASSW { lpfnWndProc: Some(full_proc), lpszClassName: w!("RxFullMenu"), ..Default::default() };
+                RegisterClassW(&cls); // fails the second time: it is there already
+                let me = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RxFullMenu"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None);
+                let _ = tx.send(me.as_ref().map_or(0, |h| h.0 as isize));
+                let Ok(me) = me else { OleUninitialize(); return };
+                let (menu, main) = (HMENU(menu_id as *mut c_void), HWND(main as *mut c_void));
+                // what a command leaves running holds on to this thread through the count
+                let (mut refs, mut own) = (0i32, None);
+                if SHCreateThreadRef(&mut refs, &mut own).is_ok() { let _ = SHSetThreadRef(own.as_ref()); }
+                if let Ok(cm) = ui::<IContextMenu>(main, &paths) {
+                    if cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).is_ok() {
+                        hide_system_zip(&cm, menu);
+                        hide_verbs(&cm, menu, &["pintohome", "unpinfromhome", "cut", "copy", "delete", "properties"]);
+                        if GetMenuItemCount(Some(menu)) > 1 { let _ = DeleteMenu(menu, LOADING as u32, MF_BYCOMMAND); }
+                    }
+                    FULL_CM.set(Some(cm));
+                }
+                done.store(true, SeqCst);
+                let mut m = MSG::default();
+                while FULL_PICK.with_borrow(Option::is_none) && GetMessageW(&mut m, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                let (id, pt) = FULL_PICK.take().unwrap_or_default();
+                let cm = FULL_CM.take();
+                if id > 0 && let Some(cm) = &cm {
+                    invoke(cm, main, id, pt);
+                    let none: Box<Option<String>> = Box::new(None);
+                    let p = Box::into_raw(none);
+                    if PostMessageW(Some(main), super::WM_JOB, WPARAM(p as usize), LPARAM(0)).is_err() { drop(Box::from_raw(p)); }
+                }
+                let _ = DestroyMenu(menu);
+                drop(cm);
+                drop(own);
+                while std::ptr::read_volatile(&refs) > 0 && GetMessageW(&mut m, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                let _ = SHSetThreadRef(None);
+                let _ = OleFlushClipboard(); // what a command put there stays after this thread
+                let _ = DestroyWindow(me);
+                OleUninitialize();
+            });
+            match rx.recv() {
+                Ok(to) if to != 0 => Some(Full { to, menu: menu_id, ready }),
+                _ => { unsafe { let _ = DestroyMenu(menu); } None }
+            }
+        }
+
+        /// Waits until the entries are there, as long as that takes within reason. Programs may ask our window things meanwhile.
+        pub fn wait(&self) {
+            let t = std::time::Instant::now();
+            while !self.ready.load(std::sync::atomic::Ordering::SeqCst) && t.elapsed().as_secs() < 6 {
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(None, 15, QS_SENDMESSAGE, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0));
+                    let mut m = MSG::default();
+                    let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+                }
+            }
+        }
+
+        pub fn ask(&self, m: u32, wp: usize, lp: isize) -> Option<isize> {
+            let mut ask = Ask { m, wp, lp, out: None };
+            unsafe { SendMessageW(HWND(self.to as *mut c_void), FULL_MSG, None, Some(LPARAM(&mut ask as *mut Ask as isize))); }
+            ask.out
+        }
+
+        pub fn end(self, id: usize, pt: POINT) {
+            let p = Box::into_raw(Box::new(pt));
+            unsafe { if PostMessageW(Some(HWND(self.to as *mut c_void)), FULL_END, WPARAM(id), LPARAM(p as isize)).is_err() { drop(Box::from_raw(p)); } }
+        }
+    }
+
+    /// A menu message while a quick menu is open: None = no such menu; Some(None) = nobody's.
+    fn full_msg(m: u32, wp: usize, lp: isize) -> Option<Option<isize>> {
+        FULL.with_borrow(|f| {
+            let f = f.as_ref()?;
+            if m == super::WM_INITMENUPOPUP && wp as isize == f.menu { f.wait(); }
+            // still loading: nothing of theirs is on the screen yet
+            Some(if f.ready.load(std::sync::atomic::Ordering::SeqCst) { f.ask(m, wp, lp) } else { None })
+        })
+    }
+
+    /// Our own entries at once, the shell's under "More options" as soon as the programs behind them have answered.
+    pub fn quick(h: *mut c_void, paths: &[PathBuf], items: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>) -> Result<MenuChoice> {
+        unsafe {
+            let hwnd = HWND(h);
+            let pt = match at {
+                Some(at) => POINT { x: at.x, y: at.y },
+                None => { let mut pt = POINT::default(); GetCursorPos(&mut pt)?; pt }
+            };
+            let menu = CreatePopupMenu()?;
+            let mut popup = super::menu::Popup::new(menu.0);
+            for (id, text) in items {
+                let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                if *id == 0 { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); } else { let _ = AppendMenuW(menu, MF_STRING, *id as usize, PCWSTR(t.as_ptr())); }
+            }
+            let _ = SetMenuDefaultItem(menu, super::MENU_OPEN, 0);
+            let full = Full::start(h, paths);
+            let more = GetMenuItemCount(Some(menu)) as u32 + 1;
+            if let Some(f) = &full {
+                let t: Vec<u16> = winrust_common::t!("Дополнительные параметры", "More options", pt: "Mais opções", es: "Más opciones").encode_utf16().chain([0]).collect();
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, f.menu as usize, PCWSTR(t.as_ptr()));
+            }
+            if super::desk() && super::desktop_menu_theme().exists() { popup.apply_shell_theme(); }
+            let has = full.is_some();
+            FULL.set(full);
+            let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0;
+            let full = FULL.take();
+            if has { let _ = RemoveMenu(menu, more, MF_BYPOSITION); } // its thread destroys it
+            drop(popup);
+            let theirs = (1..=0x7FFF).contains(&id);
+            if let Some(f) = full { f.end(if theirs { id as usize } else { 0 }, pt); }
+            Ok(if id > 0 && !theirs { MenuChoice::Custom(id as u32) } else { MenuChoice::Dismissed })
+        }
+    }
+
+    unsafe fn invoke(cm: &IContextMenu, hwnd: HWND, id: usize, pt: POINT) {
+        // ptInvoke: without it dialogs the shell opens ("Open with" > choose another app) land off screen
+        let ci = CMINVOKECOMMANDINFOEX {
+            cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: CMIC_MASK_PTINVOKE,
+            hwnd,
+            lpVerb: PCSTR((id - 1) as *const u8),
+            nShow: SW_SHOWNORMAL.0,
+            ptInvoke: pt,
+            ..Default::default()
+        };
+        let before = top_windows();
+        if unsafe { cm.InvokeCommand(&ci as *const _ as *const CMINVOKECOMMANDINFO) }.is_ok() { keep_on_screen(before); }
+    }
+
+    pub fn open_with(h: *mut c_void, p: &std::path::Path) {
+        let f: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        let before = top_windows();
+        let i = OPENASINFO { pcszFile: PCWSTR(f.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+        keep_on_screen(before);
+        unsafe { let _ = SHOpenWithDialog(Some(HWND(h)), &i); }
+    }
+
+    /// Straight to the sheet: the "properties" verb would first put the whole menu together.
+    pub fn props(paths: &[PathBuf]) {
+        let before = top_windows();
+        if let Ok(data) = ui::<IDataObject>(HWND::default(), paths) { unsafe { let _ = SHMultiFileProperties(&data, 0); } keep_on_screen(before); }
     }
 
     pub enum MenuChoice { Dismissed, Shell, Custom(u32) }
@@ -2097,6 +2354,117 @@ mod sh {
             walk(menu, 0, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn the_full_menu_comes_from_its_own_thread() {
+        init();
+        let p = std::env::temp_dir().join(format!("rx-full-{}.txt", std::process::id()));
+        std::fs::write(&p, "x").unwrap();
+        let one = std::slice::from_ref(&p);
+        // closed before it is ready: it must clean up by itself
+        Full::start(std::ptr::null_mut(), one).unwrap().end(0, POINT::default());
+        let t = std::time::Instant::now();
+        let f = Full::start(std::ptr::null_mut(), one).unwrap();
+        let started = t.elapsed();
+        f.wait();
+        println!("started {started:?}, ready {:?}", t.elapsed());
+        assert!(f.ready.load(std::sync::atomic::Ordering::SeqCst));
+        let menu = HMENU(f.menu as *mut c_void);
+        unsafe {
+            assert!(GetMenuItemCount(Some(menu)) > 1);
+            assert_eq!(GetMenuState(menu, LOADING as u32, MF_BYCOMMAND), u32::MAX);
+        }
+        f.ask(super::WM_INITMENUPOPUP, menu.0 as usize, 0);
+        f.end(0, POINT::default());
+        for _ in 0..200 { if unsafe { !IsMenu(menu).as_bool() } { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert!(unsafe { !IsMenu(menu).as_bool() });
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn a_pick_in_the_full_menu_runs_there() {
+        init();
+        let dir = std::env::temp_dir().join(format!("rx-pick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.txt");
+        std::fs::write(&p, "x").unwrap();
+        let f = Full::start(std::ptr::null_mut(), std::slice::from_ref(&p)).unwrap();
+        f.wait();
+        // "Create shortcut": the same menu made here tells the number
+        let id = unsafe {
+            let cm: IContextMenu = ui(HWND::default(), std::slice::from_ref(&p)).unwrap();
+            let menu = CreatePopupMenu().unwrap();
+            cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).ok().unwrap();
+            let id = (0..GetMenuItemCount(Some(menu))).map(|i| GetMenuItemID(menu, i)).filter(|i| (1..=0x7FFF).contains(i)).find(|&i| {
+                let mut v = [0u16; 64];
+                cm.GetCommandString((i - 1) as usize, GCS_VERBW, None, PSTR(v.as_mut_ptr().cast()), 64).is_ok() && String::from_utf16_lossy(&v).starts_with("link\0")
+            });
+            DestroyMenu(menu).unwrap();
+            id.expect("no shortcut entry")
+        };
+        f.end(id as usize, POINT::default());
+        let made = || std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "lnk"));
+        for _ in 0..300 { if made() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert!(made());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// How long the menu takes to be put together, and whose part it is. RX_MENU: the file or folder. By hand.
+    #[test]
+    #[ignore]
+    fn menu_times() {
+        use std::time::Instant;
+        init();
+        let p = PathBuf::from(std::env::var_os("RX_MENU").unwrap());
+        let one = std::slice::from_ref(&p);
+        let t = Instant::now();
+        let _ = (super::wt(), super::code()); println!("wt+code {:?}", t.elapsed());
+        let t = Instant::now();
+        let _ = winrust_common::wsl::available(); println!("wsl {:?}", t.elapsed());
+        let t = Instant::now();
+        let _ = super::ui::pin_action(&p); println!("pin {:?}", t.elapsed());
+        for round in 0..3 { unsafe {
+            let t = Instant::now();
+            let cm: IContextMenu = ui(HWND::default(), one).unwrap();
+            let made = t.elapsed();
+            let menu = CreatePopupMenu().unwrap();
+            let t = Instant::now();
+            let _ = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+            let asked = t.elapsed();
+            let t = Instant::now();
+            hide_system_zip(&cm, menu);
+            hide_shell_pins(&cm, menu);
+            println!("round {round}: object {made:?}, query {asked:?}, hide {:?}", t.elapsed());
+            let t = Instant::now();
+            let _ = DestroyMenu(menu); drop(cm);
+            println!("  gone {:?}", t.elapsed());
+        } }
+        let data: IDataObject = ui(HWND::default(), one).unwrap();
+        let kinds: &[&str] = if p.is_dir() { &["Directory", "Folder", "AllFilesystemObjects"] } else { &["*", "AllFilesystemObjects"] };
+        for k in kinds {
+            let key = format!(r"HKCR\{k}\shellex\ContextMenuHandlers");
+            let o = std::process::Command::new("reg").args(["query", &key, "/s", "/ve"]).output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            let mut name = String::new();
+            for l in text.lines() {
+                if l.starts_with("HKEY") { name = l.rsplit('\\').next().unwrap().trim().into(); if !name.starts_with('{') { continue; } }
+                let id = if l.starts_with("HKEY") { name.clone() } else { match l.find('{') { Some(i) if !name.starts_with('{') => l[i..].trim().into(), _ => continue } };
+                unsafe {
+                    use windows::Win32::UI::Shell::IShellExtInit;
+                    let Ok(g) = windows::Win32::System::Com::CLSIDFromString(&windows::core::HSTRING::from(id.as_str())) else { continue };
+                    let t = Instant::now();
+                    let Ok(x) = CoCreateInstance::<_, IShellExtInit>(&g, None, CLSCTX_INPROC_SERVER) else { println!("{k} {name}: not made {:?}", t.elapsed()); continue };
+                    let a = t.elapsed();
+                    let t = Instant::now();
+                    let ok = x.Initialize(None, &data, Default::default()).is_ok();
+                    let b = t.elapsed();
+                    let t = Instant::now();
+                    if ok && let Ok(c) = x.cast::<IContextMenu>() { let m = CreatePopupMenu().unwrap(); let _ = c.QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL); let _ = DestroyMenu(m); }
+                    println!("{k} {name}: create {a:?} init {b:?} query {:?}", t.elapsed());
+                }
+            }
+        }
     }
 
     /// Starts an OLE drag of `paths` with an Explorer-style translucent drag ghost (blocks until dropped).
