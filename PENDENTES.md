@@ -27,6 +27,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - Por enquanto nenhum deles foi marcado, mas qualquer um pode ser. Decidir se ficam.
 
 ### Widget "Limites do Claude"
+- **Visto na tela:** funciona. O visual dos widgets entra na revisão de design.
 - **Feito:** a chave em Configurações da barra > Widgets mostra `Claude 5h 12% · 7d 49%` com o login do Claude Code. Consulta a cada 5 min e nunca renova o token.
 - **Limite:** o endereço de uso (`/api/oauth/usage`) não é documentado e pode mudar.
 
@@ -39,7 +40,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Mostrar a janela ao passar o mouse na miniatura (peek)
 - **Feito:** com o mouse parado meio segundo numa miniatura, a janela aparece na tela e as outras ficam transparentes. Passar para outra troca na hora; sair ou clicar desfaz. Usa a mesma chamada do DWM que o Explorer (exportação 113 do dwmapi.dll, tipo 3).
-- **Falta ver na tela:** a chamada não é documentada; se não acontecer nada, o tipo pode ser outro.
+- **Visto na tela:** não aparece. Um teste fora da barra mostrou que o DWM aceita a chamada e a tela muda, então o problema está na barra. Cada vez que a prévia liga ou desliga, e o motivo, vão para `%LOCALAPPDATA%\WinRust\peek.log`.
 
 ### Fundo do pedido de confirmação (UAC)
 - **Pedido:** quando o UAC pede confirmação, o fundo fica todo preto. No Windows, a tela atrás fica escurecida e translúcida.
@@ -60,6 +61,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Revisão de design (depois de implementar tudo)
 - **Pedido:** uma repaginada geral do visual, feita quando todos os recursos pedidos estiverem prontos.
+- **Widgets:** CPU, memória, Limites do Claude e os dos mods.
 - **Selos dos apps:** hoje usam a cor de destaque, com pouco contraste. Rever cor, tamanho e borda junto com o resto (referência: o selo vermelho do Windows 11).
 
 ## Resíduos no PC do usuário (não precisam de código)

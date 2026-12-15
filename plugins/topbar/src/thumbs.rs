@@ -239,6 +239,17 @@ mod peek {
     }
     const DELAY_MS: u64 = 500;
 
+    /// One line per peek turned on or off, in %LOCALAPPDATA%\WinRust\peek.log (the last 100): what DWM answered and why.
+    pub(super) fn log(line: &str) {
+        let Some(f) = std::env::var_os("LOCALAPPDATA").map(|a| std::path::PathBuf::from(a).join(r"WinRust\peek.log")) else { return };
+        let old = std::fs::read_to_string(&f).unwrap_or_default();
+        let mut lines: Vec<&str> = old.lines().collect();
+        let skip = lines.len().saturating_sub(99);
+        lines.drain(..skip);
+        let now = unsafe { now_ms() };
+        let _ = std::fs::write(&f, lines.join("\n") + &format!("\n{now} {line}\n"));
+    }
+
     fn live() -> Option<Live> {
         LIVE.get().unwrap_or_else(|| {
             let f = unsafe {
@@ -257,6 +268,9 @@ mod peek {
         let key = k.unwrap_or(usize::MAX);
         if RESTING.get().0 != key {
             RESTING.set((key, now));
+            if let Some(k) = k {
+                log(&format!("pointer on card {k}, window {:?}", w.map(|w| w as usize)));
+            }
         }
         let want = match w {
             // once a peek is on, moving to another card switches at once, as in Windows
@@ -264,11 +278,18 @@ mod peek {
             _ => null_mut(),
         };
         if want.is_null() {
+            if !SHOWN.get().is_null() {
+                log(&format!("pointer off the cards (card {k:?}, window {:?}, minimized {})", w.map(|w| w as usize), w.is_some_and(|w| IsIconic(w) != 0)));
+            }
             end();
         } else if want != SHOWN.get() {
-            if let Some(f) = live() {
-                f(1, want, pv, 3, 0);
-                SHOWN.set(want);
+            match live() {
+                Some(f) => {
+                    let hr = f(1, want, pv, 3, 0);
+                    log(&format!("on {:#x} keep {:#x}: {hr:#x}", want as usize, pv as usize));
+                    SHOWN.set(want);
+                }
+                None => log("on: no export 113 in dwmapi.dll"),
             }
         }
     }
@@ -277,13 +298,17 @@ mod peek {
         RESTING.set((usize::MAX, 0));
         if !SHOWN.replace(null_mut()).is_null() {
             if let Some(f) = live() {
-                f(0, null_mut(), null_mut(), 3, 0);
+                let hr = f(0, null_mut(), null_mut(), 3, 0);
+                log(&format!("off: {hr:#x}"));
             }
         }
     }
 }
 
 pub(crate) unsafe fn hide_preview() {
+    if IsWindowVisible(PVWND.get()) != 0 {
+        peek::log("previews hidden");
+    }
     peek::end();
     let pv = PVWND.get();
     if pv.is_null() || IsWindowVisible(pv) == 0 {
@@ -400,5 +425,44 @@ mod tests {
     #[test]
     fn grid_of_nothing_is_empty() {
         assert_eq!(grid(0, 100, 100, 10, 10, 1).0.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod peek_live {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn dwm_takes_the_peek_call() {
+        unsafe {
+            let w = GetForegroundWindow();
+            let m = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+            let f: unsafe extern "system" fn(i32, HWND, HWND, u32, usize) -> i32 = std::mem::transmute(GetProcAddress(m, 113 as *const u8).expect("no export 113"));
+            // a sample of the screen: how many of its pixels change while the peek is on
+            let grab = || {
+                let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                let scr = GetDC(null_mut());
+                let v: Vec<u32> = (0..40).flat_map(|i| (0..40).map(move |j| (i, j))).map(|(i, j)| GetPixel(scr, sw * i / 40 + 3, sh * j / 40 + 3)).collect();
+                ReleaseDC(null_mut(), scr);
+                v
+            };
+            // a window behind the one in front: the peek should hide the front one
+            let back = GetWindow(w, GW_HWNDNEXT);
+            let mut target = back;
+            while !target.is_null() && (IsWindowVisible(target) == 0 || IsIconic(target) != 0 || GetWindowTextLengthW(target) == 0) {
+                target = GetWindow(target, GW_HWNDNEXT);
+            }
+            for ty in [3u32, 1] {
+                let before = grab();
+                let on = f(1, target, null_mut(), ty, 0);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let during = grab();
+                let off = f(0, null_mut(), null_mut(), ty, 0);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let changed = before.iter().zip(&during).filter(|(a, b)| a != b).count();
+                println!("type {ty}: on {on:#x} off {off:#x}, {changed} of {} sample pixels changed", before.len());
+            }
+        }
     }
 }
