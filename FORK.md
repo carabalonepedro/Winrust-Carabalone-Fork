@@ -16,6 +16,7 @@ e os créditos originais continuam aqui. Este fork não é do autor original nem
 | Ícone do OneDrive | Escondido por padrão | Visível por padrão |
 | OneDrive no explorador | Uma conta; pastas contavam 0 bytes | Todas as contas; tamanho certo; "só na nuvem" na coluna Tipo |
 | OneDrive em debloat, "atualizador único" e perfil Jogo | Atualização desligada, sincronização fechada | Não é mais tocado |
+| Prévia no explorador | Imagem perto do ponteiro | Também um painel à direita (Alt+P) com imagem, vídeo, PDF, Office e texto, pelos visualizadores do Windows |
 | WSL | Distros no painel lateral | Também: "Abrir no Linux (WSL)", terminal na própria distro, VS Code no lado Linux, `wsl` no Executar |
 | IA | Nada | `winrust-mcp`, abaixo |
 

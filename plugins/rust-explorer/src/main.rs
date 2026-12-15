@@ -28,6 +28,7 @@ mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress i
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
+mod pane; // the preview pane on the right
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod pins;
@@ -815,6 +816,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(sort, 14, "\u{E8B7}", t!("Папки сверху", "Folders first", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先", es: "Carpetas primero", de: "Ordner zuerst", fr: "Dossiers en premier", tr: "Önce klasörler", tw: "資料夾優先"), !mixed_marker().exists());
         menu::submenu(m, "\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式"), sort);
         menu::item(m, 15, "\u{E91B}", t!("Предпросмотр при наведении", "Preview on hover", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "游標懸停預覽"), !preview::off_marker().exists());
+        menu::item(m, 45, "\u{E8FF}", t!("Панель просмотра (Alt+P)", "Preview pane (Alt+P)", pt: "Painel de visualização (Alt+P)", es: "Panel de vista previa (Alt+P)"), pane::on());
         // the same switch as Ctrl+H, here because nobody finds the shortcut (#264)
         menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"), SHOW_HIDDEN.load(Relaxed));
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組"), group_on());
@@ -861,6 +863,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         13 => flip_marker(&group_marker()),
         14 => flip_marker(&mixed_marker()),
         15 => flip_marker(&preview::off_marker()),
+        45 => return pane::toggle(h),
         18 => open_term(&dir),
         37 => open_wsl(&dir),
         19 => open_code(&dir),
@@ -1697,6 +1700,7 @@ mod sh {
     /// from still becomes "name - Copy". Renaming every clash on the quiet doubled folders and left the old file under the
     /// name people open (#433).
     pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<()> {
+        let _hold = super::pane::hold(); // a previewed file may be open
         unsafe {
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             fo.SetOwnerWindow(HWND(h))?;
@@ -1721,6 +1725,7 @@ mod sh {
     /// Rename through the shell: a file in use gets its "Try again" box and a taken name is asked about (#385).
     /// Like `fileop`, not while ST is borrowed.
     pub fn rename(h: *mut c_void, from: &PathBuf, new: &str) -> Result<()> {
+        let _hold = super::pane::hold();
         unsafe {
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             fo.SetOwnerWindow(HWND(h))?;
@@ -2860,6 +2865,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     ui::style_browser_list(list, edit);
                     if single_click() { put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
                     preview::attach(list);
+                    pane::init(h);
                 }
                 ST.with_borrow_mut(|st| { st.list = list; st.tab = tab; st.edit = edit; st.tabs = vec![PathBuf::new()]; });
                 if !desk() { ui::place_edit(tab); }
@@ -3278,6 +3284,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         if let Some(drive) = drive_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)) { properties(&drive); }
                     }
                     3 => { let (_, dir, sel) = selected(); properties(&sel.first().cloned().unwrap_or(dir)); }
+                    5 => pane::toggle(h),
                     _ => if let Some(p) = up_target(&cur_dir()) { load(h, p) },
                 }
                 0
@@ -3337,6 +3344,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_DESKCHANGED => { SetTimer(h, 8, 300, None); 0 } // debounce
+            WM_TIMER if !desk() && wp == pane::TIMER => { pane::tick(h); 0 }
             WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); 0 }
             // waits out a drag or an open name box
             WM_TIMER if desk() && wp == 8 => {
@@ -3359,7 +3367,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => { if !desk() { save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { if !desk() { save_place(h); pane::close(); } shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -3474,7 +3482,7 @@ fn main() {
             if desk() && desk::context_key(&msg) { continue; }
             // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
             if msg.message == WM_SYSKEYDOWN && !desk() {
-                let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, _ => 0 };
+                let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, 0x50 if msg.lParam & (1 << 30) == 0 => 5, _ => 0 }; // 0x50: Alt+P, once per press
                 if act != 0 { PostMessageW(GetAncestor(msg.hwnd, GA_ROOT), WM_NAV, act, 0); continue; }
             }
             TranslateMessage(&msg);

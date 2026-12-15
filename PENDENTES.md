@@ -4,6 +4,15 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Painel de visualização no explorador (rust-explorer)
+- **Feito:** ao selecionar um arquivo que dá para mostrar, abre um painel à direita da lista com a prévia, o tipo, o tamanho e a data. Fecha e abre com Alt+P, com o X dele ou no menu da pasta. A largura muda arrastando a borda e fica guardada. Código: `plugins/rust-explorer/src/pane.rs`.
+  - Imagens e vídeos: miniatura grande do Windows (o vídeo não toca, mostra um quadro).
+  - PDF, Office, código e texto: o visualizador que o Windows tem para o tipo (o mesmo do Explorer), sempre em outro processo. Sem visualizador, texto simples aparece direto.
+  - Arquivo baixado da internet só vai para o visualizador depois de um clique no painel, como no Explorer. Arquivo só na nuvem não é baixado.
+  - Antes de apagar, mover ou renomear, o visualizador é solto para o arquivo não ficar preso.
+- **Testado em janela invisível:** PDF, código, CSV, Word, texto e imagem. O Word fica um tempo na memória, escondido, depois da prévia; é ele que decide quando sai, e a prévia seguinte usa o mesmo.
+- **Falta ver na tela:** o painel dentro da janela de verdade: abrir ao selecionar, arrastar a borda, Alt+P, setas do teclado trocando de arquivo, apagar e renomear com a prévia aberta.
+
 ### Ilha do WinRust integrada à do OpenBot
 - **Feito:** com o modo entalhe ligado e o OpenBot aberto, o entalhe vira uma moldura em volta da pílula do OpenBot. Ele acompanha a largura e a altura dela (inclusive quando expande), mostra a hora na asa esquerda e o equalizador na direita, e fica logo abaixo da janela do OpenBot para a pílula aparecer por dentro. Ao passar o mouse ou clicar no entalhe (fora da pílula), ou quando entra uma música nova, ele abre por cima. A posição e o estado da pílula vêm da acessibilidade do Windows, consultada a cada 150 ms enquanto o OpenBot roda, sem enviar nada a ele. Código: `plugins/topbar/src/openbot.rs` e `island.rs`.
 - **Falta ver na tela:**
@@ -72,11 +81,6 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - A barra, o gerenciador de tarefas, o wintools e o instalador ainda usam a escala do sistema.
   - Na barra, cada monitor tem a sua barra, mas a escala é uma só para todas.
 - **Rótulos da área de trabalho:** usam GDI+ suavizado numa camada transparente. Passar para DirectWrite exige tratar o canal de transparência; fica para a revisão de design.
-
-### Painel de visualização no explorador (rust-explorer)
-- **Pedido:** como no Explorer do Windows: ao selecionar uma imagem, um vídeo ou um PDF, abre um painel lateral com a prévia (e os detalhes do arquivo).
-- **O que já existe:** `plugins/rust-explorer/src/preview.rs` mostra uma imagem maior perto do ponteiro ao passar o mouse (imagens e a miniatura de vídeos). Não há painel lateral nem PDF.
-- **Caminho:** um painel à direita da lista que usa os "preview handlers" do próprio Windows (`IPreviewHandler`). São os mesmos do Explorer: PDF pelo leitor instalado, vídeo, Office, texto.
 
 ### Integração com o Git no explorador
 - **Pedido:** integração nativa com o Git.

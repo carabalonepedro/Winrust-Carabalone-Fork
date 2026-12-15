@@ -747,6 +747,7 @@ pub unsafe fn status_dirty(h: HWND) {
     GetClientRect(h, &mut cr);
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
     InvalidateRect(h, &strip, 0);
+    crate::pane::dirty(h); // what it shows follows the selection too
 }
 
 // ---------- chrome window ----------
@@ -1028,7 +1029,9 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let h = (ch - top - status).max(0);
     MoveWindow(chrome, 0, 0, cw, top, 1);
     MoveWindow(nav, 0, top, nw, h, 1);
-    MoveWindow(list, nw, top, cw - nw, h, 1);
+    let pw = crate::pane::width(cw - nw);
+    MoveWindow(list, nw, top, cw - nw - pw, h, 1);
+    crate::pane::place(cw - pw, top, pw, h);
     fit_columns(list);
 }
 

@@ -31,7 +31,7 @@ pub fn off_marker() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\no-hover-preview")
 }
 
-fn is_media(p: &Path) -> bool {
+pub fn is_media(p: &Path) -> bool {
     super::is_pic(p) || p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "ts"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
@@ -92,7 +92,7 @@ unsafe fn follow() {
 
 unsafe fn ask(list: HWND) {
     let row = row_at(list);
-    if row < 0 || row == ROW.get() || off_marker().exists() || GetForegroundWindow() != GetAncestor(list, GA_ROOT) {
+    if row < 0 || row == ROW.get() || super::pane::shown() || off_marker().exists() || GetForegroundWindow() != GetAncestor(list, GA_ROOT) {
         return;
     }
     let path = super::ST.with(|c| c.try_borrow().ok().and_then(|st| st.rows.get(row as usize).filter(|r| !r.hdr && !r.dir).map(|r| st.dir.join(&r.name))));
