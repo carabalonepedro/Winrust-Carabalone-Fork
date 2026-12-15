@@ -684,7 +684,7 @@ fn task_xml(drive: char, exe: &str, sid: &str) -> String {
     )
 }
 
-/// Registers and starts the boot task of one drive. First by the scheduler's own interface, after removing an older task of
+/// Registers the boot task of one drive. First by the scheduler's own interface, after removing an older task of
 /// the same name; when that refuses, by PowerShell's cmdlet, which one PC answered with "The parameter is incorrect" while
 /// it worked on others. Both answers are reported. `flags`: 6 = create or update, 1 = only check the definition.
 fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
@@ -704,11 +704,64 @@ fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
              $a = New-ScheduledTaskAction -Execute '{exe}' -Argument '-d {drive} --serve --allow {sid}'; \
              Register-ScheduledTask -TaskName $n -Action $a -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $s -User SYSTEM -RunLevel Highest -Force | Out-Null \
            }} catch {{ [Console]::Error.Write(\"task ${{n}}: $first / $($_.Exception.Message)\"); exit 1 }} \
-         }}; \
-         if (-not ${check}) {{ try {{ Start-ScheduledTask -TaskName $n }} catch {{ [Console]::Error.Write(\"task $n does not start: $($_.Exception.Message)\"); exit 1 }} }}",
+         }}",
         xml = q(&task_xml(drive, exe, sid)),
         exe = q(exe),
     )
+}
+
+/// Starts a task now, three ways: the scheduler's own interface, PowerShell's cmdlet, schtasks. One PC answered the cmdlet
+/// with "The parameter is incorrect" for a task it had just accepted.
+fn start_script(name: &str) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $n = '{name}'; $why = @(); \
+         function Why($w) {{ '{{0}} (0x{{1:X8}})' -f $w.Exception.Message.Trim(), $w.Exception.HResult }}; \
+         try {{ $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); [void]$svc.GetFolder('\\').GetTask($n).Run($null); exit 0 }} catch {{ $why += Why $_ }}; \
+         try {{ Start-ScheduledTask -TaskName $n; exit 0 }} catch {{ $why += Why $_ }}; \
+         $ErrorActionPreference = 'Continue'; $null = schtasks.exe /run /tn $n 2>$null; if ($LASTEXITCODE -eq 0) {{ exit 0 }}; $why += \"schtasks $LASTEXITCODE\"; \
+         [Console]::Error.Write(\"task $n does not start: $($why -join ' / ')\"); exit 1"
+    )
+}
+
+/// Starts a program that outlives this one. Our own output handles must not reach it: whoever reads them (the installer)
+/// would wait for that program's end.
+fn detached(exe: &std::path::Path, args: &[&str], envs: &[(&str, PathBuf)]) -> std::io::Result<std::process::Child> {
+    use std::{os::windows::process::CommandExt, process::Stdio};
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+    };
+    for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe { SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0) };
+    }
+    std::process::Command::new(exe)
+        .args(args)
+        .envs(envs.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // no console window
+        .spawn()
+}
+
+/// Where the SYSTEM service keeps its indexes (writable by administrators only).
+fn system_local() -> PathBuf {
+    PathBuf::from(env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+        .join(r"System32\config\systemprofile\AppData\Local")
+}
+
+/// Starts the search of one drive now. When the scheduler refuses, the program runs until the next boot with the
+/// installer's administrator rights; the refusal is returned as a warning.
+fn start(drive: char, exe: &std::path::Path, sid: &str) -> Result<Option<String>, String> {
+    let Err(why) = ps(&start_script(&format!("{TASK}-{drive}"))) else { return Ok(None) };
+    let args = ["-d", &drive.to_string(), "--serve", "--allow", sid];
+    let mut child =
+        detached(exe, &args, &[("LOCALAPPDATA", system_local())]).map_err(|e| format!("{why}; direct: {e}"))?;
+    thread::sleep(Duration::from_secs(1));
+    match child.try_wait() {
+        Ok(Some(code)) => Err(format!("{why}; direct: {code}, see serve-{drive}.log in {}", install_dir().display())),
+        _ => Ok(Some(why)),
+    }
 }
 
 /// Runs `rs --serve` for every fixed NTFS drive at boot, as SYSTEM, from Program Files (admin-only writable:
@@ -745,6 +798,11 @@ fn install() -> Result<(), String> {
     for d in &drives {
         ps(&register_script(*d, &dst.to_string_lossy(), &sid, 6))?;
     }
+    for d in &drives {
+        if let Some(why) = start(*d, &dst, &sid)? {
+            println!("warning: {why}"); // the installer puts these lines in its log
+        }
+    }
     let names: Vec<String> = drives.iter().map(|d| format!("{d}:")).collect();
     println!(
         "installed to {} for {} and started; runs at every boot. Query with: rs <term>",
@@ -758,12 +816,11 @@ fn uninstall() -> Result<(), String> {
     ps(&format!(
         "Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-ScheduledTask -InputObject $_; Unregister-ScheduledTask -InputObject $_ -Confirm:$false }}; Start-Sleep 1"
     ))?;
+    winrust_common::proc::kill_exe(&install_dir().join("rs.exe")); // one started without the task
+    thread::sleep(Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(install_dir());
     // the service's saved indexes live in SYSTEM's profile
-    let _ = std::fs::remove_dir_all(
-        PathBuf::from(env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
-            .join(r"System32\config\systemprofile\AppData\Local\rs-search"),
-    );
+    let _ = std::fs::remove_dir_all(system_local().join("rs-search"));
     println!("uninstalled");
     Ok(())
 }
@@ -856,6 +913,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What reads our output must not wait for the program we leave running.
+    #[test]
+    #[allow(clippy::zombie_processes)] // left running on purpose
+    fn a_detached_program_does_not_hold_our_output() {
+        const CHILD: &str = "RS_TEST_DETACHED";
+        if env::var_os(CHILD).is_some() {
+            let ping = system_local().join(r"..\..\..\..\ping.exe");
+            detached(&ping, &["-n", "8", "127.0.0.1"], &[]).unwrap();
+            return;
+        }
+        let t = Instant::now();
+        let o = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "tests::a_detached_program_does_not_hold_our_output"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        assert!(t.elapsed() < Duration::from_secs(5), "waited {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_task_that_does_not_start_says_why() {
+        let e = ps(&start_script("winrust-no-such-task")).unwrap_err();
+        assert!(e.contains("does not start") && e.contains("0x80070002") && e.contains("schtasks 1"), "{e}");
+    }
 
     /// Windows reads the boot task's definition; nothing is registered (flag 1: only check).
     #[test]

@@ -22,6 +22,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Busca:** a instalação encerra o programa antigo e espera o arquivo ser liberado (`copy_over` em `common/src/proc.rs`). A causa veio da leitura do código; o erro não foi reproduzido.
 - **Depois da fork.5:** "Finalizar árvore" não encerra mais processos críticos do Windows; a tarefa da Busca, recusada no notebook com "Parâmetro incorreto", é criada por outro caminho (issue no GitHub, causa não confirmada).
 - **Código:** formatado com rustfmt e sem avisos do Clippy; nada muda para quem usa. Ainda não está em nenhuma versão publicada (a fork.6 é anterior).
+- **Depois da fork.6:** no notebook a tarefa da Busca passou a ser criada, mas o Windows recusou ligá-la ("Parâmetro incorreto"). Agora há três jeitos de ligar e, se todos falharem, a Busca roda direto até o próximo reinício e o motivo vai para o `install.log`. Ver se ela volta depois de reiniciar.
 - **Falta ver no notebook:** tudo acima. O ponteiro que pisca parado não teve causa encontrada no código do WinRust.
 
 ### Correções da revisão de segurança (fork.3 e fork.4)

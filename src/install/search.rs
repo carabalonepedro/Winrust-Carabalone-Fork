@@ -46,7 +46,9 @@ pub(crate) fn has_wsearch() -> bool {
 pub(crate) fn install() -> Result<(), String> {
     let j = journal()?; // before anything changes: a failed install is rolled back from it
     with_payload(&["rs.exe", "rs-launcher.exe"], |src| {
-        run(src.join("rs.exe").to_str().unwrap(), &["--install"])?; // copies itself to Program Files, registers boot tasks
+        // copies itself to Program Files, registers the boot tasks and starts the search
+        let said = out(src.join("rs.exe").to_str().unwrap(), &["--install"])?;
+        WARN.lock().unwrap().extend(said.lines().filter_map(|l| l.strip_prefix("warning: ")).map(String::from));
         let dst = prog_dir().join("rs-launcher.exe"); // must live somewhere stable: --autostart registers its own path
         let _ = run("taskkill", &["/f", "/im", "rs-launcher.exe"]);
         put(&src.join("rs-launcher.exe"), &dst)?;
