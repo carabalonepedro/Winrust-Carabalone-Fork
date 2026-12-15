@@ -34,7 +34,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Selos de notificação
 - **Feito:** o ícone de cada app mostra o selo que o próprio app manda para a barra (o WhatsApp põe as mensagens não lidas), como no Windows: um número até "99+" ou um ponto. A barra lê, só para leitura, o banco onde o Windows guarda esses selos (`wpndatabase.db`) a cada 4 s.
-- **Falta ver na tela:** a posição e o tamanho do selo.
+- **Visto na tela:** funciona (WhatsApp 95). O desenho está apagado demais: entra na revisão de design.
 - **Limite:** só apps da Store mandam selo assim. Apps comuns que usam `SetOverlayIcon` falam com a barra do Explorer e ainda não aparecem.
 
 ### Mostrar a janela ao passar o mouse na miniatura (peek)
@@ -64,3 +64,6 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Descartado
 - **Ferramenta própria de print:** o usuário prefere a que já vem no WinRust (PrtSc na barra, `plugins/topbar/src/clip.rs`).
+
+### Revisão de design
+- **Selos dos apps:** hoje usam a cor de destaque, com pouco contraste. Rever cor, tamanho e borda junto com o resto (referência: o selo vermelho do Windows 11).
