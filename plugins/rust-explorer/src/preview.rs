@@ -136,10 +136,10 @@ unsafe fn ask(list: HWND) {
                 if !should_decode(asked, &LATEST) || !local_file(&path) || is_code(&path) {
                     continue;
                 }
-                if let Some(bmp) = super::sh::image(&path, SIZE) {
-                    if !should_decode(asked, &LATEST) || PostMessageW(to as HWND, WM_IMAGE, asked, bmp) == 0 {
-                        DeleteObject(bmp as _);
-                    }
+                if let Some(bmp) = super::sh::image(&path, SIZE)
+                    && (!should_decode(asked, &LATEST) || PostMessageW(to as HWND, WM_IMAGE, asked, bmp) == 0)
+                {
+                    DeleteObject(bmp as _);
                 }
             }
         });

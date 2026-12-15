@@ -87,7 +87,7 @@ fn load() {
         });
     }
     let tree = ctl_h(0);
-    send(tree, TVM_DELETEITEM, 0, TVI_ROOT as isize);
+    send(tree, TVM_DELETEITEM, 0, TVI_ROOT);
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, d) in devs.iter().enumerate() {
         let mut b = [0u16; 256];
@@ -154,7 +154,7 @@ fn describe() {
 }
 
 fn change(h: HWND, enable: bool) {
-    let Some(mut d) = selected_dev() else { return };
+    let Some(d) = selected_dev() else { return };
     if !enable {
         if PROTECTED.contains(&d.class.to_lowercase().as_str()) {
             return info(
@@ -183,7 +183,7 @@ fn change(h: HWND, enable: bool) {
             &p.ClassInstallHeader,
             size_of::<SP_PROPCHANGE_PARAMS>() as u32,
         ) != 0
-            && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, SET.get(), &mut d.data) != 0
+            && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, SET.get(), &d.data) != 0
     };
     if ok {
         load();

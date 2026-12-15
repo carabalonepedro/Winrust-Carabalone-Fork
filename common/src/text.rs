@@ -321,7 +321,9 @@ unsafe fn kept(
         // the layered windows read their background's alpha: it stays as it was
         let keep = KeepAlpha::new(dc, &RECT { left: x, top: rc.top, right: x + bw, bottom: rc.top + bh });
         let ok = AlphaBlend(dc, x, rc.top, bw, bh, src, 0, 0, bw, bh, blend).as_bool();
-        keep.map(KeepAlpha::restore);
+        if let Some(k) = keep {
+            k.restore();
+        }
         SelectObject(src, old);
         let _ = DeleteDC(src);
         ok.then_some(line)
@@ -474,7 +476,9 @@ unsafe fn draw(k: &mut Kit, dc: HDC, text: &[u16], r: &mut RECT, flags: u32, kee
             k.rt.DrawTextLayout(windows_numerics::Vector2 { X: 0.0, Y: 0.0 }, &layout, brush, options);
         }
         let drawn = k.rt.EndDraw(None, None);
-        keep.map(KeepAlpha::restore);
+        if let Some(k) = keep {
+            k.restore();
+        }
         // a lost target is made again on the next call
         if drawn.is_err() || brush.is_err() {
             return None;
@@ -608,7 +612,7 @@ pub unsafe fn round_box(dc: *mut c_void, l: i32, t: i32, r: i32, b: i32, d: i32,
     };
     thread_local! { static CORNERS: RefCell<HashMap<(i32, u32), isize>> = RefCell::default(); }
     let side = (d + 1) / 2; // of one corner, whole pixels
-    if side < 1 || side > 64 || r - l < 2 * side || b - t < 2 * side {
+    if !(1..=64).contains(&side) || r - l < 2 * side || b - t < 2 * side {
         return false;
     }
     unsafe {
@@ -690,7 +694,9 @@ pub unsafe fn round_box(dc: *mut c_void, l: i32, t: i32, r: i32, b: i32, d: i32,
         {
             AlphaBlend(dc, x, y, side, side, src, sx, sy, side, side, blend);
         }
-        keep.map(KeepAlpha::restore);
+        if let Some(k) = keep {
+            k.restore();
+        }
         SelectObject(src, old);
         DeleteDC(src);
         true
@@ -768,7 +774,9 @@ unsafe fn shape(k: &mut Kit, dc: HDC, r: RECT, rx: f32, ry: f32, fill: Option<u3
             }
         }
         let drawn = k.rt.EndDraw(None, None).is_ok();
-        keep.map(KeepAlpha::restore);
+        if let Some(k) = keep {
+            k.restore();
+        }
         drawn && ok
     }
 }
@@ -889,10 +897,7 @@ mod tests {
             let mut r = RECT { left: 10, top: 2, right: 150, bottom: 28 };
             if kept {
                 draw_text_kept(dc, &t, &r, flags | align); // makes the picture
-                FillRect(dc, &all, {
-                    let b = CreateSolidBrush(0x0030_2820);
-                    b
-                });
+                FillRect(dc, &all, CreateSolidBrush(0x0030_2820));
                 draw_text_kept(dc, &t, &r, flags | align); // uses it
             } else {
                 draw_text(dc, t.as_ptr(), t.len() as i32, &mut r, flags | align);

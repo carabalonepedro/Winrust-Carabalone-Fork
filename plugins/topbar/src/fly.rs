@@ -278,7 +278,7 @@ const START_FOOT: i32 = 112;
 /// scale) the panel began above the top of the screen and the search field was gone (#474). Never under three rows.
 fn start_h() -> i32 {
     let room = (unsafe { pop_room() } as f32 / SCALE.get()) as i32;
-    room.min(640).max(162 + 40 * 3 + START_FOOT)
+    room.clamp(162 + 40 * 3 + START_FOOT, 640)
 }
 /// App rows that fit in Start.
 fn start_rows() -> usize {
@@ -433,11 +433,12 @@ unsafe fn deliver_reads(hw: HWND, k: Kind) {
             redraw = true;
         }
     }
-    if matches!(k, Kind::Quick | Kind::Wifi) && PASS.with_borrow(|p| p.is_none()) {
-        if let Some(n) = network {
-            apply_networks(n);
-            redraw = true;
-        }
+    if matches!(k, Kind::Quick | Kind::Wifi)
+        && PASS.with_borrow(|p| p.is_none())
+        && let Some(n) = network
+    {
+        apply_networks(n);
+        redraw = true;
     }
     if redraw {
         resize_state_panel(hw, k);
@@ -781,7 +782,7 @@ fn load_recent() {
             v.push(RecentFile { name, path: wide(&p.to_string_lossy()), when });
         }
     }
-    v.sort_by(|a, b| b.when.cmp(&a.when));
+    v.sort_by_key(|r| std::cmp::Reverse(r.when));
     v.truncate(6);
     *RECENT.lock().unwrap() = v;
 }
@@ -947,10 +948,10 @@ fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
                 let (gen_, q, hw) = {
                     let mut g = lock.lock().unwrap();
                     loop {
-                        if let Some((gn, ref qs, h)) = *g {
-                            if gn != last_done {
-                                break (gn, qs.clone(), h);
-                            }
+                        if let Some((gn, ref qs, h)) = *g
+                            && gn != last_done
+                        {
+                            break (gn, qs.clone(), h);
                         }
                         g = cvar.wait(g).unwrap();
                     }
@@ -1212,11 +1213,11 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
                         String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..a.dot11Ssid.uSSIDLength as usize]).to_string();
                     let c = Conn {
                         ssid,
-                        auth: at.wlanSecurityAttributes.dot11AuthAlgorithm as i32,
+                        auth: at.wlanSecurityAttributes.dot11AuthAlgorithm,
                         q: a.wlanSignalQuality as i32,
                         rx: a.ulRxRate / 1000,
                         tx: a.ulTxRate / 1000,
-                        phy: phy_name(a.dot11PhyType as i32),
+                        phy: phy_name(a.dot11PhyType),
                     };
                     WlanFreeMemory(data);
                     c
@@ -2758,7 +2759,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 }
                 1 => {
                     // on its own thread: the call returns only after wake-up
-                    std::thread::spawn(|| sleep_now());
+                    std::thread::spawn(sleep_now);
                 }
                 2 => {
                     let _ = Command::new("shutdown").args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
@@ -2881,10 +2882,11 @@ unsafe fn drain_ready_icons() -> bool {
         }
         for (path, raw) in ready {
             let ic = raw as HICON;
-            if let Some(old) = m.insert(path, ic) {
-                if !old.is_null() && old != ic {
-                    DestroyIcon(old);
-                }
+            if let Some(old) = m.insert(path, ic)
+                && !old.is_null()
+                && old != ic
+            {
+                DestroyIcon(old);
             }
         }
     });
@@ -2996,7 +2998,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             let tr = crate::usage::traffic();
             traffic_line(dc, r(30, 72, w - 30, 110), &tr);
             let last = tr.last().copied().unwrap_or_default();
-            let rate = |v: f32| crate::usage::decimal(v as f64, if v < 10.0 && v >= 0.05 { 1 } else { 0 });
+            let rate = |v: f32| crate::usage::decimal(v as f64, if (0.05..10.0).contains(&v) { 1 } else { 0 });
             let mut x = 30;
             for (arrow, v) in [("↓", last.down), ("↑", last.up)] {
                 SelectObject(dc, f_txt);
@@ -3578,7 +3580,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 let dots = "•".repeat(p.chars().count());
                 text(dc, &dots, r(30, 90, w - 30, 128), pal().text, DT_LEFT);
                 // a blinking caret after the dots
-                if now_ms() / 530 % 2 == 0 {
+                if (now_ms() / 530).is_multiple_of(2) {
                     let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     let wd = wide(&dots);
                     winrust_common::text::draw_text(
@@ -4435,10 +4437,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         // a middle click on a window's row closes that window, as on a bar button (#401)
         WM_MBUTTONUP if k == Kind::Menu => {
-            if let Some((rc, Act::Menu(i) | Act::MenuClose(i))) = act_at(k, x, y) {
-                if MITEMS.with_borrow(|m| m.get(i as usize).is_some_and(|it| it.close)) {
-                    run_act(Act::MenuClose(i), rc, x);
-                }
+            if let Some((rc, Act::Menu(i) | Act::MenuClose(i))) = act_at(k, x, y)
+                && MITEMS.with_borrow(|m| m.get(i as usize).is_some_and(|it| it.close))
+            {
+                run_act(Act::MenuClose(i), rc, x);
             }
         }
         WM_LBUTTONUP => {

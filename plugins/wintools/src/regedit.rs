@@ -106,7 +106,7 @@ fn kind(ty: u32) -> &'static str {
 }
 
 fn units(b: &[u8]) -> Vec<u16> {
-    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
 /// Data as the text the edit box takes back (see `parse`).
@@ -135,7 +135,7 @@ pub fn parse(ty: u32, s: &str) -> Option<Vec<u8>> {
         11 => num(s)?.to_le_bytes().to_vec(),
         _ => {
             let h: String = s.split_whitespace().collect();
-            if h.len() % 2 != 0 || !h.is_ascii() {
+            if !h.len().is_multiple_of(2) || !h.is_ascii() {
                 return None;
             }
             (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16)).collect::<Result<_, _>>().ok()?
@@ -236,7 +236,7 @@ fn go_to(path: &str, value: Option<&str>) {
         }
         item = c;
     }
-    send(tree_h(), TVM_SELECTITEM, TVGN_CARET as usize, item as isize);
+    send(tree_h(), TVM_SELECTITEM, TVGN_CARET as usize, item);
     show_values();
     let at = value.and_then(|n| SHOWN.with_borrow(|v| v.iter().position(|v| v.0 == n)));
     if let Some(i) = at {
@@ -443,7 +443,7 @@ fn delete(h: HWND) {
             // RegDeleteTreeW leaves the key itself on some builds
             0 => {
                 unsafe { RegDeleteKeyW(root, sub.as_ptr()) };
-                send(tree_h(), TVM_DELETEITEM, 0, item as isize);
+                send(tree_h(), TVM_DELETEITEM, 0, item);
             }
             e => os_error(h, &path, e),
         }
@@ -544,7 +544,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let n = unsafe { &*(lp as *const NMTREEVIEWW) };
                 if code == TVN_SELCHANGEDW {
                     show_values();
-                } else if n.action == TVE_EXPAND as u32 {
+                } else if n.action == TVE_EXPAND {
                     fill_children(n.itemNew.hItem);
                 }
             } else if id == 3 && code == NM_DBLCLK {

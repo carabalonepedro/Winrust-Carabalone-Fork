@@ -674,16 +674,14 @@ mod tests {
 mod wintools_tests {
     #[test]
     fn windows_tools_typed_in_run_open_ours() {
-        let exe = Some(r"C:\wt\wintools.exe");
-        assert_eq!(super::wintools("Notepad", "", exe), Some((exe.unwrap().into(), "notepad".into())));
-        assert_eq!(
-            super::wintools("notepad.exe", "\"a.txt\"", exe),
-            Some((exe.unwrap().into(), "notepad \"a.txt\"".into()))
-        );
-        assert_eq!(super::wintools("devmgmt.msc", "", exe), Some((exe.unwrap().into(), "devices".into())));
+        let path = r"C:\wt\wintools.exe";
+        let exe = Some(path);
+        assert_eq!(super::wintools("Notepad", "", exe), Some((path.into(), "notepad".into())));
+        assert_eq!(super::wintools("notepad.exe", "\"a.txt\"", exe), Some((path.into(), "notepad \"a.txt\"".into())));
+        assert_eq!(super::wintools("devmgmt.msc", "", exe), Some((path.into(), "devices".into())));
         assert_eq!(super::wintools("cmd", "", exe), None);
         assert_eq!(super::wintools("notepad", "", None), None); // wintools not installed
-        assert_eq!(super::task_manager("TaskMgr", "", exe), Some((exe.unwrap().into(), String::new())));
+        assert_eq!(super::task_manager("TaskMgr", "", exe), Some((path.into(), String::new())));
         assert_eq!(super::task_manager("taskmgr", "/7", exe), None);
         assert_eq!(super::task_manager("taskmgr", "", None), None); // ours not installed
         assert_eq!(super::task_manager("cmd", "", exe), None);

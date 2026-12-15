@@ -1194,7 +1194,7 @@ pub fn parse_color_a(v: &str) -> Option<(u32, f32)> {
         return match h.len() {
             3 | 4 => {
                 let d: Vec<u32> = h.chars().take(3).map(|c| c.to_digit(16)).collect::<Option<_>>()?;
-                Some((d[0] * 17 << 16 | d[1] * 17 << 8 | d[2] * 17, a))
+                Some(((d[0] * 17) << 16 | (d[1] * 17) << 8 | (d[2] * 17), a))
             }
             6 | 8 => u32::from_str_radix(&h[..6], 16).ok().map(|c| (c, a)),
             _ => None,
@@ -1460,12 +1460,11 @@ impl BgParts {
                 && (matches!(t, "cover" | "contain" | "auto") || len_value(t, em).is_some())
             {
                 size.push(t);
-            } else if matches!(t, "left" | "right" | "top" | "bottom" | "center")
-                || (parse_color(t).is_none() && len_value(t, em).is_some())
+            } else if (matches!(t, "left" | "right" | "top" | "bottom" | "center")
+                || (parse_color(t).is_none() && len_value(t, em).is_some()))
+                && !after_slash
             {
-                if !after_slash {
-                    pos.push(t);
-                }
+                pos.push(t);
             }
         }
         if !pos.is_empty() {
@@ -1589,8 +1588,7 @@ pub fn pseudo(dom: &Dom, sheet: &Sheet, id: usize, which: u8, parent: &Style) ->
     let text = rules
         .iter()
         .flat_map(|r| r.decls.iter())
-        .filter(|d| d.prop == "content")
-        .next_back()
+        .rfind(|d| d.prop == "content")
         .and_then(|d| content_text(&d.val, dom, id))?;
     (!text.is_empty()).then(|| (cascade(dom, id, parent, rules, false, sheet), text))
 }
@@ -1689,10 +1687,10 @@ fn cascade(dom: &Dom, id: usize, parent: &Style, rules: Vec<&Rule>, element: boo
         if let Some(c) = dom.attr(id, "bgcolor").and_then(parse_color) {
             s.bg = Some(c);
         }
-        if dom.nodes[id].tag == "font" {
-            if let Some(c) = dom.attr(id, "color").and_then(parse_color) {
-                s.color = c;
-            }
+        if dom.nodes[id].tag == "font"
+            && let Some(c) = dom.attr(id, "color").and_then(parse_color)
+        {
+            s.color = c;
         }
         if matches!(
             dom.nodes[id].tag.as_str(),
@@ -1729,12 +1727,12 @@ fn cascade(dom: &Dom, id: usize, parent: &Style, rules: Vec<&Rule>, element: boo
         .collect();
     for (k, (_, _, _, d)) in matched.iter().enumerate() {
         let Some(val) = vals[k].as_deref() else { continue };
-        if d.prop == "font-size" {
-            if let Some(px) = font_size(val, parent.size) {
-                s.size = px.clamp(0.0, 100.0);
-                if px < 1.0 {
-                    s.none = true;
-                }
+        if d.prop == "font-size"
+            && let Some(px) = font_size(val, parent.size)
+        {
+            s.size = px.clamp(0.0, 100.0);
+            if px < 1.0 {
+                s.none = true;
             }
         }
     }
@@ -1816,10 +1814,10 @@ fn cascade(dom: &Dom, id: usize, parent: &Style, rules: Vec<&Rule>, element: boo
             }
             "background-image" => {
                 if v.contains("gradient(") {
-                    if s.bg.is_none() {
-                        if let Some((c, _)) = background_color(v) {
-                            (s.bg, s.bg_a) = (Some(c), 1.0);
-                        }
+                    if s.bg.is_none()
+                        && let Some((c, _)) = background_color(v)
+                    {
+                        (s.bg, s.bg_a) = (Some(c), 1.0);
                     }
                     s.bg_grad = parse_gradient(v).map(Arc::new);
                     bgp.url = None;
@@ -2079,10 +2077,10 @@ fn cascade(dom: &Dom, id: usize, parent: &Style, rules: Vec<&Rule>, element: boo
             s.none = true;
         }
     }
-    if let Some(sh) = s.x.shadow.as_mut() {
-        if sh.color == u32::MAX {
-            sh.color = s.color;
-        }
+    if let Some(sh) = s.x.shadow.as_mut()
+        && sh.color == u32::MAX
+    {
+        sh.color = s.color;
     }
     s.mt = (m[0] + p[0]).clamp(0.0, 100.0);
     s.mb = (m[2] + p[2]).clamp(0.0, 100.0);

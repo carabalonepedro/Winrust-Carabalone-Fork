@@ -160,38 +160,39 @@ pub unsafe fn tick() {
     let mut batt: Option<i64> = None;
     rt(|r| {
         for (si, i, next) in r.every.iter_mut() {
-            if now >= *next {
-                if let Some(sc) = all.get(*si).cloned().flatten() {
-                    let (s, f) = sc.every[*i].clone();
-                    *next = now + Duration::from_secs_f64(s);
-                    runs.push((sc, f));
-                }
+            if now >= *next
+                && let Some(sc) = all.get(*si).cloned().flatten()
+            {
+                let (s, f) = sc.every[*i].clone();
+                *next = now + Duration::from_secs_f64(s);
+                runs.push((sc, f));
             }
         }
         for (si, i, done) in r.at.iter_mut() {
-            if let Some(sc) = all.get(*si).cloned().flatten() {
-                if sc.at[*i].0 == clock && *done != today {
-                    *done = today.clone();
-                    runs.push((sc.clone(), sc.at[*i].1.clone()));
-                }
+            if let Some(sc) = all.get(*si).cloned().flatten()
+                && sc.at[*i].0 == clock
+                && *done != today
+            {
+                *done = today.clone();
+                runs.push((sc.clone(), sc.at[*i].1.clone()));
             }
         }
         for (si, i, next) in r.widgets.iter_mut() {
-            if now >= *next {
-                if let Some(sc) = all.get(*si).cloned().flatten() {
-                    *next = now + Duration::from_secs_f64(sc.widgets[*i].1);
-                    wjobs.push((*si, *i, sc.clone(), sc.widgets[*i].2.clone()));
-                }
+            if now >= *next
+                && let Some(sc) = all.get(*si).cloned().flatten()
+            {
+                *next = now + Duration::from_secs_f64(sc.widgets[*i].1);
+                wjobs.push((*si, *i, sc.clone(), sc.widgets[*i].2.clone()));
             }
         }
-        if let Some((level, seen)) = r.battery.as_mut() {
-            if now.duration_since(*seen) >= Duration::from_secs(30) {
-                *seen = now;
-                let l = host.battery();
-                if l != *level {
-                    *level = l;
-                    batt = Some(l);
-                }
+        if let Some((level, seen)) = r.battery.as_mut()
+            && now.duration_since(*seen) >= Duration::from_secs(30)
+        {
+            *seen = now;
+            let l = host.battery();
+            if l != *level {
+                *level = l;
+                batt = Some(l);
             }
         }
     });

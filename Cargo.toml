@@ -71,3 +71,17 @@ path = "src/install/explorer/dword_snapshot.rs"
 [[test]]
 name = "explorer-service-state"
 path = "src/install/explorer/service_state.rs"
+
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
+# Win32 code: raw pointers and long argument lists come from the API itself
+missing_safety_doc = "allow"
+not_unsafe_ptr_arg_deref = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+missing_transmute_annotations = "allow"
+upper_case_acronyms = "allow"
+field_reassign_with_default = "allow"
+needless_range_loop = "allow"

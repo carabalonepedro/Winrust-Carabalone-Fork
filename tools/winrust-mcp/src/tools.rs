@@ -144,7 +144,7 @@ fn list_dir(p: &Policy, a: &Value) -> Result<Value, String> {
 /// Text of a file, None for a binary one.
 fn decode(b: &[u8]) -> Option<String> {
     let wide = |f: fn([u8; 2]) -> u16| {
-        String::from_utf16(&b[2..].chunks_exact(2).map(|c| f([c[0], c[1]])).collect::<Vec<_>>()).ok()
+        String::from_utf16(&b[2..].as_chunks::<2>().0.iter().map(|c| f([c[0], c[1]])).collect::<Vec<_>>()).ok()
     };
     match b {
         [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),

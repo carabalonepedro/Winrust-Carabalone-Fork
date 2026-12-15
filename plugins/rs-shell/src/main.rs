@@ -283,7 +283,7 @@ fn run_shell() {
         iWidth: 0,
         iHorzGap: 0,
         iVertGap: 0,
-        iArrange: ARW_HIDE as i32,
+        iArrange: ARW_HIDE,
     };
     unsafe { SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as _, 0) };
     // the desktop is blank without explorer: repaint the user's wallpaper (again below, once the session has settled)

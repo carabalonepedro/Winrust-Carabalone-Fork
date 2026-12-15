@@ -550,10 +550,10 @@ impl Fonts {
         self.width_f(s, size, 0)
     }
     pub fn width_f(&mut self, s: &str, size: f32, face: u16) -> f32 {
-        if complex(s) {
-            if let Some(sh) = self.shape(s, size, face) {
-                return sh.width;
-            }
+        if complex(s)
+            && let Some(sh) = self.shape(s, size, face)
+        {
+            return sh.width;
         }
         s.chars().map(|c| self.get(c, size, face).0.advance_width).sum()
     }
@@ -601,7 +601,7 @@ impl Fonts {
 }
 
 pub fn blend(d: u32, s: u32, a: u32) -> u32 {
-    let ch = |sh: u32| (((s >> sh) & 255) * a + ((d >> sh) & 255) * (255 - a)) / 255 << sh;
+    let ch = |sh: u32| ((((s >> sh) & 255) * a + ((d >> sh) & 255) * (255 - a)) / 255) << sh;
     ch(16) | ch(8) | ch(0)
 }
 
@@ -888,31 +888,31 @@ pub fn draw_text_ls(
     ls: f32,
 ) {
     let (cx0, cy0, cx1, cy1) = clip_box(bw, bh);
-    if complex(s) {
-        if let Some(sh) = f.shape(s, size, face) {
-            for &(id, ox, oy, adv) in &sh.glyphs {
-                let (m, bm) = f.glyph(sh.slot, id, size);
-                let gx = (x + ox + m.xmin as f32) as i32;
-                let gy = (base - oy - m.height as f32 - m.ymin as f32) as i32;
-                for row in 0..m.height {
-                    let py = gy + row as i32;
-                    if py < cy0 || py >= cy1 {
+    if complex(s)
+        && let Some(sh) = f.shape(s, size, face)
+    {
+        for &(id, ox, oy, adv) in &sh.glyphs {
+            let (m, bm) = f.glyph(sh.slot, id, size);
+            let gx = (x + ox + m.xmin as f32) as i32;
+            let gy = (base - oy - m.height as f32 - m.ymin as f32) as i32;
+            for row in 0..m.height {
+                let py = gy + row as i32;
+                if py < cy0 || py >= cy1 {
+                    continue;
+                }
+                for col in 0..m.width {
+                    let px = gx + col as i32;
+                    let a = bm[row * m.width + col] as u32;
+                    if a == 0 || px < cx0 || px >= cx1 {
                         continue;
                     }
-                    for col in 0..m.width {
-                        let px = gx + col as i32;
-                        let a = bm[row * m.width + col] as u32;
-                        if a == 0 || px < cx0 || px >= cx1 {
-                            continue;
-                        }
-                        let d = &mut buf[py as usize * bw + px as usize];
-                        *d = blend(*d, color, a);
-                    }
+                    let d = &mut buf[py as usize * bw + px as usize];
+                    *d = blend(*d, color, a);
                 }
-                x += adv + ls;
             }
-            return;
+            x += adv + ls;
         }
+        return;
     }
     for c in s.chars() {
         let (m, bm, synth) = f.get(c, size, face);

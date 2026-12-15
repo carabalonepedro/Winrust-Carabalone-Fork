@@ -331,7 +331,7 @@ struct State {
     hist: Hist,
 }
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
+    static ST: RefCell<State> = const { RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } }) };
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -571,7 +571,7 @@ fn is_pic(p: &std::path::Path) -> bool {
     })
 }
 
-fn properties(path: &PathBuf) {
+fn properties(path: &Path) {
     let (f, v) = (w(&path.to_string_lossy()), w("properties"));
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -583,7 +583,7 @@ fn properties(path: &PathBuf) {
 }
 
 /// New folder / new empty file with a free name ("New folder", "New folder (2)", ...); returns the name it got.
-fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Option<String> {
+fn new_entry(dir: &Path, base: &str, folder: bool) -> Option<String> {
     if zipx::split_zip(dir).is_some() {
         return None;
     }
@@ -823,7 +823,7 @@ fn open_cmd(dir: &Path) {
 
 /// A folder on disk a console can start in: not the Recycle Bin, a phone or the inside of an archive.
 fn console_dir(dir: &Path) -> bool {
-    dir.is_absolute() && dir.is_dir() && zipx::split_zip(dir).is_none() && !sh::is_portable(&dir.to_path_buf())
+    dir.is_absolute() && dir.is_dir() && zipx::split_zip(dir).is_none() && !sh::is_portable(dir)
 }
 
 /// cmd's arguments to start in `dir`. Inside quotes only `%` still means something to cmd (file names cannot hold `"`):
@@ -1026,7 +1026,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     if jobs::busy() {
         extra.clear();
     }
-    let picked = if paths.iter().any(sh::is_portable) {
+    let picked = if paths.iter().any(|p| sh::is_portable(p)) {
         sh::show(h, paths, &[], at)
     } else if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
         // Shift: the whole shell menu at once, however long its programs take
@@ -1238,7 +1238,7 @@ unsafe fn desktop_icon(system_index: i32) -> i32 {
             size_of::<SHFILEINFOW>() as u32,
             SHGFI_SYSICONINDEX | SHGFI_LARGEICON,
         );
-        let raw = ImageList_GetIcon(source as _, system_index, ILD_NORMAL as u32);
+        let raw = ImageList_GetIcon(source as _, system_index, ILD_NORMAL);
         if raw.is_null() {
             return I_IMAGENONE;
         }
@@ -2020,7 +2020,7 @@ fn type_icon(p: &Path, dir: bool) -> i32 {
 }
 
 /// System image-list index. Extension-based (no disk access) except for files that carry their own icon: those take time.
-fn icon_of(p: &PathBuf, dir: bool) -> i32 {
+fn icon_of(p: &Path, dir: bool) -> i32 {
     if is_bin(p) {
         use windows_sys::Win32::UI::Shell::{
             SHGSI_SYSICONINDEX, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL,
@@ -2213,7 +2213,7 @@ fn drive_at(i: isize) -> Option<PathBuf> {
     ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).map(|r| PathBuf::from(&r.name)))
 }
 
-fn label(dir: &PathBuf) -> String {
+fn label(dir: &Path) -> String {
     if is_home(dir) {
         return home_label().into();
     }
@@ -2249,27 +2249,27 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
         return Some(rows);
     }
-    if !desk() {
-        if let Some((arc, inner)) = zipx::split_zip(dir) {
-            // inside a .zip: its entries are the rows
-            let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner)
-                .ok()?
-                .into_iter()
-                .map(|i| Row {
-                    name: i.name,
-                    dir: i.dir,
-                    size: i.size,
-                    time: zipx::dos_to_filetime(i.time),
-                    icon: -1,
-                    thumb: -2,
-                    hdr: false,
-                    cloud: false,
-                })
-                .collect();
-            sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-            add_headers(&mut rows);
-            return Some(rows);
-        }
+    if !desk()
+        && let Some((arc, inner)) = zipx::split_zip(dir)
+    {
+        // inside a .zip: its entries are the rows
+        let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner)
+            .ok()?
+            .into_iter()
+            .map(|i| Row {
+                name: i.name,
+                dir: i.dir,
+                size: i.size,
+                time: zipx::dos_to_filetime(i.time),
+                icon: -1,
+                thumb: -2,
+                hdr: false,
+                cloud: false,
+            })
+            .collect();
+        sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+        add_headers(&mut rows);
+        return Some(rows);
     }
     let mut dirs = vec![dir.clone()];
     if desk() {
@@ -2830,6 +2830,16 @@ mod wall {
         }
     }
 
+    pub fn paint(dc: HDC, bmp: isize, cw: i32, ch: i32) {
+        unsafe {
+            let m = CreateCompatibleDC(dc);
+            let old = SelectObject(m, bmp as _);
+            BitBlt(dc, 0, 0, cw, ch, m, 0, 0, SRCCOPY);
+            SelectObject(m, old);
+            DeleteDC(m);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         #[test]
@@ -2838,16 +2848,6 @@ mod wall {
             assert_eq!(super::fill_src(1920, 1080, 1080, 1080), (420, 0, 1080, 1080)); // square screen: the sides go
             assert_eq!(super::fill_src(1920, 1080, 2560, 1080), (0, 135, 1920, 810)); // ultrawide: top and bottom go
             assert_eq!(super::fill_src(100, 100, 0, 0).2, 100); // no division by zero
-        }
-    }
-
-    pub fn paint(dc: HDC, bmp: isize, cw: i32, ch: i32) {
-        unsafe {
-            let m = CreateCompatibleDC(dc);
-            let old = SelectObject(m, bmp as _);
-            BitBlt(dc, 0, 0, cw, ch, m, 0, 0, SRCCOPY);
-            SelectObject(m, old);
-            DeleteDC(m);
         }
     }
 }
@@ -2934,7 +2934,7 @@ mod sh {
         static ITEMS: RefCell<std::collections::HashMap<PathBuf, IShellItem>> = RefCell::new(std::collections::HashMap::new());
     }
 
-    pub fn is_portable(p: &PathBuf) -> bool {
+    pub fn is_portable(p: &std::path::Path) -> bool {
         p.starts_with(PORTABLE)
     }
 
@@ -3040,7 +3040,7 @@ mod sh {
         }
     }
 
-    fn wide(p: &PathBuf) -> Vec<u16> {
+    fn wide(p: &std::path::Path) -> Vec<u16> {
         p.as_os_str().encode_wide().chain([0]).collect()
     }
 
@@ -3138,7 +3138,7 @@ mod sh {
     }
 
     /// The item's picture, at most `size` on a side, as an HBITMAP the caller deletes. Blocks: for worker threads.
-    pub fn image(path: &PathBuf, size: i32) -> Option<isize> {
+    pub fn image(path: &std::path::Path, size: i32) -> Option<isize> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let bmp = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(path).as_ptr()), None)
@@ -3189,7 +3189,7 @@ mod sh {
             let fmt = FORMATETC {
                 cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16,
                 ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0 as u32,
+                dwAspect: DVASPECT_CONTENT.0,
                 lindex: -1,
                 tymed: TYMED_HGLOBAL.0 as u32,
             };
@@ -3222,7 +3222,7 @@ mod sh {
             let fmt = FORMATETC {
                 cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16,
                 ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0 as u32,
+                dwAspect: DVASPECT_CONTENT.0,
                 lindex: -1,
                 tymed: TYMED_HGLOBAL.0 as u32,
             };
@@ -4066,7 +4066,7 @@ mod sh {
             let fmt = FORMATETC {
                 cfFormat: CF_HDROP.0,
                 ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0 as u32,
+                dwAspect: DVASPECT_CONTENT.0,
                 lindex: -1,
                 tymed: TYMED_HGLOBAL.0 as u32,
             };
@@ -4622,7 +4622,7 @@ mod desk {
         unsafe {
             SetCapture(h as _);
             let mut m: MSG = std::mem::zeroed();
-            while GetCapture() == h as _ && GetMessageW(&mut m, 0 as _, 0, 0) > 0 {
+            while std::ptr::eq(GetCapture(), h) && GetMessageW(&mut m, 0 as _, 0, 0) > 0 {
                 if m.message == WM_LBUTTONUP {
                     break;
                 }
@@ -5346,7 +5346,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     return 0;
                 }
                 let s: Vec<u16> = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize)
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| u16::from_le_bytes([b[0], b[1]]))
                     .collect();
                 // later: a slow folder must not hold up the sender
@@ -6410,7 +6412,7 @@ mod tests {
             super::DESK_IL.set(list as isize);
             let index = super::desktop_icon(0);
             assert!(index >= 0);
-            let icon = super::ImageList_GetIcon(list, index, super::ILD_NORMAL as u32);
+            let icon = super::ImageList_GetIcon(list, index, super::ILD_NORMAL);
             assert!(!icon.is_null());
             super::DestroyIcon(icon);
             super::ImageList_Destroy(list);
@@ -6500,7 +6502,7 @@ mod tests {
         sh::init();
         let f = std::env::temp_dir().join("rx-menu-dump.txt");
         std::fs::write(&f, "x").unwrap();
-        let menu = sh::menu_dump(&[f.clone()]);
+        let menu = sh::menu_dump(std::slice::from_ref(&f));
         let _ = std::fs::remove_file(f);
         println!(
             "{}",

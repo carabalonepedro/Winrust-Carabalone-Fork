@@ -383,7 +383,9 @@ fn handler_of(p: &Path) -> Option<GUID> {
 fn as_text(b: &[u8]) -> Option<String> {
     let wide = |b: &[u8], le: bool| {
         String::from_utf16_lossy(
-            &b.chunks_exact(2)
+            &b.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
                 .collect::<Vec<_>>(),
         )
@@ -664,7 +666,9 @@ unsafe fn draw_picture(dc: HDC, bmp: isize, r: RECT) {
         && d.dsBm.bmBitsPixel == 32
         && !d.dsBm.bmBits.is_null()
         && std::slice::from_raw_parts(d.dsBm.bmBits as *const u8, (w * h * 4) as usize)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[3] != 0);
     let to = centered(w, h, r);
     let src = CreateCompatibleDC(dc);

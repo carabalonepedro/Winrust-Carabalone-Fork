@@ -671,7 +671,7 @@ fn steam_libraries() -> Vec<PathBuf> {
     libs.into_iter().map(|l| l.join(r"steamapps\common")).collect()
 }
 
-/// `"path"		"D:\\SteamLibrary"` lines of libraryfolders.vdf (backslashes are escaped there).
+/// `"path"  "D:\\SteamLibrary"` lines of libraryfolders.vdf (backslashes are escaped there).
 fn parse_vdf_paths(vdf: &str) -> Vec<String> {
     vdf.lines()
         .filter_map(|l| {

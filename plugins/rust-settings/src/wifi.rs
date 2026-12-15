@@ -248,12 +248,14 @@ pub fn connect(profile: &str, guid: &GUID) -> bool {
     unsafe { WlanConnect(c.0, guid, &p, null()) == 0 }
 }
 
+#[allow(clippy::unnecessary_fold)] // `any` would stop at the first adapter; all of them are meant
 pub fn disconnect() -> bool {
     open_all().is_some_and(|(c, guids)| {
         guids.iter().fold(false, |any, g| unsafe { WlanDisconnect(c.0, g, null()) == 0 } || any)
     })
 }
 
+#[allow(clippy::unnecessary_fold)] // `any` would stop at the first adapter; all of them are meant
 /// Deletes a saved profile (Windows forgets the password; a connected network drops).
 pub fn forget(profile: &str) -> bool {
     open_all().is_some_and(|(c, guids)| {

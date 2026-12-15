@@ -310,13 +310,14 @@ fn rewrite(src: &str) -> String {
                 j += 1;
             }
             let word: String = c[i..j].iter().collect();
-            if stmt_start && BLOCKS.contains(&word.as_str()) {
-                if let Some((text, next)) = block(&c, &word, j) {
-                    out.push_str(&text);
-                    i = next;
-                    stmt_start = true;
-                    continue;
-                }
+            if stmt_start
+                && BLOCKS.contains(&word.as_str())
+                && let Some((text, next)) = block(&c, &word, j)
+            {
+                out.push_str(&text);
+                i = next;
+                stmt_start = true;
+                continue;
             }
             out.push_str(&word);
             i = j;
@@ -1103,9 +1104,9 @@ mod tests {
             (1, 1, 120.0, "09:30", "window_opened")
         );
         assert_eq!((s.widgets[0].0.as_str(), s.widgets[0].1), ("CPU", 2.0));
-        s.call(&s.hotkeys[0].1, ()).unwrap();
-        s.call(&s.commands[0].1, ()).unwrap();
-        s.call(&s.on[0].1, (Win { hwnd: 9, ..Default::default() },)).unwrap();
+        let _ = s.call(&s.hotkeys[0].1, ()).unwrap();
+        let _ = s.call(&s.commands[0].1, ()).unwrap();
+        let _ = s.call(&s.on[0].1, (Win { hwnd: 9, ..Default::default() },)).unwrap();
         assert_eq!(s.call(&s.widgets[0].2, ()).unwrap().to_string(), "42%");
         assert_eq!(s.call(&s.expand[0].1, ()).unwrap().to_string(), "2026-11-29");
         let rows = Script::rows(s.call(&s.search[0], ("a".to_string(),)).unwrap());
@@ -1151,7 +1152,7 @@ mod tests {
         assert!(run("import \"x\" as y;").0.is_err(), "no modules");
         let (s, h) = run("command \"x\" { open(\"C:\\\\Windows\\\\System32\\\\cmd.exe\") }");
         let s = s.unwrap();
-        s.call(&s.commands[0].1, ()).unwrap();
+        let _ = s.call(&s.commands[0].1, ()).unwrap();
         assert!(h.log().is_empty(), "programs are refused");
         assert!(may_open("https://github.com") && may_open("ms-settings:display"));
         assert!(!may_open("C:\\Windows\\System32\\cmd.exe") && !may_open("notepad") && !may_open("file.lnk"));
@@ -1175,7 +1176,7 @@ mod tests {
             "command \"x\" { let c = setting(\"city\", \"Moscow\"); save(\"n\", 41 + 1); print(`city ${c} n ${load(\"n\", 0)}`); }",
         );
         let s = s.unwrap();
-        s.call(&s.commands[0].1, ()).unwrap();
+        let _ = s.call(&s.commands[0].1, ()).unwrap();
         let ctx = Ctx { name: s.name.clone(), dir: dir() };
         assert!(std::fs::read_to_string(ctx.settings_file()).unwrap().contains("city = Moscow"));
         assert!(std::fs::read_to_string(ctx.log_file()).unwrap().contains("city Moscow n 42"));

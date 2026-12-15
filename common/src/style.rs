@@ -772,14 +772,12 @@ fn read_colors() -> [u32; 7] {
 fn parse_colors(text: &str) -> [u32; 7] {
     let mut o = [u32::MAX; 7];
     for l in text.split(['\n', ';']) {
-        if let Some((k, v)) = l.split_once('=') {
-            if let (Some(i), Ok(v)) =
+        if let Some((k, v)) = l.split_once('=')
+            && let (Some(i), Ok(v)) =
                 (COLOR_NAMES.iter().position(|n| *n == k.trim()), u32::from_str_radix(v.trim(), 16))
-            {
-                if v <= 0xFFFFFF {
-                    o[i] = rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
-                }
-            }
+            && v <= 0xFFFFFF
+        {
+            o[i] = rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         }
     }
     o
@@ -1104,6 +1102,99 @@ pub fn icon_face() -> &'static str {
     F.get_or_init(|| if font_file("SegoeIcons.ttf") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
 }
 
+fn size_file() -> Option<PathBuf> {
+    crate::shared_file("bar-size.txt")
+}
+
+static SIZE: AtomicU8 = AtomicU8::new(1);
+static SIZE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Height class of the topbar: 0 small, 1 normal (default), 2 large. Re-read once a second.
+pub fn bar_size() -> u8 {
+    if now_ms().saturating_sub(SIZE_AT.load(Relaxed)) > 1000 {
+        let v = size_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .filter(|v| *v <= 2)
+            .unwrap_or(1);
+        SIZE.store(v, Relaxed);
+        SIZE_AT.store(now_ms(), Relaxed);
+    }
+    SIZE.load(Relaxed)
+}
+
+pub fn set_bar_size(v: u8) {
+    SIZE.store(v.min(2), Relaxed);
+    SIZE_AT.store(now_ms(), Relaxed);
+    if let Some(f) = size_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.min(2).to_string());
+    }
+}
+
+fn icon_size_file() -> Option<PathBuf> {
+    crate::shared_file("icon-size.txt")
+}
+
+static ICON_SIZE: AtomicU8 = AtomicU8::new(60);
+static ICON_SIZE_AT: AtomicU64 = AtomicU64::new(0);
+
+fn valid_icon_size(v: u8) -> Option<u8> {
+    (50..=100).contains(&v).then_some(v).filter(|v| v % 10 == 0)
+}
+
+/// Icon size as a percentage of the original, 60 by default. Re-read once a second.
+pub fn icon_size() -> u8 {
+    if now_ms().saturating_sub(ICON_SIZE_AT.load(Relaxed)) > 1000 {
+        let v = icon_size_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .and_then(valid_icon_size)
+            .unwrap_or(60);
+        ICON_SIZE.store(v, Relaxed);
+        ICON_SIZE_AT.store(now_ms(), Relaxed);
+    }
+    ICON_SIZE.load(Relaxed)
+}
+
+pub fn set_icon_size(v: u8) {
+    let v = valid_icon_size(v).unwrap_or(60);
+    ICON_SIZE.store(v, Relaxed);
+    ICON_SIZE_AT.store(now_ms(), Relaxed);
+    if let Some(f) = icon_size_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn mon_file() -> Option<PathBuf> {
+    crate::shared_file("alttab-monitor.txt")
+}
+
+static MON: AtomicU8 = AtomicU8::new(0);
+static MON_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Alt+Tab lists only the windows of the monitor the active window is on (off unless the file says 1). Re-read once a second.
+pub fn alttab_per_monitor() -> bool {
+    if now_ms().saturating_sub(MON_AT.load(Relaxed)) > 1000 {
+        MON.store(
+            mon_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8,
+            Relaxed,
+        );
+        MON_AT.store(now_ms(), Relaxed);
+    }
+    MON.load(Relaxed) == 1
+}
+
+pub fn set_alttab_per_monitor(on: bool) {
+    MON.store(on as u8, Relaxed);
+    MON_AT.store(now_ms(), Relaxed);
+    if let Some(f) = mon_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,98 +1303,5 @@ mod tests {
         assert_eq!(valid_icon_size(100), Some(100));
         assert_eq!(valid_icon_size(55), None);
         assert_eq!(valid_icon_size(0), None);
-    }
-}
-
-fn size_file() -> Option<PathBuf> {
-    crate::shared_file("bar-size.txt")
-}
-
-static SIZE: AtomicU8 = AtomicU8::new(1);
-static SIZE_AT: AtomicU64 = AtomicU64::new(0);
-
-/// Height class of the topbar: 0 small, 1 normal (default), 2 large. Re-read once a second.
-pub fn bar_size() -> u8 {
-    if now_ms().saturating_sub(SIZE_AT.load(Relaxed)) > 1000 {
-        let v = size_file()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .filter(|v| *v <= 2)
-            .unwrap_or(1);
-        SIZE.store(v, Relaxed);
-        SIZE_AT.store(now_ms(), Relaxed);
-    }
-    SIZE.load(Relaxed)
-}
-
-pub fn set_bar_size(v: u8) {
-    SIZE.store(v.min(2), Relaxed);
-    SIZE_AT.store(now_ms(), Relaxed);
-    if let Some(f) = size_file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, v.min(2).to_string());
-    }
-}
-
-fn icon_size_file() -> Option<PathBuf> {
-    crate::shared_file("icon-size.txt")
-}
-
-static ICON_SIZE: AtomicU8 = AtomicU8::new(60);
-static ICON_SIZE_AT: AtomicU64 = AtomicU64::new(0);
-
-fn valid_icon_size(v: u8) -> Option<u8> {
-    (50..=100).contains(&v).then_some(v).filter(|v| v % 10 == 0)
-}
-
-/// Icon size as a percentage of the original, 60 by default. Re-read once a second.
-pub fn icon_size() -> u8 {
-    if now_ms().saturating_sub(ICON_SIZE_AT.load(Relaxed)) > 1000 {
-        let v = icon_size_file()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .and_then(valid_icon_size)
-            .unwrap_or(60);
-        ICON_SIZE.store(v, Relaxed);
-        ICON_SIZE_AT.store(now_ms(), Relaxed);
-    }
-    ICON_SIZE.load(Relaxed)
-}
-
-pub fn set_icon_size(v: u8) {
-    let v = valid_icon_size(v).unwrap_or(60);
-    ICON_SIZE.store(v, Relaxed);
-    ICON_SIZE_AT.store(now_ms(), Relaxed);
-    if let Some(f) = icon_size_file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, v.to_string());
-    }
-}
-
-fn mon_file() -> Option<PathBuf> {
-    crate::shared_file("alttab-monitor.txt")
-}
-
-static MON: AtomicU8 = AtomicU8::new(0);
-static MON_AT: AtomicU64 = AtomicU64::new(0);
-
-/// Alt+Tab lists only the windows of the monitor the active window is on (off unless the file says 1). Re-read once a second.
-pub fn alttab_per_monitor() -> bool {
-    if now_ms().saturating_sub(MON_AT.load(Relaxed)) > 1000 {
-        MON.store(
-            mon_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8,
-            Relaxed,
-        );
-        MON_AT.store(now_ms(), Relaxed);
-    }
-    MON.load(Relaxed) == 1
-}
-
-pub fn set_alttab_per_monitor(on: bool) {
-    MON.store(on as u8, Relaxed);
-    MON_AT.store(now_ms(), Relaxed);
-    if let Some(f) = mon_file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, if on { "1" } else { "0" });
     }
 }

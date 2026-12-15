@@ -628,7 +628,7 @@ mod tests {
         let d = tmp("live");
         let z = d.join("live.zip");
         let t = Instant::now();
-        zip_now(&[src.clone()], &z, &Progress::new(String::new())).unwrap();
+        zip_now(std::slice::from_ref(&src), &z, &Progress::new(String::new())).unwrap();
         let mut files = vec![];
         walk(&src, PathBuf::new(), &mut files).unwrap();
         let raw: u64 = files.iter().filter_map(|e| e.2).sum();
@@ -712,11 +712,16 @@ mod tests {
             fs::create_dir_all(&dst_old).unwrap();
             fs::create_dir_all(&dst_new).unwrap();
             let t = Instant::now();
-            super::super::sh::fileop(std::ptr::null_mut(), super::super::sh::Op::Copy, &[src.clone()], &dst_old)
-                .unwrap();
+            super::super::sh::fileop(
+                std::ptr::null_mut(),
+                super::super::sh::Op::Copy,
+                std::slice::from_ref(src),
+                &dst_old,
+            )
+            .unwrap();
             let old = t.elapsed();
             let t = Instant::now();
-            copy_now(&[src.clone()], &dst_new, false, &Progress::new(String::new())).unwrap();
+            copy_now(std::slice::from_ref(src), &dst_new, false, &Progress::new(String::new())).unwrap();
             let new = t.elapsed();
             println!(
                 "BENCH copy {}: IFileOperation {:.2} s, ours {:.2} s",
@@ -726,7 +731,7 @@ mod tests {
             );
         }
         let t = Instant::now();
-        zip_now(&[small.clone()], &root.join("ours.zip"), &Progress::new(String::new())).unwrap();
+        zip_now(std::slice::from_ref(&small), &root.join("ours.zip"), &Progress::new(String::new())).unwrap();
         println!("BENCH zip small: ours {:.2} s", t.elapsed().as_secs_f64());
     }
 

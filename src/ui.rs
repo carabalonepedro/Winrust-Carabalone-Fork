@@ -1581,7 +1581,7 @@ unsafe fn paint_lang_list(h: HWND) {
         SelectObject(dc, f);
     }
     DeleteObject(font);
-    EndPaint(h, &mut ps);
+    EndPaint(h, &ps);
 }
 
 unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

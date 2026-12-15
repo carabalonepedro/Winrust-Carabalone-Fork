@@ -15,3 +15,6 @@ windows = { version = "0.62", optional = true, features = ["Win32_Devices_Functi
 audio = ["dep:windows", "dep:windows-core"]
 # text drawn with DirectWrite (smooth, like Windows 11) instead of GDI
 text = ["dep:windows", "dep:windows-core", "dep:windows-numerics"]
+
+[lints]
+workspace = true

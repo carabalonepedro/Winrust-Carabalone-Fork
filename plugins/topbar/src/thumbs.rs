@@ -391,11 +391,11 @@ mod peek {
 
     /// Ends the peek, if one is on.
     unsafe fn stop() {
-        if !SHOWN.replace(null_mut()).is_null() {
-            if let Some(f) = live() {
-                let hr = f(0, null_mut(), null_mut(), 3, 0);
-                log(&format!("off: {hr:#x}"));
-            }
+        if !SHOWN.replace(null_mut()).is_null()
+            && let Some(f) = live()
+        {
+            let hr = f(0, null_mut(), null_mut(), 3, 0);
+            log(&format!("off: {hr:#x}"));
         }
     }
 }

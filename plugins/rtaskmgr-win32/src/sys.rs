@@ -729,7 +729,7 @@ fn started(pid: u32) -> Option<u64> {
         let mut t: [winapi::shared::minwindef::FILETIME; 4] = std::mem::zeroed();
         let [made, exit, kernel, user] = &mut t;
         (winapi::um::processthreadsapi::GetProcessTimes(h, made, exit, kernel, user) != 0)
-            .then(|| (made.dwHighDateTime as u64) << 32 | made.dwLowDateTime as u64)
+            .then_some((made.dwHighDateTime as u64) << 32 | made.dwLowDateTime as u64)
     })?
 }
 

@@ -36,7 +36,7 @@ static TIMES: Mutex<(u64, u64)> = Mutex::new((0, 0)); // (idle, total) processor
 /// Percent busy between two (idle, total) readings.
 fn busy(was: (u64, u64), now: (u64, u64)) -> u64 {
     let (idle, total) = (now.0.saturating_sub(was.0), now.1.saturating_sub(was.1));
-    if total == 0 { 0 } else { (total.saturating_sub(idle) * 100 + total / 2) / total }
+    (total.saturating_sub(idle) * 100 + total / 2).checked_div(total).unwrap_or(0)
 }
 
 fn own() -> Vec<Gauge> {

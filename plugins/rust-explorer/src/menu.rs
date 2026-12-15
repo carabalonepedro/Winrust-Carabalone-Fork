@@ -30,6 +30,7 @@ struct Entry {
 }
 
 thread_local! {
+    #[allow(clippy::vec_box)] // Windows keeps the address of each entry: it must not move when the list grows
     static ITEMS: RefCell<Vec<Box<Entry>>> = const { RefCell::new(Vec::new()) }; // alive until the menu is destroyed
     static SHELL_ROOT: Cell<HMENU> = const { Cell::new(ptr::null_mut()) };
 }

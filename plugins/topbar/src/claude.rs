@@ -161,7 +161,7 @@ pub(crate) fn parse(json: &str) -> Option<Usage> {
     let model = o.GetNamedArray(&"limits".into()).ok().and_then(|a| {
         (0..a.Size().unwrap_or(0)).find_map(|i| {
             let v = a.GetObjectAt(i).ok()?;
-            if v.GetNamedString(&"kind".into()).ok()?.to_string() != "weekly_scoped" {
+            if v.GetNamedString(&"kind".into()).ok()? != "weekly_scoped" {
                 return None;
             }
             let name = v

@@ -380,10 +380,10 @@ unsafe extern "system" fn toast_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             else {
                 return 0;
             };
-            if hot != Hot::Close {
-                if let Some(o) = open {
-                    open_target(h, &o);
-                }
+            if hot != Hot::Close
+                && let Some(o) = open
+            {
+                open_target(h, &o);
             }
             leave(h);
         }

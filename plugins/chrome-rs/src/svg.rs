@@ -15,7 +15,7 @@ pub fn render(svg: &str) -> Option<Img> {
     let mut pm = tiny_skia::Pixmap::new(w, h)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
     let mut px = pm.take();
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         if a > 0 && a < 255 {
             for c in &mut p[..3] {
@@ -98,14 +98,13 @@ pub fn to_markup(dom: &Dom, id: usize) -> String {
         let mut wanted: Vec<String> = vec![];
         for r in pending.drain(..) {
             walk(dom, r, &mut |i| {
-                if dom.nodes[i].tag == "use" {
-                    if let Some(h) =
+                if dom.nodes[i].tag == "use"
+                    && let Some(h) =
                         dom.attr(i, "href").or_else(|| dom.attr(i, "xlink:href")).and_then(|h| h.strip_prefix('#'))
-                    {
-                        if !have.iter().any(|x| x == h) && !wanted.iter().any(|x| x == h) {
-                            wanted.push(h.to_string());
-                        }
-                    }
+                    && !have.iter().any(|x| x == h)
+                    && !wanted.iter().any(|x| x == h)
+                {
+                    wanted.push(h.to_string());
                 }
             });
         }
@@ -143,7 +142,7 @@ fn write(dom: &Dom, id: usize, root: bool, out: &mut String) {
         return;
     }
     if n.tag.is_empty() {
-        out.push_str(&esc(&n.text).replace('"', "\""));
+        out.push_str(&esc(&n.text));
         return;
     }
     let tag = restore(&n.tag, CAMEL_TAGS);

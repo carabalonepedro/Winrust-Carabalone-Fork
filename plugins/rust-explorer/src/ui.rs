@@ -30,9 +30,7 @@ pub fn listbg() -> u32 {
 pub fn pill() -> u32 {
     if !own_bg() && winrust_common::style::style().own() {
         pal().hover
-    } else if own_bg() {
-        mix(pal().bg, pal().text, 0.06)
-    } else if winrust_common::style::style().light() {
+    } else if own_bg() || winrust_common::style::style().light() {
         mix(pal().bg, pal().text, 0.06)
     } else {
         mix(pal().bg, 0, 0.35)
@@ -1073,7 +1071,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let snap = ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             (
-                s.tabs.iter().map(label).collect::<Vec<_>>(),
+                s.tabs.iter().map(|p| label(p)).collect::<Vec<_>>(),
                 s.active,
                 s.hist.pos > 0,
                 s.hist.pos + 1 < s.hist.v.len(),

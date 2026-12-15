@@ -60,12 +60,12 @@ pub fn run() {
             )
         };
         let broke = broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
-        if g.step(!bar.is_null(), broke) == Act::Recover {
-            if let Ok(exe) = std::env::current_exe() {
-                let topbar = exe.with_file_name("topbar.exe");
-                let _ = Command::new(&topbar).arg("--restore").creation_flags(0x0800_0000).status();
-                let _ = Command::new(&topbar).creation_flags(0x0800_0000).spawn(); // detached: the bar outlives this call
-            }
+        if g.step(!bar.is_null(), broke) == Act::Recover
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let topbar = exe.with_file_name("topbar.exe");
+            let _ = Command::new(&topbar).arg("--restore").creation_flags(0x0800_0000).status();
+            let _ = Command::new(&topbar).creation_flags(0x0800_0000).spawn(); // detached: the bar outlives this call
         }
     }
 }

@@ -31,3 +31,11 @@ woff2-patched = "0.4"
 
 [build-dependencies]
 embed-resource = "3"
+
+[lints.clippy]
+# Win32 code: raw pointers and long argument lists come from the API itself
+missing_safety_doc = "allow"
+not_unsafe_ptr_arg_deref = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"

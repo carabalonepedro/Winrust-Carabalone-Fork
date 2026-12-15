@@ -88,12 +88,12 @@ impl Index {
     }
 
     fn remove(&mut self, frn: u64) {
-        if let Some(e) = self.ents.get_mut((frn & REC_MASK) as usize) {
-            if e.len > 0 {
-                self.garbage += e.len as usize;
-                e.len = 0;
-                self.live -= 1;
-            }
+        if let Some(e) = self.ents.get_mut((frn & REC_MASK) as usize)
+            && e.len > 0
+        {
+            self.garbage += e.len as usize;
+            e.len = 0;
+            self.live -= 1;
         }
     }
 
@@ -171,7 +171,7 @@ impl Index {
         }
         let arena = b[HEADER + n_ents * 12..].to_vec();
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
-        for c in b[HEADER..HEADER + n_ents * 12].chunks_exact(12) {
+        for c in b[HEADER..HEADER + n_ents * 12].as_chunks::<12>().0 {
             let e = Ent {
                 parent: u32::from_le_bytes(c[0..4].try_into().unwrap()),
                 off: u32::from_le_bytes(c[4..8].try_into().unwrap()),
@@ -233,7 +233,8 @@ fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, String)) {
         let reason = u32::from_le_bytes(r[40..44].try_into().unwrap());
         let nlen = u16::from_le_bytes(r[56..58].try_into().unwrap()) as usize;
         let noff = u16::from_le_bytes(r[58..60].try_into().unwrap()) as usize;
-        let name: Vec<u16> = r[noff..noff + nlen].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let name: Vec<u16> =
+            r[noff..noff + nlen].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         f(frn, parent, reason, String::from_utf16_lossy(&name));
         off += len;
     }

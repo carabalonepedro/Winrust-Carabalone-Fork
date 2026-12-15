@@ -114,7 +114,6 @@ struct Cached {
     fresh_until: std::time::Instant,
     etag: Option<String>,
     modified: Option<String>,
-    size: usize,
 }
 static CACHE: std::sync::LazyLock<std::sync::Mutex<(HashMap<String, Cached>, usize)>> =
     std::sync::LazyLock::new(Default::default);
@@ -147,13 +146,7 @@ fn cache_store(url: &str, r: &Resp, cc: &str, etag: Option<String>, modified: Op
     c.1 += size;
     c.0.insert(
         url.to_string(),
-        Cached {
-            resp: r.clone(),
-            fresh_until: std::time::Instant::now() + Duration::from_secs(age),
-            etag,
-            modified,
-            size,
-        },
+        Cached { resp: r.clone(), fresh_until: std::time::Instant::now() + Duration::from_secs(age), etag, modified },
     );
 }
 
@@ -221,15 +214,15 @@ fn request_with_policy(
     }
     let first_url = url.to_string();
     let mut validators: Option<(Option<String>, Option<String>)> = None;
-    if use_cache && method.eq_ignore_ascii_case("GET") {
-        if let Ok(c) = CACHE.lock() {
-            if let Some(e) = c.0.get(&first_url) {
-                if e.fresh_until > std::time::Instant::now() {
-                    return Ok(e.resp.clone());
-                }
-                validators = Some((e.etag.clone(), e.modified.clone()));
-            }
+    if use_cache
+        && method.eq_ignore_ascii_case("GET")
+        && let Ok(c) = CACHE.lock()
+        && let Some(e) = c.0.get(&first_url)
+    {
+        if e.fresh_until > std::time::Instant::now() {
+            return Ok(e.resp.clone());
         }
+        validators = Some((e.etag.clone(), e.modified.clone()));
     }
     let (mut url, mut method, mut body) = (url.to_string(), method.to_ascii_uppercase(), body);
     let asked = method.clone();
@@ -286,19 +279,14 @@ fn request_with_policy(
             }
         }
         let status = resp.status().as_u16();
-        if status == 304 && url == first_url {
-            if let Ok(mut c) = CACHE.lock() {
-                if let Some(e) = c.0.get_mut(&first_url) {
-                    let age = resp
-                        .headers()
-                        .get("cache-control")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(max_age)
-                        .unwrap_or(0);
-                    e.fresh_until = std::time::Instant::now() + Duration::from_secs(age);
-                    return Ok(e.resp.clone());
-                }
-            }
+        if status == 304
+            && url == first_url
+            && let Ok(mut c) = CACHE.lock()
+            && let Some(e) = c.0.get_mut(&first_url)
+        {
+            let age = resp.headers().get("cache-control").and_then(|v| v.to_str().ok()).and_then(max_age).unwrap_or(0);
+            e.fresh_until = std::time::Instant::now() + Duration::from_secs(age);
+            return Ok(e.resp.clone());
         }
         let hdr = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(String::from);
         let (cc, etag, modified) = (hdr("cache-control").unwrap_or_default(), hdr("etag"), hdr("last-modified"));
@@ -755,7 +743,7 @@ fn img_url(dom: &Dom, i: usize) -> Option<String> {
             }
             if dom.nodes[k].tag != "source"
                 || !usable(dom.attr(k, "type").unwrap_or_default())
-                || !dom.attr(k, "media").is_none_or(|m| media_matches(&m))
+                || !dom.attr(k, "media").is_none_or(media_matches)
             {
                 continue;
             }
@@ -958,11 +946,10 @@ fn load_inner(url: &str, post: Option<&str>, hook: Option<LiveHook>) -> Result<(
                 let _ = utx.send(s);
             }),
             nav,
-        ) {
-            if let Some(d) = serde_json::from_str(&first).ok().and_then(|v| Dom::from_json(&v)) {
-                dom = d;
-                live = Some(handle);
-            }
+        ) && let Some(d) = serde_json::from_str(&first).ok().and_then(|v| Dom::from_json(&v))
+        {
+            dom = d;
+            live = Some(handle);
         }
     }
     if live.is_none() && needs_js {
@@ -1375,10 +1362,10 @@ mod tests {
         let wait = |pred: &dyn Fn(&str) -> bool| {
             let end = Instant::now() + Duration::from_secs(5);
             while Instant::now() < end {
-                if let Ok(p) = rx.recv_timeout(Duration::from_millis(100)) {
-                    if pred(&page_text(&p)) {
-                        return true;
-                    }
+                if let Ok(p) = rx.recv_timeout(Duration::from_millis(100))
+                    && pred(&page_text(&p))
+                {
+                    return true;
                 }
             }
             false

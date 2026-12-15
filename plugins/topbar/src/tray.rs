@@ -110,7 +110,9 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                 }
                 if flags & 4 != 0 {
                     let w: Vec<u16> = d[32..288]
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .take_while(|&c| c != 0)
                         .collect();
@@ -251,10 +253,12 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             second::invalidate(); // the icons kept on the other monitors' bars
             return 1;
         }
-        if c.dw == 3 && c.cb >= 40 && !c.p.is_null() {
-            if let Some(r) = icon_rect(std::slice::from_raw_parts(c.p, c.cb as usize)) {
-                return r;
-            }
+        if c.dw == 3
+            && c.cb >= 40
+            && !c.p.is_null()
+            && let Some(r) = icon_rect(std::slice::from_raw_parts(c.p, c.cb as usize))
+        {
+            return r;
         }
         // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd": hand it to explorer's
         // with a timeout: a hung explorer must not freeze the bar

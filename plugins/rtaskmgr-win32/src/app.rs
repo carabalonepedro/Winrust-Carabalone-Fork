@@ -779,7 +779,7 @@ impl App {
         if let Some((i, x0, w0)) = ui.col_drag
             && let Some(lay) = ui.lay.clone()
         {
-            let s = self.scale as f64;
+            let s = self.scale;
             let j = i - 1;
             // не даём колонке уехать за правый край таблицы
             let max_w = (((lay.body.r - lay.col_x[j]) as f64) / s - 8.0).clamp(COL_MIN, COL_MAX);
@@ -903,7 +903,7 @@ impl App {
                 {
                     let mut ui = self.ui.borrow_mut();
                     if let Some(lay) = &ui.lay {
-                        let w0 = (lay.col_x[i] - lay.col_x[i - 1]) as f64 / self.scale as f64;
+                        let w0 = (lay.col_x[i] - lay.col_x[i - 1]) as f64 / self.scale;
                         ui.col_drag = Some((i, x, w0));
                     }
                 }

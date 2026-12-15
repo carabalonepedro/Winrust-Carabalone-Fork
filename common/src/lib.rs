@@ -452,44 +452,6 @@ pub unsafe fn round_corners(hwnd: *mut std::ffi::c_void, w: i32, h: i32, radius:
     unsafe { SetWindowRgn(hwnd, region, 1) };
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn tests_run_in_russian() {
-        assert_eq!(t!("да", "yes"), "да");
-        assert_eq!(tf!("{} шт", "{} pcs", 3), "3 шт");
-        assert_eq!(t!("да", "yes", ja: "はい", pt: "sim", zh: "是"), "да");
-        assert_eq!(tf!("{} шт", "{} pcs", ja: "{} 個", pt: "{} un.", zh: "{} 个", 3), "3 шт");
-    }
-
-    #[test]
-    fn lang_codes() {
-        use super::Lang;
-        assert_eq!(Lang::parse(" pt-BR "), Lang::Pt);
-        assert_eq!(Lang::parse("ZH-cn"), Lang::Zh);
-        assert_eq!(Lang::parse("zh_Hans"), Lang::Zh);
-        assert_eq!(Lang::Zh.next(), Lang::Cs);
-        assert_eq!(Lang::Cs.next(), Lang::Es);
-        assert_eq!(Lang::Es.next(), Lang::De);
-        assert_eq!(Lang::De.next(), Lang::Fr);
-        assert_eq!(Lang::Fr.next(), Lang::Tr);
-        assert_eq!(Lang::Tr.next(), Lang::ZhTw);
-        assert_eq!(Lang::ZhTw.next(), Lang::Ko);
-        assert_eq!(Lang::Ko.next(), Lang::En);
-        assert_eq!(Lang::parse("ko-KR"), Lang::Ko);
-        assert_eq!(Lang::parse("zh-TW"), Lang::ZhTw);
-        assert_eq!(Lang::parse("tr"), Lang::Tr);
-        assert_eq!(Lang::parse("fr"), Lang::Fr);
-        assert_eq!(Lang::parse("de"), Lang::De);
-        assert_eq!(Lang::parse("es"), Lang::Es);
-        assert_eq!(Lang::parse("cs-CZ"), Lang::Cs);
-        assert_eq!(Lang::parse("JA"), Lang::Ja);
-        assert_eq!(Lang::parse("ru"), Lang::Ru);
-        assert_eq!(Lang::parse("x"), Lang::En);
-        assert_eq!(Lang::Pt.next(), Lang::Zh);
-    }
-}
-
 /// Each window at its own monitor's scale (per-monitor DPI, v2), so text stays sharp on a second screen with another
 /// scale; Windows older than 10 1703 get the system scale as before. Call once, before the first window.
 pub fn dpi_per_monitor() {
@@ -532,5 +494,43 @@ pub fn dpi_changed(hwnd: windows_sys::Win32::Foundation::HWND, wp: usize, lp: is
     match (wp & 0xFFFF) as u32 {
         0 => 96,
         d => d,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tests_run_in_russian() {
+        assert_eq!(t!("да", "yes"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", 3), "3 шт");
+        assert_eq!(t!("да", "yes", ja: "はい", pt: "sim", zh: "是"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", ja: "{} 個", pt: "{} un.", zh: "{} 个", 3), "3 шт");
+    }
+
+    #[test]
+    fn lang_codes() {
+        use super::Lang;
+        assert_eq!(Lang::parse(" pt-BR "), Lang::Pt);
+        assert_eq!(Lang::parse("ZH-cn"), Lang::Zh);
+        assert_eq!(Lang::parse("zh_Hans"), Lang::Zh);
+        assert_eq!(Lang::Zh.next(), Lang::Cs);
+        assert_eq!(Lang::Cs.next(), Lang::Es);
+        assert_eq!(Lang::Es.next(), Lang::De);
+        assert_eq!(Lang::De.next(), Lang::Fr);
+        assert_eq!(Lang::Fr.next(), Lang::Tr);
+        assert_eq!(Lang::Tr.next(), Lang::ZhTw);
+        assert_eq!(Lang::ZhTw.next(), Lang::Ko);
+        assert_eq!(Lang::Ko.next(), Lang::En);
+        assert_eq!(Lang::parse("ko-KR"), Lang::Ko);
+        assert_eq!(Lang::parse("zh-TW"), Lang::ZhTw);
+        assert_eq!(Lang::parse("tr"), Lang::Tr);
+        assert_eq!(Lang::parse("fr"), Lang::Fr);
+        assert_eq!(Lang::parse("de"), Lang::De);
+        assert_eq!(Lang::parse("es"), Lang::Es);
+        assert_eq!(Lang::parse("cs-CZ"), Lang::Cs);
+        assert_eq!(Lang::parse("JA"), Lang::Ja);
+        assert_eq!(Lang::parse("ru"), Lang::Ru);
+        assert_eq!(Lang::parse("x"), Lang::En);
+        assert_eq!(Lang::Pt.next(), Lang::Zh);
     }
 }

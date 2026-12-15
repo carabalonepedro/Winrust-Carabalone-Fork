@@ -471,11 +471,11 @@ fn live_main(
             dirty = false;
             last_sent = Instant::now();
             vm.save_ls();
-            if let Some(s) = vm.serialize() {
-                if s != last {
-                    on_update(s.clone());
-                    last = s;
-                }
+            if let Some(s) = vm.serialize()
+                && s != last
+            {
+                on_update(s.clone());
+                last = s;
             }
         }
     }
@@ -620,12 +620,11 @@ mod tests {
     fn wait_for(rx: &mpsc::Receiver<String>, pred: impl Fn(&Dom) -> bool, ms: u64) -> Option<Dom> {
         let end = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < end {
-            if let Ok(s) = rx.recv_timeout(Duration::from_millis(50)) {
-                if let Some(d) = serde_json::from_str(&s).ok().and_then(|v| Dom::from_json(&v)) {
-                    if pred(&d) {
-                        return Some(d);
-                    }
-                }
+            if let Ok(s) = rx.recv_timeout(Duration::from_millis(50))
+                && let Some(d) = serde_json::from_str(&s).ok().and_then(|v| Dom::from_json(&v))
+                && pred(&d)
+            {
+                return Some(d);
             }
         }
         None

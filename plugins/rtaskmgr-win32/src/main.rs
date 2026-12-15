@@ -149,7 +149,7 @@ fn main() {
     let title = t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員");
     if !preview && !single::claim() {
         if !args.iter().any(|a| a == "--tray") && !tray_flag.exists() {
-            single::activate_existing(&title);
+            single::activate_existing(title);
         }
         return;
     }
@@ -215,7 +215,7 @@ fn main() {
         .icon(Some(&icon_big))
         .size((cfg.size.0 as i32, cfg.size.1 as i32))
         .position(cfg.pos)
-        .title(&title)
+        .title(title)
         .build(&mut win)
         .unwrap();
     // метка окна: по ней второй запуск находит это окно, не открывая доступ к процессу (UAC-граница)

@@ -151,7 +151,7 @@ unsafe fn build_scaled(idx: i32, px: i32) -> Option<(Box<[u32]>, *mut GpBitmap)>
             size_of::<SHFILEINFOW>() as u32,
             SHGFI_SYSICONINDEX | SHGFI_LARGEICON,
         );
-        hi = ImageList_GetIcon(src as _, idx, ILD_NORMAL as u32);
+        hi = ImageList_GetIcon(src as _, idx, ILD_NORMAL);
     }
     if hi.is_null() {
         return None;

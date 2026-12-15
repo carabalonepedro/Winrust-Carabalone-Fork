@@ -791,12 +791,11 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
                     if !gp_icon.is_null() {
                         GdipDrawImageRectI(g, gp_icon as *mut GpImage, it.cx - icon_px / 2, it.iy, icon_px, icon_px);
                     }
-                    if !(edit_snap.is_some() && it.sel) {
-                        if let Some((lbl, lw, lh, _, pad)) =
+                    if !(edit_snap.is_some() && it.sel)
+                        && let Some((lbl, lw, lh, _, pad)) =
                             ensure_label(&it.name, it.max_lbl_w, font_px, if it.sel { 3 } else { 2 })
-                        {
-                            GdipDrawImageRectI(g, lbl as *mut GpImage, it.cx - lw / 2, it.lbl_top - pad, lw, lh);
-                        }
+                    {
+                        GdipDrawImageRectI(g, lbl as *mut GpImage, it.cx - lw / 2, it.lbl_top - pad, lw, lh);
                     }
                 }
                 if let Some((a, b)) = marquee {

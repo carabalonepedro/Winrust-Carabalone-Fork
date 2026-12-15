@@ -495,10 +495,10 @@ fn trusted_in(list: &str, root: &str) -> Option<bool> {
             if p.to_lowercase() == root {
                 return Some(true);
             }
-        } else if let Some(p) = l.strip_prefix('+') {
-            if root.strip_prefix(&p.to_lowercase()).is_some_and(|r| r.is_empty() || r.starts_with('\\')) {
-                found = Some(false);
-            }
+        } else if let Some(p) = l.strip_prefix('+')
+            && root.strip_prefix(&p.to_lowercase()).is_some_and(|r| r.is_empty() || r.starts_with('\\'))
+        {
+            found = Some(false);
         }
     }
     found

@@ -923,11 +923,11 @@ fn walk_styled(cx: &mut Ctx, id: usize, s: &Style, parent: &Style, forced_inline
                     }
                     _ => (nw, nh),
                 };
-                if let Some(Len::Px(mw)) = s.max_width {
-                    if w > mw {
-                        h *= mw / w;
-                        w = mw;
-                    }
+                if let Some(Len::Px(mw)) = s.max_width
+                    && w > mw
+                {
+                    h *= mw / w;
+                    w = mw;
                 }
                 let k = (MAX_IMG_CSS_W / w).min(1.0);
                 cx.images.push(im);
@@ -957,11 +957,7 @@ fn walk_styled(cx: &mut Ctx, id: usize, s: &Style, parent: &Style, forced_inline
             table(cx, id, &s, parent);
             return;
         }
-        "html" | "body" => {
-            if s.bg.is_some() {
-                cx.bg = s.bg
-            }
-        }
+        "html" | "body" if s.bg.is_some() => cx.bg = s.bg,
         _ => {}
     }
     let saved_form = cx.cur_form;
@@ -975,11 +971,11 @@ fn walk_styled(cx: &mut Ctx, id: usize, s: &Style, parent: &Style, forced_inline
         cx.cur_form = Some(cx.forms.len() - 1);
     }
     let saved_link = cx.link;
-    if n.tag == "label" {
-        if let Some(t) = label_target(dom, id) {
-            cx.links.push(format!("label:{t}"));
-            cx.link = Some(cx.links.len() - 1);
-        }
+    if n.tag == "label"
+        && let Some(t) = label_target(dom, id)
+    {
+        cx.links.push(format!("label:{t}"));
+        cx.link = Some(cx.links.len() - 1);
     }
     if n.tag == "a" {
         cx.link = dom.attr(id, "href").map(|h| {

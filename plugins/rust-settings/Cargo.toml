@@ -13,3 +13,6 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Devices_Radios", 
 
 [build-dependencies]
 embed-resource = "3"
+
+[lints]
+workspace = true

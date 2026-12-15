@@ -131,9 +131,9 @@ fn squarify(items: &[(u32, u64)], (mut x, mut y, mut w, mut h): (f64, f64, f64, 
         if w >= h {
             // a column on the left
             let (cw, mut yy) = (s / h, y);
-            for k in i..j {
+            for (k, item) in items.iter().enumerate().take(j).skip(i) {
                 let ch = area(k) / cw;
-                out.push((items[k].0, [x, yy, x + cw, yy + ch]));
+                out.push((item.0, [x, yy, x + cw, yy + ch]));
                 yy += ch;
             }
             x += cw;
@@ -141,9 +141,9 @@ fn squarify(items: &[(u32, u64)], (mut x, mut y, mut w, mut h): (f64, f64, f64, 
         } else {
             // a row on top
             let (rh, mut xx) = (s / w, x);
-            for k in i..j {
+            for (k, item) in items.iter().enumerate().take(j).skip(i) {
                 let cw = area(k) / rh;
-                out.push((items[k].0, [xx, y, xx + cw, y + rh]));
+                out.push((item.0, [xx, y, xx + cw, y + rh]));
                 xx += cw;
             }
             y += rh;

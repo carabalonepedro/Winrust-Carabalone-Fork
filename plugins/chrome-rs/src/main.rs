@@ -478,10 +478,10 @@ impl Tab {
     fn submit(&mut self, proxy: &EventLoopProxy<Msg>, field: usize, submitter: Option<usize>) {
         self.commit_change(field);
         let Some(f) = self.fields[field].form else { return };
-        if let (Some(h), Some(form)) = (&self.live, self.page.forms.get(f)) {
-            if h.event(form.node, "submit", "{}") {
-                return;
-            }
+        if let (Some(h), Some(form)) = (&self.live, self.page.forms.get(f))
+            && h.event(form.node, "submit", "{}")
+        {
+            return;
         } // a handler called preventDefault()
         let area_values: Vec<String> = self
             .fields
@@ -980,12 +980,13 @@ impl App {
             }
             t.box_applied = true;
         }
-        if let Some(h) = &t.live {
-            if (t.scroll - t.scroll_sent).abs() > 1.0 && t.scroll_at.elapsed().as_millis() > 100 {
-                h.scroll(t.scroll / csc);
-                t.scroll_sent = t.scroll;
-                t.scroll_at = std::time::Instant::now();
-            }
+        if let Some(h) = &t.live
+            && (t.scroll - t.scroll_sent).abs() > 1.0
+            && t.scroll_at.elapsed().as_millis() > 100
+        {
+            h.scroll(t.scroll / csc);
+            t.scroll_sent = t.scroll;
+            t.scroll_at = std::time::Instant::now();
         }
         let mut buf = surf.buffer_mut().unwrap();
         buf.fill(t.page.bg);
@@ -1090,11 +1091,11 @@ impl App {
                 );
             }
         }
-        if let Some(i) = t.popup {
-            if let Some(p) = t.placed_field(i) {
-                let y = p.base - t.scroll + top as f32;
-                draw_popup(&mut buf, bw, bh, &mut self.fonts, &t.fields[i], p.x, y, p.w, p.size);
-            }
+        if let Some(i) = t.popup
+            && let Some(p) = t.placed_field(i)
+        {
+            let y = p.base - t.scroll + top as f32;
+            draw_popup(&mut buf, bw, bh, &mut self.fonts, &t.fields[i], p.x, y, p.w, p.size);
         }
 
         // page scrollbar
@@ -1404,22 +1405,21 @@ impl App {
         let t = &mut self.tabs[self.cur];
         // the page sees plain key presses (not browser shortcuts); Enter in a field can be vetoed before it submits
         let mut enter_vetoed = false;
-        if let (Some(h), false, false) = (&t.live, ctrl, alt) {
-            if let Some(k) = key_name(key).filter(|_| {
+        if let (Some(h), false, false) = (&t.live, ctrl, alt)
+            && let Some(k) = key_name(key).filter(|_| {
                 t.focus.is_some() || self.page_focus || t.page.body != 0 && matches!(key, Key::Named(NamedKey::Escape))
-            }) {
-                let init =
-                    serde_json::json!({ "key": k, "shiftKey": shift, "ctrlKey": ctrl, "altKey": alt }).to_string();
-                if matches!(key, Key::Named(NamedKey::Enter)) {
-                    enter_vetoed = h.event(t.key_target(), "keydown", &init);
-                    if !enter_vetoed {
-                        h.post(t.key_target(), "keypress", &init);
-                    }
-                } else {
-                    h.post(t.key_target(), "keydown", &init);
-                    if matches!(key, Key::Character(_)) {
-                        h.post(t.key_target(), "keypress", &init);
-                    }
+            })
+        {
+            let init = serde_json::json!({ "key": k, "shiftKey": shift, "ctrlKey": ctrl, "altKey": alt }).to_string();
+            if matches!(key, Key::Named(NamedKey::Enter)) {
+                enter_vetoed = h.event(t.key_target(), "keydown", &init);
+                if !enter_vetoed {
+                    h.post(t.key_target(), "keypress", &init);
+                }
+            } else {
+                h.post(t.key_target(), "keydown", &init);
+                if matches!(key, Key::Character(_)) {
+                    h.post(t.key_target(), "keypress", &init);
                 }
             }
         }
@@ -1812,17 +1812,16 @@ impl App {
         });
         self.last_click = Some((now, mx, my));
         self.drag = Drag::None;
-        if my >= top {
-            if let Some((tx, ty, th, view, _)) = self.scrollbar() {
-                if mx >= tx {
-                    if my >= ty && my <= ty + th {
-                        self.drag = Drag::Scrollbar { grab: my - ty };
-                    } else {
-                        self.scroll_by(if my < ty { -view * 0.9 / sc } else { view * 0.9 / sc });
-                    }
-                    return;
-                }
+        if my >= top
+            && let Some((tx, ty, th, view, _)) = self.scrollbar()
+            && mx >= tx
+        {
+            if my >= ty && my <= ty + th {
+                self.drag = Drag::Scrollbar { grab: my - ty };
+            } else {
+                self.scroll_by(if my < ty { -view * 0.9 / sc } else { view * 0.9 / sc });
             }
+            return;
         }
         let t = &mut self.tabs[self.cur];
         if t.page.restyle.is_some() && my >= top {
@@ -1941,8 +1940,8 @@ fn gfx_hit_caret(f: &mut Fonts, fl: &Field, sc: f32, w: f32, h: f32, rel_x: f32,
     let cur = cur.min(chars.len());
     let nearest = |f: &mut Fonts, s: usize, e: usize, x: f32| -> usize {
         let mut acc = 0.0;
-        for i in s..e {
-            let cw = f.width(&chars[i].to_string(), fs);
+        for (i, c) in chars.iter().enumerate().take(e).skip(s) {
+            let cw = f.width(&c.to_string(), fs);
             if x < acc + cw / 2.0 {
                 return i;
             }
@@ -2078,14 +2077,13 @@ impl ApplicationHandler<Msg> for App {
                 let t = &self.tabs[self.cur];
                 if let (Some(h), Some(k), false) =
                     (&t.live, key_name(&event.logical_key), self.mods.control_key() || self.mods.alt_key())
+                    && (t.focus.is_some() || self.page_focus)
                 {
-                    if t.focus.is_some() || self.page_focus {
-                        h.post(
-                            t.key_target(),
-                            "keyup",
-                            &serde_json::json!({ "key": k, "shiftKey": self.mods.shift_key() }).to_string(),
-                        );
-                    }
+                    h.post(
+                        t.key_target(),
+                        "keyup",
+                        &serde_json::json!({ "key": k, "shiftKey": self.mods.shift_key() }).to_string(),
+                    );
                 }
             }
             _ => {}

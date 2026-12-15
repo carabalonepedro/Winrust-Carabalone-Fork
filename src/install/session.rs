@@ -149,7 +149,7 @@ fn shell_sid(session: u32) -> Option<String> {
     const NAMES: [&str; 4] = ["explorer.exe", "topbar.exe", "rust-explorer.exe", "rs-shell.exe"];
     let mut best: Option<(usize, bool, String)> = None; // (rank of the name, same session, SID)
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0);
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
             return None;
         }

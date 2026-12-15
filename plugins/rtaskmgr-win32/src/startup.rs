@@ -438,7 +438,7 @@ pub fn parse_boot_log(xml: &str) -> BootLog {
             _ => {}
         }
     }
-    log.slow.sort_by(|a, b| b.2.cmp(&a.2));
+    log.slow.sort_by_key(|s| std::cmp::Reverse(s.2));
     log
 }
 

@@ -3,6 +3,7 @@
 //!   - slim:     a thin line, when "fold into a thin line" is on and nothing plays, or after a right click;
 //!   - compact:  the clock, or a moving equalizer and the track's title while music plays;
 //!   - expanded: time and date, the track with previous / play-pause / next, the battery.
+//!
 //! It opens while the pointer is over it, a click keeps it open (a second click lets it go), a right click folds it.
 //! A new track opens it for a few seconds. It hides while a fullscreen app runs.
 //!
@@ -373,7 +374,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
         biHeight: -h,
         biPlanes: 1,
         biBitCount: 32,
-        biCompression: BI_RGB as u32,
+        biCompression: BI_RGB,
         ..zeroed()
     };
     let mut bits: *mut std::ffi::c_void = null_mut();

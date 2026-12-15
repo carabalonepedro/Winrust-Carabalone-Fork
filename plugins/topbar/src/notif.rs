@@ -247,6 +247,7 @@ mod tests {
             (k.dwLowDateTime as f64 + u.dwLowDateTime as f64) / 1e4
         };
         let c = cpu();
+        #[allow(clippy::double_ended_iterator_last)] // all twenty reads are timed
         let n = (0..20).map(|_| super::read().ok().flatten().map_or(0, |v| v.len())).last();
         println!("{n:?} notifications, {:.1} ms of processor time a look", (cpu() - c) / 20.0);
     }

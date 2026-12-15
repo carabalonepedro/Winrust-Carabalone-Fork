@@ -217,7 +217,7 @@ fn run_labels(line: &str, src: Option<run::Src>) -> (String, String) {
 
 fn target_height(s: &St) -> f32 {
     let p = |v: i32| v as f32 * s.scale;
-    let rows = s.results.len().min(MAX_ROWS).max(1) as i32;
+    let rows = s.results.len().clamp(1, MAX_ROWS) as i32;
     let base = if s.text.is_empty() && s.results.is_empty() {
         p(INPUT_H)
     } else {
@@ -657,11 +657,11 @@ unsafe fn quick_act(h: HWND, act: &str) {
         winrust_common::proc::kill(pid);
     } else if act == "store" {
         store_win::open(h);
-    } else if act == "mods" {
-        if let Some(d) = winrust_common::mods::dir() {
-            let _ = fs::create_dir_all(&d);
-            open_path(d.to_string_lossy().into_owned());
-        }
+    } else if act == "mods"
+        && let Some(d) = winrust_common::mods::dir()
+    {
+        let _ = fs::create_dir_all(&d);
+        open_path(d.to_string_lossy().into_owned());
     }
 }
 
@@ -731,11 +731,11 @@ unsafe fn load_mods(h: HWND) {
     }
     let mut keys = vec![];
     for m in &mods {
-        if let Mod::Hotkey { mods, vk, cmd } = m {
-            if RegisterHotKey(h, MOD_KEY0 + keys.len() as i32, mods | MOD_NOREPEAT, *vk) != 0 {
-                keys.push(cmd.clone());
-            } // taken by another program: skipped
-        }
+        if let Mod::Hotkey { mods, vk, cmd } = m
+            && RegisterHotKey(h, MOD_KEY0 + keys.len() as i32, mods | MOD_NOREPEAT, *vk) != 0
+        {
+            keys.push(cmd.clone());
+        } // taken by another program: skipped
     }
     st(|s| (s.mods, s.mod_keys) = (mods, keys));
     mods_rt::reset(h);
@@ -820,10 +820,10 @@ unsafe fn on_char(h: HWND, c: u16) {
 unsafe fn backspace(h: HWND, word: bool) {
     st(|s| {
         let drop_one = |t: &mut Vec<u16>| {
-            if let Some(c) = t.pop() {
-                if (0xDC00..0xE000).contains(&c) {
-                    t.pop(); // second half of a surrogate pair
-                }
+            if let Some(c) = t.pop()
+                && (0xDC00..0xE000).contains(&c)
+            {
+                t.pop(); // second half of a surrogate pair
             }
         };
         if std::mem::take(&mut s.all) {
@@ -1096,10 +1096,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 return 0;
             }
             if let Some(hit) = menu_hit(pos.0, pos.1) {
-                if let Some(i) = hit {
-                    if st(|s| s.menu.as_mut().is_some_and(|m| std::mem::replace(&mut m.hot, i) != i)) {
-                        InvalidateRect(h, null(), 0);
-                    }
+                if let Some(i) = hit
+                    && st(|s| s.menu.as_mut().is_some_and(|m| std::mem::replace(&mut m.hot, i) != i))
+                {
+                    InvalidateRect(h, null(), 0);
                 }
                 return 0;
             }
@@ -1110,10 +1110,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 far
             });
-            if let Some(i) = moved.then(|| row_at(pos.1)).flatten() {
-                if st(|s| std::mem::replace(&mut s.sel, i)) != i {
-                    start_anim(h);
-                }
+            if let Some(i) = moved.then(|| row_at(pos.1)).flatten()
+                && st(|s| std::mem::replace(&mut s.sel, i)) != i
+            {
+                start_anim(h);
             }
             0
         }
@@ -1173,12 +1173,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RESULTS => {
             let a = ANSWER.lock().unwrap().take();
             // drop answers to queries the user has typed past, or that arrive after the card closed
-            if let Some((seq, res)) = a {
-                if seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst)
-                    && st(|s| s.ta > 0.0 && s.rename.is_none())
-                {
-                    apply_results(h, res);
-                }
+            if let Some((seq, res)) = a
+                && seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+                && st(|s| s.ta > 0.0 && s.rename.is_none())
+            {
+                apply_results(h, res);
             }
             0
         }
@@ -1389,10 +1388,10 @@ unsafe fn begin_rename(h: HWND, p: &str) {
 
 unsafe fn end_rename(h: HWND, renamed_to: Option<String>) {
     st(|s| {
-        if let (Some(old), Some(new)) = (s.rename.take(), renamed_to) {
-            if let Some(r) = s.results.iter_mut().find(|r| **r == old) {
-                *r = new;
-            }
+        if let (Some(old), Some(new)) = (s.rename.take(), renamed_to)
+            && let Some(r) = s.results.iter_mut().find(|r| **r == old)
+        {
+            *r = new;
         }
         s.text = std::mem::take(&mut s.saved);
         s.all = false;
@@ -1409,11 +1408,11 @@ unsafe fn finish_rename(h: HWND) {
         return; // stay in rename mode so it can be fixed
     }
     let dst = format!("{dir}\\{new}");
-    if new != cur {
-        if let Err(e) = fs::rename(&old, &dst) {
-            ask_box(h, &format!("Cannot rename:\n{e}"), MB_OK | MB_ICONERROR);
-            return;
-        }
+    if new != cur
+        && let Err(e) = fs::rename(&old, &dst)
+    {
+        ask_box(h, &format!("Cannot rename:\n{e}"), MB_OK | MB_ICONERROR);
+        return;
     }
     end_rename(h, Some(dst));
 }
@@ -1517,6 +1516,7 @@ fn wipe(p: &std::path::Path, failed: &mut Vec<String>) {
     }
     if !link && m.permissions().readonly() {
         let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // Windows only
         perm.set_readonly(false);
         let _ = fs::set_permissions(p, perm);
     }
@@ -1528,8 +1528,8 @@ fn wipe(p: &std::path::Path, failed: &mut Vec<String>) {
 fn size_text(b: u64) -> String {
     let (v, u) = match b {
         0..1024 => return format!("{b} B"),
-        ..1_048_576 => (b as f64 / 1024.0, "KB"),
-        ..1_073_741_824 => (b as f64 / 1_048_576.0, "MB"),
+        1024..1_048_576 => (b as f64 / 1024.0, "KB"),
+        1_048_576..1_073_741_824 => (b as f64 / 1_048_576.0, "MB"),
         _ => (b as f64 / 1_073_741_824.0, "GB"),
     };
     format!("{v:.1} {u}")
@@ -1798,13 +1798,13 @@ unsafe fn purge_press(h: HWND, i: usize) {
 /// Closes the panel; a path that is gone also leaves the result list.
 unsafe fn close_purge(h: HWND) {
     st(|s| {
-        if let Some(Purge::Done { path, .. }) = &s.purge {
-            if fs::symlink_metadata(path).is_err() {
-                let p = path.clone();
-                s.results.retain(|r| *r != p);
-                s.sel = s.sel.min(s.results.len().saturating_sub(1));
-                s.top = s.top.min(s.sel);
-            }
+        if let Some(Purge::Done { path, .. }) = &s.purge
+            && fs::symlink_metadata(path).is_err()
+        {
+            let p = path.clone();
+            s.results.retain(|r| *r != p);
+            s.sel = s.sel.min(s.results.len().saturating_sub(1));
+            s.top = s.top.min(s.sel);
         }
     });
     set_purge(h, None);
@@ -2563,7 +2563,7 @@ fn main() {
                 Some("Debugger"),
             );
         if blocked {
-            std::thread::spawn(|| search_host_guard());
+            std::thread::spawn(search_host_guard);
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

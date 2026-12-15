@@ -345,7 +345,7 @@ fn mirrored(c: char) -> char {
 
 /// UAX #9 on one line of words (a picture or control is one neutral object). Words are reordered visually (rule L2 on word levels),
 /// words at an odd level get mirrored brackets (shaped scripts are mirrored by the shaper already); returns true for an RTL paragraph.
-fn bidi_reorder(line: &mut Vec<Placed>) -> bool {
+fn bidi_reorder(line: &mut [Placed]) -> bool {
     use unicode_bidi::{BidiInfo, Level};
     let (mut text, mut spans) = (String::new(), Vec::with_capacity(line.len()));
     for (i, p) in line.iter().enumerate() {
@@ -455,29 +455,31 @@ fn border_rects(rects: &mut Vec<Rect>, r: &Region, y_end: f32) -> f32 {
     let Some(top) = r.top else { return 0.0 };
     let [bt, br, bb, bl] = r.bw;
     let (w, h) = (r.x1 - r.x0, y_end - top);
-    if let (true, [Some(a), Some(b), Some(c), Some(d)]) = (r.radius > 0.0, r.borders) {
-        if a == b && b == c && c == d {
-            // one rounded ring instead of four straight sides
-            rects.push(Rect {
-                x: r.x0,
-                y: top - bt,
-                w,
-                h: h + bt + bb,
-                color: a.1,
-                r: r.radius,
-                ring: bt,
-                node: r.node,
-                z: 0,
-                a: 255,
-                grad: None,
-                pic: None,
-                st: f32::NAN,
-                lim: f32::NAN,
-                grp: 0,
-                scroll: f32::NAN,
-            });
-            return bb;
-        }
+    if let (true, [Some(a), Some(b), Some(c), Some(d)]) = (r.radius > 0.0, r.borders)
+        && a == b
+        && b == c
+        && c == d
+    {
+        // one rounded ring instead of four straight sides
+        rects.push(Rect {
+            x: r.x0,
+            y: top - bt,
+            w,
+            h: h + bt + bb,
+            color: a.1,
+            r: r.radius,
+            ring: bt,
+            node: r.node,
+            z: 0,
+            a: 255,
+            grad: None,
+            pic: None,
+            st: f32::NAN,
+            lim: f32::NAN,
+            grp: 0,
+            scroll: f32::NAN,
+        });
+        return bb;
     }
     let side = |rects: &mut Vec<Rect>, b: Option<(f32, u32)>, x: f32, y: f32, w: f32, h: f32| {
         if let Some((_, c)) = b {
@@ -960,12 +962,10 @@ fn block<'a>(items: &'a [Item], left0: f32, right0: f32, y0: f32, sc: f32, f: &m
                     };
                 let mut sp = if space && !line.is_empty() { f.width(" ", size) } else { 0.0 };
                 if !line.is_empty() && x + sp + w > cur_r {
-                    if soft_last {
-                        if let Some(l) = line.last_mut() {
-                            let hw = f.width("-", l.size);
-                            l.text.push('-');
-                            l.w += hw;
-                        }
+                    if soft_last && let Some(l) = line.last_mut() {
+                        let hw = f.width("-", l.size);
+                        l.text.push('-');
+                        l.w += hw;
                     }
                     flush!();
                     sp = 0.0;
@@ -2236,11 +2236,7 @@ mod tests {
             return;
         };
         assert!(r.iter().all(|q| q.a != 0) && !p.is_empty(), "a box that has a background needs no marker");
-        assert_eq!(
-            crate::browse::hit_node(&[], &r, 20.0, 25.0) != 0,
-            true,
-            "hit-testing finds the box in its empty padding"
-        );
+        assert!(crate::browse::hit_node(&[], &r, 20.0, 25.0) != 0, "hit-testing finds the box in its empty padding");
     }
 
     #[test]

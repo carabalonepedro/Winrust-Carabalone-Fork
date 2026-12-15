@@ -729,7 +729,12 @@ pub(crate) unsafe fn bar_settings() {
     GetMonitorInfoW(MonitorFromWindow(BAR.load(Relaxed) as HWND, MONITOR_DEFAULTTOPRIMARY), &mut mi);
     let a = mi.rcWork;
     let (ww, wh) = (sc(840).min(a.right - a.left), sc(600).min(a.bottom - a.top));
-    (SEC.set(0), FOCUS.set(None), IN_SIDE.set(true), SCROLL.set(0), ARMED.set(false), HOVER.set(None));
+    SEC.set(0);
+    FOCUS.set(None);
+    IN_SIDE.set(true);
+    SCROLL.set(0);
+    ARMED.set(false);
+    HOVER.set(None);
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
@@ -774,7 +779,10 @@ unsafe fn content_h(h: HWND) -> i32 {
 
 unsafe fn goto(h: HWND, s: usize) {
     if s != SEC.get() {
-        (SEC.set(s), FOCUS.set(None), SCROLL.set(0), ARMED.set(false));
+        SEC.set(s);
+        FOCUS.set(None);
+        SCROLL.set(0);
+        ARMED.set(false);
     }
     InvalidateRect(h, null(), 0);
 }
@@ -1171,11 +1179,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     goto(h, s);
                 }
                 Some(Hit::Row(i)) => {
-                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    IN_SIDE.set(false);
+                    FOCUS.set(Some(i));
                     activate(h, i, None);
                 }
                 Some(Hit::Chip(i, k)) => {
-                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    IN_SIDE.set(false);
+                    FOCUS.set(Some(i));
                     activate(h, i, Some(k));
                 }
                 None => {}

@@ -344,11 +344,11 @@ fn push_text(dom: &mut Dom, stack: &[usize], text: &str, doc: bool) {
     if doc && p == 0 && text.trim().is_empty() {
         return;
     }
-    if let Some(&l) = dom.nodes[p].kids.last() {
-        if dom.nodes[l].tag.is_empty() {
-            dom.nodes[l].text.push_str(text);
-            return;
-        }
+    if let Some(&l) = dom.nodes[p].kids.last()
+        && dom.nodes[l].tag.is_empty()
+    {
+        dom.nodes[l].text.push_str(text);
+        return;
     }
     dom.add(p, Node { text: text.into(), ..Default::default() });
 }
@@ -361,8 +361,8 @@ pub fn parse(html: &str, doc: bool) -> Dom {
     while i < html.len() {
         if html.as_bytes()[i] == b'<' {
             let rest = &html[i..];
-            if rest.starts_with("<!--") {
-                let end = rest[4..].find("-->").map(|e| 4 + e);
+            if let Some(inner) = rest.strip_prefix("<!--") {
+                let end = inner.find("-->").map(|e| 4 + e);
                 // kept for scripts (hydration looks for <!--[--> anchors); a document's root-level comments are dropped so node numbering stays that of <html>
                 if !(doc && stack.len() == 1) {
                     dom.add(
@@ -458,7 +458,7 @@ mod tests {
     fn stray_quote_after_a_value_does_not_swallow_the_next_tags() {
         let d = parse("<ul><li class=\"\" data-id=\"x\"\"><b>hi</b></li></ul>", true);
         let li = d.find("li").unwrap();
-        assert_eq!(d.attr(li, "data-id").as_deref(), Some("x"));
+        assert_eq!(d.attr(li, "data-id"), Some("x"));
         assert_eq!(d.text_content(d.find("b").unwrap()), "hi");
     }
 

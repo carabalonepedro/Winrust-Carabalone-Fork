@@ -407,17 +407,17 @@ pub fn has_own() -> bool {
 
 /// A second call while the first still waits is harmless.
 pub fn open(uri: &str) {
-    if let (Some(page), Some(exe)) = (own_page(uri), own_exe()) {
-        if Command::new(exe).arg(page).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok() {
-            return;
-        }
+    if let (Some(page), Some(exe)) = (own_page(uri), own_exe())
+        && Command::new(exe).arg(page).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok()
+    {
+        return;
     }
     // run() ends the desktop, so the desktop cannot run it itself: it died half way, with a black screen left (#412)
-    if has_desktop(std::process::id()) {
-        if let Ok(me) = std::env::current_exe() {
-            let _ = Command::new(me).args(["--settings", uri]).stdin(Stdio::null()).spawn();
-            return;
-        }
+    if has_desktop(std::process::id())
+        && let Ok(me) = std::env::current_exe()
+    {
+        let _ = Command::new(me).args(["--settings", uri]).stdin(Stdio::null()).spawn();
+        return;
     }
     let uri = uri.to_string();
     std::thread::spawn(move || run(&uri)); // shortcut: dies with the host process, which is long-lived (reshell, topbar)
