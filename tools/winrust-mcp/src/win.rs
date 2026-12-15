@@ -51,30 +51,47 @@ pub fn canonical(p: &Path) -> Option<PathBuf> {
 
 /// True when no link or junction on the way to `p` leads off the local drives, checked without following any of them.
 fn local_links(p: &Path, depth: u32) -> bool {
+    real(p, depth).is_some()
+}
+
+/// `p` with every link in it replaced by where it leads, checked on the way: None when a link leads off the local drives,
+/// cannot be read, or links go 16 deep. A relative target is resolved against where its link really is, so after a link
+/// the walk carries on from the link's target, never from the path as written.
+fn real(p: &Path, depth: u32) -> Option<PathBuf> {
+    use std::path::Component::{CurDir, ParentDir};
     if depth > 16 {
-        return false; // a loop, or too deep to be worth it
+        return None; // a loop, or too deep to be worth it
     }
+    let parts: Vec<_> = p.components().collect();
     let mut at = PathBuf::new();
-    for c in p.components() {
-        at.push(c);
+    for (i, c) in parts.iter().enumerate() {
+        match c {
+            CurDir => continue,
+            ParentDir => {
+                at = resolve(&at, Path::new(".."))?;
+                continue;
+            }
+            _ => at.push(c),
+        }
         let m = match fs::symlink_metadata(&at) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return true, // the rest does not exist: nothing more to follow
-            Err(_) => return false,                                       // cannot be looked at, so cannot be vouched for
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // the rest does not exist: nothing more to follow
+                parts[i + 1..].iter().for_each(|r| at.push(r));
+                return plain(&at).filter(|a| local_drive(a));
+            }
+            Err(_) => return None, // cannot be looked at, so cannot be vouched for
         };
         if !m.file_type().is_symlink() {
             continue;
         }
-        let Ok(target) = fs::read_link(&at) else { return false };
-        // a relative target stays where the link is; an absolute one must be a local drive path, and so must its own links
+        let target = fs::read_link(&at).ok()?;
         // Windows resolves a relative target's `..` against the link's folder, by name: so is it resolved here
-        let next = if target.is_absolute() || target.has_root() { resolve(Path::new(""), &target) } else { at.parent().and_then(|d| resolve(d, &target)) };
-        let Some(next) = next.and_then(|n| plain(&n)).filter(|n| local_drive(n)) else { return false };
-        if !local_links(&next, depth + 1) {
-            return false;
-        }
+        let next = if target.is_absolute() || target.has_root() { resolve(Path::new(""), &target) } else { resolve(at.parent()?, &target) };
+        let next = next.and_then(|n| plain(&n)).filter(|n| local_drive(n))?;
+        at = real(&next, depth + 1)?;
     }
-    true
+    Some(at)
 }
 
 /// `base` joined with `rel`, with `.` and `..` applied by name; None when `..` climbs above the root.
@@ -245,6 +262,22 @@ mod tests {
         assert_eq!(r(r"C:\a", r"..\..\x"), None, "above the root");
         // a `..` never turns a local path into a share
         assert_eq!(r("", r"\\srv\share\..\..\x"), None);
+    }
+
+    #[test]
+    fn dot_dot_after_a_link_is_taken_from_where_the_link_leads() {
+        let d = std::env::temp_dir().join(format!("wrmcp-chain-{}", std::process::id()));
+        fs::create_dir_all(d.join(r"deep\inner")).unwrap();
+        let mk = |link: &Path, to: &Path| {
+            let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(to).output().unwrap().status.success();
+            assert!(ok, "junction {link:?}");
+        };
+        // a -> deep\inner: a\.. is deep, not the folder a is written in
+        mk(&d.join("a"), &d.join(r"deep\inner"));
+        let got = real(&d.join("a").join("x"), 0).unwrap();
+        assert_eq!(got, d.join(r"deep\inner\x"));
+        let _ = std::process::Command::new("cmd").args(["/c", "rmdir"]).arg(d.join("a")).output();
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
