@@ -839,6 +839,18 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
                 let compressed = d.procs.iter().find(|p| p.name.eq_ignore_ascii_case("Memory Compression")).map_or(0, |p| p.mem);
                 let cached = if d.sample.mem_modified + d.sample.mem_standby > 0 { d.sample.mem_modified + d.sample.mem_standby } else { m.cache };
                 let mut facts: Vec<(String, String)> = vec![];
+                // why the list of programs never adds up to what is in use
+                let programs = d
+                    .procs
+                    .iter()
+                    .filter(|p| !winrust_common::usage::is_kernel(&p.name))
+                    .map(|p| p.mem)
+                    .sum::<u64>()
+                    .min(used);
+                if programs > 0 {
+                    facts.push((t!("Программы:", "Programs:", ja: "プログラム:", pt: "Programas:", zh: "程序：", es: "Programas:", de: "Programme:", fr: "Programmes :", tr: "Programlar:", tw: "程式：").into(), gb(programs)));
+                    facts.push((t!("Windows и драйверы:", "Windows and drivers:", ja: "Windows とドライバー:", pt: "Windows e drivers:", zh: "Windows 和驱动程序：", es: "Windows y controladores:", de: "Windows und Treiber:", fr: "Windows et pilotes :", tr: "Windows ve sürücüler:", tw: "Windows 與驅動程式：").into(), gb(used - programs)));
+                }
                 if !mh.dimms.is_empty() {
                     facts.push((t!("Скорость:", "Speed:", ja: "速度:", pt: "Velocidade:", zh: "速度：", es: "Velocidad:", de: "Geschwindigkeit:", fr: "Vitesse :", tr: "Hız:", tw: "速度：").into(), tf!("{} МТ/с", "{} MT/s", ja: "{} MT/秒", pt: "{} MT/s", zh: "{} MT/s", tr: "{} MT/sn", mh.speed())));
                     facts.push((t!("Использовано слотов:", "Slots used:", ja: "使用中のスロット:", pt: "Slots usados:", zh: "已用插槽：", es: "Ranuras usadas:", de: "Verwendete Steckplätze:", fr: "Emplacements utilisés :", tr: "Kullanılan yuvalar:", tw: "已使用插槽：").into(), tf!("{} из {}", "{} of {}", ja: "{} / {}", pt: "{} de {}", zh: "{} / {}", es: "{} de {}", de: "{} von {}", fr: "{} sur {}", tr: "{} / {}", tw: "{} / {}", mh.dimms.len(), mh.slots.max(mh.dimms.len() as u32))));

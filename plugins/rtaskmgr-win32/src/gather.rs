@@ -130,6 +130,8 @@ impl Worker {
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         self.nets.refresh(true);
         let cores = self.sys.cpus().len().max(1) as f32;
+        // sysinfo asks each process and gets nothing from protected ones (WSL's memory was missing from the list)
+        let own: HashMap<u32, u64> = winrust_common::usage::processes().into_iter().map(|u| (u.pid, u.mem)).collect();
         let (users, missing, ticks) = (&mut self.users, &mut self.missing, self.ticks);
         let procs: HashMap<u32, Raw> = self
             .sys
@@ -152,7 +154,7 @@ impl Worker {
                     exe,
                     cmd: p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "),
                     cpu: p.cpu_usage() / cores,
-                    mem: p.memory(),
+                    mem: own.get(&pid).copied().unwrap_or_else(|| p.memory()),
                     commit: p.virtual_memory(), // sysinfo reads PrivateUsage there on Windows
                     disk: d.read_bytes + d.written_bytes,
                     user: users

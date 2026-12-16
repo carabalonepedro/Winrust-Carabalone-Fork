@@ -20,7 +20,10 @@ pub(crate) enum Hit {
 pub(crate) const SIZE: (i32, i32) = (440, 608);
 const CENTER: (i32, i32) = (220, 188);
 const ROWS_Y: i32 = 316;
-const ROW: i32 = 40;
+/// The memory tab has one more: what belongs to no program.
+fn row_h() -> i32 {
+    if TAB.get() == 0 { 34 } else { 40 }
+}
 
 thread_local! {
     static TAB: Cell<u8> = const { Cell::new(0) };
@@ -28,7 +31,7 @@ thread_local! {
     static SINCE: Cell<u64> = const { Cell::new(0) }; // this tab has been up since: the ring fills from here
     static PINNED: Cell<u64> = const { Cell::new(0) };
     static SHOWN: Cell<(Option<u8>, u64)> = const { Cell::new((None, 0)) }; // what the middle says and since when
-    static ENDS: RefCell<[motion::Slide; 5]> = const { RefCell::new([motion::Slide::NEW; 5]) };
+    static ENDS: RefCell<[motion::Slide; 6]> = const { RefCell::new([motion::Slide::NEW; 6]) };
     static MARK: Cell<(motion::Slide, motion::Slide)> = const { Cell::new((motion::Slide::NEW, motion::Slide::NEW)) }; // the picked tab's x and width
 }
 
@@ -46,6 +49,9 @@ struct Prog {
 #[derive(Default, Clone)]
 struct Snap {
     mem: Vec<Prog>,
+    programs: f64,             // every program together
+    next: Option<(u32, Prog)>, // how many programs the list leaves out, and the largest of them
+    kernel: f64,               // Windows' own tables (the two pools)
     total: f64,
     used: f64,
     cpu: Vec<Prog>,
@@ -85,57 +91,25 @@ fn pick(prev: &[Prog], mut all: Vec<Prog>, held: bool) -> Vec<Prog> {
     all
 }
 
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtQuerySystemInformation(class: i32, buf: *mut u8, len: u32, ret: *mut u32) -> i32;
+/// How many of `all` the list does not show, and the largest of those.
+fn left_out(all: Vec<Prog>, shown: &[Prog]) -> Option<(u32, Prog)> {
+    let rest: Vec<Prog> = all.into_iter().filter(|a| !shown.iter().any(|s| s.name == a.name)).collect();
+    let n = rest.len() as u32;
+    rest.into_iter().max_by(|a, b| a.val.total_cmp(&b.val)).map(|p| (n, p))
 }
 
-struct Raw {
-    pid: u32,
-    exe: String,
-    mem: u64,
-    time: u64, // processor time so far, 100 ns
+/// The memory tab's slices after the programs of the list: the other programs, and what no program holds.
+fn remainder(used: f64, programs: f64, listed: f64) -> [f64; 2] {
+    [(programs.min(used) - listed).max(0.0), (used - programs.max(listed)).max(0.0)]
 }
 
-/// Every process with its own memory and processor time, in one call.
-fn processes() -> Vec<Raw> {
-    let mut buf: Vec<u64> = vec![0; 64 * 1024];
-    let mut ok = false;
-    for _ in 0..4 {
-        let mut need = 0u32;
-        // 5: SystemProcessInformation
-        let st = unsafe { NtQuerySystemInformation(5, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need) };
-        ok = st == 0;
-        if st != 0xC000_0004u32 as i32 {
-            break;
-        } // anything but "the buffer is too small"
-        buf = vec![0; need as usize / 8 + 16 * 1024];
-    }
-    if !ok {
-        return Vec::new();
-    }
-    let base = buf.as_ptr().cast::<u8>();
-    let (mut at, mut out) = (0usize, Vec::with_capacity(400));
+fn kernel_pools() -> f64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     unsafe {
-        loop {
-            let p = base.add(at);
-            let long = |o: usize| p.add(o).cast::<u64>().read_unaligned();
-            let len = p.add(56).cast::<u16>().read_unaligned() as usize / 2;
-            let name = long(64) as *const u16;
-            let exe = if name.is_null() {
-                String::new()
-            } else {
-                String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
-            };
-            out.push(Raw { pid: long(80) as u32, exe, mem: long(8), time: long(40) + long(48) });
-            let next = p.cast::<u32>().read_unaligned() as usize;
-            if next == 0 || at + next + 256 > buf.len() * 8 {
-                break;
-            }
-            at += next;
-        }
+        let mut p: PERFORMANCE_INFORMATION = zeroed();
+        p.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        if GetPerformanceInfo(&mut p, p.cb) == 0 { 0.0 } else { (p.KernelTotal * p.PageSize) as f64 }
     }
-    out
 }
 
 /// What a person calls this program: the name in its file, else the file's own without ".exe".
@@ -224,7 +198,7 @@ fn reader(run: u32) {
     let mut at = std::time::Instant::now();
     let mut round = 0;
     while RUN.load(Relaxed) == run {
-        let list = processes();
+        let list = winrust_common::usage::processes();
         let dt = at.elapsed().as_secs_f64().max(0.001) * 1e7 * cores;
         at = std::time::Instant::now();
         let mut by: HashMap<String, (Prog, Prog)> = HashMap::new();
@@ -241,7 +215,9 @@ fn reader(run: u32) {
         }
         let first = was.is_empty();
         was = list.iter().map(|p| (p.pid, p.time)).collect();
-        let (mem, mut cpu): (Vec<Prog>, Vec<Prog>) = by.into_values().unzip();
+        let (mut mem, mut cpu): (Vec<Prog>, Vec<Prog>) = by.into_values().unzip();
+        mem.retain(|p| p.name != "Windows"); // it has a slice of its own, with the memory no process holds
+        let programs = mem.iter().map(|p| p.val).sum();
         if !first {
             // a program that works in bursts must not jump in and out of the list
             smooth.retain(|k, _| cpu.iter().any(|c| c.name == *k));
@@ -261,11 +237,15 @@ fn reader(run: u32) {
             let mut g = SNAP.lock().unwrap();
             let held = HELD.load(Relaxed);
             let old = g.take().unwrap_or_default();
+            let mem_list = pick(&old.mem, mem.clone(), held);
             *g = Some(Snap {
+                programs,
+                next: left_out(mem, &mem_list),
+                kernel: kernel_pools(),
                 total: m.ullTotalPhys as f64,
                 used: (m.ullTotalPhys - m.ullAvailPhys) as f64,
                 busy: if first { 0.0 } else { cpu.iter().map(|c| c.val).sum::<f64>().min(1.0) },
-                mem: pick(&old.mem, mem, held),
+                mem: mem_list,
                 cpu: if first { Vec::new() } else { pick(&old.cpu, cpu, held) },
                 cpu_ready: !first,
             });
@@ -295,7 +275,7 @@ fn fresh() {
     PIN.set(None);
     SHOWN.set((None, 0));
     SINCE.set(motion::now());
-    ENDS.set([motion::Slide::NEW; 5]);
+    ENDS.set([motion::Slide::NEW; 6]);
     motion::forget(|k| (700_000..700_200).contains(&k));
 }
 
@@ -420,7 +400,8 @@ pub(crate) fn rects() -> Vec<(RECT, Hit)> {
     let mut v: Vec<(RECT, Hit)> =
         tabs().iter().enumerate().map(|(i, &(_, x, w))| (r(x, 20, x + w, 52), Hit::Tab(i as u8))).collect();
     v.extend(
-        (0..parts() as i32).map(|i| (r(12, ROWS_Y + ROW * i, 428, ROWS_Y + ROW * (i + 1) - 2), Hit::Part(i as u8))),
+        (0..parts() as i32)
+            .map(|i| (r(12, ROWS_Y + row_h() * i, 428, ROWS_Y + row_h() * (i + 1) - 2), Hit::Part(i as u8))),
     );
     if TAB.get() != 2 {
         v.push((button(), Hit::Open));
@@ -437,7 +418,12 @@ fn shares() -> Vec<f64> {
         return vec![];
     }
     let mut v: Vec<f64> = list.iter().map(|p| p.val / whole).collect();
-    v.push((used / whole - v.iter().sum::<f64>()).max(0.0));
+    let listed: f64 = v.iter().sum();
+    if TAB.get() == 0 {
+        v.extend(remainder(used, s.programs, listed * whole).map(|b| b / whole));
+    } else {
+        v.push((used / whole - listed).max(0.0));
+    }
     v
 }
 
@@ -657,19 +643,25 @@ unsafe fn middle(dc: HDC, hot: Option<u8>, big: &str, small: &str) {
 
 /// A legend row: the colour, the name, a value and its share.
 unsafe fn row(dc: HDC, i: usize, hot: bool, color: u32, name: &str, value: &str, share: &str) {
-    let (p, y) = (pal(), ROWS_Y + ROW * i as i32);
+    let (p, y) = (pal(), ROWS_Y + row_h() * i as i32);
     let h = motion::hover(700_120 + i as i32, hot);
-    let rc = r(12, y, 428, y + ROW - 2);
+    let rc = r(12, y, 428, y + row_h() - 2);
     if h > 0.0 {
         fill(dc, rc, mix(p.bg, p.hover, h), sc(12));
     }
     fill(dc, r(24, y + 13, 36, y + 25), color, sc(6));
     SelectObject(dc, fnt(15, 600, false));
-    text(dc, name, r(48, y, if value.is_empty() { 350 } else { 270 }, y + ROW - 2), p.text, DT_LEFT | DT_END_ELLIPSIS);
+    text(
+        dc,
+        name,
+        r(48, y, if value.is_empty() { 350 } else { 270 }, y + row_h() - 2),
+        p.text,
+        DT_LEFT | DT_END_ELLIPSIS,
+    );
     SelectObject(dc, fnt(14, 400, false));
     let c = mix(p.dim, p.text, h);
-    text(dc, value, r(216, y, 356, y + ROW - 2), c, DT_RIGHT);
-    text(dc, share, r(360, y, 416, y + ROW - 2), c, DT_RIGHT);
+    text(dc, value, r(216, y, 356, y + row_h() - 2), c, DT_RIGHT);
+    text(dc, share, r(360, y, 416, y + row_h() - 2), c, DT_RIGHT);
 }
 
 unsafe fn programs_tab(
@@ -688,13 +680,15 @@ unsafe fn programs_tab(
     let list = if mem { &snap.mem } else { &snap.cpu };
     let sh = shares();
     let other = mix(p.dim, p.bg, 0.25);
-    let color = |i: usize| list.get(i).map_or(other, |x| t.chart[x.slot]);
+    let windows = mix(p.dim, p.bg, 0.55);
+    let last = |i: usize| mem && i == list.len() + 1;
+    let color = |i: usize| list.get(i).map_or(if last(i) { windows } else { other }, |x| t.chart[x.slot]);
     arc(g, c, 97.0 * s, 26.0 * s, 0.0, 1.0, t.track);
     let (mut at, mut to) = (0.0f32, 0.0f32);
     let gap = 2.0 / 97.0 / std::f32::consts::TAU;
     for (i, v) in sh.iter().enumerate() {
         to += *v as f32;
-        let end = ENDS.with_borrow_mut(|e| e[i.min(4)].to(to, motion::LONG)) * grow;
+        let end = ENDS.with_borrow_mut(|e| e[i.min(5)].to(to, motion::LONG)) * grow;
         let l = motion::level(700_000 + i as i32, hot == Some(i as u8));
         let col = mix(color(i), p.bg, 0.55 * quiet * (1.0 - l));
         if end - at > gap {
@@ -706,10 +700,14 @@ unsafe fn programs_tab(
     // rows
     let whole = if mem { snap.total } else { 1.0 };
     let name = |i: usize| {
-        list.get(i)
-            .map_or(t!("Остальное", "Others", pt: "Outros", es: "Otros", de: "Andere", fr: "Autres"), |x| {
-                x.name.as_str()
-            })
+        let rest = if last(i) {
+            t!("Windows и драйверы", "Windows and drivers", pt: "Windows e drivers", es: "Windows y controladores", de: "Windows und Treiber", fr: "Windows et pilotes")
+        } else if mem {
+            t!("Остальные программы", "Other programs", pt: "Outros programas", es: "Otros programas", de: "Andere Programme", fr: "Autres programmes")
+        } else {
+            t!("Остальное", "Others", pt: "Outros", es: "Otros", de: "Andere", fr: "Autres")
+        };
+        list.get(i).map_or(rest, |x| x.name.as_str())
     };
     for (i, v) in sh.iter().enumerate() {
         row(
@@ -752,6 +750,14 @@ unsafe fn programs_tab(
             Some(x) => {
                 let (n, top) = (x.n, if mem { size(x.top) } else { percent(x.top) });
                 tf!("Процессов: {n}. Самый большой: {top}.", "{n} processes. The largest uses {top}.", pt: "{n} processos. O maior usa {top}.", es: "{n} procesos. El mayor usa {top}.", de: "{n} Prozesse. Der größte braucht {top}.", fr: "{n} processus. Le plus gros utilise {top}.")
+            }
+            None if last(i) => {
+                let k = size(snap.kernel);
+                tf!("Ядро: {k}. Остальное: драйверы, видео и общий код.", "Kernel: {k}. The rest: drivers, video and shared code.", pt: "Núcleo: {k}. O resto é driver, vídeo e código dividido.", es: "Núcleo: {k}. El resto: controladores, vídeo y código común.", de: "Kernel: {k}. Der Rest: Treiber, Grafik, geteilter Code.", fr: "Noyau : {k}. Le reste : pilotes, vidéo, code partagé.")
+            }
+            None if mem && snap.next.is_some() => {
+                let (n, name, val) = snap.next.as_ref().map(|(n, p)| (*n, p.name.as_str(), size(p.val))).unwrap();
+                tf!("Программ: {n}. Крупнейшая: {name}, {val}.", "{n} programs. The largest: {name}, {val}.", pt: "{n} programas. O maior: {name}, {val}.", es: "{n} programas. El mayor: {name}, {val}.", de: "{n} Programme. Das größte: {name}, {val}.", fr: "{n} programmes. Le plus gros : {name}, {val}.")
             }
             None => t!("Все остальные программы и сама Windows.", "Every other program and Windows itself.", pt: "Os outros programas e o próprio Windows.", es: "Los demás programas y Windows.", de: "Alle anderen Programme und Windows selbst.", fr: "Les autres programmes et Windows.").to_string(),
         },
@@ -940,6 +946,16 @@ mod tests {
     }
 
     #[test]
+    fn memory_slices_add_up_to_what_is_in_use() {
+        // 10 in use: the list shows 4 of the programs' 7, 3 belong to no program
+        assert_eq!(remainder(10.0, 7.0, 4.0), [3.0, 3.0]);
+        // the counters are read one after the other: the programs may come out above the total
+        assert_eq!(remainder(10.0, 11.0, 4.0), [6.0, 0.0]);
+        assert_eq!(left_out(vec![p("a", 4.0), p("b", 1.0), p("c", 2.0)], &[p("a", 4.0)]), Some((2, p("c", 2.0))));
+        assert_eq!(left_out(vec![p("a", 4.0)], &[p("a", 4.0)]), None);
+    }
+
+    #[test]
     fn a_program_keeps_its_colour() {
         let a = pick(&[], vec![p("a", 4.0), p("b", 3.0), p("c", 2.0), p("d", 1.0), p("e", 0.5)], false);
         assert_eq!(
@@ -978,7 +994,7 @@ mod tests {
 
     #[test]
     fn windows_lists_the_processes() {
-        let l = processes();
+        let l = winrust_common::usage::processes();
         let me = l.iter().find(|p| p.pid == std::process::id()).expect("this test is a process");
         assert!(l.len() > 10 && me.mem > 100_000 && !me.exe.is_empty());
     }

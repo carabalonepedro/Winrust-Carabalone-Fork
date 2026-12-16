@@ -12,7 +12,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - **Configurações:** a janela da barra virou a página Barra.
 - **Ao instalar:** o visual muda para automático (Zinco no modo claro, Brasa no escuro). O atual fica guardado como o modelo "Antes do novo visual".
 - **Testado em área invisível:** fotos das telas e cliques nos painéis. **Falta ver na tela:** a barra inteira funcionando, 125 % e 150 %, encaixar e maximizar janelas, instalar de verdade, a página Barra mudando a barra, e o mapa do disco numa unidade real.
-- **Não feito do desenho:** o menu Iniciar largo (664 px) só ganhou as cores e formas novas; arrastar ícones da bandeja continua como era; o painel de notificações usa um ícone genérico em vez do ícone de cada programa.
+- **Não feito do desenho:** o painel de notificações usa um ícone genérico em vez do ícone de cada programa.
 
 ### Correções depois de instalar no notebook (fork.5)
 - **Lentidão:** cada palavra e cada caixa arredondada abria o motor de desenho do zero. Agora ficam guardadas como imagem (`draw_text` e `round_box` em `common/src/text.rs`), para todos os programas. Medido no PC de mesa, por quadro: trilho do Explorador de 43 para 2 ms, Gerenciador de 80 para 10 ms, Configurações de 35 para 9 ms.
@@ -25,6 +25,16 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Depois da fork.6:** no notebook a tarefa da Busca passou a ser criada, mas o Windows recusou ligá-la ("Parâmetro incorreto"). Agora há três jeitos de ligar e, se todos falharem, a Busca roda direto até o próximo reinício e o motivo vai para o `install.log`. Ver se ela volta depois de reiniciar.
 - **Depois da fork.7:** a causa do erro da Busca era a Busca antiga, que continuava rodando como sistema e ocupava o lugar da nova (confirmado no notebook, onde a Busca já funciona). O instalador agora remove as tarefas antigas e encerra essa Busca antes de instalar. Falta ver uma atualização por cima com ela rodando.
 - **Falta ver no notebook:** tudo acima. O ponteiro que pisca parado não teve causa encontrada no código do WinRust.
+
+### Depois da fork.8
+- **Iniciar:** desenho novo de 664 px, com Fixados, Recomendados, Configurações e um botão de energia (`fly.rs`). O botão direito num app abre um menu no próprio painel (`pop.rs`): abrir, administrador, fixar, local do arquivo e desinstalar. Desinstalar mostra o nome do programa encontrado e só segue depois da confirmação (`common/src/uninstall.rs`). O desinstalador nunca herda o modo administrador da barra: quando precisa, ele pede.
+- **Ícone do WhatsApp:** fixado pela janela, ele guardava um caminho interno da loja, sem ícone e que muda a cada atualização. Esses fixados viram o app da loja sozinhos.
+- **Pesquisa:** pastas do Windows, caches, arquivos de compilação e peças internas de programas só aparecem quando não há outro resultado (`is_junk` em `common/src/search.rs`). O Iniciar também acha arquivos e páginas das Configurações.
+- **Setinha:** o clique vai para o programa quando o botão é solto, não antes (causa provável do botão direito que falhava, pela leitura do código). Ícones podem ser arrastados para dentro e para fora (`traydrag.rs`).
+- **Prévia das janelas:** cores do visual em uso, no lugar do fundo preto.
+- **Memória:** "Outros" virou "Outros programas" e "Windows e drivers" (`usage.rs`); o Gerenciador mostra a mesma conta na página Memória. Ele também lia como zero a memória de processos protegidos, como a do Linux (WSL); agora lê pela mesma fonte da barra (`common/src/usage.rs`).
+- **Busca:** os programas só aceitam a Busca criada pelo sistema ou por administrador, e só administrador muda a tarefa dela.
+- **Falta ver na tela:** arrastar ícones da setinha, desinstalar um programa de verdade e a atualização da Busca por cima da fork.8.
 
 ### Correções da revisão de segurança (fork.3 e fork.4)
 - **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). As Configurações também conferem que a janela é a da barra instalada antes de falar com ela (`window` em `plugins/rust-settings/src/barra.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).

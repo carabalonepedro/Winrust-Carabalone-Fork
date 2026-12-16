@@ -162,7 +162,7 @@ enum Cmd {
     Vpn(ext::Vpn),
     CleanTemp,
     EmptyBin,
-    Uninstall(String),
+    Uninstall(ext::App),
     BtPair(String),
     BtUnpair(String),
     BtScan,
@@ -850,9 +850,7 @@ fn apps_rows(list: &[ext::App]) -> Vec<Row> {
     if by_date {
         list.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
     }
-    rows.extend(
-        list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone()))),
-    );
+    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.clone()))));
     rows
 }
 

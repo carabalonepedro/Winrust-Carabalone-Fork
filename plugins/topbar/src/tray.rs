@@ -68,6 +68,8 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                 DestroyIcon(t.remove(i).icon);
             }
             (4, Some(i)) => t[i].ver = u(808),
+            // an icon registered by GUID whose version came without one: as version 0 it would never hear WM_CONTEXTMENU
+            (4, None) => t.iter_mut().filter(|x| x.hwnd == h && x.uid == uid).for_each(|x| x.ver = u(808)),
             (0 | 1, _) => {
                 let i = match pos {
                     Some(i) => i,
@@ -180,10 +182,7 @@ unsafe fn drawn_icon_bounds(index: usize) -> Option<RECT> {
     let fly = TRAYFLY.get();
     let overflow = if slot.is_none() && IsWindowVisible(fly) != 0 {
         let icons = over_idx();
-        icons
-            .iter()
-            .position(|&i| i == index)
-            .and_then(|i| screen_bounds(fly, overflow_icon_bounds(i, icons.len().min(6))))
+        icons.iter().position(|&i| i == index).and_then(|i| screen_bounds(fly, overflow_icon_bounds(i, FCOLS)))
     } else {
         None
     };
@@ -304,19 +303,20 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     if double {
         LAST_CLICK.set((0, 0, 0)); // a third click starts a new pair
     }
-    match (left, ver >= 4) {
-        (true, v4) => {
+    // (version 3 hears them too, in the old message format)
+    match (left, ver >= 3) {
+        (true, new) => {
             [WM_LBUTTONDOWN, WM_LBUTTONUP].into_iter().for_each(post);
-            if v4 {
+            if new {
                 post(0x400);
             } // NIN_SELECT
             if double {
                 post(WM_LBUTTONDBLCLK);
             }
         }
-        (false, v4) => {
+        (false, new) => {
             [WM_RBUTTONDOWN, WM_RBUTTONUP].into_iter().for_each(post);
-            if v4 {
+            if new {
                 post(WM_CONTEXTMENU);
             }
         }
@@ -384,6 +384,26 @@ pub(crate) fn toggle_shown(key: &str) {
         .with_borrow(|s| s.clone())
         .unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()));
     flip_shown(&mut cur, key);
+    save_shown(cur);
+}
+
+/// Keeps the icon on the bar, or sends it behind the arrow. With "every icon on the bar" on, sending one away ends that
+/// choice and the others stay where they are.
+pub(crate) fn set_shown(key: &str, on: bool) {
+    let mut cur: Vec<String> = SHOWN.with_borrow(|s| s.clone()).unwrap_or_default();
+    if i18n::style::tray_all() && !on {
+        cur = TAPPS.with_borrow(|t| t.iter().map(|x| x.key.clone()).collect());
+        cur.dedup();
+        i18n::style::set_tray_all(false);
+    }
+    cur.retain(|k| k != key);
+    if on {
+        cur.push(key.to_string());
+    }
+    save_shown(cur);
+}
+
+fn save_shown(cur: Vec<String>) {
     let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
     SHOWN.set(Some(cur));
 }

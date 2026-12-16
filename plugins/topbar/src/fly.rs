@@ -1,7 +1,9 @@
 // Own flyouts instead of the stock Windows ones: Start (search + all apps + power), Wi-Fi, volume, battery
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 use super::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+#[path = "pop.rs"]
+mod pop; // Start's own menu
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{
     Condvar, Mutex, OnceLock,
     atomic::{
@@ -51,7 +53,8 @@ enum Act {
     NoteAll, // the panel with all of them
     Ntf(crate::notes::Hit),
     App(usize),    // index into the filtered list
-    Power(u8),     // 0 lock, 1 sleep, 2 restart, 3 shut down
+    Power,         // Start's power button: opens the menu with lock, sleep, restart, shut down
+    Pop(u8),       // a row of Start's own menu (pop.rs)
     Media(u8),     // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,      // the on-screen keyboard button in the Start search field
     Store,         // the mod store banner, at the top of Start's app list
@@ -138,8 +141,19 @@ struct AppEntry {
     path_str: String,
     is_store: bool,
     is_group: bool,
-    loose: bool,
+    loose: bool, // came with the typed text and goes with it
+    kind: What,
 }
+
+/// What a row of Start is; the search shows them in this order when the names match equally well.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum What {
+    App,
+    Setting, // a page of Settings
+    Exe,     // a program without a shortcut
+    File,
+}
+const STORE: &str = r"shell:AppsFolder\";
 
 impl AppEntry {
     fn new(name: String, path: Vec<u16>, loose: bool) -> Self {
@@ -148,7 +162,16 @@ impl AppEntry {
         let path_str = wstr(&path);
         let is_store = path_str.starts_with("shell:");
         let is_group = path_str.starts_with(GROUP);
-        Self { name, lower, initials, path, path_str, is_store, is_group, loose }
+        let kind = if path_str.starts_with("ms-settings:") {
+            What::Setting
+        } else if !loose {
+            What::App
+        } else if path_str.to_lowercase().ends_with(".exe") {
+            What::Exe
+        } else {
+            What::File
+        };
+        Self { name, lower, initials, path, path_str, is_store, is_group, loose, kind }
     }
 }
 
@@ -166,6 +189,7 @@ static READ_TARGET: AtomicIsize = AtomicIsize::new(0);
 const ROWS: usize = 10;
 const WM_APP_ICON: u32 = WM_APP + 20;
 const WM_APP_APPS: u32 = WM_APP + 21;
+const WM_APP_FOUND: u32 = WM_APP + 22; // pop.rs knows what uninstalls the app
 const ICON_CACHE_CAP: usize = 256;
 
 struct IconQueue {
@@ -232,12 +256,13 @@ pub unsafe fn clear_icons() {
 // Start with nothing typed is a hub, as Windows 11's: the pinned apps in a grid, then Recommended (the files opened
 // lately), and "All apps ›" for the list of every app. Typing searches, in the list, as before.
 const PIN_COLS: usize = 6;
-const PIN_ROWS: usize = 2;
-const PIN_W: i32 = 84;
-const PIN_H: i32 = 80;
-const PIN_Y: i32 = 100;
-const REC_Y: i32 = 304;
-const REC_H: i32 = 52;
+const PIN_H: i32 = 92;
+const PIN_Y: i32 = 138;
+const PIN_TILE: i32 = 48; // the square an app's icon lies on
+const REC_H: i32 = 56;
+const REC_MAX: usize = 8;
+const START_W: i32 = 664;
+const SIDE: i32 = 26; // Start's side margin
 
 /// The hub: Start open with nothing typed and not switched to All apps.
 fn hub() -> bool {
@@ -251,34 +276,41 @@ fn pin_count() -> usize {
 }
 /// The page shown: the last one when the one it was on is gone (its apps were unpinned).
 fn pin_page() -> usize {
-    PIN_PAGE.get().min(pin_count().div_ceil(PIN_COLS * PIN_ROWS).saturating_sub(1))
+    PIN_PAGE.get().min(pin_count().div_ceil(PIN_COLS * pin_max()).saturating_sub(1))
 }
-/// Rows of Recommended (two files each) that fit above the power buttons.
+/// Rows of pinned apps on a page: two above Recommended, all that fit when there is nothing to recommend.
+fn pin_max() -> usize {
+    let fit = ((start_h() - START_FOOT - PIN_Y) / PIN_H).clamp(1, 4) as usize;
+    if RECENT_N.load(Relaxed) == 0 { fit } else { 2 }
+}
+/// Rows the pinned apps take on the hub: one when they fit in it, and Recommended moves up.
+fn pin_rows() -> usize {
+    pin_count().div_ceil(PIN_COLS).clamp(1, pin_max())
+}
+/// Top of Recommended's files; its title is right above.
+fn rec_y() -> i32 {
+    PIN_Y + pin_rows() as i32 * PIN_H + 44
+}
+/// Rows of Recommended (two files each) that fit above the bottom line.
 fn rec_rows() -> usize {
-    ((start_h() - START_FOOT - REC_Y) / REC_H).clamp(0, 3) as usize
+    ((start_h() - START_FOOT - rec_y()) / REC_H).clamp(0, REC_MAX as i32 / 2) as usize
 }
 /// The mod store banner: over the search results and the list of every app, not on the hub.
 fn store_y() -> Option<i32> {
-    if crate::opt(crate::Opt::NoStore) != 0 || hub() {
-        None
-    } else if all_apps() {
-        Some(100)
-    } else {
-        Some(66)
-    }
+    let shown = crate::opt(crate::Opt::NoStore) == 0 && !hub();
+    shown.then(|| if all_apps() { 134 } else { 88 })
 }
 /// The app list starts under the store banner, or in its place (#352); All apps has its title row above both.
 fn list_y() -> i32 {
-    let title = if all_apps() { 34 } else { 0 };
-    title + if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 }
+    store_y().map_or(if all_apps() { 134 } else { 88 }, |y| y + 62)
 }
-/// Start's height below its app list: the gap and the power buttons.
-const START_FOOT: i32 = 112;
-/// Start's height in logical px: 640, less when that does not fit next to the bar. On 1600x1200 at 175 % (or a bigger
+/// Start's height below its lists: the line with Settings and the power button.
+const START_FOOT: i32 = 70;
+/// Start's height in logical px: 604, less when that does not fit next to the bar. On 1600x1200 at 175 % (or a bigger
 /// scale) the panel began above the top of the screen and the search field was gone (#474). Never under three rows.
 fn start_h() -> i32 {
     let room = (unsafe { pop_room() } as f32 / SCALE.get()) as i32;
-    room.clamp(162 + 40 * 3 + START_FOOT, 640)
+    room.clamp(196 + 40 * 3 + START_FOOT, 604)
 }
 /// App rows that fit in Start.
 fn start_rows() -> usize {
@@ -322,7 +354,6 @@ thread_local! {
     static USE_X: Cell<i32> = const { Cell::new(0) }; // the gauge the usage panel stands over
     static CAL_T: Cell<(u64, i32)> = const { Cell::new((0, 0)) }; // the month changed then, 1 forward, -1 back
     static VOL_AT: Cell<[motion::Slide; 2]> = const { Cell::new([motion::Slide::NEW; 2]) }; // where the two slider knobs are drawn
-    static CONFIRM: Cell<i32> = const { Cell::new(-1) };
     static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
     static FIN_TOP: Cell<bool> = const { Cell::new(false) }; // fixed top rather than fixed bottom on resize
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
@@ -567,6 +598,7 @@ pub fn load_apps() {
     ] {
         v.push(AppEntry::new(name.to_string(), wide(&format!(r"{sys}\System32\{file}")), false));
     }
+    v.extend(settings_pages().into_iter().map(|(name, uri)| AppEntry::new(name.into(), wide(uri), false)));
     // with wintools installed, list its programs instead of the ones it replaces
     if std::env::var_os("ProgramFiles").is_some_and(|p| PathBuf::from(p).join(r"wintools\wintools.exe").is_file()) {
         v.retain(|a| !replaced_by_wintools(&a.path_str));
@@ -581,6 +613,13 @@ pub fn load_apps() {
         AppEntry::new(g, id, false)
     }));
     v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
+    *TARGETS.lock().unwrap() = v
+        .iter()
+        .filter(|a| a.path_str.to_lowercase().ends_with(".lnk"))
+        .map(|a| unsafe { crate::lnk_target(&a.path) })
+        .filter(|t| !t.is_empty())
+        .collect();
+    store_pins(&v);
     // Pre-warm icons for the first visible rows so opening Start shows icons immediately with zero UI stutter.
     let px = ICON_PX_ATOM.load(Relaxed).max(16);
     let warm: Vec<Vec<u16>> = {
@@ -601,6 +640,92 @@ pub fn load_apps() {
     let hw = START_HW.load(Relaxed);
     if hw != 0 {
         unsafe { PostMessageW(hw as HWND, WM_APP_APPS, 0, 0) };
+    }
+}
+
+static TARGETS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new()); // the exes of the Start menu's shortcuts, lower-case
+
+/// The pages of Settings that people look for by name.
+fn settings_pages() -> [(&'static str, &'static str); 14] {
+    [
+        (
+            t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela e resolução", zh: "屏幕", es: "Pantalla", de: "Anzeige", fr: "Affichage", tr: "Ekran", tw: "顯示器"),
+            "ms-settings:display",
+        ),
+        (
+            t!("Звук", "Sound", ja: "サウンド", pt: "Som", zh: "声音", es: "Sonido", de: "Sound", fr: "Son", tr: "Ses", tw: "音效"),
+            "ms-settings:sound",
+        ),
+        (
+            t!("Bluetooth и устройства", "Bluetooth and devices", ja: "Bluetooth とデバイス", pt: "Bluetooth e dispositivos", zh: "蓝牙和设备", es: "Bluetooth y dispositivos", de: "Bluetooth und Geräte", fr: "Bluetooth et appareils", tr: "Bluetooth ve cihazlar", tw: "藍牙與裝置"),
+            "ms-settings:bluetooth",
+        ),
+        (
+            t!("Сеть и интернет", "Network and internet", ja: "ネットワークとインターネット", pt: "Rede e internet", zh: "网络和 Internet", es: "Red e Internet", de: "Netzwerk und Internet", fr: "Réseau et Internet", tr: "Ağ ve internet", tw: "網路和網際網路"),
+            "ms-settings:network-status",
+        ),
+        (
+            t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化", es: "Personalización", de: "Personalisierung", fr: "Personnalisation", tr: "Kişiselleştirme", tw: "個人化"),
+            "ms-settings:themes",
+        ),
+        (
+            t!("Установленные приложения", "Installed apps", ja: "インストールされているアプリ", pt: "Programas instalados", zh: "安装的应用", es: "Aplicaciones instaladas", de: "Installierte Apps", fr: "Applications installées", tr: "Yüklü uygulamalar", tw: "已安裝的應用程式"),
+            "ms-settings:appsfeatures",
+        ),
+        (t!("Центр обновления Windows", "Windows Update", zh: "Windows 更新"), "ms-settings:windowsupdate"),
+        (
+            t!("Питание и спящий режим", "Power and sleep", ja: "電源とスリープ", pt: "Energia e suspensão", zh: "电源和睡眠", es: "Energía y suspensión", de: "Energie und Standby", fr: "Alimentation et veille", tr: "Güç ve uyku", tw: "電源與睡眠"),
+            "ms-settings:powersleep",
+        ),
+        (
+            t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", tr: "Bildirimler", tw: "通知"),
+            "ms-settings:notifications",
+        ),
+        (
+            t!("Память устройства", "Storage", ja: "ストレージ", pt: "Armazenamento", zh: "存储", es: "Almacenamiento", de: "Speicher", fr: "Stockage", tr: "Depolama", tw: "儲存空間"),
+            "ms-settings:storagesense",
+        ),
+        (
+            t!("Дата и время", "Date and time", ja: "日付と時刻", pt: "Data e hora", zh: "日期和时间", es: "Fecha y hora", de: "Datum und Uhrzeit", fr: "Date et heure", tr: "Tarih ve saat", tw: "日期和時間"),
+            "ms-settings:dateandtime",
+        ),
+        (
+            t!("Язык и регион", "Language and region", ja: "言語と地域", pt: "Idioma e região", zh: "语言和区域", es: "Idioma y región", de: "Sprache und Region", fr: "Langue et région", tr: "Dil ve bölge", tw: "語言與地區"),
+            "ms-settings:regionlanguage",
+        ),
+        (
+            t!("Мышь", "Mouse", ja: "マウス", zh: "鼠标", es: "Ratón", de: "Maus", fr: "Souris", tr: "Fare", tw: "滑鼠"),
+            "ms-settings:mousetouchpad",
+        ),
+        (
+            t!("О системе", "About this PC", ja: "バージョン情報", pt: "Sobre este PC", zh: "关于此电脑", es: "Acerca de este PC", de: "Info zu diesem PC", fr: "À propos de ce PC", tr: "Bu bilgisayar hakkında", tw: "關於此電腦"),
+            "ms-settings:about",
+        ),
+    ]
+}
+
+/// A path into a Store app's protected folder has neither the app's icon nor its name, and it changes with every update:
+/// the same app as the shell lists it. None for anything else.
+fn store_app<'a>(path: &str, apps: &'a [AppEntry]) -> Option<&'a AppEntry> {
+    let prefix = format!("{STORE}{}!", crate::msix_family(path)?.0).to_lowercase();
+    let stem = path.rsplit('\\').next()?.split('.').next()?.to_lowercase();
+    let mut own = apps.iter().filter(|a| a.path_str.to_lowercase().starts_with(&prefix));
+    own.clone().find(|a| a.lower.starts_with(&stem)).or_else(|| own.next())
+}
+
+/// Pinned apps that are such paths (WhatsApp, pinned from its window's button, had a blank icon) get their app's address.
+fn store_pins(apps: &[AppEntry]) {
+    let mut g = PINNED.lock().unwrap();
+    let mut next: Vec<String> = Vec::new();
+    for p in g.iter() {
+        let p = store_app(p, apps).map_or_else(|| p.clone(), |a| a.path_str.clone());
+        if !next.contains(&p) {
+            next.push(p);
+        }
+    }
+    if *g != next {
+        let _ = std::fs::write(pin_file(), next.join("\n"));
+        *g = next;
     }
 }
 
@@ -750,6 +875,7 @@ struct RecentFile {
     when: u64,      // seconds since 1970
 }
 static RECENT: Mutex<Vec<RecentFile>> = Mutex::new(Vec::new());
+static RECENT_N: AtomicU64 = AtomicU64::new(0); // its length: the layout asks for it while the list is locked
 
 /// The newest files in Windows' Recent folder, as Start's Recommended shows them; none when the user turned off "Show
 /// recently opened items". Shortcuts to folders (no extension in the name) are left out.
@@ -783,7 +909,8 @@ fn load_recent() {
         }
     }
     v.sort_by_key(|r| std::cmp::Reverse(r.when));
-    v.truncate(6);
+    v.truncate(REC_MAX);
+    RECENT_N.store(v.len() as u64, Relaxed);
     *RECENT.lock().unwrap() = v;
 }
 
@@ -836,8 +963,14 @@ fn wstr(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
 }
 
+/// The address under which Start keeps an app.
+fn pin_path(path: &str) -> String {
+    store_app(path, &APPS.lock().unwrap()).map_or_else(|| path.to_string(), |a| a.path_str.clone())
+}
+
 pub fn start_pinned(path: &str) -> bool {
-    PINNED.lock().unwrap().iter().any(|p| p.eq_ignore_ascii_case(path))
+    let path = pin_path(path);
+    PINNED.lock().unwrap().iter().any(|p| p.eq_ignore_ascii_case(&path))
 }
 
 /// Files dropped on the open Start panel are added to it; the panel stays open and the new row pulses.
@@ -925,10 +1058,11 @@ pub fn note(s: &str) {
 
 /// Adds the app to the Start panel, or removes it when it is already there.
 pub fn start_toggle(path: &str) {
+    let path = pin_path(path);
     let mut p = PINNED.lock().unwrap();
-    match p.iter().position(|x| x.eq_ignore_ascii_case(path)) {
+    match p.iter().position(|x| x.eq_ignore_ascii_case(&path)) {
         Some(i) => drop(p.remove(i)),
-        None => p.push(path.to_string()),
+        None => p.push(path),
     }
     PINNED_GEN.set(PINNED_GEN.get().wrapping_add(1));
     let _ = std::fs::write(pin_file(), p.join("\n"));
@@ -978,17 +1112,27 @@ fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
                 let mut apps = APPS.lock().unwrap();
                 apps.retain(|a| !a.loose);
                 let mut added = false;
-                for line in
-                    found.iter().filter(|l| l.len() >= 4 && l[l.len() - 4..].eq_ignore_ascii_case(".exe")).take(12)
-                {
-                    let w = wide(line);
-                    if apps.iter().any(|a| a.path == w) {
+                let targets = TARGETS.lock().unwrap();
+                let (mut exes, mut files) = (0, 0);
+                for line in &found {
+                    let low = line.to_lowercase();
+                    let (exe, w) = (low.ends_with(".exe"), wide(line));
+                    let (n, most) = if exe { (&mut exes, 6) } else { (&mut files, 12) };
+                    // an app of the list, or a helper that lies next to one; other shortcuts lead to what is here already
+                    if *n >= most
+                        || exe && beside(&low, &targets)
+                        || low.ends_with(".lnk")
+                        || apps.iter().any(|a| a.path == w)
+                    {
                         continue;
                     }
-                    let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-                    apps.push(AppEntry::new(name, w, true));
+                    *n += 1;
+                    let p = std::path::Path::new(line);
+                    let name = if exe { p.file_stem() } else { p.file_name() };
+                    apps.push(AppEntry::new(name.unwrap_or_default().to_string_lossy().into(), w, true));
                     added = true;
                 }
+                drop(targets);
                 drop(apps);
                 if added {
                     APPS_GEN.fetch_add(1, Release);
@@ -1002,7 +1146,14 @@ fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
     })
 }
 
-/// Programs that have no Start menu shortcut (a loose loliland.exe): asks rust-search for .exe files matching what is typed
+/// `exe` (lower-case) is the program of a Start menu shortcut, or lies among installed programs in the same folder as one.
+fn beside(exe: &str, targets: &BTreeSet<String>) -> bool {
+    let Some((dir, _)) = exe.rsplit_once('\\') else { return false };
+    let same = |t: &String| t.rsplit_once('\\').is_some_and(|t| t.0 == dir);
+    targets.contains(exe) || dir.contains(r"\program") && targets.iter().any(same)
+}
+
+/// Programs that have no Start menu shortcut (a loose loliland.exe) and files: asks rust-search for what is typed
 /// and adds them to the app list, where the normal ranking picks them up. Debounced on a single worker thread; never blocks UI.
 fn find_loose_exes(hw: HWND) {
     let q = QUERY.with_borrow(|q| q.trim().to_string());
@@ -1025,7 +1176,9 @@ fn filtered() -> Vec<usize> {
     let res: Vec<usize> = if q.is_empty() && VIEW.get() == 1 {
         // All apps: every app in order, folders included; the pinned ones in their place, not first
         let paths: Vec<String> = apps.iter().map(|a| a.path_str.clone()).collect();
-        grouped(&paths, Vec::new(), &OPEN_GROUP.lock().unwrap())
+        let mut v = grouped(&paths, Vec::new(), &OPEN_GROUP.lock().unwrap());
+        v.retain(|&i| apps[i].kind == What::App); // the rest is for the search
+        v
     } else if q.is_empty() {
         let pinned = PINNED.lock().unwrap();
         // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
@@ -1060,7 +1213,7 @@ fn filtered() -> Vec<usize> {
                 .filter_map(|(k, n)| Some((k.to_string(), n.parse().ok()?)))
                 .collect()
         });
-        let mut v: Vec<(u8, u32, usize)> = apps
+        let mut v: Vec<(u8, u32, What, usize)> = apps
             .iter()
             .enumerate()
             .filter(|(_, a)| !a.is_group)
@@ -1069,12 +1222,13 @@ fn filtered() -> Vec<usize> {
                     if same_layout { None } else { score_pre(&a.lower, &a.initials, &fq, fq_chars).map(|s| s + 4) }
                 })?;
                 let u = usage_map.get(&a.lower).copied().unwrap_or(0);
-                Some((s, u32::MAX - u, i))
+                // files only after everything that can be started
+                Some((s + if a.kind == What::File { 10 } else { 0 }, u32::MAX - u, a.kind, i))
             })
             .collect();
         drop(usage_guard);
         v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
-        v.into_iter().map(|x| x.2).collect()
+        v.into_iter().map(|x| x.3).collect()
     };
     FILTER_CACHE.set(Some((key, res.clone())));
     res
@@ -1448,7 +1602,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Quick => (432, media_top() + MEDIA_H + 52),
         Kind::Cal => (372, CAL_H + REM_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (560, start_h()),
+        Kind::Start => (START_W, start_h()),
         Kind::Menu => (MENU_W.get(), menu_rows().1),
         Kind::Use => crate::usage::SIZE,
         Kind::Ntf => crate::notes::SIZE,
@@ -1802,8 +1956,8 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             let mut v: Vec<(RECT, Act)> = Vec::new();
             if hub() {
                 // the pinned apps come first in the filtered list, so a cell is an App row like any other
-                let (p, per) = (pin_count(), PIN_COLS * PIN_ROWS);
-                let x0 = (w - PIN_COLS as i32 * PIN_W) / 2;
+                let (p, per) = (pin_count(), PIN_COLS * pin_max());
+                let pw = (w - 2 * SIDE) / PIN_COLS as i32;
                 for j in 0..per {
                     let i = pin_page() * per + j;
                     if i >= p {
@@ -1811,43 +1965,54 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                     }
                     let (c, row) = ((j % PIN_COLS) as i32, (j / PIN_COLS) as i32);
                     v.push((
-                        r(x0 + c * PIN_W, PIN_Y + row * PIN_H, x0 + (c + 1) * PIN_W - 4, PIN_Y + (row + 1) * PIN_H - 4),
+                        r(SIDE + c * pw, PIN_Y + row * PIN_H, SIDE + (c + 1) * pw, PIN_Y + (row + 1) * PIN_H - 8),
                         Act::App(i),
                     ));
                 }
                 let n = RECENT.lock().unwrap().len().min(rec_rows() * 2);
-                let cw = (w - 56) / 2;
+                let cw = (w - 2 * SIDE - 12) / 2;
+                let top = rec_y();
                 for i in 0..n {
                     let (c, row) = ((i % 2) as i32, (i / 2) as i32);
-                    let x = 24 + c * (cw + 8);
-                    v.push((r(x, REC_Y + row * REC_H, x + cw, REC_Y + (row + 1) * REC_H - 4), Act::Recent(i)));
+                    let x = SIDE + c * (cw + 12);
+                    v.push((r(x, top + row * REC_H, x + cw, top + (row + 1) * REC_H - 4), Act::Recent(i)));
                 }
             } else {
                 let f = filtered();
                 let s = SCROLL.get();
                 v.extend((0..start_rows()).filter(|i| s + i < f.len()).map(|i| {
-                    (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))
+                    (r(18, list_y() + 40 * i as i32, w - 18, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))
                 }));
                 if let Some(y) = store_y() {
-                    v.push((r(20, y, w - 20, y + 52), Act::Store));
+                    v.push((r(SIDE, y, w - SIDE, y + 52), Act::Store));
                 }
             }
             if QUERY.with_borrow(|q| q.is_empty()) {
-                v.push((r(w - 176, 64, w - 20, 94), Act::AllApps));
+                let bw = text_w(all_label(), 14, 600) + 24;
+                v.push((r(w - SIDE - bw, 92, w - SIDE, 124), Act::AllApps));
             }
-            v.extend((0..4u8).map(|i| {
-                (
-                    r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12),
-                    Act::Power(i),
-                )
-            }));
-            v.push((r(w - 58, 24, w - 26, 52), Act::Keyboard)); // inside the search field, at its right end
+            v.push((r(18, h - 58, 230, h - 14), Act::Settings("ms-settings:")));
+            v.push((r(w - 70, h - 58, w - SIDE, h - 14), Act::Power));
+            v.push((r(w - SIDE - 42, 33, w - SIDE - 10, 65), Act::Keyboard)); // inside the search field, at its right end
+            v.extend(pop::rects()); // last: on top of everything
             v
         }
     }
 }
 
+/// The button next to the title: to the list of every app, and back.
+fn all_label() -> &'static str {
+    if hub() {
+        t!("Все приложения", "All apps", ja: "すべてのアプリ", pt: "Todos os apps", zh: "所有应用", es: "Todas las aplicaciones", de: "Alle Apps", fr: "Toutes les applications", tr: "Tüm uygulamalar", tw: "所有應用程式")
+    } else {
+        t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "返回", es: "Atrás", de: "Zurück", fr: "Retour", tr: "Geri", tw: "返回")
+    }
+}
+
 fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
+    if k == Kind::Start && pop::open() {
+        return pop::rects().into_iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+    }
     rects(k).into_iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).or_else(|| {
         // a slice is not a box
         if k != Kind::Use {
@@ -2248,7 +2413,7 @@ pub fn toggle(k: Kind) {
         SEL.set(0);
         PASS.set(None);
         NOTE.set(String::new());
-        CONFIRM.set(-1);
+        pop::close();
         OVER.set(None);
         ICON_PX_ATOM.store(icon_px(), Relaxed);
         let mut t: SYSTEMTIME = zeroed();
@@ -2413,65 +2578,6 @@ unsafe fn launch(i: usize) -> bool {
     }
     open(&app.path);
     true
-}
-
-/// Right-click menu of a Start app: open, open as administrator, show the shortcut's folder.
-unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
-    let Some(lnk) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).map(|a| a.path.clone())) else {
-        return;
-    };
-    let m = CreatePopupMenu();
-    let path = wstr(&lnk);
-    if path.starts_with(GROUP) {
-        DestroyMenu(m);
-        return;
-    }
-    let file = !path.starts_with("shell:"); // Store apps have no file to run elevated or to show in a folder
-    let pin_label = if start_pinned(&path) {
-        t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除")
-    } else {
-        t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单", es: "Agregar a Inicio", de: "Zu Start hinzufügen", fr: "Ajouter à Démarrer", tr: "Başlat'a ekle", tw: "新增至開始功能表", ko: "시작 메뉴에 추가")
-    };
-    let menu = [
-        (
-            1,
-            t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"),
-        ),
-        (
-            2,
-            t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行", es: "Ejecutar como administrador", de: "Als Administrator ausführen", fr: "Exécuter en tant qu’administrateur", tr: "Yönetici olarak çalıştır", tw: "以系統管理員身分執行", ko: "관리자 권한으로 실행"),
-        ),
-        (
-            3,
-            t!("Расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier", tr: "Dosya konumunu aç", tw: "開啟檔案位置"),
-        ),
-        (4, pin_label),
-    ];
-    for (id, label) in menu {
-        if file || id == 1 || id == 4 {
-            AppendMenuW(m, MF_STRING, id, wide(label).as_ptr());
-        }
-    }
-    let mut pt = POINT { x, y };
-    ClientToScreen(hw, &mut pt);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
-    DestroyMenu(m);
-    match cmd {
-        1 => _ = launch(i),
-        2 => {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
-        }
-        3 => {
-            let p = String::from_utf16_lossy(&lnk[..lnk.len().saturating_sub(1)]);
-            winrust_common::reveal(&p);
-        }
-        4 => {
-            start_toggle(&path);
-            return; // stay open, the list just changed
-        }
-        _ => return,
-    }
-    close();
 }
 
 fn output_title() -> &'static str {
@@ -2744,31 +2850,19 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 open(&f.path); // as the apps: never with the bar's elevated token
             });
         }
-        Act::Power(p) => {
-            if p >= 2 && CONFIRM.get() != p as i32 {
-                CONFIRM.set(p as i32); // first click only arms it
-                return;
-            }
-            close();
-            match p {
-                0 => {
-                    let _ = Command::new("rundll32.exe")
-                        .args(["user32.dll,LockWorkStation"])
-                        .creation_flags(NO_WINDOW)
-                        .spawn();
-                }
-                1 => {
-                    // on its own thread: the call returns only after wake-up
-                    std::thread::spawn(sleep_now);
-                }
-                2 => {
-                    let _ = Command::new("shutdown").args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
-                }
-                _ => {
-                    let _ = Command::new("shutdown").args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
-                }
-            }
-        }
+        Act::Power => pop::power(rect),
+        Act::Pop(j) => pop::run(FH.get(), j as usize),
+    }
+}
+
+/// 0 lock, 1 sleep, 2 restart, 3 shut down.
+fn power(p: u8) {
+    let run = |exe: &str, args: &[&str]| drop(Command::new(exe).args(args).creation_flags(NO_WINDOW).spawn());
+    match p {
+        0 => run("rundll32.exe", &["user32.dll,LockWorkStation"]),
+        1 => drop(std::thread::spawn(sleep_now)), // on its own thread: the call returns only after wake-up
+        2 => run("shutdown", &["/r", "/t", "0"]),
+        _ => run("shutdown", &["/s", "/t", "0"]),
     }
 }
 
@@ -3888,21 +3982,27 @@ unsafe fn paint(hw: HWND, k: Kind) {
             });
         }
         Kind::Start => {
-            fill(dc, r(20, 20, w - 20, 56), card, sc(16));
+            fill(dc, r(SIDE, 24, w - SIDE, 74), pal().hover, sc(16));
             SelectObject(dc, f_glyph);
-            text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
-            SelectObject(dc, f_txt);
+            text(dc, "\u{E721}", r(SIDE + 10, 24, SIDE + 42, 74), pal().dim, DT_CENTER);
+            SelectObject(dc, fnt(15, 400, false));
             let q = QUERY.with_borrow(|q| q.clone());
             if q.is_empty() {
                 text(
                     dc,
-                    t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用", es: "Escribe para buscar aplicaciones", de: "Zum Suchen nach Apps tippen", fr: "Saisissez du texte pour rechercher des applications", tr: "Uygulama aramak için yaz", tw: "輸入以搜尋應用程式"),
-                    r(64, 20, w - 64, 56),
+                    t!("Поиск приложений, файлов и параметров", "Search apps, files and settings", ja: "アプリ、ファイル、設定を検索", pt: "Buscar apps, arquivos e ajustes", zh: "搜索应用、文件和设置", es: "Buscar aplicaciones, archivos y ajustes", de: "Apps, Dateien und Einstellungen suchen", fr: "Rechercher applications, fichiers et réglages", tr: "Uygulama, dosya ve ayar ara", tw: "搜尋應用程式、檔案和設定"),
+                    r(SIDE + 48, 24, w - 74, 74),
                     pal().dim,
                     DT_LEFT,
                 );
             } else {
-                text(dc, &q, r(64, 20, w - 64, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
+                text(
+                    dc,
+                    &q,
+                    r(SIDE + 48, 24, w - 74, 74),
+                    if SELALL.get() { pal().accent } else { pal().text },
+                    DT_LEFT,
+                );
             }
             // a still caret: shows where the typing goes (#235)
             let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -3915,10 +4015,11 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
                 );
             }
-            let cx = (sc(64) + tr.right).min(sc(w - 64)) + sc(1);
-            fill(dc, RECT { left: cx, top: sc(28), right: cx + sc(1).max(1), bottom: sc(48) }, pal().accent, 0);
+            SelectObject(dc, f_txt);
+            let cx = (sc(SIDE + 48) + tr.right).min(sc(w - 74)) + if q.is_empty() { -sc(3) } else { sc(1) };
+            fill(dc, RECT { left: cx, top: sc(39), right: cx + sc(1).max(1), bottom: sc(59) }, pal().accent, 0);
             if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
-                g(ka, kr, card, mix(card, pal().text, 0.1), sc(14));
+                g(ka, kr, pal().hover, pal().active, sc(12));
                 SelectObject(dc, f_glyph);
                 text(dc, "\u{E765}", kr, if hot(ka) { pal().text } else { pal().dim }, DT_CENTER); // keyboard
                 SelectObject(dc, f_txt);
@@ -3971,26 +4072,26 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
             let f = filtered();
             if q.is_empty() {
-                SelectObject(dc, f_semi);
+                SelectObject(dc, f_title);
                 let title = if hub() {
                     t!("Закреплённые", "Pinned", pt: "Fixados", es: "Anclados")
                 } else {
                     t!("Все приложения", "All apps", pt: "Todos os apps", es: "Todas las aplicaciones")
                 };
-                text(dc, title, r(28, 64, w - 180, 94), pal().text, DT_LEFT);
+                text(dc, title, r(SIDE, 92, w - 220, 124), pal().text, DT_LEFT);
                 if hub() && !RECENT.lock().unwrap().is_empty() && rec_rows() > 0 {
                     text(
                         dc,
                         t!("Рекомендуем", "Recommended", pt: "Recomendados", es: "Recomendado"),
-                        r(28, REC_Y - 30, w - 28, REC_Y - 4),
+                        r(SIDE, rec_y() - 40, w - SIDE, rec_y() - 8),
                         pal().text,
                         DT_LEFT,
                     );
                 }
                 SelectObject(dc, f_txt);
-                if hub() && pin_count() > PIN_COLS * PIN_ROWS {
+                if hub() && pin_count() > PIN_COLS * pin_max() {
                     // one dot a page, the current one lit
-                    let pages = pin_count().div_ceil(PIN_COLS * PIN_ROWS) as i32;
+                    let pages = pin_count().div_ceil(PIN_COLS * pin_max()) as i32;
                     let x0 = w / 2 - pages * 7;
                     for pg in 0..pages {
                         let c = if pg as usize == pin_page() { pal().accent } else { mix(pal().bg, pal().dim, 0.6) };
@@ -3998,9 +4099,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             dc,
                             r(
                                 x0 + pg * 14 + 3,
-                                PIN_Y + PIN_ROWS as i32 * PIN_H + 2,
+                                PIN_Y + pin_max() as i32 * PIN_H,
                                 x0 + pg * 14 + 9,
-                                PIN_Y + PIN_ROWS as i32 * PIN_H + 8,
+                                PIN_Y + pin_max() as i32 * PIN_H + 6,
                             ),
                             c,
                             sc(3),
@@ -4015,21 +4116,21 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     text(
                         dc,
                         t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有", es: "Todavía no hay nada aquí", de: "Hier ist noch nichts", fr: "Rien pour le moment", tr: "Şimdilik burada bir şey yok", tw: "這裡還沒有任何項目"),
-                        r(24, ly, w - 24, ly + 30),
+                        r(SIDE, ly, w - SIDE, ly + 30),
                         pal().text,
                         DT_LEFT,
                     );
                     text(
                         dc,
                         t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加", es: "Arrastra una aplicación o un archivo al botón Inicio para agregarlo", de: "Ziehen Sie eine App oder Datei auf die Start-Schaltfläche, um sie hinzuzufügen", fr: "Faites glisser une application ou un fichier sur le bouton Démarrer pour l’ajouter", tr: "Eklemek için bir uygulamayı veya dosyayı Başlat düğmesine sürükle", tw: "將應用程式或檔案拖曳到「開始」按鈕即可新增"),
-                        r(24, ly + 30, w - 24, ly + 58),
+                        r(SIDE, ly + 30, w - SIDE, ly + 58),
                         pal().dim,
                         DT_LEFT,
                     );
                     text(
                         dc,
                         t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单", es: "O busca una aplicación y haz clic derecho → Agregar a Inicio", de: "Oder suchen Sie eine App und klicken Sie mit der rechten Maustaste darauf → Zu Start hinzufügen", fr: "Ou recherchez une application et faites un clic droit dessus → Ajouter à Démarrer", tr: "Ya da uygulamayı ara ve sağ tıkla → Başlat'a ekle", tw: "或搜尋應用程式並按一下右鍵 → 新增至「開始」"),
-                        r(24, ly + 58, w - 24, ly + 86),
+                        r(SIDE, ly + 58, w - SIDE, ly + 86),
                         pal().dim,
                         DT_LEFT,
                     );
@@ -4037,7 +4138,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     text(
                         dc,
                         t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用", es: "No se encontraron aplicaciones", de: "Keine Apps gefunden", fr: "Aucune application trouvée", tr: "Uygulama bulunamadı", tw: "找不到應用程式"),
-                        r(24, list_y(), w - 24, list_y() + 40),
+                        r(SIDE, list_y(), w - SIDE, list_y() + 40),
                         pal().dim,
                         DT_LEFT,
                     );
@@ -4051,15 +4152,18 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         // the list is reloaded on a background thread: an index from a moment ago may be gone
                         let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
                         if hub() {
-                            // a pinned app: its icon over its name, as Windows' grid
-                            g(*a, *rc, pal().bg, pal().hover, sc(16));
+                            // a pinned app: its icon on a square that lights up, its name below
+                            let left = (rc.left + rc.right - sc(PIN_TILE)) / 2;
+                            let tile =
+                                RECT { left, right: left + sc(PIN_TILE), top: rc.top, bottom: rc.top + sc(PIN_TILE) };
+                            g(*a, tile, pal().bg, pal().active, sc(16));
                             let px = icon_px();
                             let ic = app_icon(&app.path);
                             if !ic.is_null() {
                                 DrawIconEx(
                                     dc,
                                     (rc.left + rc.right - px) / 2,
-                                    rc.top + sc(12),
+                                    (tile.top + tile.bottom - px) / 2,
                                     ic,
                                     px,
                                     px,
@@ -4068,20 +4172,18 @@ unsafe fn paint(hw: HWND, k: Kind) {
                                     DI_NORMAL,
                                 );
                             }
-                            SelectObject(dc, f_small);
                             text(
                                 dc,
                                 &app.name,
                                 RECT {
-                                    left: rc.left + sc(4),
-                                    top: rc.top + sc(14) + px,
-                                    right: rc.right - sc(4),
+                                    left: rc.left + sc(3),
+                                    top: tile.bottom + sc(4),
+                                    right: rc.right - sc(3),
                                     bottom: rc.bottom - sc(4),
                                 },
                                 pal().text,
                                 DT_CENTER,
                             );
-                            SelectObject(dc, f_txt);
                             continue;
                         }
                         // the row that was just pinned pulses in the accent colour for a moment
@@ -4128,7 +4230,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             );
                         }
                         let folder = app.path_str.strip_prefix(GROUP);
-                        if folder.is_some() {
+                        if app.kind == What::Setting {
+                            SelectObject(dc, f_glyph);
+                            let ir = RECT { left: rc.left + sc(8), right: rc.left + sc(44), ..*rc };
+                            text(dc, "\u{E713}", ir, pal().dim, DT_CENTER);
+                            SelectObject(dc, f_txt);
+                        } else if folder.is_some() {
                             SelectObject(dc, f_glyph);
                             text(
                                 dc,
@@ -4178,6 +4285,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         SelectObject(dc, f_small);
                         let kind = if sel && !q.is_empty() {
                             "Enter ↵"
+                        } else if app.kind == What::Setting {
+                            t!("Параметры", "Settings", ja: "設定", pt: "Ajustes", zh: "设置", es: "Ajustes", de: "Einstellungen", fr: "Réglages", tr: "Ayarlar", tw: "設定")
+                        } else if app.kind == What::File {
+                            // its folder tells files of one name apart
+                            let dir = std::path::Path::new(&app.path_str).parent();
+                            dir.and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or(&app.path_str)
                         } else if app.is_store {
                             t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用", es: "Aplicación", fr: "Application", tr: "Uygulama", tw: "應用程式")
                         } else {
@@ -4193,15 +4306,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         SelectObject(dc, f_txt);
                     }
                     Act::AllApps => {
-                        let b = RECT { left: rc.left + sc(20), ..*rc };
-                        g(*a, b, card, pal().active, sc(16));
+                        fill(dc, *rc, pal().hover, sc(16)); // a button at rest too
+                        g(*a, *rc, pal().hover, pal().active, sc(16));
                         SelectObject(dc, f_semi);
-                        let label = if hub() {
-                            t!("Все приложения ›", "All apps ›", pt: "Todos os apps ›", es: "Todas las aplicaciones ›")
-                        } else {
-                            t!("‹ Назад", "‹ Back", pt: "‹ Voltar", es: "‹ Atrás")
-                        };
-                        text(dc, label, b, pal().text, DT_CENTER);
+                        text(dc, all_label(), *rc, pal().text, DT_CENTER);
                         SelectObject(dc, f_txt);
                     }
                     Act::Recent(i) => {
@@ -4222,7 +4330,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
                                 DI_NORMAL,
                             );
                         }
-                        let left = rc.left + sc(18) + px;
+                        let left = rc.left + sc(20) + px;
+                        SelectObject(dc, f_semi);
                         text(
                             dc,
                             &file.name,
@@ -4243,38 +4352,28 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         );
                         SelectObject(dc, f_txt);
                     }
-                    Act::Power(p) => {
-                        let armed = CONFIRM.get() == p as i32;
-                        glow(
-                            dc,
-                            rc.top * 4096 + rc.left + 1_000_000,
-                            armed || hot(*a),
-                            *rc,
-                            pal().bg,
-                            if armed { bad() } else { pal().hover },
-                            sc(8),
-                        );
+                    Act::Settings(_) => {
+                        g(*a, *rc, pal().bg, pal().hover, sc(16));
                         SelectObject(dc, f_glyph);
-                        text(
-                            dc,
-                            ["\u{E72E}", "\u{E708}", "\u{E777}", "\u{E7E8}"][p as usize],
-                            *rc,
-                            pal().text,
-                            DT_CENTER,
-                        );
+                        text(dc, "\u{E713}", RECT { right: rc.left + sc(36), ..*rc }, pal().dim, DT_CENTER);
+                        SelectObject(dc, f_txt);
+                        let label = t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定");
+                        text(dc, label, RECT { left: rc.left + sc(38), ..*rc }, pal().dim, DT_LEFT);
+                    }
+                    Act::Power => {
+                        // lit while its menu is open
+                        let on = hot(*a) || pop::is_restart(2);
+                        glow(dc, rc.top * 4096 + rc.left + 1_000_000, on, *rc, pal().bg, pal().hover, sc(16));
+                        SelectObject(dc, f_glyph);
+                        text(dc, "\u{E7E8}", *rc, pal().dim, DT_CENTER);
                     }
                     _ => {}
                 }
             }
+            drop(apps);
             SelectObject(dc, f_small);
-            let note = NOTE.with_borrow(|n| n.clone());
-            let hint = match CONFIRM.get() {
-                2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启", es: "Haz clic de nuevo para reiniciar", de: "Zum Neustart erneut klicken", fr: "Cliquez à nouveau pour redémarrer", tr: "Yeniden başlatmak için tekrar tıkla", tw: "再按一下以重新啟動").to_string(),
-                3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机", es: "Haz clic de nuevo para apagar", de: "Zum Herunterfahren erneut klicken", fr: "Cliquez à nouveau pour arrêter l’ordinateur", tr: "Kapatmak için tekrar tıkla", tw: "再按一下以關機").to_string(),
-                _ if !note.is_empty() => note,
-                _ => std::env::var("USERNAME").unwrap_or_default(),
-            };
-            text(dc, &hint, r(24, h - 52, w - 200, h - 12), pal().dim, DT_LEFT);
+            text(dc, &NOTE.with_borrow(|n| n.clone()), r(240, h - 58, w - 80, h - 14), pal().dim, DT_RIGHT);
+            pop::paint(dc, over);
         }
     }
 
@@ -4320,6 +4419,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_APP_APPS => {
+            InvalidateRect(hw, null(), 0);
+        }
+        WM_APP_FOUND => {
+            pop::found();
             InvalidateRect(hw, null(), 0);
         }
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
@@ -4387,6 +4490,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let hit = act_at(k, x, y);
             if CTX.with_borrow(|c| c.is_some()) && !matches!(hit, Some((_, Act::Ctx(_)))) {
                 CTX.set(None); // a click beside the open menu only closes it
+            } else if pop::open() && hit.is_none() {
+                pop::close();
             } else if let Some((rc, a)) = hit {
                 // a tile acts when the button comes up: until then it may be a drag
                 if let Act::Tile(i) = a {
@@ -4401,13 +4506,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_RBUTTONUP => {
+            let restart = matches!(act_at(k, x, y), Some((_, Act::Pop(j))) if pop::is_restart(j as usize));
+            pop::close(); // another right click opens the menu of what is under it
             match (k, act_at(k, x, y)) {
-                (Kind::Start, Some((_, Act::App(i)))) => app_menu(hw, i, x, y),
+                (Kind::Start, Some((_, Act::App(i)))) if !restart => pop::app(i, x, y),
                 (Kind::Quick, Some((_, Act::Tile(0) | Act::WifiMore))) => {
                     toggle(Kind::Wifi);
                     return 0;
                 }
-                (Kind::Start, Some((_, Act::Power(2)))) => {
+                (Kind::Start, _) if restart => {
                     let mut at = POINT { x, y };
                     ClientToScreen(hw, &mut at);
                     crate::restart_menu(if vert() { at.y } else { at.x });
@@ -4473,6 +4580,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_MOUSEWHEEL => {
+            pop::close();
             if k == Kind::Cal {
                 run_act(if (wp >> 16) as i16 > 0 { Act::CalPrev } else { Act::CalNext }, r(0, 0, 0, 0), 0);
                 InvalidateRect(hw, null(), 0);
@@ -4485,7 +4593,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             } else if k == Kind::Start && hub() {
                 // the hub's wheel turns the pages of pinned apps
                 let up = (wp >> 16) as i16 > 0;
-                let pages = pin_count().div_ceil(PIN_COLS * PIN_ROWS).max(1);
+                let pages = pin_count().div_ceil(PIN_COLS * pin_max()).max(1);
                 PIN_PAGE.set(if up { pin_page().saturating_sub(1) } else { (pin_page() + 1).min(pages - 1) });
                 InvalidateRect(hw, null(), 0);
             } else if k == Kind::Start {
@@ -4548,7 +4656,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             } else if k == Kind::Cal && REM_TEXT.with_borrow(|t| !t.is_empty()) {
                 REM_TEXT.set(String::new()); // Esc clears the field first, the next one closes
             } else if c == 27 {
-                if CTX.with_borrow(|c| c.is_some()) {
+                if pop::close() {
+                    // only the small menu: the next Esc goes on
+                } else if CTX.with_borrow(|c| c.is_some()) {
                     CTX.set(None);
                 } else if PASS.with_borrow(|p| p.is_some()) {
                     PASS.set(None);
@@ -4593,11 +4703,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             } else if k == Kind::Start {
                 if c == 13 {
-                    if !hub() && launch(SEL.get()) {
+                    // with the small menu open, Enter must not start the app behind it
+                    if !pop::open() && !hub() && launch(SEL.get()) {
                         close();
                         return 0;
                     }
                 } else {
+                    pop::close();
                     let mut changed = false;
                     QUERY.with_borrow_mut(|q| {
                         let all = SELALL.replace(false);
@@ -4729,11 +4841,11 @@ mod tests {
 
     #[test]
     fn start_keeps_its_rows_on_a_short_screen() {
-        use super::{ROWS, rows_in};
-        assert_eq!(rows_in(640, 128), ROWS); // the usual panel: ten rows under the store banner
-        assert_eq!(rows_in(640, 66), ROWS, "no banner: still ten, the panel keeps its size");
-        assert_eq!(rows_in(480, 128), 6); // 1600x1200 at 200 %: a shorter panel, the search field stays on screen
-        assert_eq!(rows_in(128 + 112 + 3 * 40, 128), 3);
+        use super::{ROWS, START_FOOT, rows_in};
+        assert_eq!(rows_in(604, 150), 9); // search results under the store banner
+        assert_eq!(rows_in(604, 88), ROWS, "no banner: ten");
+        assert_eq!(rows_in(480, 196), 5); // 1600x1200 at 200 %: a shorter panel, the search field stays on screen
+        assert_eq!(rows_in(196 + 3 * 40 + START_FOOT, 196), 3); // the shortest panel
         assert_eq!(rows_in(100, 128), 0, "nonsense in, nothing out");
     }
 
@@ -4852,6 +4964,39 @@ mod tests {
 #[cfg(test)]
 mod tile_tests {
     use super::*;
+
+    #[test]
+    fn a_pin_into_a_store_package_becomes_the_app() {
+        let app = |name: &str, path: &str| AppEntry::new(name.into(), wide(path), false);
+        let apps = [
+            app("Notas", r"shell:AppsFolder\Other.Notes_abc123!App"),
+            app("WhatsApp", r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"),
+        ];
+        let exe =
+            r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.2640.1.0_x64__cv1g1gvanyjgm\WhatsApp.Root.exe";
+        assert_eq!(store_app(exe, &apps).map(|a| a.name.as_str()), Some("WhatsApp"));
+        assert!(store_app(r"C:\Tools\WhatsApp.Root.exe", &apps).is_none());
+        assert!(store_app(exe, &apps[..1]).is_none());
+    }
+
+    #[test]
+    fn helpers_next_to_an_app_are_left_out() {
+        let t: BTreeSet<String> =
+            [r"c:\program files\app\app.exe", r"c:\windows\explorer.exe"].map(String::from).into();
+        assert!(beside(r"c:\program files\app\app.exe", &t));
+        assert!(beside(r"c:\program files\app\helper.exe", &t));
+        assert!(!beside(r"c:\windows\regedit.exe", &t));
+        assert!(!beside(r"d:\games\loliland.exe", &t));
+    }
+
+    #[test]
+    fn rows_know_what_they_are() {
+        let kind = |path: &str, loose| AppEntry::new("x".into(), wide(path), loose).kind;
+        assert_eq!(kind("ms-settings:sound", false), What::Setting);
+        assert_eq!(kind(r"C:\a\x.lnk", false), What::App);
+        assert_eq!(kind(r"C:\a\x.EXE", true), What::Exe);
+        assert_eq!(kind(r"C:\a\x.pdf", true), What::File);
+    }
 
     #[test]
     fn saved_order_survives_junk_and_moves() {

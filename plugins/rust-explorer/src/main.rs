@@ -2449,18 +2449,7 @@ fn list_view(list: HWND, drives: bool) {
 /// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.
 /// None = no service for that drive or no access (its pipe is admin-only unless started with --allow).
 fn ask(d: char, q: &str) -> Option<String> {
-    use std::{
-        fs::OpenOptions,
-        io::{Read, Write},
-    };
-    let mut p = OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\rs-search-{d}")).ok()?;
-    p.write_all(q.as_bytes()).ok()?;
-    let (mut out, mut chunk) = (Vec::new(), [0u8; 1 << 16]);
-    // the server ends its reply by hanging up, which surfaces as a read error: treat any error as EOF
-    while let Ok(n @ 1..) = p.read(&mut chunk) {
-        out.extend_from_slice(&chunk[..n]);
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    winrust_common::search::ask(d, q)?.ok()
 }
 
 /// Fills the list with search hits from every drive's service. Rows hold absolute paths, so joining them

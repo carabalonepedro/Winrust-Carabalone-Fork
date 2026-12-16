@@ -1,7 +1,8 @@
 """Runs a program on a hidden desktop, with its own empty settings folder, and photographs its windows.
 
 foto.py out.png [--style brasa|zinco] [--wait s] [--size w,h] [--click x,y] [--rclick x,y] [--move x,y]
-        [--wheel n] [--key code] [--text t] [--sleep s] [--env K=V] -- program.exe args
+        [--wheel n] [--key code] [--text t] [--sleep s] [--env K=V]
+        [--file local/WinRust/x.txt=source] -- program.exe args
 The actions run in the order given. More than one window: out.png, out-1.png, ..."""
 import ctypes as C, ctypes.wintypes as W, sys, time, struct, zlib, threading, os, tempfile, shutil, subprocess
 u=C.WinDLL('user32',use_last_error=True); g=C.WinDLL('gdi32'); k=C.WinDLL('kernel32',use_last_error=True)
@@ -11,7 +12,7 @@ class SI(C.Structure): _fields_=[('cb',W.DWORD),('r',W.LPWSTR),('desk',W.LPWSTR)
 class PI(C.Structure): _fields_=[('p',W.HANDLE),('t',W.HANDLE),('pid',W.DWORD),('tid',W.DWORD)]
 a=sys.argv[1:]
 if '--' not in a or a.index('--')<1 or a[-1]=='--': sys.exit(__doc__)
-i=a.index('--'); o,cmd=a[:i],a[i+1:]; cmd[0]=os.path.abspath(cmd[0]); out=o[0]; wait=1.5; acts=[]; style='brasa'; env={}
+i=a.index('--'); o,cmd=a[:i],a[i+1:]; cmd[0]=os.path.abspath(cmd[0]); out=o[0]; wait=1.5; acts=[]; style='brasa'; env={}; files=[]
 if not os.path.isfile(cmd[0]): sys.exit('not found: '+cmd[0])
 if os.path.basename(cmd[0]).lower() in ('plugin-launcher.exe','winrust-fork.exe'): sys.exit('the installer is never run here')
 ACTS=('click','rclick','move','wheel','key','text','size','sleep')
@@ -20,6 +21,7 @@ while j<len(o):
     if o[j]=='--wait': wait=float(o[j+1]); j+=2
     elif o[j]=='--style': style=o[j+1]; j+=2
     elif o[j]=='--env': K,V=o[j+1].split('=',1); env[K]=V; j+=2
+    elif o[j]=='--file': files.append(o[j+1].split('=',1)); j+=2
     elif o[j][:2]=='--' and o[j][2:] in ACTS: acts.append((o[j][2:],o[j+1])); j+=2
     else: sys.exit('unknown option '+o[j]+'\n'+__doc__)
 # the program's own settings, away from the user's
@@ -28,6 +30,7 @@ for k_,d_ in (('LOCALAPPDATA','local'),('APPDATA','roaming'),('TEMP','tmp'),('TM
     os.makedirs(os.path.join(box,d_),exist_ok=True); os.environ[k_]=os.path.join(box,d_)
 os.makedirs(os.path.join(box,'local','WinRust'))
 open(os.path.join(box,'local','WinRust','style.txt'),'w').write(style)
+for K,V in files: os.makedirs(os.path.dirname(os.path.join(box,K)),exist_ok=True); shutil.copy2(V,os.path.join(box,K))
 os.environ.update(env)
 shots=0
 def png(p,w,h,d):

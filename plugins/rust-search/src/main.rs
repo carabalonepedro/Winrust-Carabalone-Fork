@@ -515,13 +515,14 @@ fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
     });
     let total = hits.len();
     // shortcut: ties beyond the best CAND candidates are cut in arbitrary order; raise CAND if that ever shows.
-    const CAND: usize = 1000;
+    const CAND: usize = 8000;
     if hits.len() > CAND {
         hits.select_nth_unstable(CAND - 1);
         hits.truncate(CAND);
     }
-    // Order: Start Menu apps, other shortcuts (.lnk), .exe files, everything else; inside a tier by name match rank;
-    // ties: OS component stores (WinSxS, WindowsApps) last, then shorter paths first.
+    // Order: what is worth showing before what `is_junk` names (the cards leave that out, so it must not use up the rows);
+    // then Start Menu apps, other shortcuts (.lnk), .exe files, everything else; inside a tier by name match rank, then
+    // shorter paths first.
     let mut paths: Vec<(u8, u8, u8, usize, String)> = hits
         .into_iter()
         .map(|(_, rank, _, f)| {
@@ -534,8 +535,7 @@ fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
             } else {
                 3
             };
-            let junk = JUNK.iter().any(|j| l.contains(j)) as u8;
-            (tier, rank, junk, p.len(), p)
+            (winrust_common::search::is_junk(&p) as u8, tier, rank, p.len(), p)
         })
         .collect();
     paths.sort_unstable();
@@ -543,8 +543,6 @@ fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
 }
 
 const START_MENU: &str = "\\start menu\\programs\\";
-
-const JUNK: [&str; 2] = ["\\winsxs\\", "\\windowsapps\\"];
 
 fn render(idx: &Index, drive: char, terms: &[String]) -> String {
     let (paths, total) = query(idx, drive, terms);
@@ -562,7 +560,7 @@ fn render(idx: &Index, drive: char, terms: &[String]) -> String {
 /// (full control for SYSTEM, Administrators and the owner; others may read but cannot send a query).
 fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, String> {
     let Some(sid) = allow else { return Ok(None) };
-    let sddl: Vec<u16> = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})").encode_utf16().chain([0]).collect();
+    let sddl: Vec<u16> = format!("O:BAD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})").encode_utf16().chain([0]).collect();
     let mut sd = ptr::null_mut();
     let ok =
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) };
@@ -684,7 +682,11 @@ fn task_xml(drive: char, exe: &str, sid: &str) -> String {
     )
 }
 
-/// Registers the boot task of one drive. First by the scheduler's own interface, over an older task of the same
+/// Only SYSTEM and administrators may change a task that runs as SYSTEM; others may see it.
+const TASK_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)";
+
+/// Registers the boot task of one drive. A task of that name made by somebody else is removed first: its maker could still
+/// change what it runs. First by the scheduler's own interface, over an older task of the same
 /// name; when that refuses, the older one is removed and it is tried by PowerShell's cmdlet, which one PC answered with "The parameter is incorrect" while
 /// it worked on others. Both answers are reported. `flags`: 6 = create or update, 1 = only check the definition.
 fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
@@ -694,7 +696,11 @@ fn register_script(drive: char, exe: &str, sid: &str, flags: u32) -> String {
         "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $n = '{TASK}-{drive}'; \
          try {{ \
            $svc = New-Object -ComObject Schedule.Service; $svc.Connect(); $f = $svc.GetFolder('\\'); \
-           [void]$f.RegisterTask($n, '{xml}', {flags}, $null, $null, 5) \
+           if (-not ${check}) {{ \
+             $o = ''; try {{ $o = $f.GetTask($n).GetSecurityDescriptor(1) }} catch {{ }}; \
+             if ($o -and $o -notmatch '^O:(SY|BA)') {{ $f.DeleteTask($n, 0) }} \
+           }}; \
+           [void]$f.RegisterTask($n, '{xml}', {flags}, $null, $null, 5, '{TASK_SDDL}') \
          }} catch {{ \
            $first = $_.Exception.Message; \
            if (${check}) {{ [Console]::Error.Write($first); exit 1 }}; \
@@ -770,14 +776,6 @@ fn end_servers(dir: &std::path::Path) -> String {
         }
     }
     left
-}
-
-/// Does a search server answer for this drive? Only looks at the pipe, does not connect.
-fn serving(drive: char) -> bool {
-    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-    let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();
-    // an instance that is busy with a client exists too: that wait ends with a timeout instead of "not found"
-    unsafe { WaitNamedPipeW(name.as_ptr(), 1) != 0 || GetLastError() != ERROR_FILE_NOT_FOUND }
 }
 
 /// Starts a task now, three ways: the scheduler's own interface, PowerShell's cmdlet, schtasks. One PC answered the cmdlet

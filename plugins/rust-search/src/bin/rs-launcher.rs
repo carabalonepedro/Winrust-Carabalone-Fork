@@ -225,8 +225,8 @@ fn target_height(s: &St) -> f32 {
     };
     if s.purge.is_some() {
         p(INPUT_H + PAD + PANEL_H)
-    } else if s.menu.is_some() {
-        base.max(p(INPUT_H + PAD + MENU_PAD * 2 + menu_len() as i32 * MENU_ITEM_H + 6))
+    } else if let Some(m) = &s.menu {
+        base.max(p(INPUT_H + PAD + MENU_PAD * 2 + menu_rows(&m.path).len() as i32 * MENU_ITEM_H + 6))
     } else {
         base
     }
@@ -1020,11 +1020,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     k @ (VK_UP | VK_DOWN) => {
                         st(|s| {
                             if let Some(m) = s.menu.as_mut() {
-                                m.hot = if k == VK_DOWN {
-                                    (m.hot + 1) % menu_len()
-                                } else {
-                                    (m.hot + menu_len() - 1) % menu_len()
-                                };
+                                let n = menu_rows(&m.path).len();
+                                m.hot = if k == VK_DOWN { (m.hot + 1) % n } else { (m.hot + n - 1) % n };
                             }
                         });
                         InvalidateRect(h, null(), 0);
@@ -1225,7 +1222,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 // ---------------------------------------------------------------- right-click actions
 
 // item 3 is "Add to Start" / "Remove from Start" (the label is picked when drawing)
-fn menu_labels() -> [&'static str; 7] {
+fn menu_labels() -> [&'static str; 8] {
     [
         winrust_common::t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"),
         winrust_common::t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行", es: "Ejecutar como administrador", de: "Als Administrator ausführen", fr: "Exécuter en tant qu’administrateur", tr: "Yönetici olarak çalıştır", tw: "以系統管理員身分執行", ko: "관리자 권한으로 실행"),
@@ -1234,11 +1231,14 @@ fn menu_labels() -> [&'static str; 7] {
         winrust_common::t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"),
         winrust_common::t!("В корзину", "Move to Recycle Bin", ja: "ごみ箱に移動", pt: "Mover para a Lixeira", zh: "移动到回收站", es: "Mover a la Papelera de reciclaje", de: "In den Papierkorb verschieben", fr: "Déplacer vers la Corbeille", tr: "Geri Dönüşüm Kutusu'na taşı", tw: "移至資源回收筒", ko: "휴지통으로 이동"),
         winrust_common::t!("Удалить навсегда и очистить реестр", "Delete forever + clean registry", ja: "完全に削除してレジストリを整理", pt: "Excluir para sempre e limpar o registro", zh: "永久删除并清理注册表", es: "Eliminar para siempre + limpiar el registro", de: "Endgültig löschen + Registrierung bereinigen", fr: "Supprimer définitivement et nettoyer le registre", tr: "Kalıcı sil + kayıt defterini temizle", tw: "永久刪除並清理登錄檔", ko: "영구 삭제 및 레지스트리 정리"),
+        winrust_common::t!("Удалить программу", "Uninstall", ja: "アンインストール", pt: "Desinstalar", zh: "卸载", es: "Desinstalar", de: "Deinstallieren", fr: "Désinstaller", tr: "Kaldır", tw: "解除安裝", ko: "제거"),
     ]
 }
 
-fn menu_len() -> usize {
-    7
+/// The menu's rows as indices of `menu_labels`: only a program can be uninstalled.
+fn menu_rows(path: &str) -> &'static [usize] {
+    let l = path.to_lowercase();
+    if l.ends_with(".exe") || l.ends_with(".lnk") { &[0, 1, 2, 3, 4, 7, 5, 6] } else { &[0, 1, 2, 3, 4, 5, 6] }
 }
 
 /// topbar's Start list: one path per line (the same file topbar reads when its Start panel opens).
@@ -1309,7 +1309,7 @@ fn protected(p: &str) -> bool {
 // stalls the animation timers). x/y are client pixels of the click.
 fn menu_rect(s: &St, m: &MenuSt) -> (i32, i32, i32, i32) {
     let p = |v: i32| (v as f32 * s.scale).round() as i32;
-    let (w, h) = (p(MENU_W), p(MENU_PAD) * 2 + menu_len() as i32 * p(MENU_ITEM_H));
+    let (w, h) = (p(MENU_W), p(MENU_PAD) * 2 + menu_rows(&m.path).len() as i32 * p(MENU_ITEM_H));
     let l = m.x.min(p(W) - w - p(6)).max(p(6));
     let t = m.y.min(s.height.round() as i32 - h - p(6)).max(0);
     (l, t, l + w, t + h)
@@ -1323,7 +1323,7 @@ fn menu_hit(x: i32, y: i32) -> Option<Option<usize>> {
         let p = |v: i32| (v as f32 * s.scale).round() as i32;
         Some(
             (x >= l && x < r && y >= t && y < b)
-                .then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(menu_len() - 1)),
+                .then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(menu_rows(&m.path).len() - 1)),
         )
     })
 }
@@ -1352,7 +1352,8 @@ unsafe fn close_menu(h: HWND) {
 unsafe fn run_menu(h: HWND, i: usize) {
     let Some(p) = st(|s| s.menu.as_ref().map(|m| m.path.clone())) else { return };
     close_menu(h);
-    match i {
+    let Some(&what) = menu_rows(&p).get(i) else { return };
+    match what {
         0 => open(h, false),
         1 => {
             hide(h);
@@ -1361,8 +1362,33 @@ unsafe fn run_menu(h: HWND, i: usize) {
         2 => open(h, true),
         3 => start_toggle(&p),
         4 => begin_rename(h, &p),
-        _ => remove(h, &p, i == 6),
+        7 => uninstall(h, &p),
+        _ => remove(h, &p, what == 6),
     }
+}
+
+/// Asks, naming the program that would go, then starts its own uninstaller. On a thread: the registry is read whole, and
+/// UAC's question waits for the user.
+unsafe fn uninstall(h: HWND, p: &str) {
+    use winrust_common::uninstall;
+    hide(h);
+    AllowSetForegroundWindow(u32::MAX);
+    let p = p.to_string();
+    std::thread::spawn(move || {
+        let file = p.rsplit('\\').next().unwrap_or(&p);
+        let name = file.rsplit_once('.').map_or(file, |f| f.0);
+        let target = if p.to_lowercase().ends_with(".lnk") { uninstall::shortcut_target(&p) } else { p.clone() };
+        let Some(app) = uninstall::find(&uninstall::programs(), name, &target).cloned() else {
+            let t = winrust_common::tf!("У «{name}» нет удаления.", "“{name}” has no uninstaller.", ja: "「{name}」のアンインストーラーがありません。", pt: "“{name}” não tem desinstalador.", zh: "“{name}”没有卸载程序。", es: "«{name}» no tiene desinstalador.", de: "„{name}“ hat kein Deinstallationsprogramm.", fr: "« {name} » n’a pas de désinstalleur.", tr: "\"{name}\" için kaldırıcı yok.", tw: "「{name}」沒有解除安裝程式。");
+            note(&t, MB_OK | MB_ICONINFORMATION);
+            return;
+        };
+        let name = &app.name;
+        let t = winrust_common::tf!("Удалить «{name}»?", "Uninstall “{name}”?", ja: "「{name}」をアンインストールしますか?", pt: "Desinstalar “{name}”?", zh: "卸载“{name}”？", es: "¿Desinstalar «{name}»?", de: "„{name}“ deinstallieren?", fr: "Désinstaller « {name} » ?", tr: "\"{name}\" kaldırılsın mı?", tw: "解除安裝「{name}」？");
+        if box_alone(&t, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES {
+            uninstall::start(&app);
+        }
+    });
 }
 
 /// Rename happens in the input box itself: it shows the current name, Enter applies, Esc cancels.
@@ -1430,6 +1456,11 @@ fn recycle(p: &str) -> Result<(), String> {
 }
 
 fn note(text: &str, flags: u32) {
+    box_alone(text, flags);
+}
+
+/// A message box without the card, from any thread.
+fn box_alone(text: &str, flags: u32) -> i32 {
     unsafe {
         MessageBoxW(
             null_mut(),
@@ -1437,7 +1468,7 @@ fn note(text: &str, flags: u32) {
             wide("rs launcher").as_ptr(),
             flags | MB_TOPMOST | MB_SETFOREGROUND,
         )
-    };
+    }
 }
 
 /// Recycle Bin: reversible, no question asked. "Delete forever" opens the purge panel instead.
@@ -1843,7 +1874,8 @@ struct View {
     all: bool,
     renaming: bool,
     menu: Option<(i32, i32, usize)>, // left, top, hot item
-    menu_pinned: bool,               // the menu's file is already in Start: item 3 reads "Remove from Start"
+    menu_rows: &'static [usize],
+    menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
     purge: Option<PView>,
     run: bool,
 }
@@ -2208,6 +2240,7 @@ unsafe fn paint(h: HWND) {
             let (l, t, ..) = menu_rect(s, m);
             (l, t, m.hot)
         }),
+        menu_rows: s.menu.as_ref().map_or(&[], |m| menu_rows(&m.path)),
         menu_pinned: s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
         purge: purge_view(s),
         run: s.run,
@@ -2406,7 +2439,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
 
     if let Some((l, t, hot)) = v.menu {
         let (mw, pad, ih) = (p(MENU_W), p(MENU_PAD), p(MENU_ITEM_H));
-        let mh = pad * 2 + menu_len() as i32 * ih;
+        let mh = pad * 2 + v.menu_rows.len() as i32 * ih;
         let mut g: *mut GpGraphics = null_mut();
         GdipCreateFromHDC(dc, &mut g);
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -2422,14 +2455,15 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
             c_menu_hot(),
         );
         GdipDeleteGraphics(g);
-        for (i, label) in menu_labels().iter().enumerate() {
-            let label = if i == 3 && v.menu_pinned {
+        let labels = menu_labels();
+        for (i, &row) in v.menu_rows.iter().enumerate() {
+            let label = if row == 3 && v.menu_pinned {
                 winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除")
             } else {
-                label
+                labels[row]
             };
             let y0 = t + pad + i as i32 * ih;
-            let c = if i == menu_len() - 1 { DANGER } else { c_text() };
+            let c = if row == 6 { DANGER } else { c_text() };
             text(
                 dc,
                 v.fonts[F_PATH],

@@ -33,6 +33,8 @@ pub mod svc;
 pub mod tables;
 #[cfg(feature = "text")]
 pub mod text;
+pub mod uninstall;
+pub mod usage;
 pub mod wallpaper;
 pub mod wsl;
 
@@ -79,11 +81,8 @@ pub fn replacement_file_manager() -> Option<PathBuf> {
 
 /// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
 pub fn reveal(path: &str) {
-    use std::{os::windows::process::CommandExt, process::Command};
-    let _ = match file_manager() {
-        Some(rx) => Command::new(rx).raw_arg(format!("/select,\"{path}\"")).spawn(),
-        None => Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn(),
-    };
+    let exe = file_manager().unwrap_or_else(|| "explorer.exe".into());
+    launch::user_raw(&exe, &format!("/select,\"{path}\""));
 }
 
 pub const THIS_PC: &str = "shell:MyComputerFolder";

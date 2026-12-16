@@ -16,7 +16,7 @@ use windows_sys::Win32::{
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    pub(crate) fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
     fn NtSetSystemInformation(class: u32, info: *const c_void, len: u32) -> i32;
 }
 

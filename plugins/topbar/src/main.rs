@@ -66,6 +66,7 @@ mod shot;
 mod status;
 mod thumbs;
 mod tray;
+mod traydrag; // clicking and carrying the tray icons
 mod usage; // what uses the memory, the processor and Claude's limits
 mod volume; // the card that answers the wheel and the volume keys
 mod widgets; // the mods' widgets on the bar
@@ -598,6 +599,12 @@ unsafe fn fly_toggle() {
         hide_tray_flyout(w);
         return;
     }
+    fly_open(true);
+}
+
+/// `focus` off while an icon is carried from the bar: the pointer is still held there.
+unsafe fn fly_open(focus: bool) {
+    let w = TRAYFLY.get();
     TRAY_MENU_OWNER.set(0);
     let (_, fw, fh) = fly_size();
     FHOT.set(-1);
@@ -605,10 +612,13 @@ unsafe fn fly_toggle() {
     TF_ANIM.set((now_ms(), x, y));
     winrust_common::round_corners(w, fw, fh, rr(12), false);
     SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); // tf_step fades it in
-    SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
+    let flags = if focus { SWP_SHOWWINDOW } else { SWP_SHOWWINDOW | SWP_NOACTIVATE };
+    SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, flags);
     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
     motion::frame(w, 1);
-    SetForegroundWindow(w); // Escape dismisses the panel while it has focus
+    if focus {
+        SetForegroundWindow(w); // Escape dismisses the panel while it has focus
+    }
 }
 
 unsafe fn hide_tray_flyout(window: HWND) {
@@ -733,10 +743,21 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 tip = if over.is_empty() {
                     t!("Значков нет", "No icons here", ja: "これ以上アイコンはありません", pt: "Não há mais ícones", zh: "没有更多图标", es: "No hay más iconos", de: "Keine weiteren Symbole", fr: "Plus d’icônes", tr: "Başka simge yok", tw: "沒有更多圖示").into()
                 } else {
-                    t!("Ctrl+клик: на панель", "Ctrl+click: to the bar", ja: "中クリックまたは Ctrl+クリック: バーに移動", pt: "Ctrl+clique leva para a barra", zh: "中键或 Ctrl+单击：移到任务栏", es: "Clic central o Ctrl+clic: mover a la barra", fr: "Clic du milieu ou Ctrl+clic : déplacer vers la barre").into()
+                    t!("Перетащите значок на панель", "Drag an icon to the bar", pt: "Arraste um ícone até a barra", es: "Arrastra un icono a la barra", de: "Symbol auf die Leiste ziehen", fr: "Glissez une icône vers la barre").into()
                 };
             }
-            SetTextColor(dc, if FHOT.get() >= 0 { pal().text } else { pal().dim });
+            let drop = traydrag::carrying();
+            match drop {
+                Some(traydrag::Drop::ToBar) => {
+                    tip = t!("Отпустите: останется на панели", "Release to keep it on the bar", pt: "Solte para deixar na barra", es: "Suelta para dejarlo en la barra", de: "Loslassen: bleibt auf der Leiste", fr: "Relâchez pour le garder sur la barre").into();
+                }
+                Some(traydrag::Drop::ToFlyout) => {
+                    tip = t!("Отпустите: уйдёт с панели", "Release to hide it here", pt: "Solte para esconder aqui", es: "Suelta para ocultarlo aquí", de: "Loslassen zum Ausblenden", fr: "Relâchez pour la masquer ici").into();
+                }
+                _ => {}
+            }
+            let told = FHOT.get() >= 0 || drop.is_some_and(|d| d != traydrag::Drop::None);
+            SetTextColor(dc, if told { pal().text } else { pal().dim });
             let mut tr =
                 RECT { left: sc(16), top: r.bottom - sc(FNAME + 4), right: r.right - sc(16), bottom: r.bottom - sc(6) };
             winrust_common::text::draw_text(
@@ -759,6 +780,9 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_ERASEBKGND => 1,
         WM_MOUSEMOVE => {
+            if traydrag::moved() {
+                return 0;
+            }
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -778,26 +802,30 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let i = cell_at(lp);
-            let ti = over_idx()
-                .get(i.max(0) as usize)
-                .and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| ((x.hwnd, x.uid, x.cb, x.ver), x.key.clone()))));
-            if let (true, Some((t, key))) = (i >= 0, ti) {
-                // middle-click, or Ctrl+left for touchpads without a middle button
-                let move_to_bar =
-                    msg == WM_MBUTTONDOWN || (msg == WM_LBUTTONDOWN && GetAsyncKeyState(VK_CONTROL as i32) < 0);
-                if move_to_bar {
-                    toggle_shown(&key);
+            let Some(&k) = over_idx().get(i.max(0) as usize).filter(|_| i >= 0) else { return 0 };
+            // middle-click, or Ctrl+left for touchpads without a middle button
+            if msg == WM_MBUTTONDOWN || (msg == WM_LBUTTONDOWN && GetAsyncKeyState(VK_CONTROL as i32) < 0) {
+                if let Some(key) = TAPPS.with_borrow(|t| t.get(k).map(|x| x.key.clone())) {
+                    set_shown(&key, true);
                     fly_refresh();
-                } else {
-                    let mut pid = 0;
-                    GetWindowThreadProcessId(t.0, &mut pid);
-                    // The app may bring up its own menu as soon as it receives the click.
-                    TRAY_MENU_OWNER.set(pid);
-                    tray_click(t, msg == WM_LBUTTONDOWN);
                 }
+            } else {
+                FHOT.set(i);
+                traydrag::down(hwnd, k, i, msg == WM_LBUTTONDOWN, false);
             }
             0
         }
+        // the app is told only now: its menu used to open with the button still held, and letting go took the right to
+        // come to the front away from it (the menu did not show, or closed at once)
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            traydrag::up(msg == WM_LBUTTONUP, cell_at(lp));
+            0
+        }
+        WM_CAPTURECHANGED => {
+            traydrag::cancel();
+            0
+        }
+        WM_KEYDOWN if wp == VK_ESCAPE as usize && traydrag::cancel() => 0,
         WM_KEYDOWN if wp == VK_ESCAPE as usize => {
             hide_tray_flyout(hwnd);
             0
@@ -861,9 +889,12 @@ mod tray_flyout_tests {
             }]);
             let at = (sc(18) << 16 | sc(18)) as LPARAM;
             for (click, release) in [(WM_LBUTTONDOWN, WM_LBUTTONUP), (WM_RBUTTONDOWN, WM_RBUTTONUP)] {
-                fly_proc(flyout, click, 0, at);
-                assert_ne!(IsWindowVisible(flyout), 0);
                 let mut message = MSG::default();
+                fly_proc(flyout, click, 0, at);
+                // nothing while the button is held: the app's menu needs the foreground right, which the release takes
+                assert_eq!(PeekMessageW(&mut message, owner, CALLBACK, CALLBACK, PM_REMOVE), 0);
+                fly_proc(flyout, release, 0, at);
+                assert_ne!(IsWindowVisible(flyout), 0);
                 assert_ne!(PeekMessageW(&mut message, owner, CALLBACK, CALLBACK, PM_REMOVE), 0);
                 assert_eq!(message.lParam as u32, click);
                 assert_ne!(PeekMessageW(&mut message, owner, CALLBACK, CALLBACK, PM_REMOVE), 0);
@@ -1949,31 +1980,39 @@ fn msix_family(target: &str) -> Option<(String, String)> {
     (parts.len() == 5).then(|| (format!("{}_{}", parts[0], parts[4]), rest.to_string()))
 }
 
+/// The full names of a family's installed packages (name_version_arch__publisher).
+unsafe fn packages(family: &str) -> Vec<String> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
+    let fam = wide(family);
+    let (mut count, mut len) = (0u32, 0u32);
+    GetPackagesByPackageFamily(fam.as_ptr(), &mut count, null_mut(), &mut len, null_mut()); // sizes only
+    let (mut names, mut buf) = (vec![null_mut::<u16>(); count as usize], vec![0u16; len as usize]);
+    if count == 0
+        || GetPackagesByPackageFamily(fam.as_ptr(), &mut count, names.as_mut_ptr(), &mut len, buf.as_mut_ptr()) != 0
+    {
+        return vec![];
+    }
+    // the names lie in `buf` one after the other, each with its NUL
+    let all = buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy);
+    all.take(count as usize).collect()
+}
+
+unsafe fn package_dir(full: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
+    let mut path = [0u16; 520];
+    let mut len = path.len() as u32;
+    (GetPackagePathByFullName(wide(full).as_ptr(), &mut len, path.as_mut_ptr()) == 0).then(|| wstr_of(&path).into())
+}
+
 /// A pin of a Store (MSIX) app points into its versioned package folder, which is gone after every app update
 /// ("Windows cannot find ...\Claude_5.11492.5.0_x64__...\claude.exe"). Re-points the .lnk to the installed version.
 /// Returns the new target (lower-case), None if the target exists or is not in a package.
 unsafe fn fix_msix_pin(lnk: &[u16], target: &str) -> Option<String> {
-    use windows_sys::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
     if target.is_empty() || std::path::Path::new(target).exists() {
         return None;
     }
     let (family, rest) = msix_family(target)?;
-    let fam = wide(&family);
-    let (mut count, mut len) = (0u32, 0u32);
-    GetPackagesByPackageFamily(fam.as_ptr(), &mut count, null_mut(), &mut len, null_mut()); // sizes only
-    if count == 0 {
-        return None; // the app was uninstalled
-    }
-    let (mut names, mut buf) = (vec![null_mut::<u16>(); count as usize], vec![0u16; len as usize]);
-    if GetPackagesByPackageFamily(fam.as_ptr(), &mut count, names.as_mut_ptr(), &mut len, buf.as_mut_ptr()) != 0 {
-        return None;
-    }
-    let mut path = [0u16; 520];
-    let mut plen = path.len() as u32;
-    if GetPackagePathByFullName(names[0], &mut plen, path.as_mut_ptr()) != 0 {
-        return None;
-    }
-    let new = std::path::Path::new(&wstr_of(&path)).join(&rest);
+    let new = package_dir(packages(&family).first()?)?.join(&rest); // None: the app was uninstalled
     if !new.exists() {
         return None;
     }
@@ -4591,7 +4630,12 @@ unsafe fn paint(hwnd: HWND) {
         );
 
         // tray apps
-        glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+        let drop = traydrag::carrying();
+        if drop == Some(traydrag::Drop::ToBar) {
+            fill(dc, cell(l.apps.0, sc(24) * tray_count() as i32), pal().hover, sc(8)); // where a carried icon would land
+        }
+        let arrow = hot == TAPP || drop == Some(traydrag::Drop::ToFlyout);
+        glow(dc, TAPP, arrow, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
         SelectObject(dc, f_glyph);
         let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
         let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
@@ -5777,18 +5821,15 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 } else if !mid {
                     choose_shown(); // right-click / two-finger tap: manage which icons stay on the bar
                 }
-            } else if mid || (left && GetAsyncKeyState(VK_CONTROL as i32) < 0) {
-                if let Some(k) =
-                    bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.key.clone())))
-                {
-                    toggle_shown(&k); // back into the flyout
-                    fly_refresh();
+            } else if let Some(&k) = bar_idx().get(slot - 1) {
+                if mid || (left && GetAsyncKeyState(VK_CONTROL as i32) < 0) {
+                    if let Some(key) = TAPPS.with_borrow(|t| t.get(k).map(|x| x.key.clone())) {
+                        set_shown(&key, false); // back into the flyout
+                        fly_refresh();
+                    }
+                } else {
+                    traydrag::down(BAR.load(Relaxed) as HWND, k, h, left, true);
                 }
-            } else {
-                let ti = bar_idx()
-                    .get(slot - 1)
-                    .and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver))));
-                ti.into_iter().for_each(|ti| tray_click(ti, left));
             }
         }
         0 if left => fly::toggle_click(fly::Kind::Start),
@@ -6094,6 +6135,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
+            if traydrag::moved() {
+                return 0;
+            }
             BUTTON_DRAG.with_borrow_mut(|d| {
                 if let Some(d) = d {
                     d.cur_x = x;
@@ -6122,7 +6166,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
                 if h != NONE {
-                    SetTimer(hwnd, 2, 450, None);
+                    // previews open after 300 ms, and at once on the next app while one is up
+                    let wait = match h {
+                        1.. if IsWindowVisible(thumbs::PVWND.get()) != 0 => 10,
+                        1.. => 300,
+                        _ => 450,
+                    };
+                    SetTimer(hwnd, 2, wait, None);
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -6172,6 +6222,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             InvalidateRect(hwnd, null(), 0);
         }
+        WM_LBUTTONUP | WM_RBUTTONUP if traydrag::pressed() => {
+            let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+            traydrag::up(msg == WM_LBUTTONUP, h);
+        }
         WM_LBUTTONUP => {
             let drag = BUTTON_DRAG.take();
             if let Some(drag) = drag {
@@ -6189,6 +6243,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_CAPTURECHANGED => {
+            traydrag::cancel();
             if BUTTON_DRAG.take().is_some_and(|d| d.moved) {
                 save_button_order();
             }
@@ -6346,6 +6401,7 @@ fn main() {
                         volume::show(GetSystemMetrics(SM_CXSCREEN) / 2, None);
                     }
                     "bar" => bar_picture(),
+                    "thumbs" => thumbs::picture(),
                     _ => fly::toggle(fly::Kind::Quick),
                 }
             }

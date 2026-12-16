@@ -10,10 +10,11 @@ use windows_sys::Win32::{
 };
 
 /// Card size and spacing before scaling (sc()).
-pub(crate) const CARD_W: i32 = 220;
+pub(crate) const CARD_W: i32 = 208;
 pub(crate) const CARD_H: i32 = 160;
-pub(crate) const GAP: i32 = 10;
-const TITLE: i32 = 28;
+pub(crate) const GAP: i32 = 8;
+const PAD: i32 = 8; // inside a card
+const TITLE: i32 = 24; // the icon and the name; the picture starts PAD below
 
 /// `n` cards of `cw` x `ch` in rows that fit `aw` x `ah`: the rows are balanced, a short last row is centered, and the
 /// cards shrink (down to a third) when there are too many. Returns the card rects from (0,0) and the total width / height.
@@ -46,13 +47,14 @@ pub(crate) fn grid(n: usize, aw: i32, ah: i32, cw: i32, ch: i32, gap: i32) -> (V
 
 /// The little × in a card's top right corner.
 pub(crate) fn close_rect(r: &RECT) -> RECT {
-    let s = sc(TITLE) - sc(8);
-    RECT { left: r.right - s - sc(4), top: r.top + sc(4), right: r.right - sc(4), bottom: r.top + sc(4) + s }
+    let (s, p) = (sc(TITLE), sc(PAD));
+    RECT { left: r.right - p - s, top: r.top + p, right: r.right - p, bottom: r.top + p + s }
 }
 
 /// Where the preview goes inside a card: under the title row.
 fn preview_area(r: &RECT) -> RECT {
-    RECT { left: r.left + sc(8), top: r.top + sc(TITLE), right: r.right - sc(8), bottom: r.bottom - sc(8) }
+    let p = sc(PAD);
+    RECT { left: r.left + p, top: r.top + 2 * p + sc(TITLE), right: r.right - p, bottom: r.bottom - p }
 }
 
 pub(crate) fn card_at(rects: &[RECT], x: i32, y: i32) -> Option<usize> {
@@ -165,41 +167,52 @@ pub(crate) unsafe fn paint(
         return;
     };
     let mem = frame.dc();
-    fill(mem, r, pal().line, sc(18));
-    fill(mem, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(18));
-    let f = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
-    let of = SelectObject(mem, f);
+    // the panel is the colour of the menus; the window itself rounds the corners
+    let own = host == PVWND.get();
+    fill(mem, r, pal().line, 0);
+    let edge = RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 };
+    fill(mem, edge, winrust_common::style::tok().menu, if own { 0 } else { sc(18) });
+    let of = SelectObject(mem, fnt(14, 400, false));
     SetBkMode(mem, TRANSPARENT as i32);
     for (k, (&w, c)) in wins.iter().zip(rects).enumerate() {
         let on = sel == Some(k);
         let pointed = hover == Some(k);
         let inner = RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) };
-        if on {
-            fill(mem, *c, pal().accent, sc(12));
-        } else if pointed {
-            fill(mem, *c, mix(pal().hover, pal().text, 0.25), sc(12));
-            frame.opaque(*c, sc(12));
-        } else {
-            frame.opaque(inner, sc(10));
+        if on && !own {
+            fill(mem, *c, pal().accent, sc(16)); // the card Alt+Tab would switch to
+            fill(mem, inner, pal().active, sc(12));
+        } else if on || pointed {
+            fill(mem, *c, pal().active, sc(16));
         }
-        fill(mem, inner, if on { pal().active } else { pal().hover }, sc(10));
+        if on || pointed {
+            frame.opaque(*c, sc(16));
+        }
+        // where the picture goes: the window's own background with a hairline around it
+        let a = preview_area(c);
+        let rim = RECT { left: a.left - 1, top: a.top - 1, right: a.right + 1, bottom: a.bottom + 1 };
+        fill(mem, rim, pal().line, sc(12));
+        fill(mem, a, pal().bg, sc(12));
+        frame.opaque(rim, sc(12));
         let ic = CARD_ICONS
             .with_borrow(|all| all.get(&(host as usize)).and_then(|icons| icons.get(k)).copied().unwrap_or(null_mut()));
         let ic = if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic };
-        let t = sc(TITLE);
-        DrawIconEx(mem, c.left + sc(8), c.top + (t - sc(16)) / 2, ic, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
+        let x = close_rect(c);
+        let (left, shown) = (c.left + sc(PAD), on || pointed);
+        DrawIconEx(mem, left, (x.top + x.bottom - sc(16)) / 2, ic, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
         let mut b = [0u16; 256];
         let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
-        let x = close_rect(c);
+        let end = if shown { x.left - sc(4) } else { x.right };
         text(
             mem,
             &String::from_utf16_lossy(&b[..n]),
-            RECT { left: c.left + sc(30), top: c.top, right: x.left - sc(4), bottom: c.top + t },
+            RECT { left: left + sc(24), top: x.top, right: end, bottom: x.bottom },
             pal().text,
             0,
         );
-        if on || pointed {
-            text(mem, "\u{2715}", x, pal().text, DT_CENTER);
+        if shown {
+            SelectObject(mem, fnt(11, 400, true));
+            text(mem, "\u{E8BB}", x, pal().text, DT_CENTER);
+            SelectObject(mem, fnt(14, 400, false));
         }
         // Some windows register a thumbnail without supplying pixels. Paint the large icon anyway,
         // entirely under the destination so a frame, when available, covers it without a second icon showing.
@@ -210,7 +223,6 @@ pub(crate) unsafe fn paint(
         }
     }
     SelectObject(mem, of);
-    DeleteObject(f);
     frame.present(dc);
     EndPaint(host, &ps);
 }
@@ -240,6 +252,35 @@ pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
     layout(pv, wins, cx);
     SetTimer(pv, 1, 150, None); // hides it once the pointer has left both the button and the previews
     true
+}
+
+/// `--preview thumbs`: the previews over three windows that stand for an app's, to look at the drawing.
+pub(crate) unsafe fn picture() {
+    let hi = GetModuleHandleW(null());
+    let class = wide("topbar_preview");
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(pv_proc), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed() });
+    let window = |class: &[u16], name: &str, style: u32| {
+        let name = wide(name);
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            name.as_ptr(),
+            WS_POPUP | style,
+            0,
+            0,
+            50,
+            15,
+            null_mut(),
+            null_mut(),
+            hi,
+            null(),
+        )
+    };
+    PVWND.set(window(&class, "", 0));
+    let wins =
+        ["Relatório de dezembro.xlsx", "Bloco de notas", "Downloads"].map(|n| window(&wide("STATIC"), n, WS_VISIBLE));
+    layout(PVWND.get(), wins.to_vec(), GetSystemMetrics(SM_CXSCREEN) / 2);
+    PV.with_borrow_mut(|p| p.3 = Some(1));
 }
 
 const MOVE: usize = 2; // timer id of the preview's movement

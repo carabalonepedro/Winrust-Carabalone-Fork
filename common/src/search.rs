@@ -13,14 +13,105 @@ const PIPE_RETRY_ATTEMPTS: usize = 25;
 const PIPE_RETRY_DELAY: Duration = Duration::from_millis(5);
 const START_MENU: &str = "\\start menu\\programs\\";
 const START_MENU_STARTUP: &str = "\\start menu\\programs\\startup\\";
-const JUNK: [&str; 6] = [
+/// What Windows' own search leaves out too: system stores, caches, build output, the innards of installed programs.
+const JUNK: [&str; 18] = [
     "\\winsxs\\",
     "\\windowsapps\\",
     "\\windows\\recent\\",
     "\\windows\\prefetch\\",
     "\\crashdumps\\",
     "\\wer\\reportarchive\\",
+    "\\system volume information\\",
+    "\\node_modules\\",
+    "\\__pycache__\\",
+    "\\site-packages\\",
+    "\\target\\debug\\",
+    "\\target\\release\\",
+    "\\windows.old\\",
+    "\\package cache\\",
+    "\\driverstore\\",
+    "\\temp\\",
+    "\\cache\\",
+    "\\code cache\\",
 ];
+const JUNK_EXTS: [&str; 30] = [
+    "dll",
+    "sys",
+    "mui",
+    "cat",
+    "manifest",
+    "pak",
+    "tmp",
+    "pf",
+    "etl",
+    "pdb",
+    "lib",
+    "obj",
+    "o",
+    "a",
+    "rlib",
+    "rmeta",
+    "pyc",
+    "pyd",
+    "ocx",
+    "drv",
+    "nls",
+    "mum",
+    "resx",
+    "ilk",
+    "exp",
+    "crdownload",
+    "partial",
+    "blf",
+    "class",
+    "dex",
+];
+/// Folders of installed programs and their data: only a program to start is worth showing from there.
+const INNARDS: [&str; 4] = ["\\program files\\", "\\program files (x86)\\", "\\programdata\\", "\\appdata\\"];
+const HELPERS: [&str; 10] = [
+    "unins",
+    "crashpad",
+    "crashhandler",
+    "crash_",
+    "crashreport",
+    "elevation_service",
+    "notification_helper",
+    "vcredist",
+    "vc_redist",
+    "dxsetup",
+];
+
+/// Not worth a row in a list of results: nobody looks for it by name. Start menu shortcuts always are.
+pub fn is_junk(path: &str) -> bool {
+    let l = path.to_lowercase();
+    if l.contains(START_MENU) {
+        return l.contains("uninstall") || l.ends_with("desktop.ini");
+    }
+    let file = l.rsplit('\\').next().unwrap_or(&l);
+    let ext = file.rsplit_once('.').map_or("", |f| f.1);
+    let starts = matches!(ext, "exe" | "msc" | "cpl" | "lnk");
+    // the names Windows gives Store apps (wt.exe, notepad.exe) lie loose in this folder
+    if let Some((_, rest)) = l.split_once("\\appdata\\local\\microsoft\\windowsapps\\") {
+        return rest != file || ext != "exe";
+    }
+    if JUNK.iter().any(|j| l.contains(j))
+        || JUNK_EXTS.contains(&ext)
+        || l.split('\\').any(|part| part.starts_with(['.', '$', '~'])) // .git, $Recycle.Bin, Office's ~$lock files
+        || matches!(file, "desktop.ini" | "thumbs.db")
+    {
+        return true;
+    }
+    // Windows itself: its programs and consoles, none of the rest
+    if let Some((_, rest)) = l.split_once(":\\windows\\") {
+        return !starts || !(rest == file || rest.strip_prefix("system32\\") == Some(file));
+    }
+    INNARDS.iter().any(|d| l.contains(d)) && (!starts || ext == "lnk" || HELPERS.iter().any(|h| file.contains(h)))
+}
+
+/// The results without the junk; all of them when there is nothing else ("kernel32.dll" is still found).
+pub fn tidy(paths: Vec<String>) -> Vec<String> {
+    if paths.iter().all(|p| is_junk(p)) { paths } else { paths.into_iter().filter(|p| !is_junk(p)).collect() }
+}
 
 pub fn pipe_name(d: char) -> String {
     format!("\\\\.\\pipe\\rs-search-{d}")
@@ -32,13 +123,41 @@ pub fn drive_letters() -> Vec<char> {
     (0..26).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char).collect()
 }
 
-/// Asks drive `d`'s service. None = no service for that drive (pipe missing).
-pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
+/// Whose pipe is this? The service runs as SYSTEM or from an elevated installer; another program of the user can make a
+/// pipe of that name while the service is down, but not one owned by these two.
+fn trusted(p: &std::fs::File) -> bool {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
+            IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        },
+    };
+    unsafe {
+        let (mut owner, mut sd) = (null_mut(), null_mut());
+        let (none, all) = (null_mut(), OWNER_SECURITY_INFORMATION);
+        let h = p.as_raw_handle();
+        if GetSecurityInfo(h, SE_KERNEL_OBJECT, all, &mut owner, none, null_mut(), null_mut(), &mut sd) != 0 {
+            return false;
+        }
+        let ok = !owner.is_null()
+            && (IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0);
+        LocalFree(sd);
+        ok
+    }
+}
+
+/// Connects to drive `d`'s service. None = no service for that drive (or a pipe that is not its own).
+fn connect(d: char) -> Option<io::Result<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SECURITY_IDENTIFICATION: u32 = 0x1_0000; // the other end may see who asks, not act as them
     let name = pipe_name(d);
     let mut attempt = 0;
-    let mut p = loop {
-        match OpenOptions::new().read(true).write(true).open(&name) {
-            Ok(p) => break p,
+    loop {
+        match OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(&name) {
+            Ok(p) => return trusted(&p).then_some(Ok(p)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < PIPE_RETRY_ATTEMPTS => {
                 attempt += 1;
@@ -46,6 +165,19 @@ pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
             }
             Err(e) => return Some(Err(e)),
         }
+    }
+}
+
+/// Does the search service answer for this drive?
+pub fn serving(d: char) -> bool {
+    connect(d).is_some_and(|p| p.is_ok())
+}
+
+/// Asks drive `d`'s service. None = no service for that drive (pipe missing).
+pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
+    let mut p = match connect(d)? {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
     };
     Some((|| {
         p.write_all(q.as_bytes())?;
@@ -96,7 +228,7 @@ fn rank_key(path: &str, full_q: &str, first: &str) -> (u8, u8, u8, usize, usize,
         3
     };
 
-    let junk = JUNK.iter().any(|j| l.contains(j)) as u8;
+    let junk = is_junk(path) as u8;
 
     let rank = if full_q.is_empty() {
         3
@@ -121,7 +253,7 @@ pub fn sort_paths(paths: &mut [String], q: &str) {
     paths.sort_by_cached_key(|p| rank_key(p, &full_q, first));
 }
 
-/// Result paths from every drive's service (the "... N more" line dropped). Empty when no service runs.
+/// Result paths from every drive's service without the junk (the "... N more" line dropped). Empty when no service runs.
 pub fn ask_all(q: &str) -> Vec<String> {
     let mut out: Vec<String> = drive_letters()
         .into_iter()
@@ -131,12 +263,47 @@ pub fn ask_all(q: &str) -> Vec<String> {
         })
         .collect();
     sort_paths(&mut out, q);
-    out
+    tidy(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn junk_is_left_out_unless_there_is_nothing_else() {
+        for good in [
+            r"C:\Users\a\Documents\relatorio.pdf",
+            r"C:\Users\a\Downloads\setup.exe",
+            r"C:\Users\a\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk",
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\regedit.exe",
+            r"D:\Dev\WinRust\Cargo.toml",
+            r"C:\Program Files\7-Zip\7zFM.exe",
+        ] {
+            assert!(!is_junk(good), "{good}");
+        }
+        for junk in [
+            r"C:\Windows\System32\kernel32.dll",
+            r"C:\Windows\System32\drivers\x.exe",
+            r"C:\Windows\Logs\chrome.log",
+            r"C:\Program Files\Google\Chrome\Application\1.0\chrome_100.pak",
+            r"C:\Program Files\App\unins000.exe",
+            r"C:\Program Files\App\readme.txt",
+            r"C:\Users\a\AppData\Roaming\Code\settings.json",
+            r"C:\Users\a\.cargo\registry\chrome.rs",
+            r"D:\Dev\x\node_modules\chrome\index.js",
+            r"C:\$Recycle.Bin\S-1\chrome.txt",
+            r"C:\Users\a\Documents\~$relatorio.docx",
+        ] {
+            assert!(is_junk(junk), "{junk}");
+        }
+        let v = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (dll, doc) = (r"C:\Windows\System32\kernel32.dll", r"D:\kernel.txt");
+        assert_eq!(tidy(v(&[dll, doc])), v(&[doc]));
+        assert_eq!(tidy(v(&[dll])), v(&[dll]));
+    }
 
     #[test]
     fn start_menu_app_on_c_beats_a_drive_results() {

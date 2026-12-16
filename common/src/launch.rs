@@ -61,7 +61,7 @@ pub fn program(target: &str) -> bool {
         return false;
     }
     if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if elevated() && as_session_user(&format!("\"{target}\"")) {
+        if elevated() && as_session_user(&format!("\"{target}\""), false) {
             return true;
         }
         if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
@@ -80,7 +80,7 @@ pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
             cmdline.push(' ');
             cmdline.push_str(&quoted_arg(arg));
         }
-        return as_session_user(&cmdline)
+        return as_session_user(&cmdline, false)
             || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
     }
     Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
@@ -112,8 +112,8 @@ fn elevated() -> bool {
 
 /// Starts `cmdline` with the token of the session's own shell host (sihost.exe, always there and never elevated; Explorer
 /// when it is missing): the token a program started from the desktop gets. Needs an elevated caller (CreateProcessWithTokenW
-/// wants SeImpersonatePrivilege). False when nothing was started.
-fn as_session_user(cmdline: &str) -> bool {
+/// wants SeImpersonatePrivilege). `hidden`: a console helper, without its window. False when nothing was started.
+fn as_session_user(cmdline: &str, hidden: bool) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{
@@ -197,7 +197,7 @@ fn as_session_user(cmdline: &str) -> bool {
                 0,
                 std::ptr::null(),
                 cmd.as_mut_ptr(),
-                CREATE_UNICODE_ENVIRONMENT,
+                CREATE_UNICODE_ENVIRONMENT | if hidden { NO_WINDOW } else { 0 },
                 std::ptr::null(),
                 dir.as_ptr(),
                 &si,
@@ -216,16 +216,59 @@ fn as_session_user(cmdline: &str) -> bool {
 
 /// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.cpl` / `.bat`.
 fn shell_execute(target: &str) -> bool {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
+    shell(target, "")
+}
+
+/// Opens `exe` with the arguments as they are, the way the desktop would: never with this process's admin rights, and a
+/// program that needs them asks (CreateProcessWithTokenW would only refuse it, so `start` goes through the shell).
+pub fn user_command(exe: &str, args: &str) -> bool {
+    if elevated() { as_session_user(&start_line(exe, args), true) } else { shell(exe, args) }
+}
+
+fn start_line(exe: &str, args: &str) -> String {
+    let cmd = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()) + r"\System32\cmd.exe";
+    format!("\"{cmd}\" /d /s /c \"start \"\" \"{exe}\" {args}\"")
+}
+
+/// Starts a plain program with its arguments as they are and the desktop user's normal rights.
+pub fn user_raw(exe: &Path, args: &str) -> bool {
+    use std::{os::windows::process::CommandExt, process::Stdio};
+    if elevated() {
+        return as_session_user(&format!("\"{}\" {args}", exe.display()), false);
+    }
+    let null = Stdio::null;
+    Command::new(exe).raw_arg(args).stdin(null()).stdout(null()).stderr(null()).spawn().is_ok()
+}
+
+/// Opens `target` with the arguments as they are; a program that needs admin rights asks for them. Saying no to that
+/// question is an answer, not a failure.
+fn shell(target: &str, args: &str) -> bool {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_CANCELLED, GetLastError},
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file) = (wide("open"), wide(target));
-    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32 }
+    let (verb, file, args, none) = (wide("open"), wide(target), wide(args), std::ptr::null());
+    unsafe {
+        ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), none, SW_SHOWNORMAL) as isize > 32
+            || GetLastError() == ERROR_CANCELLED
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_program;
+    use super::{is_program, start_line};
+
+    #[test]
+    fn cmd_hands_the_program_and_its_arguments_on_untouched() {
+        use std::{os::windows::process::CommandExt, process::Command};
+        let line = start_line(r"C:\a b&c\un.exe", "/S \"x y\"");
+        let (_, rest) = line.split_once("cmd.exe\" ").unwrap();
+        // the same line with `echo` in the place of `start`
+        let out = Command::new("cmd.exe").raw_arg(rest.replacen("start", "echo", 1)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#""" "C:\a b&c\un.exe" /S "x y""#);
+    }
 
     #[test]
     fn programs_are_told_from_shell_targets() {
