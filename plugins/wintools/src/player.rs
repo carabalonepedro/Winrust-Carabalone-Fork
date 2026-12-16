@@ -1,43 +1,64 @@
 //! Audio and video through Media Foundation (MFPlay), so whatever codecs Windows has. The playlist is the file's folder,
 //! or what was dropped / loaded from .m3u. Subtitles come from .srt files and show in a strip under the picture.
-use crate::gui::*;
+use crate::{
+    draw::{self, ONE},
+    gui::*,
+    slider, theme,
+};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use windows::{
     Win32::{
         Media::MediaFoundation::*,
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, StructuredStorage::PROPVARIANT},
+        UI::Shell::PropertiesSystem::{GPS_BESTEFFORT, IPropertyStore, SHGetPropertyStoreFromParsingName},
     },
     core::{GUID, PCWSTR},
 };
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
-use winrust_common::{t, tf};
+use winrust_common::{style, t};
 
 const EXTS: [&str; 16] =
     ["mp3", "wav", "wma", "m4a", "aac", "flac", "ogg", "opus", "mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "3gp"];
 const FILTER: &str =
     "Media|*.mp3;*.wav;*.wma;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.mp4;*.m4v;*.mkv;*.avi;*.wmv;*.mov;*.webm;*.3gp|*.*|*.*|";
-const TBM_GETPOS: u32 = WM_USER;
-const TBM_SETPOS: u32 = WM_USER + 5;
-const TBM_SETRANGEMAX: u32 = WM_USER + 8;
 const TICKS: i64 = 10_000_000; // MFPlay times are in 100 ns
 
 thread_local! {
     static PLAYER: RefCell<Option<IMFPMediaPlayer>> = const { RefCell::new(None) };
     static FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    static CTL: Cell<[isize; 8]> = const { Cell::new([0; 8]) }; // video, seek, open, prev, play, next, volume, time
+    static CTL: Cell<[isize; 3]> = const { Cell::new([0; 3]) }; // video, seek, volume
+    static TIMES: Cell<(i64, i64)> = const { Cell::new((0, 0)) }; // position and length
+    static LENGTHS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) }; // of the files in LIST, 0 = not known
     static DRAG: Cell<bool> = const { Cell::new(false) };
     static WAIT: Cell<u32> = const { Cell::new(0) }; // timer ticks since open with nothing loaded
     static LIST: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static SUBS: RefCell<Vec<Cue>> = const { RefCell::new(Vec::new()) };
     static RATE: Cell<f32> = const { Cell::new(1.0) };
-    static LIST_SHOWN: Cell<bool> = const { Cell::new(false) };
-    static FULL: Cell<Option<(RECT, isize)>> = const { Cell::new(None) }; // window rect and menu to come back to
+    static LIST_SHOWN: Cell<bool> = const { Cell::new(true) };
+    static FULL: Cell<Option<RECT>> = const { Cell::new(None) }; // the window to come back to
 }
 
 const RATES: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const PLAYLIST: usize = 9;
 const SUBTITLE: usize = 10;
+const SEEK: usize = 11;
+const VOLUME: usize = 12;
+const SPEED: usize = 13;
+const CC: usize = 14;
+const ADD: usize = 15;
+const MORE: usize = 16;
+const SCREEN: usize = 17;
+/// What only shows beside the picture, not with the picture alone.
+const BAR_ITEMS: [usize; 10] = [SEEK, 3, 4, 5, 6, VOLUME, SPEED, CC, SCREEN, 18];
+const MUTE: usize = 18;
+const SIDE: i32 = 240;
+const BAR: i32 = 92;
+const LENGTH: u32 = WM_APP + 1;
+/// Counts the lists: a reader of an older one stops.
+static LISTS: AtomicUsize = AtomicUsize::new(0);
 
 /// (start, end, text), times in MFPlay ticks.
 pub type Cue = (i64, i64, String);
@@ -111,7 +132,7 @@ pub fn neighbour(files: &[PathBuf], cur: &Path, step: isize) -> Option<PathBuf> 
 }
 
 fn volume() -> f32 {
-    send(ctl_h(6), TBM_GETPOS, 0, 0) as f32 / 100.0
+    slider::get(ctl_h(2)) as f32 / slider::FULL as f32
 }
 
 fn open(h: HWND, p: PathBuf) {
@@ -151,9 +172,11 @@ fn open(h: HWND, p: PathBuf) {
     let at = LIST.with_borrow(|l| l.iter().position(|f| f == &p));
     send(item(PLAYLIST), LB_SETCURSEL, at.unwrap_or(usize::MAX), 0);
     load_subs(&p.with_extension("srt"));
-    set_text(h, &format!("{} — {}", p.file_name().unwrap_or_default().to_string_lossy(), t!("Плеер", "Player")));
+    set_text(h, &p.file_name().unwrap_or_default().to_string_lossy());
     WAIT.set(1);
+    TIMES.set((0, 0));
     FILE.set(Some(p));
+    redraw(item(PLAYLIST));
 }
 
 fn step(h: HWND, by: isize) {
@@ -178,7 +201,82 @@ fn set_list(files: Vec<PathBuf>) {
             w(&f.file_name().unwrap_or_default().to_string_lossy()).as_ptr() as isize,
         );
     }
-    LIST.set(files);
+    LENGTHS.set(vec![0; files.len()]);
+    LIST.set(files.clone());
+    read_lengths(unsafe { GetParent(ctl_h(0)) }, files);
+}
+
+/// The lengths come one by one from a thread of their own: a file may be on a slow disk.
+fn read_lengths(h: HWND, files: Vec<PathBuf>) {
+    let (list, window) = (LISTS.fetch_add(1, Relaxed) + 1, h as isize);
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        for (i, f) in files.iter().enumerate() {
+            if LISTS.load(Relaxed) != list {
+                return;
+            }
+            let Some(seconds) = length(f).map(|t| (t / TICKS) as isize) else { continue };
+            // list and row travel in one number, so an answer for an older list is told apart
+            if PostMessageW(window as HWND, LENGTH, (list & 0xffff) << 32 | i, seconds) == 0 {
+                return;
+            }
+        }
+    });
+}
+
+/// The length the file tells Windows (System.Media.Duration).
+fn length(f: &Path) -> Option<i64> {
+    let key = windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: GUID::from_u128(0x64440490_4c8b_11d1_8b70_080036b11a03),
+        pid: 3,
+    };
+    unsafe {
+        let s: IPropertyStore =
+            SHGetPropertyStoreFromParsingName(PCWSTR(w(&f.display().to_string()).as_ptr()), None, GPS_BESTEFFORT)
+                .ok()?;
+        u64::try_from(&s.GetValue(&key).ok()?).ok().map(|v| v as i64)
+    }
+}
+
+fn playing(i: usize) -> bool {
+    let file = FILE.with_borrow(Clone::clone);
+    file.is_some() && LIST.with_borrow(|l| l.get(i).cloned()) == file
+}
+
+fn list_row(dc: HDC, r: RECT, i: usize, name: &str, on: bool) {
+    let (p, t) = (style::pal(), style::tok());
+    let now = playing(i);
+    let r = RECT { right: r.right - px(4), ..r };
+    if on || now {
+        draw::round(dc, &r, draw::corner(8), if now { p.active } else { p.hover }, None);
+    }
+    let at = RECT { left: r.left + px(10), right: r.left + px(30), ..r };
+    if now {
+        draw::glyph(dc, "\u{E768}", at, t.badge, 13);
+    } else {
+        draw::text(dc, &(i + 1).to_string(), at, p.dim, &draw::ui(14, 400), DT_LEFT | ONE);
+    }
+    let long = LENGTHS.with_borrow(|l| l.get(i).copied().unwrap_or(0));
+    let long = if long > 0 { clock(long * TICKS) } else { String::new() };
+    let f = draw::ui(14, 400);
+    let n = draw::width(dc, &long, &f);
+    let end = RECT { left: r.right - px(10) - n, right: r.right - px(10), ..r };
+    draw::text(dc, &long, end, p.dim, &f, DT_RIGHT | ONE);
+    let at = RECT { left: r.left + px(34), right: end.left - px(8), ..r };
+    draw::text(dc, name, at, p.text, &draw::ui(14, if now { 600 } else { 400 }), DT_LEFT | ONE | DT_END_ELLIPSIS);
+}
+
+/// Files join the end of the list; the first one plays when nothing does.
+fn add(h: HWND, p: PathBuf) {
+    let Ok(p) = std::path::absolute(p) else { return };
+    let mut all = LIST.with_borrow(Clone::clone);
+    if !all.contains(&p) {
+        all.push(p.clone());
+        set_list(all);
+    }
+    if player().is_none() {
+        open(h, p);
+    }
 }
 
 fn read_text(p: &Path) -> Option<String> {
@@ -202,7 +300,7 @@ fn open_all(h: HWND, mut files: Vec<PathBuf>) {
         files = read_text(&files[0]).map(|t| m3u(&t, &dir)).unwrap_or_default();
         files.retain(|f| is_media(f));
         if files.is_empty() {
-            return info(h, t!("В списке нет файлов", "The list has no files"));
+            return info(h, t!("В списке нет файлов", "The list has no files", pt: "A lista não tem arquivos"));
         }
     } else if files.len() < 2 {
         set_list(vec![]);
@@ -236,7 +334,6 @@ fn set_rate(rate: f32) {
 }
 
 fn fullscreen(h: HWND, on: bool) {
-    use windows_sys::Win32::Graphics::Gdi::*;
     if on == FULL.get().is_some() {
         return;
     }
@@ -248,14 +345,14 @@ fn fullscreen(h: HWND, on: bool) {
             let mut m: MONITORINFO = std::mem::zeroed();
             m.cbSize = size_of::<MONITORINFO>() as u32;
             GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m);
-            FULL.set(Some((r, GetMenu(h) as isize)));
-            SetMenu(h, std::ptr::null_mut());
+            FULL.set(Some(r));
+            theme::full_screen(h, true);
             SetWindowLongPtrW(h, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW as isize));
             let s = m.rcMonitor;
             SetWindowPos(h, HWND_TOP, s.left, s.top, s.right - s.left, s.bottom - s.top, SWP_FRAMECHANGED);
-        } else if let Some((r, menu)) = FULL.take() {
+        } else if let Some(r) = FULL.take() {
+            theme::full_screen(h, false);
             SetWindowLongPtrW(h, GWL_STYLE, style | WS_OVERLAPPEDWINDOW as isize);
-            SetMenu(h, menu as HMENU);
             SetWindowPos(
                 h,
                 std::ptr::null_mut(),
@@ -267,37 +364,82 @@ fn fullscreen(h: HWND, on: bool) {
             );
         }
     }
-    for i in 1..8 {
-        unsafe { ShowWindow(ctl_h(i), if on { SW_HIDE } else { SW_SHOW }) };
-    }
     layout(h);
 }
 
 fn layout(h: HWND) {
     let (cx, cy) = client(h);
     let full = FULL.get().is_some();
-    let bar = if full { cy } else { cy - px(36) - px(28) };
-    let side = if LIST_SHOWN.get() && !full { px(240) } else { 0 };
+    let (top, bar) = if full { (0, cy) } else { (theme::head(h), cy - px(BAR)) };
+    let side = if LIST_SHOWN.get() && !full { px(SIDE) } else { 0 };
     let subs = if SUBS.with_borrow(Vec::is_empty) { 0 } else { px(if full { 110 } else { 56 }) };
-    place(ctl_h(0), 0, 0, cx - side, bar - subs);
-    place(item(SUBTITLE), 0, bar - subs, cx - side, subs);
-    place(item(PLAYLIST), cx - side, 0, side, bar);
-    unsafe { ShowWindow(item(PLAYLIST), if side > 0 { SW_SHOW } else { SW_HIDE }) };
-    place(ctl_h(1), 0, bar, cx, px(28));
-    let mut x = px(4);
-    for (i, width) in [(2, 80), (3, 40), (4, 40), (5, 40), (6, 130), (7, 130)] {
-        place(ctl_h(i), x, bar + px(32) + if i == 7 { px(6) } else { 0 }, px(width), px(28));
-        x += px(width + 4);
+    for id in BAR_ITEMS {
+        show_if(item(id), !full);
+    }
+    for id in [PLAYLIST, ADD] {
+        show_if(item(id), side > 0);
+    }
+    // hidden with the list, nothing would bring it back
+    show_if(item(MORE), !full);
+    place(ctl_h(0), 0, top, cx - side, bar - subs - top);
+    place(item(SUBTITLE), 0, bar - subs + px(8), cx - side, subs - px(8));
+    show_if(item(SUBTITLE), subs > 0);
+    place(item(PLAYLIST), cx - side + px(8), top + px(50), side - px(10), bar - top - px(54));
+    place(item(ADD), cx - px(44), top + px(8), px(34), px(34));
+    if side > 0 {
+        place(item(MORE), cx - px(80), top + px(8), px(34), px(34));
+    } else {
+        place(item(MORE), px(16) + button_width(item(3)) + px(8), bar + px(42), px(34), px(34));
+    }
+    // the times stand at both ends of the slider
+    place(item(SEEK), px(72), bar + px(9), cx - px(144), px(20));
+    let (y, high) = (bar + px(42), px(34));
+    place(item(3), px(16), y, button_width(item(3)), high);
+    let mid = cx / 2;
+    place(item(5), mid - px(24), bar + px(38), px(48), px(40));
+    place(item(4), mid - px(24 + 42), y, high, high);
+    place(item(6), mid + px(24 + 8), y, high, high);
+    let mut x = cx - px(12);
+    for (id, n) in [(SCREEN, 34), (CC, 34), (SPEED, 58), (VOLUME, 92), (MUTE, 34)] {
+        x -= px(n);
+        place(item(id), x, if id == VOLUME { y + px(7) } else { y }, px(n), if id == VOLUME { px(20) } else { high });
+        x -= px(6);
     }
     if let Some(p) = player() {
         unsafe {
             let _ = p.UpdateVideo();
         }
     }
+    redraw(h);
+}
+
+fn paint(h: HWND, dc: HDC, r: RECT) {
+    if FULL.get().is_some() {
+        return;
+    }
+    let p = style::pal();
+    let (top, bar) = (theme::head(h), r.bottom - px(BAR));
+    draw::line(dc, r.left, r.right, bar);
+    if LIST_SHOWN.get() {
+        let x = r.right - px(SIDE);
+        draw::fill(dc, &RECT { left: x, right: x + 1, top, bottom: bar }, p.line);
+        let at = RECT { left: x + px(18), top: top + px(8), right: r.right - px(84), bottom: top + px(42) };
+        draw::text(dc, t!("Список", "List", pt: "Lista"), at, p.text, &draw::ui(14, 600), DT_LEFT | ONE);
+    }
+    let (pos, len) = TIMES.get();
+    let line = RECT { left: px(16), top: bar + px(9), right: r.right - px(16), bottom: bar + px(29) };
+    let f = draw::ui(14, 400);
+    draw::text(dc, &clock(pos), line, p.text, &f, DT_LEFT | ONE);
+    draw::text(dc, &clock(len), line, p.dim, &f, DT_RIGHT | ONE);
 }
 
 fn state(p: &IMFPMediaPlayer) -> MFP_MEDIAPLAYER_STATE {
     unsafe { p.GetState() }.unwrap_or(MFP_MEDIAPLAYER_STATE_EMPTY)
+}
+
+fn has_video(p: &IMFPMediaPlayer) -> bool {
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    unsafe { p.GetNativeVideoSize(Some(&mut size), None) }.is_ok() && size.cx > 0
 }
 
 fn toggle() {
@@ -329,16 +471,25 @@ pub fn clock(ticks: i64) -> String {
 fn tick(h: HWND) {
     let Some(p) = player() else { return };
     let (pos, len) = position_and_duration(&p);
-    set_text(ctl_h(7), &format!("{} / {}", clock(pos), clock(len)));
+    if (pos / TICKS, len) != (TIMES.get().0 / TICKS, TIMES.get().1) {
+        let (cx, cy) = client(h);
+        // the two times; the slider between them paints itself
+        let r = RECT { left: 0, top: cy - px(BAR) + 1, right: cx, bottom: cy - px(BAR - 32) };
+        unsafe { InvalidateRect(h, &r, 0) };
+    }
+    TIMES.set((pos, len));
     if len > 0 && !DRAG.get() {
-        send(ctl_h(1), TBM_SETPOS, 1, (pos * 1000 / len) as isize);
+        slider::set(ctl_h(1), (pos * slider::FULL as i64 / len) as i32);
     }
     let line =
         SUBS.with_borrow(|s| s.iter().find(|c| c.0 <= pos && pos < c.1).map(|c| c.2.clone())).unwrap_or_default();
     if text(item(SUBTITLE)) != line {
         set_text(item(SUBTITLE), &line);
     }
-    set_text(ctl_h(4), if state(&p) == MFP_MEDIAPLAYER_STATE_PLAYING { "⏸" } else { "▶" });
+    let glyph = if state(&p) == MFP_MEDIAPLAYER_STATE_PLAYING { "\u{E769}" } else { "\u{E768}" };
+    if text(item(5)) != glyph {
+        set_text(item(5), glyph);
+    }
     // MFPlay reports a bad file only through a callback; nothing loaded after 5 s means the same
     if WAIT.get() > 0 {
         if state(&p) != MFP_MEDIAPLAYER_STATE_EMPTY || len > 0 {
@@ -349,10 +500,9 @@ fn tick(h: HWND) {
                 WAIT.set(0);
                 info(
                     h,
-                    &tf!(
+                    t!(
                         "Не получается воспроизвести этот файл (нет кодека?)",
-                        "This file cannot be played (missing codec?)"
-                    ),
+                        "This file cannot be played (missing codec?)", pt: "Não dá para tocar este arquivo (falta o codec?)"),
                 );
             }
         }
@@ -364,7 +514,7 @@ fn tick(h: HWND) {
 fn seek() {
     let Some(p) = player() else { return };
     let len = position_and_duration(&p).1;
-    let to = len * send(ctl_h(1), TBM_GETPOS, 0, 0) as i64 / 1000;
+    let to = len * slider::get(ctl_h(1)) as i64 / slider::FULL as i64;
     if len > 0 {
         unsafe {
             let _ = p.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(to));
@@ -375,48 +525,43 @@ fn seek() {
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let video = ctl(h, "STATIC", "", 0x4 | 0x100 /* SS_BLACKRECT | SS_NOTIFY */, 0, 1);
-            let seek = ctl(h, "msctls_trackbar32", "", TBS_NOTICKS, 0, 2);
-            send(seek, TBM_SETRANGEMAX, 1, 1000);
-            let open = ctl(h, "BUTTON", t!("Открыть…", "Open…"), 0, 0, 3);
-            let prev = ctl(h, "BUTTON", "⏮", 0, 0, 4);
-            let play = ctl(h, "BUTTON", "▶", 0, 0, 5);
-            let next = ctl(h, "BUTTON", "⏭", 0, 0, 6);
-            let vol = ctl(h, "msctls_trackbar32", "", TBS_NOTICKS, 0, 7);
-            send(vol, TBM_SETRANGEMAX, 1, 100);
-            send(vol, TBM_SETPOS, 1, 80);
-            let label = ctl(h, "STATIC", "0:00 / 0:00", 0, 0, 8);
-            CTL.set([video, seek, open, prev, play, next, vol, label].map(|h| h as isize));
-            ctl(h, "LISTBOX", "", WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32, 0, PLAYLIST);
-            let sub = ctl(h, "STATIC", "", 1 /* SS_CENTER */ | 0x80 /* SS_NOPREFIX */, 0, SUBTITLE);
-            send(sub, WM_SETFONT, font("Segoe UI", 16) as usize, 1);
-            menu(
+            let video = ctl(h, "STATIC", "", 0xD | 0x100 /* SS_OWNERDRAW | SS_NOTIFY */, 0, 1);
+            theme::own_paint(h, paint);
+            let (seek, vol) = (slider::create(h, SEEK), slider::create(h, VOLUME));
+            slider::set(vol, slider::FULL * 4 / 5);
+            CTL.set([video, seek, vol].map(|h| h as isize));
+            button(h, 3, t!("\u{E8B7}Открыть", "\u{E8B7}Open", pt: "\u{E8B7}Abrir"), 0);
+            for (id, icon) in
+                [(4, "\u{E892}"), (6, "\u{E893}"), (MUTE, "\u{E767}"), (SCREEN, "\u{E740}"), (ADD, "\u{E710}")]
+            {
+                button(h, id, icon, KIND_FLAT);
+            }
+            button(h, 5, "\u{E768}", KIND_ACCENT);
+            let rates = [(30, "0,5×"), (31, "0,75×"), (32, "1×"), (33, "1,25×"), (34, "1,5×"), (35, "2×")];
+            menu_button(h, SPEED, "1×", KIND_FLAT, &rates);
+            menu_button(
                 h,
+                CC,
+                "\u{E7F0}",
+                KIND_FLAT,
                 &[
-                    (
-                        t!("Файл", "File"),
-                        &[
-                            (3, t!("Открыть…\tCtrl+O", "Open…\tCtrl+O")),
-                            (20, t!("Сохранить список…", "Save playlist…")),
-                        ],
-                    ),
-                    (
-                        t!("Вид", "View"),
-                        &[
-                            (21, t!("Во весь экран\tF11", "Full screen\tF11")),
-                            (22, t!("Список воспроизведения\tL", "Playlist\tL")),
-                        ],
-                    ),
-                    (
-                        t!("Скорость", "Speed"),
-                        &[(30, "0.5×"), (31, "0.75×"), (32, "1×"), (33, "1.25×"), (34, "1.5×"), (35, "2×")],
-                    ),
-                    (
-                        t!("Субтитры", "Subtitles"),
-                        &[(23, t!("Загрузить .srt…", "Load .srt…")), (24, t!("Выключить", "Off"))],
-                    ),
+                    (23, t!("Загрузить субтитры…", "Load subtitles…", pt: "Abrir legenda…")),
+                    (24, t!("Выключить субтитры", "Subtitles off", pt: "Desligar legenda")),
                 ],
             );
+            menu_button(
+                h,
+                MORE,
+                "\u{E712}",
+                KIND_FLAT,
+                &[
+                    (20, t!("Сохранить список…", "Save playlist…", pt: "Salvar a lista…")),
+                    (22, t!("Скрыть список\tL", "Hide the list\tL", pt: "Esconder a lista\tL")),
+                ],
+            );
+            list_box(h, PLAYLIST, 40, list_row);
+            let sub = ctl(h, "STATIC", "", 1 /* SS_CENTER */ | 0x80 /* SS_NOPREFIX */, 0, SUBTITLE);
+            send(sub, WM_SETFONT, font(style::ui_face(), 18, 400) as usize, 1);
             unsafe {
                 DragAcceptFiles(h, 1);
                 SetTimer(h, 1, 250, None);
@@ -424,6 +569,23 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_SIZE if !ctl_h(0).is_null() => layout(h),
         WM_TIMER => tick(h),
+        // under the picture, or instead of it when there is only sound
+        WM_DRAWITEM => {
+            let d = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
+            if let Some(p) = player().filter(has_video) {
+                unsafe {
+                    let _ = p.UpdateVideo();
+                }
+                return 1;
+            }
+            draw::buffered(d.hDC, d.rcItem, |dc, r| {
+                draw::fill(dc, &r, 0);
+                if FILE.with_borrow(Option::is_some) {
+                    draw::glyph(dc, "\u{E8D6}", r, 0x808080, 72);
+                }
+            });
+            return 1;
+        }
         WM_HSCROLL if lp == ctl_h(1) as isize => {
             let done = (wp & 0xffff) as u32 == SB_ENDSCROLL as u32;
             DRAG.set(!done);
@@ -431,12 +593,24 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 seek();
             }
         }
-        WM_HSCROLL if lp == ctl_h(6) as isize => {
+        LENGTH => {
+            if (wp >> 32) & 0xffff == LISTS.load(Relaxed) & 0xffff {
+                LENGTHS.with_borrow_mut(|l| {
+                    if let Some(x) = l.get_mut(wp & 0xffff_ffff) {
+                        *x = lp as i64;
+                    }
+                });
+                redraw(item(PLAYLIST));
+            }
+        }
+        WM_HSCROLL if lp == ctl_h(2) as isize => {
             if let Some(p) = player() {
                 unsafe {
                     let _ = p.SetVolume(volume());
+                    let _ = p.SetMute(false);
                 }
             }
+            set_text(item(MUTE), "\u{E767}");
         }
         WM_COMMAND => match wp & 0xffff {
             // a double click on the picture (STN_DBLCLK)
@@ -455,8 +629,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     open(h, p);
                 }
             }
+            MUTE => {
+                if let Some(p) = player() {
+                    unsafe {
+                        let off = !p.GetMute().is_ok_and(|m| m.as_bool());
+                        let _ = p.SetMute(off);
+                        set_text(item(MUTE), if off { "\u{E74F}" } else { "\u{E767}" });
+                    }
+                }
+            }
+            ADD => {
+                if let Some(p) = open_file(h, FILTER) {
+                    add(h, p);
+                }
+            }
             20 => save_list(h),
-            21 => fullscreen(h, FULL.get().is_none()),
+            21 | SCREEN => fullscreen(h, FULL.get().is_none()),
             22 => {
                 LIST_SHOWN.set(!LIST_SHOWN.get());
                 layout(h);
@@ -465,7 +653,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 if let Some(p) = open_file(h, "*.srt|*.srt|") {
                     load_subs(&p);
                     if SUBS.with_borrow(Vec::is_empty) {
-                        info(h, t!("В файле нет субтитров", "No subtitles in that file"));
+                        info(
+                            h,
+                            t!("В файле нет субтитров", "No subtitles in that file", pt: "Não há legendas nesse arquivo"),
+                        );
                     }
                 }
             }
@@ -475,7 +666,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 layout(h);
             }
             25 => fullscreen(h, false),
-            id @ 30..=35 => set_rate(RATES[id - 30]),
+            id @ 30..=35 => {
+                set_rate(RATES[id - 30]);
+                set_text(item(SPEED), &format!("{}×", RATES[id - 30]).replace('.', ","));
+            }
             _ => {}
         },
         WM_DROPFILES => {
@@ -509,7 +703,7 @@ pub fn run(path: Option<PathBuf>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let h = window("wintools-player", t!("Плеер", "Player"), 720, 480, proc, MAIN, 0);
+    let h = window("wintools-player", t!("Плеер", "Player", pt: "Player"), 900, 560, proc, MAIN, 0);
     if let Some(p) = path {
         open_all(h, vec![p]);
     }

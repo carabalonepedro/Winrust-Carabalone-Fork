@@ -12,10 +12,10 @@ pub const EM_SETBKGNDCOLOR: u32 = WM_USER + 67;
 pub const EM_SETCHARFORMAT: u32 = WM_USER + 68;
 pub const EM_SETEVENTMASK: u32 = WM_USER + 69;
 pub const EM_SETUNDOLIMIT: u32 = WM_USER + 82;
+pub const EM_GETTEXTRANGE: u32 = WM_USER + 75;
 pub const EM_REDO: u32 = WM_USER + 84;
 pub const EM_SETTEXTMODE: u32 = WM_USER + 89;
 pub const EM_GETTEXTLENGTHEX: u32 = WM_USER + 95;
-pub const EM_FINDTEXTEXW: u32 = WM_USER + 124;
 pub const EM_SETZOOM: u32 = WM_USER + 225;
 pub const TM_PLAINTEXT: u32 = 1;
 pub const ENM_CHANGE: u32 = 1;
@@ -36,10 +36,9 @@ pub struct CHARRANGE {
 }
 
 #[repr(C)]
-pub struct FINDTEXTEXW {
+pub struct TEXTRANGEW {
     pub chrg: CHARRANGE,
-    pub lpstrText: *const u16,
-    pub chrgText: CHARRANGE,
+    pub lpstrText: *mut u16,
 }
 
 #[repr(C)]

@@ -71,15 +71,15 @@ fn list(path: &str) -> Result<String, u32> {
             continue;
         }
         let rights = if a.Mask & KEY_ALL_ACCESS == KEY_ALL_ACCESS || a.Mask & 0x1000_0000 != 0 {
-            t!("полный доступ", "full control")
+            t!("полный доступ", "full control", pt: "controle total")
         } else if a.Mask & KEY_READ == KEY_READ || a.Mask & 0x8000_0000 != 0 {
-            t!("чтение", "read")
+            t!("чтение", "read", pt: "leitura")
         } else {
-            t!("особые права", "special rights")
+            t!("особые права", "special rights", pt: "permissões especiais")
         };
-        let deny = if a.Header.AceType == 1 { t!("ЗАПРЕТ: ", "DENY: ") } else { "" };
+        let deny = if a.Header.AceType == 1 { t!("ЗАПРЕТ: ", "DENY: ", pt: "NEGADO: ") } else { "" };
         let inherited = if a.Header.AceFlags & INHERITED_ACE as u8 != 0 {
-            t!(" (унаследовано)", " (inherited)")
+            t!(" (унаследовано)", " (inherited)", pt: " (herdado)")
         } else {
             ""
         };
@@ -123,10 +123,11 @@ pub fn dialog(h: HWND, path: &str) {
     {
         return;
     }
-    let Some(user) = prompt(h, t!("Учётная запись", "Account"), "").filter(|s| !s.is_empty()) else {
+    let Some(user) = prompt(h, t!("Учётная запись", "Account", pt: "Conta"), "").filter(|s| !s.is_empty())
+    else {
         return;
     };
-    let what = t!("Права: чтение, полный или убрать (r / f / -)", "Rights: read, full or remove (r / f / -)");
+    let what = t!("Права: чтение, полный или убрать (r / f / -)", "Rights: read, full or remove (r / f / -)", pt: "Permissão: ler, total ou tirar (r / f / -)");
     let Some(choice) = prompt(h, what, "r") else { return };
     let (mode, mask) = match choice.trim() {
         "r" => (GRANT_ACCESS, KEY_READ),
@@ -134,8 +135,7 @@ pub fn dialog(h: HWND, path: &str) {
         "-" => (REVOKE_ACCESS, 0),
         _ => return,
     };
-    let ask =
-        tf!("Изменить права «{user}» на этот раздел?\n{path}", "Change what '{user}' may do with this key?\n{path}");
+    let ask = tf!("Изменить права «{user}» на этот раздел?\n{path}", "Change what '{user}' may do with this key?\n{path}", pt: "Mudar o que “{user}” pode fazer nesta chave?\n{path}");
     if !confirm(h, &ask) {
         return;
     }

@@ -8,6 +8,7 @@ use windows::UI::Notifications::{
     KnownNotificationBindings, Management::UserNotificationListener, Management::UserNotificationListenerAccessStatus,
     NotificationKinds, UserNotification,
 };
+use winrust_common::{motion, wpn};
 
 #[derive(Clone)]
 pub struct Note {
@@ -105,6 +106,33 @@ pub fn refresh() {
 
 /// Notifications that came since the last look, for the bar's pop-up.
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+/// The ones of those that no card shows: wintools is optional, and without it they go in a tip by the clock.
+pub static PLAIN: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+
+/// Shows each as a card with its buttons, reply field and progress (wintools notify), oldest first. It runs with the
+/// user's normal rights: what the card opens must not get the bar's. Starting a program takes a while, so from a thread.
+pub fn cards(new: Vec<Note>) {
+    std::thread::spawn(move || {
+        let exe = std::env::var_os("ProgramFiles")
+            .map(|p| std::path::PathBuf::from(p).join(r"wintools\wintools.exe"))
+            .filter(|p| p.is_file());
+        let shown = |n: &Note| {
+            // the card reads it there; one it could not read goes in the tip
+            let there = !n.title.is_empty() && wpn::toasts(Some(n.id)).is_some_and(|t| !t.is_empty());
+            there
+                && exe.as_ref().is_some_and(|e| {
+                    winrust_common::launch::executable_args(e, &["notify", "--toast", &n.id.to_string()])
+                })
+        };
+        let plain: Vec<Note> = new.into_iter().rev().filter(|n| !shown(n)).collect();
+        if !plain.is_empty() {
+            PLAIN.lock().unwrap().extend(plain.into_iter().rev());
+            let bar = super::BAR.load(Relaxed) as _;
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(bar, super::TOAST_TIP, 0, 0) };
+        }
+    });
+}
+
 static SEEN: Mutex<Option<Vec<u32>>> = Mutex::new(None);
 
 /// What is new in `now`; the first look only remembers.
@@ -117,7 +145,7 @@ fn fresh(seen: &mut Option<Vec<u32>>, now: &[Note]) -> Vec<Note> {
 /// wrote to its notification database, and once a minute in any case.
 fn due() -> bool {
     static LAST: Mutex<Option<(Option<Vec<u8>>, u64, u64)>> = Mutex::new(None); // the file then, when it changed, when the list was asked for
-    let (file, now) = (crate::badges::path().and_then(|p| crate::badges::stamp(&p)), winrust_common::motion::now());
+    let (file, now) = (wpn::path().and_then(|p| wpn::stamp(&p)), motion::now());
     let mut last = LAST.lock().unwrap();
     let (changed, asked) = match &*last {
         Some((f, c, a)) if *f == file => (*c, *a),
@@ -228,6 +256,20 @@ pub fn clear() {
 
 #[cfg(test)]
 mod tests {
+    /// The card (wintools notify) finds a toast in the database by the listener's id. Prints counts only.
+    #[test]
+    #[ignore]
+    fn the_listener_and_the_database_number_alike() {
+        unsafe {
+            let _ =
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let list = super::read().unwrap().expect("not allowed to read them");
+        let db = super::wpn::toasts(None).expect("the database cannot be read");
+        let both = list.iter().filter(|n| db.iter().any(|t| t.id == n.id && t.xml.contains(&n.title))).count();
+        println!("{} from the listener, {} in the database, {both} the same", list.len(), db.len());
+    }
+
     /// What one look costs here: `cargo test --release -p topbar what_a_look_costs -- --ignored --nocapture`. Prints no text of them.
     #[test]
     #[ignore]

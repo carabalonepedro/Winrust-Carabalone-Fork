@@ -1,11 +1,8 @@
 //! The badges apps put on their taskbar button (WhatsApp's unread count): a Store app sends them through
 //! BadgeUpdateManager, and Windows keeps the last one of each app in its notification database. Explorer's taskbar draws
 //! them; with ours in its place we read the same database, read-only, through the SQLite that ships with Windows.
-use std::{
-    ffi::{CStr, c_char, c_void},
-    sync::Mutex,
-    time::Duration,
-};
+use std::{sync::Mutex, time::Duration};
+use winrust_common::wpn::{Db, path, stamp};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Badge {
@@ -59,7 +56,7 @@ pub fn watch(bar: isize) {
             if now.is_none() || now == seen {
                 continue;
             }
-            let Some(new) = Db::open().and_then(|db| db.badges()) else {
+            let Some(new) = Db::open().and_then(|db| badges(&db)) else {
                 std::thread::sleep(Duration::from_secs(1)); // locked for a moment: `seen` stays, so it is tried again
                 continue;
             };
@@ -74,120 +71,20 @@ pub fn watch(bar: isize) {
     });
 }
 
-pub(crate) fn path() -> Option<String> {
-    Some(std::env::var("LOCALAPPDATA").ok()? + r"\Microsoft\Windows\Notifications\wpndatabase.db")
-}
-
-/// Something that changes with every write to the database at `db`: the header of its WAL index (`-shm`), which holds
-/// SQLite's change counter, or the file's own time and size while there is no index. `File::open` shares everything,
-/// deletion too, and the handle lives for one small read.
-pub(crate) fn stamp(db: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut head = [0; 48];
-    if std::fs::File::open(format!("{db}-shm")).and_then(|mut f| f.read_exact(&mut head)).is_ok() {
-        return Some(head.to_vec());
-    }
-    let m = std::fs::metadata(db).ok()?;
-    Some(format!("{:?} {}", m.modified().ok()?, m.len()).into_bytes())
-}
-
-type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void, i32, *const c_char) -> i32;
-type Prepare = unsafe extern "C" fn(*mut c_void, *const c_char, i32, *mut *mut c_void, *mut *const c_char) -> i32;
-type Step = unsafe extern "C" fn(*mut c_void) -> i32;
-type Column = unsafe extern "C" fn(*mut c_void, i32) -> *const u8;
-type Bytes = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type Close = unsafe extern "C" fn(*mut c_void) -> i32;
-
-/// The notification database, open read-only.
-struct Db {
-    db: *mut c_void,
-    prepare: Prepare,
-    step: Step,
-    text: Column,
-    blob: Column,
-    bytes: Bytes,
-    finalize: Close,
-    close: Close,
-}
-
-impl Drop for Db {
-    fn drop(&mut self) {
-        unsafe { (self.close)(self.db) };
-    }
-}
-
-impl Db {
-    fn open() -> Option<Db> {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let path = path()?;
-        // read-only and never creating it; the URI form also lets a reader in while Windows writes (WAL)
-        let uri = format!("file:{}?mode=ro\0", path.replace('\\', "/"));
-        unsafe {
-            let lib = LoadLibraryW("winsqlite3.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr());
-            if lib.is_null() {
-                return None;
-            }
-            macro_rules! f {
-                ($name:literal, $t:ty) => {
-                    std::mem::transmute::<_, $t>(GetProcAddress(lib, concat!($name, "\0").as_ptr())?)
-                };
-            }
-            let open: Open = f!("sqlite3_open_v2", Open);
-            let mut d = Db {
-                db: std::ptr::null_mut(),
-                prepare: f!("sqlite3_prepare_v2", Prepare),
-                step: f!("sqlite3_step", Step),
-                text: f!("sqlite3_column_text", Column),
-                blob: f!("sqlite3_column_blob", Column),
-                bytes: f!("sqlite3_column_bytes", Bytes),
-                finalize: f!("sqlite3_finalize", Close),
-                close: f!("sqlite3_close", Close),
-            };
-            // SQLITE_OPEN_READONLY | SQLITE_OPEN_URI; a failed open still hands out a connection, closed by Drop
-            (open(uri.as_ptr() as _, &mut d.db, 0x01 | 0x40, std::ptr::null()) == 0).then_some(d)
+/// None when the database cannot be read now (Windows has it locked for a moment): the last answer stays.
+fn badges(db: &Db) -> Option<Vec<(String, Badge)>> {
+    let sql = "select h.PrimaryId, n.Payload from Notification n join NotificationHandler h on h.RecordId = n.HandlerId \
+               where n.Type = 'badge' order by n.ArrivalTime\0";
+    let mut v: Vec<(String, Badge)> = Vec::new();
+    db.each(sql, |st| {
+        let (Some(id), Some(xml)) = (st.text(0), st.text(1)) else { return };
+        let id = id.to_lowercase();
+        v.retain(|(a, _)| *a != id); // the newest of an app wins
+        if let Some(b) = parse(&xml) {
+            v.push((id, b));
         }
-    }
-
-    /// Runs `sql` (NUL-terminated), `row` for each row; false when it did not get to the end.
-    unsafe fn each(&self, sql: &str, mut row: impl FnMut(*mut c_void)) -> bool {
-        unsafe {
-            let mut st = std::ptr::null_mut();
-            if (self.prepare)(self.db, sql.as_ptr() as _, -1, &mut st, std::ptr::null_mut()) != 0 {
-                return false;
-            }
-            let rc = loop {
-                match (self.step)(st) {
-                    100 => row(st), // SQLITE_ROW
-                    rc => break rc,
-                }
-            };
-            (self.finalize)(st);
-            rc == 101 // SQLITE_DONE
-        }
-    }
-
-    /// None when the database cannot be read now (Windows has it locked for a moment): the last answer stays.
-    fn badges(&self) -> Option<Vec<(String, Badge)>> {
-        let sql = "select h.PrimaryId, n.Payload from Notification n join NotificationHandler h on h.RecordId = n.HandlerId \
-                   where n.Type = 'badge' order by n.ArrivalTime\0";
-        let mut v: Vec<(String, Badge)> = Vec::new();
-        unsafe {
-            self.each(sql, |st| {
-                let id = (self.text)(st, 0);
-                let (p, n) = ((self.blob)(st, 1), (self.bytes)(st, 1));
-                if id.is_null() || p.is_null() || n <= 0 {
-                    return;
-                }
-                let id = CStr::from_ptr(id as _).to_string_lossy().to_lowercase();
-                let xml = String::from_utf8_lossy(std::slice::from_raw_parts(p, n as usize));
-                v.retain(|(a, _)| *a != id); // the newest of an app wins
-                if let Some(b) = parse(&xml) {
-                    v.push((id, b));
-                }
-            })
-        }
-        .then_some(v)
-    }
+    })
+    .then_some(v)
 }
 
 #[cfg(test)]
@@ -215,8 +112,8 @@ mod tests {
     #[test]
     #[ignore]
     fn reads_the_badges_windows_keeps() {
-        let db = super::Db::open().expect("no notification database");
-        println!("{:?}", db.badges());
-        assert!(db.badges().is_some() && super::stamp(&super::path().unwrap()).is_some());
+        let db = Db::open().expect("no notification database");
+        println!("{:?}", badges(&db));
+        assert!(badges(&db).is_some() && stamp(&path().unwrap()).is_some());
     }
 }

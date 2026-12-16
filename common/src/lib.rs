@@ -36,6 +36,7 @@ pub mod text;
 pub mod uninstall;
 pub mod usage;
 pub mod wallpaper;
+pub mod wpn;
 pub mod wsl;
 
 /// Console programs print the UI language, and Rust writes UTF-8: a console decodes those bytes with its output code page,

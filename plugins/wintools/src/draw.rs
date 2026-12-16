@@ -1,17 +1,15 @@
 //! Hand-painted surfaces (the notification card and centre, notepad's tab strip and status bar): GDI through a back buffer.
 use crate::gui::*;
-use std::ptr::{null, null_mut};
-use windows_sys::Win32::{Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW};
+use std::{cell::RefCell, collections::HashMap, ptr::null_mut, rc::Rc};
+use windows_sys::Win32::Graphics::Gdi::*;
 use winrust_common::style::pal;
-
-/// On Windows 10 and 11; Segoe Fluent Icons has the same code points.
-pub const ICONS: &str = "Segoe MDL2 Assets";
 
 pub struct Font(pub HFONT);
 
 impl Font {
-    pub fn new(face: &str, pt: i32, weight: i32) -> Self {
-        let height = -px(pt) * 4 / 3;
+    /// `size` in logical pixels.
+    pub fn new(face: &str, size: i32, weight: i32) -> Self {
+        let height = -px(size);
         Font(unsafe {
             CreateFontW(
                 height,
@@ -38,6 +36,26 @@ impl Drop for Font {
         unsafe { DeleteObject(self.0) };
     }
 }
+
+/// One font per face, size and weight, kept: a window draws dozens of texts at every step of a movement.
+fn kept(face: &'static str, size: i32, weight: i32) -> Rc<Font> {
+    type Key = (&'static str, i32, i32);
+    thread_local!(static MADE: RefCell<HashMap<Key, Rc<Font>>> = RefCell::default());
+    MADE.with_borrow_mut(|m| {
+        m.entry((face, size, weight)).or_insert_with(|| Rc::new(Font::new(face, size, weight))).clone()
+    })
+}
+
+/// The interface font of the current style; `size` in logical pixels.
+pub fn ui(size: i32, weight: i32) -> Rc<Font> {
+    kept(winrust_common::style::ui_face(), size, weight)
+}
+
+pub fn mono(size: i32, weight: i32) -> Rc<Font> {
+    kept("Consolas", size, weight)
+}
+
+pub const ONE: u32 = DT_SINGLELINE | DT_VCENTER;
 
 pub fn fill(dc: HDC, r: &RECT, colour: u32) {
     unsafe {
@@ -92,20 +110,30 @@ pub fn width(dc: HDC, s: &str, f: &Font) -> i32 {
     size.cx
 }
 
-/// One icon-font glyph centred in `r`.
-pub fn glyph(dc: HDC, g: &str, r: RECT, colour: u32, pt: i32) {
-    text(dc, g, r, colour, &Font::new(ICONS, pt, 400), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+/// One icon-font glyph of `size` logical pixels, centred in `r`.
+pub fn glyph(dc: HDC, g: &str, r: RECT, colour: u32, size: i32) {
+    text(dc, g, r, colour, &kept(winrust_common::style::icon_face(), size, 400), DT_CENTER | ONE);
 }
 
-/// This tool's icon at `size` pixels.
-pub fn icon(dc: HDC, x: i32, y: i32, size: i32) {
-    let id = ICON.load(std::sync::atomic::Ordering::Relaxed);
-    unsafe {
-        let i = LoadImageW(GetModuleHandleW(null()), id as *const u16, IMAGE_ICON, size, size, 0);
-        if !i.is_null() {
-            DrawIconEx(dc, x, y, i as HICON, size, size, 0, null_mut(), DI_NORMAL);
-            DestroyIcon(i as HICON);
-        }
+/// A line of text one pixel under which the next thing starts.
+pub fn line(dc: HDC, left: i32, right: i32, y: i32) {
+    fill(dc, &RECT { left, right, top: y, bottom: y + 1 }, pal().line);
+}
+
+/// A corner of `v` logical pixels as `round` takes it; none on the square styles.
+pub fn corner(v: i32) -> i32 {
+    if winrust_common::style::style().square() { 0 } else { px(2 * v) }
+}
+
+/// A used-of-total bar.
+pub fn gauge(dc: HDC, r: RECT, part: f32) {
+    let d = (r.bottom - r.top).min(corner(8));
+    let used = ((r.right - r.left) as f32 * part.clamp(0.0, 1.0)) as i32;
+    round(dc, &r, d, winrust_common::style::tok().track, None);
+    if used >= 2 * (d + 1) / 2 {
+        round(dc, &RECT { right: r.left + used, ..r }, d, pal().accent, None);
+    } else if used > 0 {
+        fill(dc, &RECT { right: r.left + used.max(1), ..r }, pal().accent);
     }
 }
 
@@ -127,7 +155,9 @@ pub fn paint(h: HWND, f: impl FnOnce(HDC, RECT)) {
         let dc = BeginPaint(h, &mut ps);
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        buffered(dc, r, f);
+        let mut dirty = ps.rcPaint;
+        IntersectRect(&mut dirty, &ps.rcPaint, &r);
+        buffered(dc, dirty, |dc, _| f(dc, r));
         EndPaint(h, &ps);
     }
 }

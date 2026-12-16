@@ -29,12 +29,15 @@ fn alpha(h: HWND, a: u8) {
 /// WM_TIMER ids of the two animations; `tick` takes them in the window's procedure.
 const OPEN: usize = 0xA11;
 const OVER: usize = 0xA12;
+/// The caption buttons are fading.
+pub const CAPTION: usize = 0xA13;
 
 /// Handles this module's frames; false = the timer is someone else's.
 pub fn tick(h: HWND, id: usize) -> bool {
     match id {
         OPEN => unsafe { open_step(h) },
         OVER => unsafe { hover_step(h) },
+        CAPTION => crate::theme::redraw_head(h),
         _ => return false,
     }
     true

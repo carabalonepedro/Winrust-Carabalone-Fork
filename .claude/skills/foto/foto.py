@@ -1,9 +1,9 @@
 """Runs a program on a hidden desktop, with its own empty settings folder, and photographs its windows.
 
 foto.py out.png [--style brasa|zinco] [--wait s] [--size w,h] [--click x,y] [--rclick x,y] [--move x,y]
-        [--wheel n] [--key code] [--text t] [--sleep s] [--env K=V]
+        [--wheel n] [--key code] [--text t] [--type t] [--sleep s] [--env K=V]
         [--file local/WinRust/x.txt=source] -- program.exe args
-The actions run in the order given. More than one window: out.png, out-1.png, ..."""
+The actions run in the order given. --text goes to the window, --type to its first visible text field (| is Enter). More than one window: out.png, out-1.png, ..."""
 import ctypes as C, ctypes.wintypes as W, sys, time, struct, zlib, threading, os, tempfile, shutil, subprocess
 u=C.WinDLL('user32',use_last_error=True); g=C.WinDLL('gdi32'); k=C.WinDLL('kernel32',use_last_error=True)
 for f,r,a in [(u.CreateDesktopW,W.HANDLE,[W.LPCWSTR,C.c_void_p,C.c_void_p,W.DWORD,W.DWORD,C.c_void_p]),(u.SetThreadDesktop,W.BOOL,[W.HANDLE]),(u.GetWindowDC,W.HDC,[W.HWND]),(u.GetDC,W.HDC,[W.HWND]),(g.CreateCompatibleDC,W.HDC,[W.HDC]),(g.CreateCompatibleBitmap,W.HBITMAP,[W.HDC,C.c_int,C.c_int]),(g.SelectObject,W.HANDLE,[W.HDC,W.HANDLE]),(u.PrintWindow,W.BOOL,[W.HWND,W.HDC,W.UINT]),(g.GetDIBits,C.c_int,[W.HDC,W.HBITMAP,W.UINT,W.UINT,C.c_void_p,C.c_void_p,W.UINT]),(u.PostMessageW,W.BOOL,[W.HWND,W.UINT,W.WPARAM,W.LPARAM]),(k.TerminateProcess,W.BOOL,[W.HANDLE,W.UINT]),(u.SendMessageTimeoutW,C.c_void_p,[W.HWND,W.UINT,W.WPARAM,W.LPARAM,W.UINT,W.UINT,C.c_void_p])]:
@@ -15,7 +15,7 @@ if '--' not in a or a.index('--')<1 or a[-1]=='--': sys.exit(__doc__)
 i=a.index('--'); o,cmd=a[:i],a[i+1:]; cmd[0]=os.path.abspath(cmd[0]); out=o[0]; wait=1.5; acts=[]; style='brasa'; env={}; files=[]
 if not os.path.isfile(cmd[0]): sys.exit('not found: '+cmd[0])
 if os.path.basename(cmd[0]).lower() in ('plugin-launcher.exe','winrust-fork.exe'): sys.exit('the installer is never run here')
-ACTS=('click','rclick','move','wheel','key','text','size','sleep')
+ACTS=('click','rclick','move','wheel','key','text','type','size','sleep')
 j=1
 while j<len(o):
     if o[j]=='--wait': wait=float(o[j+1]); j+=2
@@ -77,6 +77,17 @@ def run():
             elif n=='key': u.PostMessageW(h,0x100,int(v,0),0)
             elif n=='text':
                 for c in v: u.PostMessageW(h,0x102,ord(c),0)
+            elif n=='type':
+                e=[]
+                @C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+                def ed(c,_):
+                    b=C.create_unicode_buffer(64); u.GetClassNameW(c,b,64)
+                    if u.IsWindowVisible(c) and (b.value.lower()=='edit' or b.value.upper().startswith('RICHEDIT')): e.append(c)
+                    return True
+                u.EnumChildWindows(W.HWND(h),ed,0)
+                for c in v if e else '':
+                    if c=='|': u.PostMessageW(e[0],0x100,13,0)
+                    else: u.PostMessageW(e[0],0x102,ord(c),0)
             elif n=='size': x,y=map(int,v.split(',')); u.SetWindowPos(h,None,0,0,x,y,0x16)
             elif n=='sleep': time.sleep(float(v))
             time.sleep(.5)

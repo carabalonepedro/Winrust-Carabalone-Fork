@@ -62,14 +62,15 @@ pub fn os_error(owner: HWND, what: &str, code: u32) {
     info(owner, &format!("{what}: {}", std::io::Error::from_raw_os_error(code as i32)));
 }
 
-pub fn font(face: &str, pt: i32) -> HFONT {
+/// `size` in logical pixels. The caller keeps it or lets the process end with it.
+pub fn font(face: &str, size: i32, weight: i32) -> HFONT {
     unsafe {
         CreateFontW(
-            -px(pt * 96 / 72),
+            -px(size),
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,
@@ -119,6 +120,9 @@ pub fn window(class: &str, title: &str, width: i32, height: i32, proc: Proc, sty
             null(),
         );
         assert!(!h.is_null(), "window was not created");
+        if style & WS_THICKFRAME != 0 {
+            theme::own_frame(h);
+        }
         h
     }
 }
@@ -135,7 +139,10 @@ pub fn run(main: HWND, keys: &[(bool, u16, usize)]) {
                 continue;
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            // AltGr arrives as Ctrl+Alt: it types a character ("?" is AltGr+W on a Brazilian keyboard)
+            let alt = GetKeyState(VK_MENU as i32) < 0;
             if m.message == WM_KEYDOWN
+                && !alt
                 && GetAncestor(m.hwnd, GA_ROOT) == main
                 && let Some(k) = keys.iter().find(|k| k.0 == ctrl && k.1 as usize == m.wParam)
             {
@@ -181,34 +188,233 @@ pub fn client(h: HWND) -> (i32, i32) {
 
 pub type Item<'a> = (usize, &'a str); // command id and label; id 0 = separator
 
-pub fn menu(h: HWND, items: &[(&str, &[Item])]) {
-    theme::hook(h);
+pub fn popup(items: &[Item]) -> HMENU {
     unsafe {
-        let bar = CreateMenu();
-        for (title, sub) in items {
-            let m = CreatePopupMenu();
-            for &(id, label) in *sub {
-                let kind = MF_OWNERDRAW | if id == 0 { MF_SEPARATOR } else { 0 };
-                AppendMenuW(m, kind, id, theme::add_menu_label(label) as *const u16);
-            }
-            AppendMenuW(bar, MF_POPUP | MF_OWNERDRAW, m as usize, theme::add_menu_label(title) as *const u16);
+        let m = CreatePopupMenu();
+        for &(id, label) in items {
+            let kind = MF_OWNERDRAW | if id == 0 { MF_SEPARATOR } else { 0 };
+            AppendMenuW(m, kind, id, theme::add_menu_label(label) as *const u16);
         }
-        SetMenu(h, bar);
+        m
     }
 }
 
+/// Opens `m` under the button; the choice comes to the window as WM_COMMAND.
+pub fn drop_menu(button: HWND, m: HMENU) {
+    theme::menu_bg(m);
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(button, &mut r);
+        TrackPopupMenu(
+            m,
+            TPM_LEFTALIGN | TPM_TOPALIGN,
+            r.left,
+            r.bottom + px(2),
+            0,
+            GetAncestor(button, GA_ROOT),
+            null(),
+        );
+    }
+}
+
+pub const MENUS: usize = 900; // the buttons of the menu row
+/// The height of the menu row with its line.
+pub const MENU_ROW: i32 = 40;
+
+/// The row of menus under the title; `place_menu` puts it there.
+pub fn menu(h: HWND, items: &[(&str, &[Item])]) {
+    theme::hook(h);
+    for (i, (title, sub)) in items.iter().enumerate() {
+        menu_button(h, MENUS + i, title, KIND_FLAT, sub);
+    }
+}
+
+pub fn menu_button(h: HWND, id: usize, label: &str, kind: usize, items: &[Item]) -> HWND {
+    let b = button(h, id, label, kind);
+    theme::make_menu(b, popup(items));
+    b
+}
+
+/// Lays the menu row out under the title; what comes next starts at the returned y.
+pub fn place_menu(h: HWND) -> i32 {
+    let y = theme::head(h);
+    let mut x = px(8);
+    for i in 0.. {
+        let b = unsafe { GetDlgItem(h, (MENUS + i) as i32) };
+        if b.is_null() {
+            break;
+        }
+        let cx = text_width(&text(b), 14, 400) + px(24);
+        place(b, x, y + px(5), cx, px(30));
+        x += cx + px(2);
+    }
+    y + px(MENU_ROW)
+}
+
+pub fn text_width(s: &str, size: i32, weight: i32) -> i32 {
+    unsafe {
+        let dc = GetDC(null_mut());
+        let n = crate::draw::width(dc, s, &crate::draw::ui(size, weight));
+        ReleaseDC(null_mut(), dc);
+        n
+    }
+}
+
+/// The width a button needs: its icon (a first letter of the icon font), its text and the space around them.
+pub fn button_width(b: HWND) -> i32 {
+    let s = text(b);
+    let (icon, s) = theme::split_icon(&s);
+    let n = text_width(s, 14, 600);
+    n + px(28) + if icon.is_empty() { 0 } else { px(26) }
+}
+
+pub fn button(parent: HWND, id: usize, label: &str, kind: usize) -> HWND {
+    let b = ctl(parent, "BUTTON", label, WS_TABSTOP, 0, id);
+    set_kind(b, kind);
+    b
+}
+
+/// A one-line input on a raised ground with an icon. Enter and Esc come to the parent as WM_COMMAND with `ENTER` / `ESC`.
+pub fn field(parent: HWND, id: usize, glyph: &'static str, cue: &str) -> HWND {
+    let e = ctl(parent, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, 0, id);
+    send(e, EM_SETCUEBANNER, 1, w(cue).as_ptr() as isize);
+    theme::make_field(parent, e, glyph);
+    e
+}
+pub const ENTER: u32 = 0x7001;
+pub const ESC: u32 = 0x7002;
+
+pub fn place_field(e: HWND, x: i32, y: i32, cx: i32, cy: i32) {
+    let left = theme::set_surface(e, RECT { left: x, top: y, right: x + cx, bottom: y + cy });
+    place(e, x + left, y + (cy - px(20)) / 2, cx - left - px(12), px(20));
+}
+
+/// One choice out of a few, side by side.
+pub fn segments(parent: HWND, id: usize, labels: &[&str]) {
+    for (i, l) in labels.iter().enumerate() {
+        let b = button(parent, id + i, l, KIND_SEG);
+        if i == 0 {
+            theme::make_surface(parent, b);
+        }
+    }
+}
+
+/// Lays `n` segments out from `x`; returns the x after them.
+pub fn place_segments(parent: HWND, id: usize, n: usize, x: i32, y: i32) -> i32 {
+    let at = |i: usize| unsafe { GetDlgItem(parent, (id + i) as i32) };
+    let mut right = x + px(2);
+    for i in 0..n {
+        let cx = text_width(&text(at(i)), 14, 600) + px(28);
+        place(at(i), right, y + px(2), cx, px(30));
+        right += cx + px(2);
+    }
+    theme::set_surface(at(0), RECT { left: x, top: y, right, bottom: y + px(34) });
+    right
+}
+
+pub fn pick_segment(parent: HWND, id: usize, n: usize, on: usize) {
+    for i in 0..n {
+        set_active(unsafe { GetDlgItem(parent, (id + i) as i32) }, i == on);
+    }
+}
+
+pub fn set_active(b: HWND, on: bool) {
+    unsafe {
+        SetPropW(b, w("wr-active").as_ptr(), on as usize as HANDLE);
+        InvalidateRect(b, null(), 0);
+    }
+}
+
+/// A drop-down list with the look of a button.
+pub fn combo(parent: HWND, id: usize, items: &[&str]) -> HWND {
+    let c = ctl(
+        parent,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+        0,
+        id,
+    );
+    for i in items {
+        send(c, CB_ADDSTRING, 0, w(i).as_ptr() as isize);
+    }
+    send(c, CB_SETCURSEL, 0, 0);
+    send(c, CB_SETITEMHEIGHT, 0, px(32) as isize);
+    send(c, CB_SETITEMHEIGHT, usize::MAX, px(28) as isize); // with its frame: 34
+    theme::make_combo(c);
+    c
+}
+
+/// A list of rows drawn by `paint`, `height` logical pixels each.
+pub fn list_box(parent: HWND, id: usize, height: i32, paint: theme::ItemPainter) -> HWND {
+    let l = ctl(
+        parent,
+        "LISTBOX",
+        "",
+        WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
+        0,
+        id,
+    );
+    send(l, LB_SETITEMHEIGHT, 0, px(height) as isize);
+    theme::item_painter(l, paint);
+    l
+}
+
+/// Puts text on the clipboard.
+pub fn copy(h: HWND, s: &str) {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT};
+    let t = w(s);
+    unsafe {
+        let m = GlobalAlloc(GMEM_MOVEABLE, t.len() * 2);
+        let to = GlobalLock(m);
+        if to.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(t.as_ptr(), to.cast(), t.len());
+        GlobalUnlock(m);
+        if OpenClipboard(h) == 0 {
+            GlobalFree(m);
+            return;
+        }
+        EmptyClipboard();
+        if SetClipboardData(CF_UNICODETEXT as u32, m).is_null() {
+            GlobalFree(m); // else it belongs to the clipboard now
+        }
+        CloseClipboard();
+    }
+}
+
+/// Drops the cached picture of a part of a window.
+pub fn redraw(h: HWND) {
+    unsafe { InvalidateRect(h, null(), 0) };
+}
+
+pub fn show_if(h: HWND, on: bool) {
+    unsafe { ShowWindow(h, if on { SW_SHOW } else { SW_HIDE }) };
+}
+
 // ---- list view (report mode) ----
-pub fn list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
+/// How a column is drawn; `State` takes an icon in front, whose colour the text shares.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Look {
+    Text,
+    Dim,
+    Mono,
+    State,
+}
+
+/// The last column takes the width that is left; `(title, width, look)`.
+pub fn list(parent: HWND, id: usize, cols: &[(&str, i32, Look)]) -> HWND {
     let h = ctl(
         parent,
         "SysListView32",
         "",
-        WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-        WS_EX_CLIENTEDGE,
+        WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+        0,
         id,
     );
     send(h, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-    for (i, (name, width)) in cols.iter().enumerate() {
+    for (i, (name, width, _)) in cols.iter().enumerate() {
         let mut t = w(name);
         let mut c: LVCOLUMNW = unsafe { std::mem::zeroed() };
         c.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -216,7 +422,17 @@ pub fn list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
         c.pszText = t.as_mut_ptr();
         send(h, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
     }
+    theme::make_list(h, cols.iter().map(|c| c.2).collect());
     h
+}
+
+/// Gives column `col` what the others leave.
+pub fn stretch(h: HWND, col: usize) {
+    let header = send(h, LVM_GETHEADER, 0, 0) as HWND;
+    let n = send(header, HDM_GETITEMCOUNT, 0, 0) as usize;
+    let others: isize = (0..n).filter(|&i| i != col).map(|i| send(h, LVM_GETCOLUMNWIDTH, i, 0)).sum();
+    let left = client(h).0 as isize - others;
+    send(h, LVM_SETCOLUMNWIDTH, col, left.max(px(120) as isize));
 }
 
 pub fn row(h: HWND, cells: &[&str]) {
@@ -248,15 +464,18 @@ pub fn notification(lp: LPARAM) -> (usize, u32) {
 }
 
 // ---- tree view ----
-pub fn tree(parent: HWND, id: usize) -> HWND {
-    ctl(
+/// `glyph` gives the icon of a node from its parameter.
+pub fn tree(parent: HWND, id: usize, glyph: fn(isize) -> &'static str) -> HWND {
+    let h = ctl(
         parent,
         "SysTreeView32",
         "",
-        WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS,
-        WS_EX_CLIENTEDGE,
+        WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NOHSCROLL,
+        0,
         id,
-    )
+    );
+    theme::make_tree(h, glyph);
+    h
 }
 
 /// Adds a node; `has_children` shows the [+] before they are loaded. `parent` 0 = top level.
@@ -314,7 +533,17 @@ pub fn save_file(owner: HWND, initial: &str, filter: &str) -> Option<std::path::
     file_dialog(owner, true, initial, filter)
 }
 
-thread_local!(static PROMPT: Cell<i32> = const { Cell::new(0) }); // 0 open, 1 OK, 2 cancel
+thread_local! {
+    static PROMPT: Cell<i32> = const { Cell::new(0) }; // 0 open, 1 OK, 2 cancel
+    static ASKED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn paint_prompt(_: HWND, dc: HDC, r: RECT) {
+    let ask = ASKED.with_borrow(Clone::clone);
+    let at = RECT { left: px(18), top: px(14), right: r.right - px(18), bottom: r.bottom - px(104) };
+    let ink = winrust_common::style::pal().text;
+    crate::draw::text(dc, &ask, at, ink, &crate::draw::ui(14, 400), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+}
 
 unsafe extern "system" fn prompt_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -332,24 +561,29 @@ unsafe extern "system" fn prompt_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// A modal one-line input box. None = cancelled.
 pub fn prompt(owner: HWND, title: &str, initial: &str) -> Option<String> {
+    ASKED.set(title.to_string());
+    let lines = text_width(title, 14, 400) / px(380) + 1 + title.matches('\n').count() as i32;
     let h = window(
         "wintools-prompt",
-        title,
-        420,
-        140,
+        "WinRust",
+        440,
+        (170 + 20 * lines).min(420),
         prompt_proc,
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
         WS_EX_DLGMODALFRAME,
     );
+    theme::own_paint(h, paint_prompt);
     // not id 1: that is IDOK, and the edit's focus notice would press it
-    let edit = ctl(h, "EDIT", initial, WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, 100);
+    let edit = field(h, 100, "", "");
+    set_text(edit, initial);
     send(edit, EM_SETLIMITTEXT, 0x10000, 0);
     let ok = ctl(h, "BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 0, IDOK as usize);
-    let no = ctl(h, "BUTTON", winrust_common::t!("Отмена", "Cancel"), WS_TABSTOP, 0, IDCANCEL as usize);
+    set_kind(ok, KIND_ACCENT);
+    let no = button(h, IDCANCEL as usize, winrust_common::t!("Отмена", "Cancel", pt: "Cancelar"), 0);
     let (cx, cy) = client(h);
-    place(edit, px(12), px(16), cx - px(24), px(24));
-    place(ok, cx - px(196), cy - px(40), px(90), px(28));
-    place(no, cx - px(100), cy - px(40), px(90), px(28));
+    place_field(edit, px(18), cy - px(94), cx - px(36), px(34));
+    place(ok, cx - px(18 + 100), cy - px(48), px(100), px(34));
+    place(no, cx - px(18 + 208), cy - px(48), px(100), px(34));
     theme::attach(h);
     PROMPT.set(0);
     unsafe {
@@ -384,8 +618,11 @@ pub const MAIN: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 /// How theme paints a push button.
 pub const KIND_TAB: usize = 1;
 pub const KIND_FLAT: usize = 2;
-pub const KIND_FLAT_STRIP: usize = 3; // flat, on the darker tab strip
 pub const KIND_ACCENT: usize = 4;
+pub const KIND_SEG: usize = 5;
+pub const KIND_BAD: usize = 6; // takes something away
+pub const KIND_KEY: usize = 7; // a digit of the calculator
+pub const KIND_OP: usize = 8; // its other keys
 
 pub fn set_kind(button: HWND, kind: usize) {
     unsafe { SetPropW(button, w("wr-kind").as_ptr(), kind as HANDLE) };

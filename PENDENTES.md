@@ -50,6 +50,15 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Falta ver na tela:** um início do Windows de verdade com tudo isso, o login do Claude no notebook, a ajuda do antivírus no instalador e a dica da unidade.
 - **Falta ver na tela:** abrir um `.bat` e o Gerenciador de Dispositivos pela barra instalada.
 
+### Depois da fork.11
+- **Apps extras (`plugins/wintools`):** Bloco de Notas, Calculadora, Registro, Eventos, Dispositivos, Discos, Player e Avisos refeitos conforme os desenhos aprovados, em todos os estilos, e agora também em português.
+- **Discos:** mostra blocos no lugar da lista. Discos dinâmicos aparecem com os volumes de verdade (antes a E: aparecia com o tamanho do disco todo); neles não há redimensionar nem excluir.
+- **Diferenças do desenho:** no Bloco de Notas a linha atual é marcada só pelo número; no Player a legenda fica numa faixa embaixo da imagem; em Discos não há menu Exibir.
+- **Avisos de todos os programas:** com o Explorer desligado, um aviso do WhatsApp, do navegador ou do Windows Update aparece como cartão, com os botões dele, campo Responder e barra de progresso. O conteúdo vem do banco de avisos do Windows (`common/src/wpn.rs`), e o clique ou a resposta volta pelo canal que cada programa registrou (`plugins/wintools/src/toast.rs`). A central também lista todos.
+  - **Limites:** programa que não registra esse canal (o Claude, por exemplo) só abre, sem botões próprios. Sem os apps extras instalados, continua o balão simples. Imagens do aviso e "Adiar" não aparecem.
+  - **Falta ver na tela:** um aviso real chegando, responder no WhatsApp de verdade e o progresso de um download.
+- **Testado em área invisível:** fotos nos visuais Brasa e Zinco, contas na calculadora, vídeo e áudio. **Falta ver na tela:** 125 % e 150 %, salvar e substituir no Bloco de Notas, mudar valores no Registro, tela cheia do Player e qualquer mudança real em discos ou drivers.
+
 ### Correções da revisão de segurança (fork.3 e fork.4)
 - **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). As Configurações também conferem que a janela é a da barra instalada antes de falar com ela (`window` em `plugins/rust-settings/src/barra.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
 - **Limite:** um programa já rodando na conta do usuário que consiga entrar no processo das Configurações ainda alcança essas opções.

@@ -233,6 +233,7 @@ static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook t
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
 const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait in notif::FRESH
+const TOAST_TIP: u32 = WM_APP + 23; // the ones without a card wait in notif::PLAIN
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const LANG_TIMER: usize = 10; // 9 is the charging animation
 const LANG_READY: u32 = WM_APP + 21; // a lang worker has a new label
@@ -6056,13 +6057,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ALT_UP if wp == 2 => alt_close(SW.with_borrow(|(_, i)| *i)),
         ALT_UP => alt_done(wp == 1),
         TOAST => {
-            let text = notif::FRESH
-                .lock()
-                .unwrap()
-                .drain(..)
-                .map(|n| format!("{}\n{}", n.app, n.text))
-                .collect::<Vec<_>>()
-                .join("\n\n");
+            let new = std::mem::take(&mut *notif::FRESH.lock().unwrap());
+            if !new.is_empty() && !fly::any_open() {
+                notif::cards(new);
+            }
+        }
+        TOAST_TIP => {
+            let new = std::mem::take(&mut *notif::PLAIN.lock().unwrap());
+            let text = new.iter().map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
             if !text.is_empty() && !fly::any_open() {
                 show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK));
                 SetTimer(hwnd, 6, 6000, None);
