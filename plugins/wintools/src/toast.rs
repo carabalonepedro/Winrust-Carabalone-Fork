@@ -124,8 +124,12 @@ fn file_link(url: &str) -> Option<String> {
         return None;
     }
     let file = std::path::Path::new(&path);
+    // without the bar at the end, or for a file that is not there, Windows also tries the name with .exe after it
+    if file.is_dir() {
+        return Some(format!("{}\\", path.trim_end_matches('\\')));
+    }
     let safe = file.extension().is_some_and(|e| SAFE.iter().any(|x| e.eq_ignore_ascii_case(x)));
-    (safe || file.is_dir()).then_some(path)
+    (safe && file.is_file()).then_some(path)
 }
 
 /// None: not a notification we can read.
@@ -479,8 +483,18 @@ mod tests {
         ] {
             assert_eq!(link(no), None, "{no}");
         }
-        assert_eq!(link("file:///C:/x/minha%20nota.pdf").as_deref(), Some(r"C:\x\minha nota.pdf"));
-        assert!(link("file:///C:/Windows").is_some() && link("https://a.b/c.exe").is_some());
+        let dir = std::env::temp_dir().join(format!("winrust link {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("calc")).unwrap();
+        std::fs::write(dir.join("calc.exe"), "").unwrap();
+        std::fs::write(dir.join("minha nota.pdf"), "").unwrap();
+        let url = |name: &str| format!("file:///{}", dir.join(name).display()).replace('\\', "/").replace(' ', "%20");
+        let got = ["minha nota.pdf", "calc", "calc.exe", "falta.pdf"].map(|n| link(&url(n)));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let at = |name: &str| Some(dir.join(name).display().to_string());
+        assert_eq!(got, [at("minha nota.pdf"), at("calc\\"), None, None]);
+        assert_eq!(link("file:///C:/Windows").as_deref(), Some("C:\\Windows\\"));
+        assert_eq!(link("file:///C:/").as_deref(), Some("C:\\"));
+        assert!(link("https://a.b/c.exe").is_some());
         assert!(content(&toast("<toast", &[])).is_none());
     }
 

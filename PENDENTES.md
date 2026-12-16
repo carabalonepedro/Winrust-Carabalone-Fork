@@ -50,6 +50,9 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Falta ver na tela:** um início do Windows de verdade com tudo isso, o login do Claude no notebook, a ajuda do antivírus no instalador e a dica da unidade.
 - **Falta ver na tela:** abrir um `.bat` e o Gerenciador de Dispositivos pela barra instalada.
 
+### Depois da fork.13
+- **Pastas nos avisos:** o caminho vai com a barra no fim, e um documento só abre se existir. Sem isso, o Windows podia abrir um programa de mesmo nome ao lado.
+
 ### Depois da fork.12
 - **Links nos avisos:** um aviso só abre documento ou pasta deste PC, por lista do que pode abrir (antes era uma lista do que não podia).
 - **Playlists no Player:** itens que apontam para outro computador ficam de fora, a não ser que a playlist esteja no mesmo lugar. Só de olhar esses itens, o Windows tentaria entrar no servidor com o login do usuário.
