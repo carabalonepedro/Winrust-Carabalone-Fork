@@ -50,6 +50,10 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Falta ver na tela:** um início do Windows de verdade com tudo isso, o login do Claude no notebook, a ajuda do antivírus no instalador e a dica da unidade.
 - **Falta ver na tela:** abrir um `.bat` e o Gerenciador de Dispositivos pela barra instalada.
 
+### Depois da fork.12
+- **Links nos avisos:** um aviso só abre documento ou pasta deste PC, por lista do que pode abrir (antes era uma lista do que não podia).
+- **Playlists no Player:** itens que apontam para outro computador ficam de fora, a não ser que a playlist esteja no mesmo lugar. Só de olhar esses itens, o Windows tentaria entrar no servidor com o login do usuário.
+
 ### Depois da fork.11
 - **Apps extras (`plugins/wintools`):** Bloco de Notas, Calculadora, Registro, Eventos, Dispositivos, Discos, Player e Avisos refeitos conforme os desenhos aprovados, em todos os estilos, e agora também em português.
 - **Discos:** mostra blocos no lugar da lista. Discos dinâmicos aparecem com os volumes de verdade (antes a E: aparecia com o tamanho do disco todo); neles não há redimensionar nem excluir.

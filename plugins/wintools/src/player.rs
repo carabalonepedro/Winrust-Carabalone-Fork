@@ -6,7 +6,7 @@ use crate::{
     slider, theme,
 };
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use windows::{
     Win32::{
@@ -92,13 +92,25 @@ pub fn srt(text: &str) -> Vec<Cue> {
         .collect()
 }
 
-/// The entries of an .m3u list; relative ones start at the list's folder.
+/// The entries of an .m3u list; relative ones start at the list's folder. One on another computer is left out, unless the
+/// list is there too: only looking at it would send the user's login to that server.
 pub fn m3u(text: &str, dir: &Path) -> Vec<PathBuf> {
     text.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://"))
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://") && !l.contains('?'))
         .map(|l| dir.join(l))
+        .filter(|f| match root(f) {
+            None | Some(Prefix::Disk(_)) => true,
+            there => there == root(dir),
+        })
         .collect()
+}
+
+fn root(p: &Path) -> Option<Prefix<'_>> {
+    match p.components().next() {
+        Some(Component::Prefix(x)) => Some(x.kind()),
+        _ => None,
+    }
 }
 
 fn ctl_h(i: usize) -> HWND {
@@ -746,6 +758,9 @@ mod tests {
         assert_eq!(neighbour(&all, &f("a.mp4"), -1), Some(f("b.MP3")));
         assert_eq!(neighbour(&all, &f("z"), 1), None);
         assert_eq!(m3u("#EXTM3U\r\na.mp3\r\nhttp://x/y\r\n", &f("d")), [f("d").join("a.mp3")]);
+        let far = "\\\\other\\s\\a.mp3\n//other/s/b.mp3\n\\\\?\\UNC\\other\\s\\c.mp3\n\\\\.\\pipe\\x\n";
+        assert!(m3u(far, Path::new(r"C:\music")).is_empty());
+        assert_eq!(m3u("a.mp3\n\\\\other\\s\\b.mp3", Path::new(r"\\nas\music")), [Path::new(r"\\nas\music\a.mp3")]);
         assert_eq!(clock(3723 * TICKS), "1:02:03");
     }
 }

@@ -78,54 +78,54 @@ fn bound(s: String, data: &[(String, String)]) -> String {
 
 fn act(kind: &str, args: String) -> Option<Act> {
     match kind {
-        "protocol" => is_link(&args).then_some(Act::Open(args)),
+        "protocol" => link(&args).map(Act::Open),
         "system" => (args == "dismiss").then_some(Act::Close),
         _ => Some(Act::App(args)),
     }
 }
 
-/// `scheme:` of two letters or more: never a plain path, which would start a program. Of `file:` only documents on this
-/// PC, and nothing of `shell:`.
-fn is_link(s: &str) -> bool {
-    const RUNS: [&str; 22] = [
-        "exe",
-        "com",
-        "scr",
-        "pif",
-        "bat",
-        "cmd",
-        "msc",
-        "cpl",
-        "lnk",
-        "url",
-        "ps1",
-        "vbs",
-        "vbe",
-        "js",
-        "jse",
-        "wsf",
-        "wsh",
-        "hta",
-        "msi",
-        "reg",
-        "jar",
-        "appref-ms",
+/// What a link opens: `scheme:` of two letters or more, never a plain path, which would start a program. Nothing of
+/// `shell:`, and of `file:` only a document or a folder on this PC, as the path Windows itself reads in it.
+fn link(s: &str) -> Option<String> {
+    let s = s.trim();
+    let scheme = s.split_once(':').map(|e| e.0.to_ascii_lowercase())?;
+    match scheme.as_str() {
+        "shell" | "url" => None, // url: hides another link
+        "file" => file_link(s),
+        _ => (scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)))
+            .then(|| s.to_string()),
+    }
+}
+
+/// A list of what may open: one of what may not would always miss something that runs.
+fn file_link(url: &str) -> Option<String> {
+    const SAFE: [&str; 31] = [
+        "pdf", "txt", "log", "csv", "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "mp3", "wav",
+        "flac", "ogg", "m4a", "mp4", "mkv", "avi", "mov", "webm", "zip", "7z", "rar", "docx", "xlsx", "pptx", "odt",
+        "epub",
     ];
-    let low = s.trim().to_ascii_lowercase();
-    if low.starts_with("shell:") {
-        return false;
+    let mut out = [0u16; 1024];
+    let mut n = out.len() as u32;
+    let read = unsafe {
+        windows_sys::Win32::UI::Shell::PathCreateFromUrlW(crate::gui::w(url).as_ptr(), out.as_mut_ptr(), &mut n, 0)
+    };
+    if read != 0 {
+        return None;
     }
-    if let Some(f) = low.strip_prefix("file:") {
-        let name = f.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(['.', ' ']);
-        let ext = name.rsplit_once('.').map_or("", |e| e.1);
-        let local = f.strip_prefix("///").is_some_and(|p| !p.starts_with(['/', '\\']));
-        return local && !name.contains(['%', '?', '#', ':']) && !RUNS.contains(&ext);
+    let path = String::from_utf16(&out[..out.iter().position(|&c| c == 0)?]).ok()?;
+    let b = path.as_bytes();
+    // C:\… and no second colon, which names a stream of the file
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || &b[1..3] != b":\\" || path[2..].contains([':', '/', '"', '%']) {
+        return None;
     }
-    s.split_once(':').is_some_and(|(k, _)| {
-        k.len() > 1
-            && k.starts_with(|c: char| c.is_ascii_alphabetic())
-            && k.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-    })
+    let drive = crate::gui::w(&path[..3]);
+    // removable, fixed or in memory: never over the network
+    if !matches!(unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive.as_ptr()) }, 2 | 3 | 6) {
+        return None;
+    }
+    let file = std::path::Path::new(&path);
+    let safe = file.extension().is_some_and(|e| SAFE.iter().any(|x| e.eq_ignore_ascii_case(x)));
+    (safe || file.is_dir()).then_some(path)
 }
 
 /// None: not a notification we can read.
@@ -465,14 +465,22 @@ mod tests {
         assert_eq!(t("calc.exe").len(), 1);
         for no in [
             "shell:startup",
+            "url:file:///C:/x/a.exe",
             "file:///C:/x/a.exe",
             "FILE:///C:/a.%65xe",
+            "file:///C:/x/a.exe%20",
+            "file:///C:/x/a.exe.",
+            "file:///C:/x/a.settingcontent-ms",
+            "file:///C:/x/a",
+            "file:///C:/x/a.exe:b.txt",
             "file://server/x/a.txt",
             "file:////server/a.txt",
+            "file:///%5C%5Cserver/a.txt",
         ] {
-            assert!(!is_link(no), "{no}");
+            assert_eq!(link(no), None, "{no}");
         }
-        assert!(is_link("file:///C:/x/nota.pdf") && is_link("https://a.b/c.exe"));
+        assert_eq!(link("file:///C:/x/minha%20nota.pdf").as_deref(), Some(r"C:\x\minha nota.pdf"));
+        assert!(link("file:///C:/Windows").is_some() && link("https://a.b/c.exe").is_some());
         assert!(content(&toast("<toast", &[])).is_none());
     }
 
