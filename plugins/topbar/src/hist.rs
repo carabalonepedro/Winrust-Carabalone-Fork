@@ -60,7 +60,7 @@ pub unsafe fn on_update(bar: HWND) {
     }
 }
 
-unsafe fn set_text(bar: HWND, s: &str) -> bool {
+pub(crate) unsafe fn set_text(bar: HWND, s: &str) -> bool {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
     let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
     if g.is_null() {

@@ -258,7 +258,7 @@ pub unsafe fn clear_icons() {
 const PIN_COLS: usize = 6;
 const PIN_H: i32 = 92;
 const PIN_Y: i32 = 138;
-const PIN_TILE: i32 = 48; // the square an app's icon lies on
+const PIN_TILE: i32 = 48; // the height an app's icon is centred in
 const REC_H: i32 = 56;
 const REC_MAX: usize = 8;
 const START_W: i32 = 664;
@@ -1964,10 +1964,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                         break;
                     }
                     let (c, row) = ((j % PIN_COLS) as i32, (j / PIN_COLS) as i32);
-                    v.push((
-                        r(SIDE + c * pw, PIN_Y + row * PIN_H, SIDE + (c + 1) * pw, PIN_Y + (row + 1) * PIN_H - 8),
-                        Act::App(i),
-                    ));
+                    v.push((pin_cell(pw, c, row), Act::App(i)));
                 }
                 let n = RECENT.lock().unwrap().len().min(rec_rows() * 2);
                 let cw = (w - 2 * SIDE - 12) / 2;
@@ -1998,6 +1995,12 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
     }
+}
+
+/// A pinned app: what lights up under the pointer, and exactly what a click reaches.
+fn pin_cell(pw: i32, c: i32, row: i32) -> RECT {
+    let (x, y) = (SIDE + c * pw, PIN_Y + row * PIN_H);
+    r(x + 5, y, x + pw - 5, y + PIN_H - 6)
 }
 
 /// The button next to the title: to the list of every app, and back.
@@ -4152,11 +4155,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         // the list is reloaded on a background thread: an index from a moment ago may be gone
                         let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
                         if hub() {
-                            // a pinned app: its icon on a square that lights up, its name below
-                            let left = (rc.left + rc.right - sc(PIN_TILE)) / 2;
-                            let tile =
-                                RECT { left, right: left + sc(PIN_TILE), top: rc.top, bottom: rc.top + sc(PIN_TILE) };
-                            g(*a, tile, pal().bg, pal().active, sc(16));
+                            // a pinned app: the icon over its name, on a card that lights up as one
+                            g(*a, *rc, pal().bg, pal().hover, sc(14));
+                            let tile = RECT { top: rc.top + sc(6), bottom: rc.top + sc(6 + PIN_TILE), ..*rc };
                             let px = icon_px();
                             let ic = app_icon(&app.path);
                             if !ic.is_null() {
@@ -4177,7 +4178,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                                 &app.name,
                                 RECT {
                                     left: rc.left + sc(3),
-                                    top: tile.bottom + sc(4),
+                                    top: tile.bottom,
                                     right: rc.right - sc(3),
                                     bottom: rc.bottom - sc(4),
                                 },
@@ -4615,13 +4616,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_KEYDOWN if k == Kind::Use && matches!(wp as u16, VK_LEFT | VK_RIGHT) => {
-            let n = crate::usage::rects().iter().filter(|r| matches!(r.1, crate::usage::Hit::Tab(_))).count() as u8;
-            let t = crate::usage::tab();
-            crate::usage::click(crate::usage::Hit::Tab(if wp as u16 == VK_LEFT {
-                t.saturating_sub(1)
-            } else {
-                (t + 1).min(n - 1)
-            }));
+            crate::usage::click(crate::usage::Hit::Tab(crate::usage::beside(wp as u16 == VK_LEFT)));
             InvalidateRect(hw, null(), 0);
             repaint_bar();
         }

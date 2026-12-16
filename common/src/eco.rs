@@ -59,6 +59,25 @@ fn hog(cpu_delta: u64) -> bool {
     cpu_delta > TICK.as_nanos() as u64 / 100 / 2
 }
 
+/// How long a program of the shell keeps the front of the queue after it starts.
+const STARTUP: Duration = Duration::from_secs(60);
+
+/// For the programs of the shell, called first thing: a sign-in starts everything at once, and the bar, the desktop and
+/// the hotkeys must not wait behind it. High priority while they come up, then normal again, so that nothing is taken
+/// from a game later. What they start does not inherit it (Windows hands down only the low classes).
+pub fn startup() {
+    unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+    thread::spawn(|| {
+        thread::sleep(STARTUP);
+        unsafe {
+            // only what we set: the task manager may have been used meanwhile
+            if GetPriorityClass(GetCurrentProcess()) == HIGH_PRIORITY_CLASS {
+                SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+            }
+        }
+    });
+}
+
 fn exempt(name: &str, front: &str) -> bool {
     name == front || KEEP.contains(&name)
 }
@@ -162,7 +181,11 @@ pub fn auto_loop() {
                     if prio != 0 && prio != REALTIME_PRIORITY_CLASS {
                         throttle(h, true);
                         unsafe { SetPriorityClass(h, IDLE_PRIORITY_CLASS) };
-                        changed.insert(pid, (born, prio));
+                        // high is how our own programs start, and they cannot end it while we hold them down
+                        changed.insert(
+                            pid,
+                            (born, if prio == HIGH_PRIORITY_CLASS { NORMAL_PRIORITY_CLASS } else { prio }),
+                        );
                     }
                 }
             }

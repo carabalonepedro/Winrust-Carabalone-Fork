@@ -21,14 +21,19 @@ static OWN: Mutex<Vec<Gauge>> = Mutex::new(Vec::new()); // the built-in ones, le
 /// A built-in one: a ring and a number, and the usage panel behind it.
 #[derive(Clone, PartialEq)]
 struct Gauge {
-    key: i32, // GAUGE_MEM, GAUGE_CPU or the one between (Claude)
+    key: i32, // GAUGE_MEM, GAUGE_CPU, the one between (Claude) or GAUGE_TS
     name: &'static str,
     pct: Option<i32>,
+    note: Option<String>, // said in place of the percentage
 }
 
 impl Gauge {
     fn text(&self) -> String {
-        self.pct.map_or(format!("{} —", self.name), |p| format!("{} {p}%", self.name))
+        match (&self.note, self.pct) {
+            (Some(n), _) => format!("{} {n}", self.name),
+            (None, Some(p)) => format!("{} {p}%", self.name),
+            (None, None) => format!("{} —", self.name),
+        }
     }
 }
 static TIMES: Mutex<(u64, u64)> = Mutex::new((0, 0)); // (idle, total) processor time at the last look
@@ -52,7 +57,7 @@ fn own() -> Vec<Gauge> {
         let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
         let now = (n(&t[0]), n(&t[1]) + n(&t[2])); // kernel time includes the idle time
         let was = std::mem::replace(&mut *TIMES.lock().unwrap(), now);
-        v.push(Gauge { key: GAUGE_CPU, name: "CPU", pct: Some(busy(was, now) as i32) });
+        v.push(Gauge { key: GAUGE_CPU, name: "CPU", pct: Some(busy(was, now) as i32), note: None });
     }
     if crate::opt(Opt::MemWidget) != 0 {
         let mut m: MEMORYSTATUSEX = unsafe { zeroed() };
@@ -62,13 +67,33 @@ fn own() -> Vec<Gauge> {
             key: GAUGE_MEM,
             name: t!("ОЗУ", "RAM", pt: "Memória", es: "Memoria"),
             pct: Some(m.dwMemoryLoad as i32),
+            note: None,
         });
     }
     if crate::opt(Opt::ClaudeWidget) != 0 {
         crate::claude::tick(unsafe { now_ms() });
-        if let Some(u) = crate::claude::usage() {
-            v.push(Gauge { key: GAUGE_MEM - 1, name: "Claude", pct: u.most().map(|p| p.round() as i32) });
-        }
+        use crate::claude::{Why, usage, why};
+        let (pct, note) = match (usage(), why()) {
+            (Some(u), _) => (u.most().map(|p| p.round() as i32), None),
+            (None, Some(Why::Out | Why::Old)) => (
+                Some(0),
+                Some(t!("войти", "sign in", pt: "entrar", es: "entrar", de: "anmelden", fr: "connexion").to_string()),
+            ),
+            _ => (None, None), // not asked yet, or offline
+        };
+        v.push(Gauge { key: GAUGE_MEM - 1, name: "Claude", pct, note });
+    }
+    tailscale::start(); // the switch may have come on since
+    if tailscale::wanted()
+        && let Some(n) = tailscale::net()
+    {
+        // the ring says how far the connection is, not a share of anything
+        let pct = match n.state {
+            tailscale::State::On => 100,
+            tailscale::State::Starting => 50,
+            _ => 0,
+        };
+        v.push(Gauge { key: GAUGE_TS, name: "Tailscale", pct: Some(pct), note: Some(tailscale::short(&n)) });
     }
     v
 }
@@ -112,6 +137,9 @@ const RING: i32 = 26; // the ring before a gauge's text, with its air
 
 /// The widest a built-in pill can get: a percentage is 0..100, so "CPU 100%" needs the room "CPU 9%" gets as well.
 fn sample(s: &str) -> String {
+    if s.starts_with("Tailscale ") {
+        return "Tailscale 99".into();
+    }
     match s.rsplit_once(' ') {
         Some((name, n)) if n == "—" || n.strip_suffix('%').is_some_and(|n| n.parse::<u32>().is_ok()) => {
             format!("{name} 100%")
@@ -185,11 +213,22 @@ pub(crate) fn centre(key: i32) -> i32 {
     spans().get(i).map_or(0, |(l, r)| (l + r) / 2)
 }
 
+/// The usage panel's tab behind a gauge.
+pub(crate) fn tab(key: i32) -> u8 {
+    match key {
+        GAUGE_MEM => 0,
+        GAUGE_CPU => 1,
+        GAUGE_TS => 3,
+        _ => 2,
+    }
+}
+
 pub(crate) fn tip(key: i32) -> String {
     match key {
+        GAUGE_TS => tailscale::tip(),
         GAUGE_MEM => t!("Память: что её занимает", "Memory: see what uses it", pt: "Memória: veja quem está usando", es: "Memoria: qué la usa", de: "Speicher: was ihn belegt", fr: "Mémoire : ce qui l’utilise").into(),
         GAUGE_CPU => t!("Процессор: что его занимает", "Processor: see what uses it", pt: "Processador: veja quem está usando", es: "Procesador: qué lo usa", de: "Prozessor: was ihn belegt", fr: "Processeur : ce qui l’utilise").into(),
-        _ => crate::claude::usage().map_or(String::new(), |u| crate::claude::label(&u)),
+        _ => crate::claude::usage().map_or_else(|| "Claude".into(), |u| crate::claude::label(&u)),
     }
 }
 
@@ -210,18 +249,13 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
             text(dc, s, rc, p.text, DT_CENTER);
             continue;
         };
-        let open = fly::usage_open()
-            == Some(match g.key {
-                GAUGE_MEM => 0,
-                GAUGE_CPU => 1,
-                _ => 2,
-            });
+        let open = fly::usage_open() == Some(tab(g.key));
         let lit = hv(g.key, hot == g.key || open);
         let down = press_t(g.key);
         if lit > 0.01 || down > 0.0 {
             fill(dc, rc, mix(mix(p.bg, p.hover, lit), p.active, down), sc(12));
         }
-        let full = g.pct.is_some_and(|v| v >= 90);
+        let full = g.note.is_none() && g.pct.is_some_and(|v| v >= 90);
         let ink = if full { bad() } else { mix(mix(p.dim, p.text, 0.35), p.text, lit) };
         let share = glide(g.key, g.pct.unwrap_or(0) as f32 / 100.0);
         usage::gauge(dc, rc.left + sc(PAD) + sc(9), (pt + pb) / 2, share, mix(p.bg, p.text, 0.22), ink);
@@ -235,9 +269,9 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
 
 /// The ring goes to its new value instead of jumping.
 fn glide(key: i32, v: f32) -> f32 {
-    thread_local! { static AT: Cell<[motion::Slide; 3]> = const { Cell::new([motion::Slide::NEW; 3]) }; }
+    thread_local! { static AT: Cell<[motion::Slide; 4]> = const { Cell::new([motion::Slide::NEW; 4]) }; }
     let mut a = AT.get();
-    let i = (GAUGE_MEM - key).clamp(0, 2) as usize;
+    let i = (GAUGE_MEM - key).clamp(0, 3) as usize;
     let x = a[i].to(v, motion::LONG);
     AT.set(a);
     x
@@ -266,6 +300,7 @@ mod tests {
         assert_eq!(super::sample("Memória 7%"), "Memória 100%");
         assert_eq!(super::sample("Claude —"), "Claude 100%");
         assert_eq!(super::sample("CPU 100%"), "CPU 100%");
+        assert_eq!(super::sample("Tailscale …"), super::sample("Tailscale 6"));
         assert_eq!(super::sample("12:30"), "12:30"); // a mod's own text is taken as it is
     }
 }

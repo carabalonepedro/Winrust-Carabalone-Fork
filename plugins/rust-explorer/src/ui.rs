@@ -2050,6 +2050,51 @@ fn rail_name(k: i32) -> String {
     }
 }
 
+/// The hint of what the pointer is on: a drive's name and how much of it is taken; of the rest only the name, and only
+/// while the rail is closed (open, it is written there).
+fn rail_hint(k: i32) -> String {
+    let cap = NAV.with_borrow(|n| usize::try_from(k).ok().and_then(|k| n.get(k)).and_then(|i| i.cap));
+    match cap {
+        Some((free, total)) => format!("{}\r\n{}", rail_name(k), taken(free, total)),
+        None if rail_wide() => String::new(),
+        None => rail_name(k),
+    }
+}
+
+fn taken(free: u64, total: u64) -> String {
+    let used = total.saturating_sub(free);
+    let part = (used as f64 * 100.0 / total.max(1) as f64).round() as u32;
+    let (used, total, free) = (size_text(used), size_text(total), size_text(free));
+    tf!("Занято {used} из {total} ({part}%)\r\nСвободно {free}", "{used} of {total} used ({part}%)\r\n{free} free", pt: "{used} de {total} usados ({part}%)\r\n{free} livres", es: "{used} de {total} usados ({part}%)\r\n{free} libres", de: "{used} von {total} belegt ({part}%)\r\n{free} frei", fr: "{used} utilisés sur {total} ({part}%)\r\n{free} libres")
+}
+
+/// A drive's room as it is now (the rail's own numbers are from when the window opened). Asked on a thread of its own: a
+/// disk that sleeps takes seconds to answer.
+fn ask_room(h: HWND, k: i32) {
+    let at = NAV.with_borrow(|n| {
+        usize::try_from(k).ok().and_then(|k| n.get(k)).filter(|i| i.cap.is_some()).map(|i| i.path.clone())
+    });
+    let Some(path) = at else { return };
+    let h = h as isize;
+    std::thread::spawn(move || unsafe {
+        let (mut free, mut total) = (0u64, 0u64);
+        let root = w(&path.to_string_lossy());
+        let ok = windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut free,
+            &mut total,
+            ptr::null_mut(),
+        );
+        if ok != 0 && total > 0 {
+            *ROOM.lock().unwrap() = Some((path, free, total));
+            PostMessageW(h as HWND, WM_ROOM, 0, 0);
+        }
+    });
+}
+
+static ROOM: std::sync::Mutex<Option<(PathBuf, u64, u64)>> = std::sync::Mutex::new(None);
+const WM_ROOM: u32 = WM_APP + 77; // ROOM holds an answer
+
 /// Item under y (None over headings or empty space).
 fn nav_hit(y: i32) -> Option<usize> {
     if y < sc(NAV_TOP) || y >= nav_bottom() {
@@ -2206,8 +2251,9 @@ fn mix_i(a: i32, b: i32, t: f32) -> i32 {
     a + ((b - a) as f32 * t).round() as i32
 }
 
-/// The closed rail's hint: Windows' own tooltip, following what the pointer is on.
-unsafe fn tip(h: HWND, k: i32) {
+/// The rail's hint: Windows' own tooltip, following what the pointer is on. `moved`: the pointer came to another row; else
+/// only the words change.
+unsafe fn tip(h: HWND, k: i32, moved: bool) {
     let mut ti: TTTOOLINFOW = std::mem::zeroed();
     ti.cbSize = size_of::<TTTOOLINFOW>() as u32;
     ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
@@ -2236,11 +2282,14 @@ unsafe fn tip(h: HWND, k: i32) {
         let mut none = w("");
         ti.lpszText = none.as_mut_ptr();
         SendMessageW(t, TTM_ADDTOOLW, 0, &ti as *const _ as isize);
+        SendMessageW(t, TTM_SETMAXTIPWIDTH, 0, sc(400) as isize); // more than one line
         TIP.set(t as isize);
     }
-    let mut s = w(&if k < 0 || rail_wide() { String::new() } else { rail_name(k) });
+    let mut s = w(&if k < 0 { String::new() } else { rail_hint(k) });
     ti.lpszText = s.as_mut_ptr();
-    SendMessageW(TIP.get() as HWND, TTM_POP, 0, 0);
+    if moved {
+        SendMessageW(TIP.get() as HWND, TTM_POP, 0, 0);
+    }
     SendMessageW(TIP.get() as HWND, TTM_UPDATETIPTEXTW, 0, &ti as *const _ as isize);
 }
 
@@ -2264,12 +2313,21 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             };
             TrackMouseEvent(&mut tme);
             if NAVHOT.replace(k) != k {
-                tip(h, k);
+                tip(h, k, true);
+                ask_room(h, k);
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
         WM_MOUSELEAVE => {
             NAVHOT.set(-1);
+            InvalidateRect(h, ptr::null(), 0);
+        }
+        WM_ROOM => {
+            let Some((path, free, total)) = ROOM.lock().unwrap().take() else { return 0 };
+            NAV.with_borrow_mut(|n| {
+                n.iter_mut().filter(|i| i.cap.is_some() && i.path == path).for_each(|i| i.cap = Some((free, total)))
+            });
+            tip(h, NAVHOT.get(), false);
             InvalidateRect(h, ptr::null(), 0);
         }
         // one wheel notch (120) = two rows
@@ -2307,6 +2365,15 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 mod nav_tests {
+    #[test]
+    fn a_drive_tells_how_much_is_taken() {
+        let s = super::taken(120 << 30, 480 << 30);
+        assert!(
+            s.contains("360.00 GB") && s.contains("480.00 GB") && s.contains("(75%)") && s.contains("120.00 GB"),
+            "{s}"
+        );
+        assert!(super::taken(5, 0).contains("(0%)")); // no division by nothing
+    }
     #[test]
     fn pane_scroll_stays_inside_the_list() {
         use super::nav_clamp;

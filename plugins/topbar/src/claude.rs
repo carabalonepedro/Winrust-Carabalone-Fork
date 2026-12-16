@@ -12,12 +12,23 @@ use std::{
 };
 
 const EVERY_MS: u64 = 5 * 60 * 1000;
-const RETRY_MS: u64 = 60 * 1000; // after a failure (offline, a token that just expired)
+const RETRY_MS: u64 = 60 * 1000; // after a failure (offline)
+const WAIT_MS: u64 = 5 * 1000; // nobody signed in: only the file is looked at, so the numbers come right after a sign-in
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
 static LAST: Mutex<Option<Usage>> = Mutex::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static WHY: Mutex<Option<Why>> = Mutex::new(None); // what stopped the last look
+static HERE: AtomicBool = AtomicBool::new(true); // Claude Code found; looked for only while nobody is signed in
 static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Why there are no new numbers.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(crate) enum Why {
+    Out,     // nobody is signed in to Claude Code here
+    Old,     // the login is past its time, or no longer taken
+    Offline, // no answer
+}
 
 #[derive(Debug, PartialEq, Clone, Default)]
 pub(crate) struct Usage {
@@ -46,6 +57,64 @@ impl Usage {
 pub(crate) fn usage() -> Option<Usage> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
     LAST.lock().unwrap().clone().map(|u| renewed(u, now))
+}
+
+/// What is in the way of the numbers; None when the last look worked, or before the first.
+pub(crate) fn why() -> Option<Why> {
+    *WHY.lock().unwrap()
+}
+
+/// Claude Code on this PC: its own installation, npm's, or the copy the Claude desktop app keeps for itself.
+fn cli() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let mut v = vec![];
+    v.extend(env("USERPROFILE").map(|p| p.join(r".local\bin\claude.exe")));
+    v.extend(env("APPDATA").map(|p| p.join(r"npm\claude.cmd")));
+    v.extend(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .flat_map(|d| [d.join("claude.exe"), d.join("claude.cmd")]),
+    );
+    if let Some(p) = v.into_iter().find(|p| p.is_absolute() && p.is_file()) {
+        return Some(p);
+    }
+    let inside = |d: PathBuf| -> Vec<PathBuf> {
+        std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect()
+    };
+    let mut roots: Vec<PathBuf> = env("APPDATA").into_iter().collect();
+    // the Store kind of installation keeps its own AppData
+    let store = env("LOCALAPPDATA").map(|p| inside(p.join("Packages"))).unwrap_or_default();
+    roots.extend(
+        store
+            .into_iter()
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("Claude_")))
+            .map(|p| p.join(r"LocalCache\Roaming")),
+    );
+    let versions = roots.into_iter().flat_map(|r| inside(r.join(r"Claude\claude-code")));
+    let found = versions.flat_map(|v| [vec![v.clone()], inside(v)].concat()).map(|d| d.join("claude.exe"));
+    found.filter(|p| p.is_file()).max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
+/// Claude Code is on this PC, as of the last look. The look itself is the worker's: a folder of PATH may be on a network
+/// drive that does not answer.
+pub(crate) fn has_cli() -> bool {
+    HERE.load(Relaxed)
+}
+
+/// Claude Code's own sign-in: it opens the browser and keeps the login itself; nothing of it passes through here. Without
+/// Claude Code, the page that installs it.
+pub(crate) fn sign_in() {
+    if crate::fly::PREVIEW.load(Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| match cli() {
+        Some(p) => {
+            // the window stays only when something went wrong, to be read
+            winrust_common::launch::user_console(&format!("/d /s /c \"call \"{}\" auth login || pause\"", p.display()));
+        }
+        None => {
+            winrust_common::launch::program("https://claude.com/product/claude-code");
+        }
+    });
 }
 
 fn renewed(mut u: Usage, now: i64) -> Usage {
@@ -79,14 +148,24 @@ pub(crate) fn tick(now_ms: u64) {
         return;
     }
     std::thread::spawn(move || {
-        let ok = match fetch() {
-            Some(u) => {
+        let got = fetch();
+        if matches!(got, Err(Why::Out | Why::Old)) {
+            HERE.store(cli().is_some(), Relaxed);
+        }
+        *WHY.lock().unwrap() = got.as_ref().err().copied();
+        let wait = match got {
+            Ok(u) => {
                 *LAST.lock().unwrap() = Some(u);
-                true
+                EVERY_MS
             }
-            None => false,
+            Err(Why::Old) if token().is_err() => WAIT_MS, // past its time: the last numbers stay, Claude Code renews it
+            Err(Why::Offline) => RETRY_MS,
+            Err(w) => {
+                *LAST.lock().unwrap() = None; // signed out, or refused: the old numbers are nobody's now
+                if w == Why::Out { WAIT_MS } else { RETRY_MS } // a refused login is not asked again and again
+            }
         };
-        NEXT.store(now_ms + if ok { EVERY_MS } else { RETRY_MS }, Relaxed);
+        NEXT.store(now_ms + wait, Relaxed);
         BUSY.store(false, Relaxed);
     });
 }
@@ -108,20 +187,35 @@ fn config_dir() -> Option<PathBuf> {
 }
 
 /// The access token of Claude Code's login, while it is still valid.
-fn token() -> Option<String> {
-    use windows::Data::Json::JsonObject;
-    let s = std::fs::read_to_string(config_dir()?.join(".credentials.json")).ok()?;
-    let o = JsonObject::Parse(&s.into()).ok()?.GetNamedObject(&"claudeAiOauth".into()).ok()?;
-    let expires = o.GetNamedNumber(&"expiresAt".into()).unwrap_or(0.0) as u64;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
-    if expires != 0 && expires <= now + 30_000 {
-        return None; // expired: Claude Code renews it the next time it runs
-    }
-    let t = o.GetNamedString(&"accessToken".into()).ok()?.to_string();
-    (!t.is_empty()).then_some(t)
+fn token() -> Result<String, Why> {
+    let s = config_dir().and_then(|d| std::fs::read_to_string(d.join(".credentials.json")).ok()).ok_or(Why::Out)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    login(&s, now)
 }
 
-fn fetch() -> Option<Usage> {
+fn login(file: &str, now: u64) -> Result<String, Why> {
+    use windows::Data::Json::JsonObject;
+    let o = JsonObject::Parse(&file.into())
+        .and_then(|o| o.GetNamedObject(&"claudeAiOauth".into()))
+        .map_err(|_| Why::Out)?;
+    let expires = o.GetNamedNumber(&"expiresAt".into()).unwrap_or(0.0) as u64;
+    let t = o.GetNamedString(&"accessToken".into()).map(|t| t.to_string()).unwrap_or_default();
+    if t.is_empty() {
+        return Err(Why::Out);
+    }
+    if expires != 0 && expires <= now + 30_000 {
+        return Err(Why::Old); // Claude Code renews it the next time it runs
+    }
+    Ok(t)
+}
+
+fn fetch() -> Result<Usage, Why> {
+    let token = token()?;
+    ask(&token).unwrap_or(Err(Why::Offline))
+}
+
+/// None: no answer that makes sense.
+fn ask(token: &str) -> Option<Result<Usage, Why>> {
     use windows::{
         Foundation::Uri,
         Web::Http::{Headers::HttpCredentialsHeaderValue, HttpClient},
@@ -129,7 +223,6 @@ fn fetch() -> Option<Usage> {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
-    let token = token()?;
     let client = HttpClient::new().ok()?;
     let h = client.DefaultRequestHeaders().ok()?;
     h.SetAuthorization(&HttpCredentialsHeaderValue::CreateFromSchemeWithToken(&"Bearer".into(), &token.into()).ok()?)
@@ -137,10 +230,13 @@ fn fetch() -> Option<Usage> {
     h.TryAppendWithoutValidation(&"anthropic-beta".into(), &"oauth-2025-04-20".into()).ok()?;
     h.TryAppendWithoutValidation(&"User-Agent".into(), &"winrust-topbar".into()).ok()?;
     let r = client.GetAsync(&Uri::CreateUri(&URL.into()).ok()?).ok()?.join().ok()?;
+    if matches!(r.StatusCode().ok()?.0, 401 | 403) {
+        return Some(Err(Why::Old));
+    }
     if !r.IsSuccessStatusCode().ok()? {
         return None;
     }
-    parse(&r.Content().ok()?.ReadAsStringAsync().ok()?.join().ok()?.to_string())
+    parse(&r.Content().ok()?.ReadAsStringAsync().ok()?.join().ok()?.to_string()).map(Ok)
 }
 
 /// The limits out of the answer: `five_hour` and `seven_day`, each null or `{ "utilization": 49.0, ... }`, and the week of
@@ -214,6 +310,16 @@ mod tests {
         assert_eq!(label(&u), "Claude 7d 62% · Fable 71%");
         assert_eq!(u.most(), Some(71.0));
         assert_eq!(renewed(u, 20_809 * 86_400).model.unwrap().used, 0.0);
+    }
+
+    #[test]
+    fn tells_why_there_is_no_login() {
+        let file = |t: &str, e: u64| format!(r#"{{"claudeAiOauth":{{"accessToken":"{t}","expiresAt":{e}}}}}"#);
+        assert_eq!(login(&file("x", 100_000), 1000), Ok("x".to_string()));
+        assert_eq!(login(&file("x", 100_000), 100_000), Err(Why::Old));
+        assert_eq!(login(&file("", 100_000), 1000), Err(Why::Out));
+        assert_eq!(login("{}", 1000), Err(Why::Out));
+        assert_eq!(login("", 1000), Err(Why::Out));
     }
 
     #[test]

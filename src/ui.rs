@@ -163,6 +163,7 @@ const ID_EXPRESS: usize = 11;
 const ID_CUSTOM: usize = 12;
 const ID_TRY: usize = 13; // "try without installing" on the first page, nothing installed yet
 const ID_SAFE: usize = 14;
+const ID_AV: usize = 15; // help with the antivirus, on the first and the last page
 const MODE_CARDS: [usize; 3] = [ID_EXPRESS, ID_CUSTOM, ID_SAFE];
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
@@ -313,7 +314,54 @@ unsafe fn button(ui: &Ui, id: usize, right: f32, y: f32, text: &str, kind: u8) -
 
 /// A bare text that can be clicked, at the left of the footer.
 unsafe fn link(ui: &Ui, id: usize, text: &str, color: u32) {
-    let b = [X0 - 12.0, BTN_Y, X0 + ui.width(text, 14.0, 600) + 12.0, BTN_Y + BTN_H];
+    link_at(ui, id, BTN_Y, text, color);
+}
+
+fn av_word() -> &'static str {
+    t!("Антивирус мешает?", "Is the antivirus in the way?", pt: "O antivírus está atrapalhando?", es: "¿El antivirus molesta?", de: "Stört der Virenschutz?", fr: "L’antivirus gêne ?")
+}
+
+/// What an antivirus has to be told about. No program can do it for the user (an antivirus that let it would be no use),
+/// and an installer that tries looks like malware, so the folders are only copied.
+fn av_folders() -> Vec<String> {
+    let all =
+        [bar_dir(), rx_dir(), prog_dir(), tm_dir(), st_dir(), wz_dir(), pv_dir(), db_dir(), wt_dir(), files_dir()];
+    let here: Vec<_> = all.iter().filter(|d| d.is_dir()).collect();
+    let pick = if here.is_empty() { all.iter().collect() } else { here };
+    let mut v: Vec<String> = pick.into_iter().map(|d| d.display().to_string()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+unsafe fn copy(hwnd: HWND, s: &str) -> bool {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    // another program may be holding it for a moment
+    let open = (0..10).any(|i| {
+        if i > 0 {
+            thread::sleep(std::time::Duration::from_millis(30));
+        }
+        OpenClipboard(hwnd) != 0
+    });
+    if !open {
+        return false;
+    }
+    let w = wide(s);
+    let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+    if g.is_null() {
+        CloseClipboard();
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(w.as_ptr(), GlobalLock(g).cast(), w.len());
+    GlobalUnlock(g);
+    EmptyClipboard();
+    let ok = !SetClipboardData(13, g as _).is_null(); // CF_UNICODETEXT; the clipboard owns it now
+    CloseClipboard();
+    ok
+}
+
+unsafe fn link_at(ui: &Ui, id: usize, y: f32, text: &str, color: u32) {
+    let b = [X0 - 12.0, y, X0 + ui.width(text, 14.0, 600) + 12.0, y + BTN_H];
     let f = lerp(bg(), panel(), lit(id));
     ui.round(b, 8.0, f, f);
     ui.text(text, b, 14.0, 600, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -601,6 +649,7 @@ unsafe fn foot(ui: &Ui, page: u8) {
                 t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치")
             };
             button(ui, ID_MAIN, right, BTN_Y, text, 0);
+            link_at(ui, ID_AV, TOP + 386.0, av_word(), dim_ink());
         }
         1 => {
             let (to_rm, to_add) = diff();
@@ -631,6 +680,9 @@ unsafe fn foot(ui: &Ui, page: u8) {
             button(ui, ID_MAIN, right, BTN_Y, text, 3);
         }
         _ => {
+            if !REMOVING_ALL.get() {
+                link(ui, ID_AV, av_word(), dim_ink());
+            }
             let x = button(
                 ui,
                 ID_MAIN,
@@ -1141,6 +1193,7 @@ unsafe fn over(ui: &Ui, dy: f32) {
 pub(crate) enum Act {
     InstallAll,
     Rollback,
+    CopyFolders,
 }
 pub(crate) struct Dialog {
     title: String,
@@ -1295,6 +1348,17 @@ pub(crate) unsafe fn close_dialog(hwnd: HWND, run: bool) {
         return;
     }
     match d.act {
+        Act::CopyFolders => {
+            if !copy(hwnd, &av_folders().join("\r\n")) {
+                ask(hwnd, Dialog {
+                    title: t!("Не скопировано", "Not copied", pt: "Não copiou", es: "No se copió", de: "Nicht kopiert", fr: "Non copié").into(),
+                    text: t!("Буфер обмена занят другой программой.", "Another program is using the clipboard.", pt: "Outro programa está usando a área de transferência.", es: "Otro programa está usando el portapapeles.", de: "Ein anderes Programm verwendet die Zwischenablage.", fr: "Un autre programme utilise le presse-papiers.").into(),
+                    ok: t!("Повторить", "Try again", pt: "Tentar de novo", es: "Reintentar", de: "Erneut versuchen", fr: "Réessayer").into(),
+                    danger: false,
+                    act: Act::CopyFolders,
+                });
+            }
+        }
         Act::Rollback => start(hwnd, PLUGINS.len(), rollback),
         Act::InstallAll => {
             let h = hwnd as isize;
@@ -1339,6 +1403,13 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             HOVER.set(None);
             repaint();
         }
+        (0 | 3, ID_AV) => ask(hwnd, Dialog {
+            title: t!("Исключение в антивирусе", "Antivirus exclusion", pt: "Exclusão no antivírus", es: "Exclusión en el antivirus", de: "Ausnahme im Virenschutz", fr: "Exclusion dans l’antivirus").into(),
+            text: tf!("Добавить исключение можете только вы, в самом антивирусе. Скопируйте папки и вставьте их, по одной, в его список исключений (в Kaspersky: настройки, раздел исключений).\n\n{}\n\nЭти папки антивирус больше не будет проверять. Менять их может только администратор.", "Only you can add an exclusion, in the antivirus itself. Copy the folders and paste them, one at a time, into its list of exclusions (in Kaspersky: settings, the exclusions section).\n\n{}\n\nThe antivirus will no longer check these folders. Only an administrator can change them.", pt: "Só você pode criar a exclusão, dentro do próprio antivírus. Copie as pastas e cole, uma por vez, na lista de exclusões dele (no Kaspersky: configurações, parte de exclusões).\n\n{}\n\nO antivírus deixa de verificar essas pastas. Só um administrador consegue mexer nelas.", es: "Solo tú puedes crear la exclusión, en el propio antivirus. Copia las carpetas y pégalas, una a una, en su lista de exclusiones (en Kaspersky: configuración, sección de exclusiones).\n\n{}\n\nEl antivirus dejará de analizar estas carpetas. Solo un administrador puede cambiarlas.", av_folders().join("\n")),
+            ok: t!("Копировать папки", "Copy the folders", pt: "Copiar as pastas", es: "Copiar las carpetas", de: "Ordner kopieren", fr: "Copier les dossiers").into(),
+            danger: false,
+            act: Act::CopyFolders,
+        }),
         (0, ID_EXPRESS | ID_CUSTOM | ID_SAFE) => {
             INSTALL_MODE.set(id);
             repaint();

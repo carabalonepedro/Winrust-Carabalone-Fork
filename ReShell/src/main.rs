@@ -19,6 +19,7 @@ fn main() {
                     std::process::exit(0);
                 }
             }
+            winrust_common::eco::startup();
             unsafe { windows_sys::Win32::System::Console::FreeConsole() }; // console exe, but the hook needs no window
             std::thread::spawn(watchdog::run); // brings the taskbar back if topbar dies
             hotkeys::run() // no args: started by the launcher/Run key

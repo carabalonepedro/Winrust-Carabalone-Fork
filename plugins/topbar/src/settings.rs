@@ -433,6 +433,15 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     crate::widgets::poll();
                 }))
                 .hint(t!("с входом Claude Code", "with Claude Code's sign-in", pt: "com o login do Claude Code", es: "con el inicio de sesión de Claude Code")),
+                toggle("Tailscale", crate::tailscale::wanted(), tb(|| {
+                    flip(Opt::NoTailscale);
+                    crate::widgets::poll();
+                }))
+                .hint(if crate::tailscale::installed() {
+                    t!("и подключение сразу при входе", "and connects right at sign-in", pt: "e conecta logo ao entrar no Windows", es: "y conecta al iniciar sesión", de: "und verbindet direkt bei der Anmeldung", fr: "et se connecte dès l’ouverture de session")
+                } else {
+                    t!("не установлен", "not installed", pt: "não está instalado", es: "no está instalado", de: "nicht installiert", fr: "non installé")
+                }),
                 head(t!("Обои", "Wallpaper", pt: "Papel de parede", es: "Fondo de pantalla")),
                 toggle(t!("Новая картинка каждый день", "A new picture every day", pt: "Uma imagem nova todo dia", es: "Una imagen nueva cada día"), crate::opt(Opt::DailyWallpaper) != 0, tb(|| {
                     flip(Opt::DailyWallpaper);

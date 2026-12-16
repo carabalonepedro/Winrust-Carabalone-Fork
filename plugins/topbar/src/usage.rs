@@ -12,9 +12,10 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Hit {
-    Tab(u8),  // 0 memory, 1 processor, 2 Claude
-    Part(u8), // a slice and its row: 0..3 programs, 4 the others; on Claude's tab 0 the 5 hours, 1 the week, 2 one model's week
+    Tab(u8),  // 0 memory, 1 processor, 2 Claude, 3 Tailscale
+    Part(u8), // a slice and its row: 0..3 programs, 4 the others; on Claude's tab 0 the 5 hours, 1 the week, 2 one model's week; on Tailscale's a device
     Open,     // the task manager
+    Link,     // Tailscale: connect or disconnect; Claude: sign in
 }
 
 pub(crate) const SIZE: (i32, i32) = (440, 608);
@@ -32,6 +33,7 @@ thread_local! {
     static PINNED: Cell<u64> = const { Cell::new(0) };
     static SHOWN: Cell<(Option<u8>, u64)> = const { Cell::new((None, 0)) }; // what the middle says and since when
     static ENDS: RefCell<[motion::Slide; 6]> = const { RefCell::new([motion::Slide::NEW; 6]) };
+    static COPIED: Cell<(Option<u8>, u64)> = const { Cell::new((None, 0)) }; // the device whose address was copied, and when
     static MARK: Cell<(motion::Slide, motion::Slide)> = const { Cell::new((motion::Slide::NEW, motion::Slide::NEW)) }; // the picked tab's x and width
 }
 
@@ -364,19 +366,30 @@ fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
     RECT { left: sc(l), top: sc(t), right: sc(rr), bottom: sc(b) }
 }
 
-fn tabs() -> Vec<(&'static str, i32, i32)> {
+fn tabs() -> Vec<(u8, &'static str, i32, i32)> {
     let mut v = vec![
-        (t!("Память", "Memory", pt: "Memória", es: "Memoria", de: "Speicher", fr: "Mémoire"), 20, 88),
+        (0, t!("Память", "Memory", pt: "Memória", es: "Memoria", de: "Speicher", fr: "Mémoire"), 20, 88),
         (
+            1,
             t!("Процессор", "Processor", pt: "Processador", es: "Procesador", de: "Prozessor", fr: "Processeur"),
             112,
             104,
         ),
     ];
-    if opt(Opt::ClaudeWidget) != 0 {
-        v.push(("Claude", 220, 76));
+    if opt(Opt::ClaudeWidget) != 0 || TAB.get() == 2 {
+        v.push((2, "Claude", 220, 76));
+    }
+    if crate::tailscale::wanted() || fly::PREVIEW.load(Relaxed) {
+        v.push((3, "Tailscale", if v.len() > 2 { 300 } else { 220 }, 100));
     }
     v
+}
+
+/// The tab before or after the open one, for the arrow keys.
+pub(crate) fn beside(back: bool) -> u8 {
+    let ids: Vec<u8> = tabs().iter().map(|t| t.0).collect();
+    let i = ids.iter().position(|t| *t == TAB.get()).unwrap_or(0);
+    ids[if back { i.saturating_sub(1) } else { (i + 1).min(ids.len() - 1) }]
 }
 
 fn parts() -> usize {
@@ -392,19 +405,51 @@ fn claude_rings() -> &'static [(f32, f32)] {
     }
 }
 
+const DEV_MAX: usize = 8;
+const DEV_Y: i32 = 204;
+const DEV_H: i32 = 42;
+
+fn device_row(i: usize) -> RECT {
+    let y = DEV_Y + DEV_H * i as i32;
+    r(12, y, 428, y + DEV_H - 2)
+}
+
+fn link_button() -> RECT {
+    r(286, 86, 408, 122)
+}
+
+/// The Claude tab has nothing to show because nobody is signed in.
+fn signed_out() -> bool {
+    use crate::claude::{Why, usage, why};
+    usage().is_none() && (matches!(why(), Some(Why::Out | Why::Old)) || fly::PREVIEW.load(Relaxed))
+}
+
+fn sign_in_button() -> RECT {
+    r(20, 540, 420, 580)
+}
+
 fn button() -> RECT {
     r(262, 542, 408, 574)
 }
 
 pub(crate) fn rects() -> Vec<(RECT, Hit)> {
-    let mut v: Vec<(RECT, Hit)> =
-        tabs().iter().enumerate().map(|(i, &(_, x, w))| (r(x, 20, x + w, 52), Hit::Tab(i as u8))).collect();
+    let mut v: Vec<(RECT, Hit)> = tabs().iter().map(|&(id, _, x, w)| (r(x, 20, x + w, 52), Hit::Tab(id))).collect();
+    if TAB.get() == 3 {
+        let n = crate::tailscale::net().unwrap_or_default();
+        if n.state != crate::tailscale::State::Away {
+            v.push((link_button(), Hit::Link));
+        }
+        v.extend((0..n.devices.len().min(DEV_MAX)).map(|i| (device_row(i), Hit::Part(i as u8))));
+        return v;
+    }
     v.extend(
         (0..parts() as i32)
             .map(|i| (r(12, ROWS_Y + row_h() * i, 428, ROWS_Y + row_h() * (i + 1) - 2), Hit::Part(i as u8))),
     );
     if TAB.get() != 2 {
         v.push((button(), Hit::Open));
+    } else if signed_out() {
+        v.push((sign_in_button(), Hit::Link));
     }
     v
 }
@@ -432,6 +477,9 @@ pub(crate) fn ring_at(x: i32, y: i32) -> Option<Hit> {
     let s = sc(100) as f32 / 100.0;
     let (dx, dy) = (x as f32 / s - CENTER.0 as f32, y as f32 / s - CENTER.1 as f32);
     let d = dx.hypot(dy);
+    if TAB.get() == 3 {
+        return None;
+    }
     if TAB.get() == 2 {
         let half = claude_rings();
         let gap = (half[0].0 - half[1].0) / 2.0;
@@ -459,6 +507,16 @@ pub(crate) fn click(h: Hit) -> bool {
             fresh();
         }
         Hit::Tab(_) => {}
+        Hit::Link if TAB.get() == 2 => crate::claude::sign_in(),
+        Hit::Link => crate::tailscale::press(),
+        Hit::Part(p) if TAB.get() == 3 => {
+            let n = crate::tailscale::net().unwrap_or_default();
+            if let Some(d) = n.devices.get(p as usize).filter(|d| !d.ip.is_empty())
+                && unsafe { hist::set_text(WIN.load(Relaxed) as HWND, &d.ip) }
+            {
+                COPIED.set((Some(p), motion::now()));
+            }
+        }
         Hit::Part(p) => {
             PIN.set(if PIN.get() == Some(p) { None } else { Some(p) });
             PINNED.set(motion::now());
@@ -573,7 +631,7 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
     let p = pal();
     let tab = TAB.get();
     let all = tabs();
-    let (_, x, w) = all[(tab as usize).min(all.len() - 1)];
+    let (_, _, x, w) = *all.iter().find(|t| t.0 == tab).unwrap_or(&all[0]);
     let (mut a, mut b) = MARK.get();
     let (mx, mw) = (a.to(x as f32, motion::MEDIUM), b.to(w as f32, motion::MEDIUM));
     MARK.set((a, b));
@@ -584,10 +642,10 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
         p.hover,
         sc(12),
     );
-    for (i, (name, x, w)) in all.iter().enumerate() {
-        let on = motion::level(700_150 + i as i32, i == tab as usize);
-        let h = motion::hover(700_160 + i as i32, over == Some(Hit::Tab(i as u8)));
-        SelectObject(dc, fnt(14, if i == tab as usize { 600 } else { 400 }, false));
+    for (id, name, x, w) in &all {
+        let on = motion::level(700_150 + *id as i32, *id == tab);
+        let h = motion::hover(700_160 + *id as i32, over == Some(Hit::Tab(*id)));
+        SelectObject(dc, fnt(14, if *id == tab { 600 } else { 400 }, false));
         text(dc, name, r(*x, 20, x + w, 52), mix(p.dim, p.text, on.max(h)), DT_CENTER);
     }
 
@@ -597,6 +655,9 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
     }
     .or(PIN.get());
     HELD.store(hot.is_some(), Relaxed);
+    if tab == 3 {
+        return tailscale_tab(dc, over);
+    }
     let grow = motion::enter(motion::progress(SINCE.get(), 0.0, motion::LONG));
     if grow < 1.0 {
         BUSY.set(true);
@@ -609,7 +670,7 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
     let c = (CENTER.0 as f32 * s, CENTER.1 as f32 * s);
     let quiet = motion::level(700_100, hot.is_some()); // how far the rest steps back
     if tab == 2 {
-        claude_tab(dc, g, c, s, grow, hot, quiet)
+        claude_tab(dc, g, c, s, grow, hot, quiet, over)
     } else {
         programs_tab(dc, g, c, s, grow, hot, quiet, over)
     }
@@ -802,7 +863,17 @@ unsafe fn para(dc: HDC, s: &str, rc: RECT, color: u32) {
     winrust_common::text::draw_text(dc, w.as_ptr(), -1, &mut at, DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
 }
 
-unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f32, hot: Option<u8>, quiet: f32) {
+#[allow(clippy::too_many_arguments)] // one call; the ring's measures belong together
+unsafe fn claude_tab(
+    dc: HDC,
+    g: *mut GpGraphics,
+    c: (f32, f32),
+    s: f32,
+    grow: f32,
+    hot: Option<u8>,
+    quiet: f32,
+    over: Option<Hit>,
+) {
     let (p, t) = (pal(), tok());
     const HOURS: i64 = 5 * 3600;
     const WEEK: i64 = 7 * 86_400;
@@ -858,12 +929,44 @@ unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f
     ][i];
     middle(dc, hot, &pct(wins[i].0), of);
     if u.is_none() {
-        para(
-            dc,
-            t!("Данных пока нет. Они появятся, когда Claude Code войдёт в аккаунт.", "No numbers yet. They come once Claude Code is signed in.", pt: "Ainda sem números. Eles aparecem quando o Claude Code está conectado à sua conta.", es: "Aún sin datos. Aparecen cuando Claude Code ha iniciado sesión.", de: "Noch keine Zahlen. Sie kommen, sobald Claude Code angemeldet ist.", fr: "Pas encore de chiffres. Ils arrivent quand Claude Code est connecté."),
-            r(20, 404, 420, 464),
-            p.dim,
-        );
+        use crate::claude::{Why, has_cli, why};
+        let here = has_cli();
+        let (head, say) = match why() {
+            Some(Why::Offline) => (
+                t!("Нет ответа", "No answer", pt: "Sem resposta", es: "Sin respuesta", de: "Keine Antwort", fr: "Pas de réponse"),
+                t!("Проверьте интернет. Попытка повторяется каждую минуту.", "Check the internet connection. It is tried again every minute.", pt: "Confira a internet. A barra tenta de novo a cada minuto.", es: "Revisa la conexión a internet. Se reintenta cada minuto.", de: "Prüfen Sie die Internetverbindung. Jede Minute wird es erneut versucht.", fr: "Vérifiez la connexion Internet. Un nouvel essai a lieu chaque minute."),
+            ),
+            None if !fly::PREVIEW.load(Relaxed) => (
+                t!("Проверяется", "Checking", pt: "Verificando", es: "Comprobando", de: "Wird geprüft", fr: "Vérification"),
+                "",
+            ),
+            _ if !here => (
+                t!("Claude Code не найден", "Claude Code not found", pt: "Claude Code não encontrado", es: "Claude Code no encontrado", de: "Claude Code nicht gefunden", fr: "Claude Code introuvable"),
+                t!("Числа берутся из его входа в аккаунт. Установите его и войдите.", "The numbers come with its login. Install it and sign in.", pt: "Os números vêm do login dele. Instale e entre na sua conta.", es: "Los datos vienen de su sesión. Instálalo e inicia sesión.", de: "Die Zahlen kommen über seine Anmeldung. Installieren Sie es und melden Sie sich an.", fr: "Les chiffres viennent de sa connexion. Installez-le puis connectez-vous."),
+            ),
+            Some(Why::Old) => (
+                t!("Вход устарел", "The login has expired", pt: "O login venceu", es: "La sesión caducó", de: "Die Anmeldung ist abgelaufen", fr: "La connexion a expiré"),
+                t!("Откройте Claude Code или войдите ещё раз. Числа появятся сами.", "Open Claude Code, or sign in again. The numbers come by themselves.", pt: "Abra o Claude Code ou entre de novo. Os números aparecem sozinhos.", es: "Abre Claude Code o inicia sesión de nuevo. Los datos aparecen solos.", de: "Öffnen Sie Claude Code oder melden Sie sich neu an. Die Zahlen kommen von selbst.", fr: "Ouvrez Claude Code ou reconnectez-vous. Les chiffres arrivent seuls."),
+            ),
+            _ => (
+                t!("Вход не выполнен", "Not signed in", pt: "Você não está conectado", es: "Sin sesión iniciada", de: "Nicht angemeldet", fr: "Non connecté"),
+                t!("Вход откроется в браузере. После него числа появятся сами.", "The sign-in opens in the browser. The numbers come by themselves after it.", pt: "O login abre no navegador. Depois dele, os números aparecem sozinhos.", es: "El inicio de sesión se abre en el navegador. Después, los datos aparecen solos.", de: "Die Anmeldung öffnet sich im Browser. Danach kommen die Zahlen von selbst.", fr: "La connexion s’ouvre dans le navigateur. Ensuite, les chiffres arrivent seuls."),
+            ),
+        };
+        SelectObject(dc, fnt(16, 600, false));
+        text(dc, head, r(20, 440, 420, 468), p.text, DT_LEFT);
+        para(dc, say, r(20, 470, 420, 520), p.dim);
+        if signed_out() {
+            let (b, h) = (sign_in_button(), motion::hover(700_141, over == Some(Hit::Link)));
+            fill(dc, b, mix(mix(p.bg, p.text, 0.1), p.active, h), sc(12));
+            SelectObject(dc, fnt(14, 600, false));
+            let word = if here {
+                t!("Войти в Claude", "Sign in to Claude", pt: "Entrar no Claude", es: "Iniciar sesión en Claude", de: "Bei Claude anmelden", fr: "Se connecter à Claude")
+            } else {
+                t!("Установить Claude Code", "Get Claude Code", pt: "Instalar o Claude Code", es: "Instalar Claude Code", de: "Claude Code installieren", fr: "Installer Claude Code")
+            };
+            text(dc, word, b, p.text, DT_CENTER);
+        }
         return;
     }
     // room for two: of three, the one furthest from its limit is left to its row
@@ -922,6 +1025,95 @@ unsafe fn claude_tab(dc: HDC, g: *mut GpGraphics, c: (f32, f32), s: f32, grow: f
         SelectObject(dc, fnt(14, 400, false));
         text(dc, &sub, r(62, y + 30, 412, y + 52), p.dim, DT_LEFT | DT_END_ELLIPSIS);
     }
+}
+
+unsafe fn tailscale_tab(dc: HDC, over: Option<Hit>) {
+    use crate::tailscale::State;
+    let (p, t, card) = (pal(), tok(), card());
+    crate::tailscale::watched(now_ms());
+    let n = crate::tailscale::net().unwrap_or_default();
+    let dot = |x: i32, y: i32, c: u32| fill(dc, r(x, y, x + 10, y + 10), c, sc(10));
+    let quiet = mix(p.dim, p.bg, 0.45);
+    let put = |f: HFONT, s: &str, rc: RECT, c: u32, how: u32| {
+        SelectObject(dc, f);
+        text(dc, s, rc, c, how | DT_END_ELLIPSIS);
+    };
+    // this PC
+    fill(dc, r(20, 68, 420, 140), card, sc(12));
+    let light = match n.state {
+        State::On => t.good,
+        State::Starting | State::Login => t.warn,
+        _ => quiet,
+    };
+    dot(36, 90, light);
+    put(fnt(16, 600, false), crate::tailscale::says(n.state), r(56, 82, 280, 108), p.text, DT_LEFT);
+    let me = [&n.me.name, &n.me.ip].into_iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+    put(fnt(14, 400, false), &me, r(56, 106, 280, 128), p.dim, DT_LEFT);
+    let word = match n.state {
+        State::Away => "",
+        State::Login => t!("Войти", "Sign in", pt: "Entrar", es: "Entrar", de: "Anmelden", fr: "Se connecter"),
+        State::Off => t!("Подключить", "Connect", pt: "Conectar", es: "Conectar", de: "Verbinden", fr: "Connecter"),
+        State::On | State::Starting => {
+            t!("Отключить", "Disconnect", pt: "Desconectar", es: "Desconectar", de: "Trennen", fr: "Déconnecter")
+        }
+    };
+    if !word.is_empty() {
+        let h = motion::hover(700_140, over == Some(Hit::Link));
+        fill(dc, link_button(), mix(mix(card, p.text, 0.07), p.active, h), sc(12));
+        put(fnt(14, 600, false), word, link_button(), p.text, DT_CENTER);
+    }
+    // the others
+    if n.devices.is_empty() {
+        let s = match n.state {
+            State::On => {
+                t!("В сети нет других устройств.", "There are no other devices in this network.", pt: "Não há outros dispositivos nesta rede.", es: "No hay otros dispositivos en esta red.", de: "Keine anderen Geräte in diesem Netz.", fr: "Aucun autre appareil dans ce réseau.")
+            }
+            _ => {
+                t!("Устройства появятся после подключения.", "The devices show up once it is connected.", pt: "Os dispositivos aparecem quando conectar.", es: "Los dispositivos aparecen al conectar.", de: "Die Geräte erscheinen nach dem Verbinden.", fr: "Les appareils s’affichent une fois connecté.")
+            }
+        };
+        return para(dc, s, r(24, 160, 416, 200), p.dim);
+    }
+    let (on, all) = (n.online(), n.devices.len());
+    let title = t!("Устройства", "Devices", pt: "Dispositivos", es: "Dispositivos", de: "Geräte", fr: "Appareils");
+    put(fnt(15, 600, false), title, r(24, 164, 220, 194), p.text, DT_LEFT);
+    let count = tf!("в сети: {on} из {all}", "{on} of {all} online", pt: "{on} de {all} online", es: "{on} de {all} en línea", de: "{on} von {all} online", fr: "{on} sur {all} en ligne");
+    put(fnt(14, 400, false), &count, r(220, 164, 416, 194), p.dim, DT_RIGHT);
+    let copied = COPIED.get();
+    let fresh = motion::now().saturating_sub(copied.1) < 2000;
+    for (i, d) in n.devices.iter().take(DEV_MAX).enumerate() {
+        let y = DEV_Y + DEV_H * i as i32;
+        let h = motion::hover(700_120 + i as i32, over == Some(Hit::Part(i as u8)));
+        if h > 0.0 {
+            fill(dc, device_row(i), mix(p.bg, p.hover, h), sc(12));
+        }
+        dot(26, y + 15, if d.online { t.good } else { quiet });
+        let (weight, ink) = if d.online { (600, p.text) } else { (400, p.dim) };
+        put(fnt(15, weight, false), &d.name, r(48, y, 206, y + DEV_H - 2), ink, DT_LEFT);
+        let what = match d.os.as_str() {
+            _ if d.exit => {
+                t!("выход в сеть", "exit node", pt: "saída da internet", es: "salida a internet", de: "Exit-Node", fr: "nœud de sortie")
+            }
+            "windows" => "Windows",
+            "linux" => "Linux",
+            "android" => "Android",
+            o => o,
+        };
+        put(fnt(14, 400, false), what, r(212, y, 320, y + DEV_H - 2), p.dim, DT_LEFT);
+        let ip = if fresh && copied.0 == Some(i as u8) {
+            t!("Скопировано", "Copied", pt: "Copiado", es: "Copiado", de: "Kopiert", fr: "Copié")
+        } else {
+            &d.ip
+        };
+        put(fnt(14, 400, false), ip, r(320, y, 416, y + DEV_H - 2), mix(p.dim, p.text, h), DT_RIGHT);
+    }
+    let left = all.saturating_sub(DEV_MAX);
+    let hint = if left > 0 {
+        tf!("Ещё {left}. Щелчок по устройству копирует его адрес.", "{left} more. Click a device to copy its address.", pt: "Mais {left}. Clique num dispositivo para copiar o endereço.", es: "{left} más. Haz clic en uno para copiar su dirección.", de: "{left} weitere. Klick auf ein Gerät kopiert seine Adresse.", fr: "{left} de plus. Cliquez sur un appareil pour copier son adresse.")
+    } else {
+        t!("Щелчок по устройству копирует его адрес.", "Click a device to copy its address.", pt: "Clique num dispositivo para copiar o endereço.", es: "Haz clic en un dispositivo para copiar su dirección.", de: "Klick auf ein Gerät kopiert seine Adresse.", fr: "Cliquez sur un appareil pour copier son adresse.").to_string()
+    };
+    put(fnt(14, 400, false), &hint, r(24, 560, 416, 590), p.dim, DT_LEFT);
 }
 
 /// "na quarta": the day a limit runs out, Monday = 0.

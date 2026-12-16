@@ -255,6 +255,12 @@ pub fn user_raw(exe: &Path, args: &str) -> bool {
     Command::new(exe).raw_arg(args).stdin(null()).stdout(null()).stderr(null()).spawn().is_ok()
 }
 
+/// A command line in a console window of its own that the user reads and types in, with their normal rights.
+pub fn user_console(args: &str) -> bool {
+    let cmd = cmd_exe();
+    if elevated() { as_session_user(&format!("\"{cmd}\" {args}"), false) } else { shell(&cmd, args) }
+}
+
 /// Opens `target` with the arguments as they are; a program that needs admin rights asks for them. Saying no to that
 /// question is an answer, not a failure.
 fn shell(target: &str, args: &str) -> bool {

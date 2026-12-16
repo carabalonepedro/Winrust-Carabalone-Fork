@@ -38,6 +38,16 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Depois da fork.9
 - **Corrigido:** um `.bat`, `.cmd`, `.msc` ou `.cpl` aberto pela barra, inclusive um arquivo achado pela pesquisa do Iniciar, rodava com o modo administrador dela. Agora abre com os direitos normais do usuário e, se isso falhar, não abre (`program` em `common/src/launch.rs`). Um programa que exige administrador passa a pedir permissão.
+
+### Depois da fork.10
+- **Início do Windows:** barra, área de trabalho, atalhos e lançador da Busca começam em prioridade alta e voltam ao normal depois de 60 segundos (`startup` em `common/src/eco.rs`). Os três primeiros abrem ao mesmo tempo, sem um esperar o outro.
+- **Programas que não abriam com o Windows:** o registro do PC de mesa mostrou o Explorer sendo encerrado antes de abrir o Tailscale, o WARP, o NVIDIA Broadcast e outros. Agora o `rs-shell` espera mais enquanto faltam programas e abre os que sobrarem. Os que exigem administrador ficam de fora, como no Windows.
+- **Iniciar:** a área de clique de um app fixado é igual ao quadro que acende.
+- **Tailscale:** medidor na barra, com estado, dispositivos e botão de conectar (`tailscale.rs`). A barra mantém a conexão que o serviço espera, então ele conecta sem depender do ícone dele. Desligar em Configurações, Barra.
+- **Claude na barra:** sem login, ou com ele vencido, o medidor mostra "entrar" e a aba tem o botão que abre o login do Claude Code no navegador.
+- **Antivírus:** o instalador tem uma ajuda que copia as pastas para a lista de exclusões. Criar a exclusão continua sendo com o usuário: o antivírus não aceita isso de outro programa.
+- **Explorador:** parar o mouse numa unidade da barra lateral mostra usado, total e livre.
+- **Falta ver na tela:** um início do Windows de verdade com tudo isso, o login do Claude no notebook, a ajuda do antivírus no instalador e a dica da unidade.
 - **Falta ver na tela:** abrir um `.bat` e o Gerenciador de Dispositivos pela barra instalada.
 
 ### Correções da revisão de segurança (fork.3 e fork.4)

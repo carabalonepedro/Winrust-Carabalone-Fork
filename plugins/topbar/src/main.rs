@@ -64,6 +64,7 @@ mod second; // a bar on every other monitor
 mod settings;
 mod shot;
 mod status;
+mod tailscale; // the Tailscale widget, and its connection at sign-in
 mod thumbs;
 mod tray;
 mod traydrag; // clicking and carrying the tray icons
@@ -219,6 +220,7 @@ const CLOCK_PAD: i32 = 10; // air on each side of the clock block
 const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block hug its edges
 const GAUGE_MEM: i32 = -20; // the gauges: each opens the usage panel on its own tab
 const GAUGE_CPU: i32 = -22;
+const GAUGE_TS: i32 = -23; // Tailscale
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
 const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
@@ -317,8 +319,9 @@ pub(crate) enum Opt {
     IslandSlim,
     ClaudeWidget,
     DailyWallpaper,
+    NoTailscale,
 }
-pub(crate) const OPTS: [(Opt, &str); 26] = [
+pub(crate) const OPTS: [(Opt, &str); 27] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -345,6 +348,7 @@ pub(crate) const OPTS: [(Opt, &str); 26] = [
     (Opt::IslandSlim, "topbar-island-slim.txt"), // 1: folds into a thin line when nothing is going on
     (Opt::ClaudeWidget, "topbar-widget-claude.txt"), // 1: Claude's usage limits, with Claude Code's login
     (Opt::DailyWallpaper, "topbar-daily-wallpaper.txt"), // 1: Bing's image of the day as the wallpaper
+    (Opt::NoTailscale, "topbar-no-tailscale.txt"), // 1: no Tailscale widget, and the bar does not connect it
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -985,7 +989,7 @@ unsafe fn tip_text(h: i32) -> String {
             Link::Offline => t!("Нет подключения к сети", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into(),
         },
         VOL_I => vol_tip(),
-        GAUGE_CPU..=GAUGE_MEM => widgets::tip(h),
+        GAUGE_TS..=GAUGE_MEM => widgets::tip(h),
         BAT_I => match BAT.get() {
             (p, true) if p >= 0 => tf!("Батарея {p}%, заряжается", "Battery {p}%, plugged in", pt: "Bateria {p}%, na tomada", es: "Batería {p}%, enchufada"),
             (p, false) if p >= 0 => tf!("Батарея {p}%", "Battery {p}%", pt: "Bateria {p}%", es: "Batería {p}%"),
@@ -5780,14 +5784,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
-        GAUGE_CPU..=GAUGE_MEM => fly::usage(
-            match h {
-                GAUGE_MEM => 0,
-                GAUGE_CPU => 1,
-                _ => 2,
-            },
-            tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h),
-        ),
+        GAUGE_TS..=GAUGE_MEM => fly::usage(widgets::tab(h), tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
@@ -5933,7 +5930,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
             WIFI_I => l.sys.0 + sc(58),
             VOL_I => l.sys.0 + sc(90),
             BAT_I => l.sys.0 + sc(130),
-            GAUGE_CPU..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
+            GAUGE_TS..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
             t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
             i => l.btn_pos(i) + l.btn_width(i) / 2,
         }
@@ -6378,11 +6375,11 @@ fn main() {
                         fly_toggle();
                         FHOT.set(1);
                     }
-                    "mem" | "cpu" | "claude" => {
+                    "mem" | "cpu" | "claude" | "tailscale" => {
                         if p == "claude" {
                             claude::tick(now_ms()); // the widget may be off here
                             for _ in 0..50 {
-                                if claude::usage().is_some() {
+                                if claude::usage().is_some() || claude::why().is_some() {
                                     break;
                                 }
                                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -6392,7 +6389,8 @@ fn main() {
                             match p.as_str() {
                                 "mem" => 0,
                                 "cpu" => 1,
-                                _ => 2,
+                                "claude" => 2,
+                                _ => 3,
                             },
                             GetSystemMetrics(SM_CXSCREEN) / 2,
                         )
@@ -6420,6 +6418,8 @@ fn main() {
         {
             return; // already running
         }
+        winrust_common::eco::startup();
+        tailscale::start(); // now, not when the bar is drawn: the network takes a few seconds
         // our Shell_TrayWnd up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
         winrust_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
