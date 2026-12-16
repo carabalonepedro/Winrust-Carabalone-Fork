@@ -36,6 +36,10 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Busca:** os programas só aceitam a Busca criada pelo sistema ou por administrador, e só administrador muda a tarefa dela.
 - **Falta ver na tela:** arrastar ícones da setinha, desinstalar um programa de verdade e a atualização da Busca por cima da fork.8.
 
+### Depois da fork.9
+- **Corrigido:** um `.bat`, `.cmd`, `.msc` ou `.cpl` aberto pela barra, inclusive um arquivo achado pela pesquisa do Iniciar, rodava com o modo administrador dela. Agora abre com os direitos normais do usuário e, se isso falhar, não abre (`program` em `common/src/launch.rs`). Um programa que exige administrador passa a pedir permissão.
+- **Falta ver na tela:** abrir um `.bat` e o Gerenciador de Dispositivos pela barra instalada.
+
 ### Correções da revisão de segurança (fork.3 e fork.4)
 - **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). As Configurações também conferem que a janela é a da barra instalada antes de falar com ela (`window` em `plugins/rust-settings/src/barra.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
 - **Limite:** um programa já rodando na conta do usuário que consiga entrar no processo das Configurações ainda alcança essas opções.

@@ -51,24 +51,36 @@ fn is_uri(t: &str) -> bool {
     }
 }
 
-/// Starts a program with the desktop user's normal token, without a UAC prompt: true when something was started.
-/// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
-/// shell's own association, which is also where their elevation comes from.
+/// Starts a program with the desktop user's normal token: true when something was started. An elevated caller never lends
+/// its own rights, not even when nothing else works: the target may be any file the search found. One that needs admin
+/// rights asks for them.
 pub fn program(target: &str) -> bool {
     use std::os::windows::process::CommandExt;
     let target = target.trim().trim_matches('"');
     if target.is_empty() {
         return false;
     }
-    if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if elevated() && as_session_user(&format!("\"{target}\""), false) {
-            return true;
-        }
-        if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
-            return true;
-        }
+    let exe = matches!(ext_of(target).as_str(), "exe" | "com" | "scr");
+    let admin = elevated();
+    if admin && user_lines(target).iter().any(|(line, hidden)| as_session_user(line, *hidden)) {
+        return true;
     }
-    shell_execute(target)
+    // `runas` starts executables only, and its token is a restricted one
+    if exe && Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
+        return true;
+    }
+    !admin && shell_execute(target)
+}
+
+/// The command lines that open `target` from another token, best first, and whether each is only a helper to hide.
+fn user_lines(target: &str) -> Vec<(String, bool)> {
+    match ext_of(target).as_str() {
+        // CreateProcess refuses a program that wants admin rights; the shell asks for them
+        "exe" | "com" | "scr" => vec![(format!("\"{target}\""), false), (start_line(target, ""), true)],
+        // `start` would leave the console open after the script ends
+        "bat" | "cmd" => vec![(format!("\"{}\" /d /s /c \"\"{target}\"\"", cmd_exe()), false)],
+        _ => vec![(start_line(target, ""), true)],
+    }
 }
 
 /// Starts an executable with arguments using the desktop user's normal token.
@@ -226,8 +238,11 @@ pub fn user_command(exe: &str, args: &str) -> bool {
 }
 
 fn start_line(exe: &str, args: &str) -> String {
-    let cmd = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()) + r"\System32\cmd.exe";
-    format!("\"{cmd}\" /d /s /c \"start \"\" \"{exe}\" {args}\"")
+    format!("\"{}\" /d /s /c \"start \"\" \"{exe}\" {args}\"", cmd_exe())
+}
+
+fn cmd_exe() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()) + r"\System32\cmd.exe"
 }
 
 /// Starts a plain program with its arguments as they are and the desktop user's normal rights.
@@ -258,7 +273,23 @@ fn shell(target: &str, args: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_program, start_line};
+    use super::{is_program, start_line, user_lines};
+
+    #[test]
+    fn a_script_runs_by_its_whole_path_and_its_console_closes() {
+        use std::{os::windows::process::CommandExt, process::Command};
+        let dir = std::env::temp_dir().join(format!("winrust a&b {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bat = dir.join("x y.bat");
+        std::fs::write(&bat, "@echo ran").unwrap();
+        let lines = user_lines(&bat.to_string_lossy());
+        let (_, rest) = lines[0].0.split_once("cmd.exe\" ").unwrap();
+        let out = Command::new("cmd.exe").raw_arg(rest).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ran");
+        assert!(!lines[0].1, "the script's own console is shown");
+        assert!(user_lines("devmgmt.msc").iter().all(|l| l.1), "only a helper: hidden");
+    }
 
     #[test]
     fn cmd_hands_the_program_and_its_arguments_on_untouched() {
