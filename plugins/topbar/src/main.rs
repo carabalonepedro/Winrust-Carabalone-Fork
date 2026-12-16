@@ -236,13 +236,14 @@ const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait
 const TOAST_TIP: u32 = WM_APP + 23; // the ones without a card wait in notif::PLAIN
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const LANG_TIMER: usize = 10; // 9 is the charging animation
+const NATIVE_START: usize = 11; // Windows' own Start came to the front
 const LANG_READY: u32 = WM_APP + 21; // a lang worker has a new label
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 pub(crate) const TASK_MANAGER: u32 = WM_APP + 22; // posted by the keyboard hook: Ctrl+Shift+Esc, with WinRust's task manager installed
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
-const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
-static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
+const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc (wp 1) or Win+Shift+S (wp 0)
+static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (Ctrl, Shift and Alt+PrtSc are Windows' then); refreshed by the bar
 static SHELL_EXPLORER: AtomicBool = AtomicBool::new(true); // Explorer is the shell, even without a taskbar of its own
 
 /// Windows' own Win+Space switcher lives in Explorer (#400: seen as the shell with no taskbar but ours).
@@ -3919,6 +3920,42 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
     }
 }
 
+thread_local! {
+    static WANTED: Cell<(u64, bool)> = const { Cell::new((0, false)) }; // the last Win press: when, and whether it opened our Start
+    static REPLACED: Cell<u64> = const { Cell::new(0) }; // when Windows' Start was last sent away
+}
+
+fn native_start(pid: u32) -> bool {
+    winrust_common::proc::exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("StartMenuExperienceHost.exe"))
+}
+
+/// Windows' own Start opened although the Win key is ours (Explorer is back for a moment, or the hook missed the key): ours
+/// takes its place. Windows' closes by itself once it loses the focus.
+unsafe fn replace_native_start() {
+    let mut pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+    let now = now_ms();
+    if !native_start(pid) || now.saturating_sub(REPLACED.get()) < 1000 {
+        return; // gone already, or it insists: no fight over the focus
+    }
+    REPLACED.set(now);
+    let (at, opened) = WANTED.get();
+    if !start_wanted(now, at, opened) {
+        // with one of these held Esc would be another shortcut
+        if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].iter().all(|&v| GetAsyncKeyState(v as i32) >= 0) {
+            keys(&[VK_ESCAPE]);
+        }
+        return;
+    }
+    fly::close(); // ours may lie under Windows' one, without the focus: open it anew
+    fly::toggle(fly::Kind::Start);
+}
+
+/// Should our Start show in place of Windows' one? Yes, unless the Win press that brought it was meant to close ours.
+fn start_wanted(now: u64, at: u64, opened: bool) -> bool {
+    opened || now.saturating_sub(at) > 1500
+}
+
 /// Window events (WINEVENT_OUTOFCONTEXT: delivered on the bar's thread inside GetMessageW). Instead of enumerating every
 /// window twice a second, the bar looks again ~30 ms after something that can change a button happened.
 unsafe extern "system" fn win_event(
@@ -3951,6 +3988,9 @@ unsafe extern "system" fn win_event(
             }
             if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() {
                 return;
+            }
+            if native_start(pid) {
+                SetTimer(bar, NATIVE_START, 40, None); // once our own panel has noticed that it lost the focus
             }
             island::wake(); // back on top of the newly active app at once
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
@@ -4789,6 +4829,7 @@ unsafe fn keys(vks: &[u16]) {
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
         i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
+        i.Anonymous.ki.dwExtraInfo = OURS;
         SendInput(1, &i, size_of::<INPUT>() as i32);
     };
     vks.iter().for_each(|&v| send(v, false));
@@ -4803,6 +4844,7 @@ unsafe fn win_release(vk: u16) -> bool {
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
         i.Anonymous.ki.dwFlags = flags;
+        i.Anonymous.ki.dwExtraInfo = OURS;
         i
     };
     let v = [key(0xE8, 0), key(0xE8, KEYEVENTF_KEYUP), key(vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
@@ -6040,7 +6082,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
-        WIN_START => fly::toggle(fly::Kind::Start),
+        WIN_START => {
+            fly::toggle(fly::Kind::Start);
+            WANTED.set((now_ms(), fly::is_open(fly::Kind::Start)));
+        }
+        WM_TIMER if wp == NATIVE_START => {
+            KillTimer(hwnd, NATIVE_START);
+            replace_native_start();
+        }
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
@@ -6643,6 +6692,16 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+    }
+}
+
+#[cfg(test)]
+mod native_start_tests {
+    #[test]
+    fn a_press_that_closed_our_start_does_not_open_it_again() {
+        assert!(super::start_wanted(10_000, 9_900, true)); // both opened
+        assert!(!super::start_wanted(10_000, 9_900, false)); // ours was closed by this press
+        assert!(super::start_wanted(10_000, 5_000, false)); // nothing to do with that press
     }
 }
 

@@ -135,3 +135,4 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Apps extras refeitos:** Bloco de Notas, Calculadora, Registro, Eventos, Dispositivos, Discos, Player e Avisos (`plugins/wintools`) seguem o desenho do fork em todos os estilos e falam português.
 - **Avisos de todos os programas:** com o Explorer desligado, os avisos dos outros programas aparecem em cartões com botões, campo Responder e barra de progresso. O conteúdo é lido do banco de avisos do Windows, e a resposta volta pelo canal que cada programa registrou. Precisa dos apps extras instalados; sem eles, continua o balão simples.
 - **Explorer que volta sozinho:** se ele assumir a tela sem ser chamado, com a barra dele por cima da nossa, o `rs-shell` o encerra e recoloca o ShellAppRuntime.
+- **Captura e tecla Windows enviadas por programas:** as teclas que o Logi Options+ e o teclado virtual enviam também abrem a captura e o Iniciar do WinRust.

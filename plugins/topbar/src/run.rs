@@ -51,13 +51,90 @@ pub(crate) fn task_manager() -> Option<String> {
     p.is_file().then(|| p.to_string_lossy().into_owned())
 }
 
+/// On the keys the bar sends itself (but for the E8 taps): the hook leaves those alone.
+pub(crate) const OURS: usize = 0x5752_4B59;
+static CHORD: AtomicBool = AtomicBool::new(false); // a Win+key was taken unseen by Windows: Win's release must not open its Start
+static PRTSC_DOWN: AtomicBool = AtomicBool::new(false); // the PrtSc held down is ours
+
+/// A Win key going down, or up again: alone, it opens our Start. True = swallow the event.
+unsafe fn win_key(vk: u16, down: bool) -> bool {
+    if down {
+        WIN_ALONE.store(true, Relaxed);
+        CHORD.store(false, Relaxed);
+        return false;
+    }
+    let (alone, chord) = (WIN_ALONE.swap(false, Relaxed), CHORD.swap(false, Relaxed));
+    if !alone && !chord {
+        return false;
+    }
+    // A lone Win *release* is what opens Windows' own Start. An E8 sent from here used to be queued behind
+    // the release already being dispatched, so the shell sometimes saw no other key in time and opened its
+    // Start on top of ours. Swallow the real release and hand the shell an E8 and then a synthetic Win-up:
+    // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
+    // everything else (our own hook skips it: marked as ours). A Win+key chord that Windows saw never reaches here:
+    // the key down clears WIN_ALONE before the release.
+    let sent = win_release(vk);
+    if alone {
+        PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+    }
+    sent // not sent (UIPI, secure desktop): the real release must get through
+}
+
+/// Keys another program sends: Logi Options+ answers for the snip key of its keyboards with a Win+Shift+S of its own, and
+/// the touch keyboard and remote control tools press Win this way. Only what Windows would answer by itself is taken here.
+/// True = swallow the event.
+unsafe fn sent_key(vk: u16, down: bool) -> bool {
+    let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+    if vk == VK_LWIN || vk == VK_RWIN {
+        return win_key(vk, down);
+    }
+    if !down {
+        return false;
+    }
+    WIN_ALONE.store(false, Relaxed);
+    let snip =
+        vk == b'S' as u16 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT) && !held(VK_CONTROL) && !held(VK_MENU);
+    if snip {
+        CHORD.store(true, Relaxed);
+        PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 0, 0);
+    }
+    snip
+}
+
+/// PrtSc (also an injected one: Surface's power + volume-up, Logi Options+). With Explorer running only PrtSc and Win+PrtSc are
+/// ours: with Ctrl, Shift or Alt it stays Windows' and other programs'. One picture a press. True = swallow the event.
+unsafe fn prtsc_key(down: bool, alt: bool) -> bool {
+    if !down {
+        return PRTSC_DOWN.swap(false, Relaxed); // the release goes where the press went
+    }
+    if PRTSC_DOWN.load(Relaxed) {
+        return true; // held down
+    }
+    let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+    if EXPLORER_UP.load(Relaxed) && (alt || held(VK_CONTROL) || held(VK_SHIFT)) {
+        return false;
+    }
+    PRTSC_DOWN.store(true, Relaxed);
+    WIN_ALONE.store(false, Relaxed);
+    if WIN_DOWN.load(Relaxed) != 0 {
+        CHORD.store(true, Relaxed);
+    }
+    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 1, 0);
+    true
+}
+
 /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
 pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n >= 0 {
         let k = &*(l as *const KBDLLHOOKSTRUCT);
         let down0 = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
-        // without explorer nobody handles the volume keys, and Surface's power + volume-up arrives as an injected Win+PrtSc
-        // (the injected events are skipped below, so these two are taken before that check)
+        if k.vkCode == VK_SNAPSHOT as u32 {
+            if prtsc_key(down0, k.flags & LLKHF_ALTDOWN != 0) {
+                return 1;
+            }
+            return CallNextHookEx(null_mut(), n, w, l);
+        }
+        // without explorer nobody handles the volume keys (taken before the check for injected events below)
         if !EXPLORER_UP.load(Relaxed) {
             let vol = [(VK_VOLUME_UP, 0), (VK_VOLUME_DOWN, 1), (VK_VOLUME_MUTE, 2)]
                 .into_iter()
@@ -65,12 +142,6 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if let Some((_, v)) = vol {
                 if down0 {
                     PostMessageW(BAR.load(Relaxed) as HWND, VOLKEY, v, 0);
-                }
-                return 1;
-            }
-            if k.vkCode == VK_SNAPSHOT as u32 && k.flags & LLKHF_INJECTED != 0 {
-                if down0 {
-                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 1, 0);
                 }
                 return 1;
             }
@@ -101,9 +172,12 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
         }
-        if k.flags & LLKHF_INJECTED == 0 {
-            // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
-            // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
+        if k.flags & LLKHF_INJECTED != 0 {
+            if k.dwExtraInfo != OURS && sent_key(k.vkCode as u16, down0) {
+                return 1;
+            }
+        } else {
+            // Win+Shift+S is our own region clipper (also under Explorer)
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
             // Ctrl+Shift+Esc opens WinRust's task manager, when it is installed (Windows' own otherwise)
             if k.vkCode == VK_ESCAPE as u32
@@ -130,18 +204,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     return 1;
                 }
             }
-            let snip_key = !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32;
             let win_shift_s = k.vkCode == b'S' as u32 && down0 && (held(VK_LWIN) || held(VK_RWIN)) && held(VK_SHIFT);
-            if snip_key || win_shift_s {
-                if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    if win_shift_s {
-                        // a key between Win down and up, so Windows does not open its Start menu on the release
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    }
-                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, snip_key as usize, 0); // wp 1: PrtSc, 0: Win+Shift+S
-                }
+            if win_shift_s {
+                WIN_ALONE.store(false, Relaxed);
+                // a key between Win down and up, so Windows does not open its Start menu on the release
+                keybd_event(0xE8, 0, 0, 0);
+                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 0, 0); // wp 1: PrtSc, 0: Win+Shift+S
                 return 1;
             }
             // Win+1..9: the n-th app button of the bar (Windows 11 taskbar behaviour)
@@ -306,20 +375,8 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
             if k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32 {
-                if down {
-                    WIN_ALONE.store(true, Relaxed);
-                } else if WIN_ALONE.swap(false, Relaxed) {
-                    // A lone Win *release* is what opens Windows' own Start. An E8 sent from here used to be queued behind
-                    // the release already being dispatched, so the shell sometimes saw no other key in time and opened its
-                    // Start on top of ours. Swallow the real release and hand the shell an E8 and then a synthetic Win-up:
-                    // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
-                    // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
-                    // clears WIN_ALONE before the release.
-                    let sent = win_release(k.vkCode as u16);
-                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
-                    if sent {
-                        return 1; // not sent (UIPI, secure desktop): the real release must get through
-                    }
+                if win_key(k.vkCode as u16, down) {
+                    return 1;
                 }
             } else if down {
                 WIN_ALONE.store(false, Relaxed); // Win+something else: a shortcut, not a Start press

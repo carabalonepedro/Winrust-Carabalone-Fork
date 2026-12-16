@@ -69,6 +69,8 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 ### Depois da fork.15
 - **Barra do Windows por cima da nossa (notebook, 16/12):** o Explorer voltou a ser o shell sozinho, e a tecla Windows abria os dois menus. O que disparou ainda não se sabe. O `rs-shell` agora vigia isso (`overlay_watch`): encerra o Explorer que voltou sem ser chamado e religa o ShellAppRuntime se ele fechar. Espera se houver cópia de arquivos, Configurações do Windows ou PIN em uso, e desiste depois de 3 consertos até haver 10 minutos de calma. As pastas abertas nesse Explorer fecham junto.
 - **Lista de apps:** o certificado só vale para arquivo da pasta do próprio programa, com o nome do arquivo ao lado, e um arquivo malformado não faz a leitura passar do fim.
+- **Tecla Windows e tecla de captura da Logitech:** o atalho da barra ignorava teclas enviadas por outros programas, e o Logi Options+ envia "Recorte de tela" como Win+Shift+S e "Print screen" como PrtSc. Agora elas abrem a captura do WinRust (`sent_key` e `prtsc_key` em `plugins/topbar/src/run.rs`), e PrtSc é nossa também com o Explorer aberto (com Ctrl, Shift ou Alt continua do Windows). A ação "Captura de tela" do Logi Options+ não passa pelo teclado e não dá para trocar daqui. Se o Iniciar do Windows aparecer, o nosso entra no lugar (`replace_native_start`).
+- **Falta ver no notebook:** as duas teclas acima, e se neste Windows o Iniciar ganha o foco como `StartMenuExperienceHost`.
 - **Falta ver:** o conserto do shell não foi testado numa sessão real. Procurar "explorer came back" em `%LOCALAPPDATA%\rs-shell\log.txt`.
 
 ### Correções da revisão de segurança (fork.3 e fork.4)
