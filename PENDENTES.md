@@ -66,6 +66,11 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
   - **Falta ver na tela:** um aviso real chegando, responder no WhatsApp de verdade e o progresso de um download.
 - **Testado em área invisível:** fotos nos visuais Brasa e Zinco, contas na calculadora, vídeo e áudio. **Falta ver na tela:** 125 % e 150 %, salvar e substituir no Bloco de Notas, mudar valores no Registro, tela cheia do Player e qualquer mudança real em discos ou drivers.
 
+### Depois da fork.15
+- **Barra do Windows por cima da nossa (notebook, 16/12):** o Explorer voltou a ser o shell sozinho, e a tecla Windows abria os dois menus. O que disparou ainda não se sabe. O `rs-shell` agora vigia isso (`overlay_watch`): encerra o Explorer que voltou sem ser chamado e religa o ShellAppRuntime se ele fechar. Espera se houver cópia de arquivos, Configurações do Windows ou PIN em uso, e desiste depois de 3 consertos até haver 10 minutos de calma. As pastas abertas nesse Explorer fecham junto.
+- **Lista de apps:** o certificado só vale para arquivo da pasta do próprio programa, com o nome do arquivo ao lado, e um arquivo malformado não faz a leitura passar do fim.
+- **Falta ver:** o conserto do shell não foi testado numa sessão real. Procurar "explorer came back" em `%LOCALAPPDATA%\rs-shell\log.txt`.
+
 ### Correções da revisão de segurança (fork.3 e fork.4)
 - **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). As Configurações também conferem que a janela é a da barra instalada antes de falar com ela (`window` em `plugins/rust-settings/src/barra.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
 - **Limite:** um programa já rodando na conta do usuário que consiga entrar no processo das Configurações ainda alcança essas opções.

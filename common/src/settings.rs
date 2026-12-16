@@ -39,6 +39,29 @@ fn shell_pid() -> Option<u32> {
     (!h.is_null()).then(|| pid_of(h))
 }
 
+/// The explorer.exe that holds the shell window now, and whether it has folder windows open. None also while it is in use:
+/// copying files, or hosting Windows' Settings or the PIN dialog (ended under them they stay blank, #110).
+pub fn idle_shell_explorer() -> Option<(u32, bool)> {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
+        let d = unsafe { &mut *(l as *mut (u32, bool, bool)) };
+        if pid_of(h) == d.0 {
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) } as usize;
+            match String::from_utf16_lossy(&buf[..n]).as_str() {
+                "OperationStatusWindow" => d.1 = true,
+                "CabinetWClass" => d.2 = true,
+                _ => {}
+            }
+        }
+        1
+    }
+    let p = shell_pid().filter(|&p| proc::exe_name(p).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")))?;
+    let mut d = (p, false, false);
+    unsafe { EnumWindows(Some(cb), &mut d as *mut _ as LPARAM) };
+    let hosting = || !proc::pids(ENROLL).is_empty() || proc::pids(SETTINGS).into_iter().any(showing);
+    (!d.1 && !hosting()).then_some((p, d.2))
+}
+
 pub fn explorer_shell() -> bool {
     shell_pid().is_some_and(|p| proc::list().iter().any(|(i, n)| *i == p && n.eq_ignore_ascii_case("explorer.exe")))
 }
@@ -205,21 +228,26 @@ pub fn mark_autostart_done() {
 /// Ends the ShellAppRuntime that rs-shell runs while Explorer is replaced: it owns the shell window, and Explorer started next
 /// to it stays a folder host (black desktop, no taskbar). Only in this session, and never while Explorer is the shell.
 pub fn end_app_runtime() {
-    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    let session = |pid: u32| {
-        let mut s = 0u32;
-        (unsafe { ProcessIdToSessionId(pid, &mut s) } != 0).then_some(s)
-    };
-    let mine = session(std::process::id());
-    if mine.is_none() || explorer_shell() {
+    if explorer_shell() {
         return;
     }
-    let hits: Vec<u32> = proc::pids("ShellAppRuntime.exe").into_iter().filter(|&p| session(p) == mine).collect();
+    let hits = app_runtimes();
     if hits.is_empty() {
         return;
     }
     hits.iter().for_each(|&p| proc::kill(p));
     wait(30, || shell_pid().is_none_or(|p| !hits.contains(&p))); // TerminateProcess is asynchronous
+}
+
+/// The ShellAppRuntime processes of this session (another signed-in user has their own).
+pub fn app_runtimes() -> Vec<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let session = |pid: u32| {
+        let mut s = 0u32;
+        (unsafe { ProcessIdToSessionId(pid, &mut s) } != 0).then_some(s)
+    };
+    let Some(mine) = session(std::process::id()) else { return vec![] };
+    proc::pids("ShellAppRuntime.exe").into_iter().filter(|&p| session(p) == Some(mine)).collect()
 }
 
 /// After WinRust's shell parts are gone: makes sure Explorer is the shell with its taskbar. An explorer.exe started while
@@ -295,9 +323,9 @@ pub fn explorer_lent() -> bool {
 fn run(uri: &str) {
     kill_stale();
     let mut started = false;
-    let mut lent = std::ptr::null_mut();
+    // always: an Explorer that is the shell already may be one rs-shell is about to end
+    let lent = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, w(LENT).as_ptr()) };
     if !explorer_shell() {
-        lent = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, w(LENT).as_ptr()) };
         // our desktop is a window of class Progman too: with it up Explorer thinks a shell exists and starts as a plain folder host
         proc::pids("rust-explorer.exe").into_iter().filter(|&p| has_desktop(p)).for_each(proc::kill);
         // a frame host left from an earlier Explorer stays tied to that dead shell: the Settings frame it hosts is cloaked for

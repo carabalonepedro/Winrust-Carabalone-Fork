@@ -900,7 +900,9 @@ fn app_details(a: &ext::App, rows: &mut Vec<Row>) {
     info(t!("Размер", "Size", pt: "Tamanho"), size);
     let sign = match m.sign {
         None => t!("Проверяется…", "Checking…", pt: "Verificando…").into(),
-        Some(progs::Sign::Valid(by)) => tf!("Действителен: {}", "Valid: {}", pt: "Válido: {}", by),
+        Some(progs::Sign::Valid(by, file)) => {
+            tf!("Действителен: {} ({})", "Valid: {} ({})", pt: "Válido: {} ({})", by, file)
+        }
         Some(progs::Sign::Bad) => t!("Недействителен", "Not valid", pt: "Inválido").into(),
         Some(progs::Sign::None) => {
             t!("В файле нет подписи", "The file is not signed", pt: "O arquivo não tem certificado").into()

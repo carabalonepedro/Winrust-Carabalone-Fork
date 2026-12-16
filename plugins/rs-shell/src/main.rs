@@ -561,19 +561,20 @@ fn last_start(seen: &mut Vec<u32>, kids: Vec<u32>, last: Instant, now: Instant) 
 }
 
 /// Store apps (Calculator) need the immersive shell services Explorer hosted: without them activation fails with "Class not
-/// registered" or a hidden window (#242). ShellAppRuntime provides them without an Explorer shell. Once, after Explorer is gone.
-fn start_app_runtime() {
+/// registered" or a hidden window (#242). ShellAppRuntime provides them without an Explorer shell.
+/// Only once Explorer is gone. True when one was started.
+fn start_app_runtime() -> bool {
     if unsafe { !GetShellWindow().is_null() } {
-        return;
+        return false;
     }
-    let Some(root) = std::env::var_os("SystemRoot") else { return };
+    let Some(root) = std::env::var_os("SystemRoot") else { return false };
     let runtime = PathBuf::from(root).join(r"System32\ShellAppRuntime.exe");
-    if !runtime.exists()
-        || winrust_common::proc::list().iter().any(|(_, n)| n.eq_ignore_ascii_case("ShellAppRuntime.exe"))
-    {
-        return;
+    if !runtime.exists() || !winrust_common::settings::app_runtimes().is_empty() {
+        return false;
     }
-    log(&format!("ShellAppRuntime spawn -> {:?}", quiet(runtime).spawn().map(|p| p.id())));
+    let r = quiet(runtime).spawn().map(|p| p.id());
+    log(&format!("ShellAppRuntime spawn -> {r:?}"));
+    r.is_ok()
 }
 
 /// Gives the user Explorer back (with a normal, not elevated, token: the shell must never run elevated).
@@ -663,6 +664,11 @@ fn overlay() {
     }
 }
 
+/// How often the watch below puts the shell right before it leaves things as they are, and the quiet time that starts the
+/// count over.
+const MAX_REPAIRS: u32 = 3;
+const CALM: Duration = Duration::from_secs(600);
+
 /// Keeps topbar and the desktop alive. With `replace` it also ends the shell Explorer once both are up, and gives it back
 /// (so the user is never left without a shell) if the bar will not stay up.
 fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool, seen: Arc<Mutex<HashSet<String>>>) {
@@ -687,6 +693,9 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool,
     // what the shell Explorer has started so far, and when it last started something (Startup folder shortcuts and Store
     // apps' startup tasks are its children too, even though we cannot name them in advance)
     let (mut kids, mut last) = (vec![], began);
+    // looks in a row with no shell window, and with Explorer back uninvited; how often that was put right, and when last
+    let (mut empty, mut back, mut repairs, mut repaired) = (0, 0, 0, began);
+    let mut bar_since = began;
     loop {
         thread::sleep(Duration::from_secs(3));
         if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
@@ -739,9 +748,44 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool,
         // Explorer lent to Windows' Settings ends the runtime: start it again once Explorer is gone
         let lending = replace && winrust_common::settings::explorer_lent();
         runtime &= !lending;
-        if replace && !runtime && !lending && unsafe { GetShellWindow().is_null() } {
+        // and when it died later: with nobody as the shell, the next explorer.exe anything starts brings its taskbar and menu
+        empty = if replace && !lending && unsafe { GetShellWindow().is_null() } { empty + 1 } else { 0 };
+        if empty > 0 && !runtime {
             start_app_runtime();
             runtime = true;
+        } else if empty >= 2 && repairs < MAX_REPAIRS && bar_up() && winrust_common::proc::shell_explorers().is_empty()
+        {
+            // (an Explorer on its way up is somebody's wish: left to come up)
+            if empty >= 5 {
+                winrust_common::settings::end_app_runtime(); // there, but without its window all this time
+            }
+            if start_app_runtime() {
+                (repairs, repaired, empty) = (repairs + 1, Instant::now(), 0);
+            }
+        }
+        // Explorer is the shell again and nobody lent it: its taskbar lies over ours and Win opens both menus
+        let stray = if replace && killed && !lending && bar_up() {
+            winrust_common::settings::idle_shell_explorer()
+        } else {
+            None
+        };
+        back = if stray.is_some() { back + 1 } else { 0 };
+        if let Some((p, folders)) = stray
+            && back >= if folders { 4 } else { 2 }
+            && repairs <= MAX_REPAIRS
+        {
+            repairs += 1;
+            if repairs > MAX_REPAIRS {
+                log("explorer keeps coming back as the shell: left alone");
+            } else {
+                log(&format!("explorer came back as the shell by itself: ending it ({repairs} of {MAX_REPAIRS})"));
+                winrust_common::proc::kill(p);
+                (back, runtime, repaired) = (0, false, Instant::now());
+            }
+        }
+        // a good while without trouble: the next one is a new story
+        if stray.is_none() && empty == 0 && repaired.elapsed() >= CALM {
+            repairs = 0;
         }
         // after we ended Explorer, a shell Explorer is back only because Settings needs it (common/src/settings.rs ends our
         // desktop for that and brings it back when Settings closes): a desktop raised under it leaves Store apps cloaked
@@ -758,8 +802,12 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool,
         }
         if bar_up() {
             misses = 0;
+            if bar_since.elapsed() >= CALM {
+                starts = 0;
+            }
             continue;
         }
+        bar_since = Instant::now();
         misses += 1;
         if misses < 2 {
             continue;

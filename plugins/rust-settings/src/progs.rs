@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sign {
     /// Signed and intact, by this name.
-    Valid(String),
+    Valid(String, String), // and the file that was checked
     /// A signature that does not check out: changed file, expired or withdrawn certificate.
     Bad,
     None,
@@ -176,6 +176,16 @@ fn fits(stem: &str, name: &str) -> usize {
     }
 }
 
+/// Whether `p` is in a folder the program names as its own. The icon may be any file of the PC: an entry that borrows
+/// another program's must not pass for signed by its maker. True when the entry names no folder at all.
+fn beside_install(a: &App, p: &Path) -> bool {
+    let un = local(&a.uninstall_exe()).and_then(|u| Some(u.parent()?.to_path_buf()));
+    let low = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase() + r"\";
+    let homes: Vec<String> =
+        [local(&a.place), un].into_iter().flatten().filter(|d| a.owns(d)).map(|d| low(&d)).collect();
+    homes.is_empty() || homes.iter().any(|h| low(p).starts_with(h))
+}
+
 /// The program's own exe: the one its icon comes from, else the best-named (then biggest) one at the top of its folder.
 fn main_exe(a: &App) -> Option<PathBuf> {
     let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -184,6 +194,7 @@ fn main_exe(a: &App) -> Option<PathBuf> {
     if let Some(p) = &shown
         && !helper(&stem(p))
         && p.parent().is_some_and(|d| a.owns(d))
+        && beside_install(a, p)
     {
         return shown;
     }
@@ -198,7 +209,7 @@ fn main_exe(a: &App) -> Option<PathBuf> {
             .max_by_key(|p| (fits(&stem(p), &a.name), p.metadata().map_or(0, |m| m.len())))
     });
     // the icons Windows Installer keeps have an .exe name but are not programs
-    best.or(shown.filter(|p| !windows_own(p))).or_else(|| uninstaller(a))
+    best.or(shown.filter(|p| !windows_own(p) && beside_install(a, p))).or_else(|| uninstaller(a))
 }
 
 fn windows_own(p: &Path) -> bool {
@@ -216,7 +227,10 @@ fn steam_game(a: &App) -> bool {
 
 /// The file whose signature stands for the program's.
 fn signed_file(a: &App, exe: Option<PathBuf>) -> Option<PathBuf> {
-    let picture = || local(&icon_at(&a.picture).0).filter(|p| p.extension().is_some_and(|e| e == "dll") && p.is_file());
+    let picture = || {
+        local(&icon_at(&a.picture).0)
+            .filter(|p| p.extension().is_some_and(|e| e == "dll") && p.is_file() && beside_install(a, p))
+    };
     exe.or_else(picture).or_else(|| msi_package(a))
 }
 
@@ -391,13 +405,19 @@ fn description(p: &Path) -> Option<String> {
         if VerQueryValueW(b.as_ptr().cast(), q.as_ptr(), &mut at, &mut len) == 0 || len < 4 {
             return None;
         }
-        let (lang, page) = ((at as *const u16).read_unaligned(), (at as *const u16).add(1).read_unaligned());
+        // the resource is the file's own word: nothing past the copy of it is read
+        let units = |at: *mut std::ffi::c_void, n: usize| -> Vec<u16> {
+            let from = (at as usize).wrapping_sub(b.as_ptr() as usize);
+            let left = b.get(from..).unwrap_or_default();
+            left.as_chunks::<2>().0.iter().take(n).map(|c| u16::from_le_bytes(*c)).collect()
+        };
+        let &[lang, page] = units(at, 2).as_slice() else { return None };
         let q = wide(&format!(r"\StringFileInfo\{lang:04x}{page:04x}\FileDescription"));
         if VerQueryValueW(b.as_ptr().cast(), q.as_ptr(), &mut at, &mut len) == 0 || len < 2 {
             return None;
         }
-        let s: Vec<u16> = (0..len as usize).map(|i| (at as *const u16).add(i).read_unaligned()).collect();
-        Some(String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]))
+        let s = units(at, len as usize);
+        Some(String::from_utf16_lossy(s.split(|&c| c == 0).next().unwrap_or_default()))
     }
 }
 
@@ -425,7 +445,10 @@ fn signature(p: &Path) -> Sign {
         let no_ui = -1isize as _;
         let rc = WinVerifyTrust(no_ui, &mut action, (&raw mut d).cast());
         let got = match rc as u32 {
-            0 => Sign::Valid(signer(d.hWVTStateData)),
+            0 => {
+                let file = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                Sign::Valid(signer(d.hWVTStateData), file)
+            }
             // no signature; a kind of file that has none
             0x800B_0100 | 0x800B_0003 | 0x800B_0001 => Sign::None,
             // changed file, expired, withdrawn, distrusted
@@ -508,6 +531,19 @@ mod tests {
     }
 
     #[test]
+    fn a_borrowed_icon_does_not_lend_its_signature() {
+        let app = |place: &str| {
+            let mut a = App::default();
+            (a.name, a.place) = ("X".into(), place.into());
+            a
+        };
+        let p = Path::new(r"C:\Program Files\Other\other.exe");
+        assert!(!beside_install(&app(r"C:\Program Files\X"), p));
+        assert!(beside_install(&app(r"c:\program files\other\"), p));
+        assert!(!beside_install(&app(r"C:\Program Files\Oth"), p), "a name that only begins alike");
+    }
+
+    #[test]
     fn only_this_pcs_drives_are_read() {
         assert_eq!(local(r"\\server\share\a.ico"), None);
         assert_eq!(local("a.exe"), None);
@@ -530,7 +566,7 @@ mod tests {
     fn a_signed_file_names_its_signer_and_a_plain_one_has_none() {
         let edge = Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
         if edge.is_file() {
-            assert_eq!(signature(edge), Sign::Valid("Microsoft Corporation".into()));
+            assert_eq!(signature(edge), Sign::Valid("Microsoft Corporation".into(), "msedge.exe".into()));
         }
         assert_eq!(signature(&std::env::current_exe().unwrap()), Sign::None);
     }
@@ -554,7 +590,7 @@ mod tests {
             let s = signed_file(a, exe).map_or(Sign::Unknown, |f| signature(&f));
             println!("{:<48.48} | {:<40.40} | {:?}", a.name, about.unwrap_or_default(), s);
             signs[match s {
-                Sign::Valid(_) => 0,
+                Sign::Valid(..) => 0,
                 Sign::Bad | Sign::Unsure => 1,
                 Sign::None => 2,
                 Sign::Unknown => 3,
