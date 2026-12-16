@@ -25,6 +25,7 @@ mod menu;
 mod net;
 mod notify;
 mod power;
+mod progs;
 mod sys;
 mod wifi;
 mod wu;
@@ -70,6 +71,8 @@ enum Row {
     Arrange(u8),
     /// A network adapter; a click shows or hides its details (the Info rows after it) when `bool` is set.
     Adapter(net::Adapter, bool),
+    /// An installed program, what was found out about it, and whether the rows after it show its details.
+    App(Box<ext::App>, progs::More, bool),
     /// A section title above a group of rows (not clickable).
     Header(String),
     /// A switch whose state is read live (None: no such device, drawn disabled); a click does `Op`.
@@ -101,6 +104,7 @@ fn label_of(r: &Row) -> Option<&str> {
         Row::Menu(e) => &e.name,
         Row::Notify(e) => &e.name,
         Row::Bar(b) => &b.label,
+        Row::App(a, ..) => &a.name,
         _ => return None,
     })
 }
@@ -162,7 +166,9 @@ enum Cmd {
     Vpn(ext::Vpn),
     CleanTemp,
     EmptyBin,
-    Uninstall(ext::App),
+    Uninstall(Box<ext::App>),
+    App(String), // shows or hides a program's details
+    OpenDir(std::path::PathBuf),
     BtPair(String),
     BtUnpair(String),
     BtScan,
@@ -821,37 +827,104 @@ fn bt_rows() -> Vec<Row> {
     rows
 }
 
-static BY_DATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 0 by name, 1 newest first, 2 biggest first.
+static APPS_BY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! { static OPEN_APP: RefCell<Option<String>> = const { RefCell::new(None) } } // the program whose details show
 
-/// Version, size and install date, whatever of them the program registered (#357).
-fn app_info(a: &ext::App) -> String {
-    let size = if a.kb == 0 { String::new() } else { format!("{:.1} MB", a.kb as f64 / 1024.0) };
-    let d = &a.date;
-    let date = if d.len() == 8 && d.bytes().all(|c| c.is_ascii_digit()) {
-        format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
-    } else {
-        String::new()
-    };
-    [a.version.clone(), size, date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+fn kb_of(a: &ext::App) -> u64 {
+    if a.kb != 0 { a.kb as u64 } else { progs::more(a).kb.unwrap_or(0) }
 }
 
 fn apps_rows(list: &[ext::App]) -> Vec<Row> {
     let mut rows = vec![Row::Header(
-        tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", es: "Programas instalados: {}", de: "Installierte Programme: {}", fr: "Programmes installés : {}", tr: "Kurulu programlar: {}", tw: "已安裝程式：{}", list.len()),
+        tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", es: "Programas instalados: {}", de: "Installierte Programme: {}", fr: "Programmes installés : {}", tr: "Kurulu programlar: {}", tw: "已安裝程式：{}", list.len()),
     )];
-    let by_date = BY_DATE.load(std::sync::atomic::Ordering::Relaxed);
-    let order = if by_date {
-        t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期", es: "fecha de instalación", de: "nach Installationsdatum", fr: "date d’installation", tr: "kurulum tarihi", tw: "安裝日期")
-    } else {
-        t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称", es: "nombre", de: "nach Name", fr: "nom", tr: "ad", tw: "名稱")
+    let by = APPS_BY.load(std::sync::atomic::Ordering::Relaxed);
+    let order = match by {
+        1 => {
+            t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期", es: "fecha de instalación", de: "nach Installationsdatum", fr: "date d’installation", tr: "kurulum tarihi", tw: "安裝日期")
+        }
+        2 => t!("по размеру", "size", pt: "tamanho"),
+        _ => {
+            t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称", es: "nombre", de: "nach Name", fr: "nom", tr: "ad", tw: "名稱")
+        }
     };
     rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式").into(), order.into(), Cmd::AppsSort));
     let mut list: Vec<&ext::App> = list.iter().collect();
-    if by_date {
-        list.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
+    match by {
+        1 => list.sort_by(|a, b| b.date.cmp(&a.date)), // undated last
+        2 => list.sort_by_cached_key(|a| std::cmp::Reverse(kb_of(a))),
+        _ => {}
     }
-    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.clone()))));
+    for a in list.into_iter().take(400) {
+        let open = OPEN_APP.with_borrow(|o| o.as_deref() == Some(a.name.as_str()));
+        rows.push(Row::App(Box::new(a.clone()), progs::more(a), open));
+        if open {
+            app_details(a, &mut rows);
+        }
+    }
     rows
+}
+
+/// With a `\` at the end: a folder named `Booking.com` is not a program.
+fn folder_line(d: &std::path::Path) -> String {
+    format!(r"{}\", d.to_string_lossy().trim_end_matches('\\'))
+}
+
+fn app_details(a: &ext::App, rows: &mut Vec<Row>) {
+    let m = progs::more(a);
+    let mut info = |label: &str, value: String| {
+        if !value.is_empty() {
+            rows.push(Row::Info(label.into(), value));
+        }
+    };
+    info(t!("Что делает", "What it does", pt: "O que faz"), m.about.clone().unwrap_or_default());
+    let when = if a.guessed {
+        t!("Установлено или обновлено", "Installed or updated on", pt: "Instalado ou atualizado em")
+    } else {
+        t!("Установлено", "Installed on", pt: "Instalado em")
+    };
+    info(when, progs::date(&a.date));
+    // Windows keeps no name of who ran an installer, only for whom it was installed
+    let who = if a.mine {
+        let me = std::env::var("USERNAME").unwrap_or_default();
+        tf!("{} (только этот пользователь)", "{} (this user only)", pt: "{} (só este usuário)", me)
+    } else {
+        t!("Администратор, для всех пользователей", "An administrator, for all users", pt: "Administrador, para todos os usuários").into()
+    };
+    info(t!("Кто установил", "Installed by", pt: "Instalado por"), who);
+    info(t!("Издатель", "Publisher", pt: "Fabricante"), a.publisher.clone());
+    info(t!("Версия", "Version", pt: "Versão"), a.version.clone());
+    let kb = kb_of(a);
+    let size = if kb > 0 { progs::size(kb) } else { t!("не указан", "not given", pt: "não informado").into() };
+    info(t!("Размер", "Size", pt: "Tamanho"), size);
+    let sign = match m.sign {
+        None => t!("Проверяется…", "Checking…", pt: "Verificando…").into(),
+        Some(progs::Sign::Valid(by)) => tf!("Действителен: {}", "Valid: {}", pt: "Válido: {}", by),
+        Some(progs::Sign::Bad) => t!("Недействителен", "Not valid", pt: "Inválido").into(),
+        Some(progs::Sign::None) => {
+            t!("В файле нет подписи", "The file is not signed", pt: "O arquivo não tem certificado").into()
+        }
+        Some(progs::Sign::Unsure) => {
+            t!("Не удалось проверить", "Could not be checked", pt: "Não foi possível verificar").into()
+        }
+        Some(progs::Sign::Unknown) => {
+            t!("Файл программы не найден", "Program file not found", pt: "Arquivo do programa não encontrado").into()
+        }
+    };
+    info(t!("Сертификат", "Certificate", pt: "Certificado"), sign);
+    if let Some(d) = m.home {
+        rows.push(Row::Item(
+            t!("Открыть папку", "Open the folder", pt: "Abrir a pasta").into(),
+            d.to_string_lossy().into_owned(),
+            Cmd::OpenDir(d),
+        ));
+    }
+    rows.push(Row::Item(
+        tf!("Удалить «{}»", "Uninstall \"{}\"", pt: "Desinstalar \"{}\"", a.name),
+        String::new(),
+        Cmd::Uninstall(Box::new(a.clone())),
+    ));
 }
 
 fn wu_rows() -> Vec<Row> {
@@ -1476,6 +1549,30 @@ unsafe fn paint(hwnd: HWND) {
                         text(mem, section, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(inner, r, Some(e.on), id);
                     }
+                    Row::App(pr, more, open) => {
+                        let d = p(32);
+                        let y = (r.top + r.bottom - d) / 2;
+                        if more.icon != 0 {
+                            DrawIconEx(mem, inner.left, y, more.icon as _, d, d, 0, null_mut(), DI_NORMAL);
+                        } else {
+                            let b = RECT { left: inner.left, top: y, right: inner.left + d, bottom: y + d };
+                            shape(mem, b, t.sel, rd(16));
+                            text(mem, icon, "\u{E71D}", b, t.dim, DT_CENTER);
+                        }
+                        let end = inner.right - p(22);
+                        text(mem, icon_s, if *open { "\u{E70D}" } else { "\u{E76C}" }, inner, t.dim, DT_RIGHT);
+                        let (top, low) = (RECT { top: r.top + p(8), bottom: r.top + p(28), right: end, ..r }, RECT { top: r.top + p(28), bottom: r.bottom - p(8), right: end, ..r });
+                        let (size, day) = (progs::size(if pr.kb != 0 { pr.kb as u64 } else { more.kb.unwrap_or(0) }), progs::date(&pr.date));
+                        let left = end - text_width(mem, body, &size).max(text_width(mem, small, &day));
+                        text(mem, body, &size, RECT { left, ..top }, t.fg, DT_RIGHT);
+                        text(mem, small, &day, RECT { left, ..low }, t.dim, DT_RIGHT);
+                        // a certificate that does not check out is worth a look before anything else
+                        let bad = more.sign == Some(progs::Sign::Bad);
+                        let sub = if bad { t!("Недействительный сертификат", "The certificate is not valid", pt: "Certificado inválido") } else { more.about.as_deref().unwrap_or(&pr.publisher) };
+                        let (tl, right) = (inner.left + d + p(14), left - p(14));
+                        text(mem, section, &pr.name, RECT { left: tl, right, ..top }, t.fg, DT_LEFT);
+                        text(mem, small, sub, RECT { left: tl, right, ..low }, if bad { winrust_common::style::bad() } else { t.dim }, DT_LEFT);
+                    }
                     Row::Optional(_, title, on) => {
                         text(mem, section, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(inner, r, Some(*on), id);
@@ -1773,6 +1870,7 @@ fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
                 (x >= l - p(12) && x <= r + p(12)).then(|| Act::Volume(slider_value(x, l, r), *src))
             }
             Row::Item(_, _, cmd) => Some(Act::Cmd(cmd.clone())),
+            Row::App(a, ..) => Some(Act::Cmd(Cmd::App(a.name.clone()))),
             Row::Arrange(_) => Some(Act::Arr(x, y)),
             Row::Toggle { key, name, on_when, default, .. } => {
                 let on = is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default);
@@ -1895,11 +1993,15 @@ unsafe fn goto(hwnd: HWND, i: usize) {
             }
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
+                OPEN_APP.set(None);
             }
         });
         let ed = APP.with_borrow(|a| a.search) as HWND;
         if i != SEARCH_PAGE && GetWindowTextLengthW(ed) > 0 {
             SetWindowTextW(ed, wide("").as_ptr());
+        }
+        if i != APPS_PAGE {
+            progs::stop();
         }
         match i {
             NET_PAGE => {
@@ -1907,6 +2009,11 @@ unsafe fn goto(hwnd: HWND, i: usize) {
                 hotspot::refresh(ping);
             }
             BT_PAGE => bt::refresh(ping),
+            APPS_PAGE => {
+                let list = ext::programs();
+                progs::load(list.clone(), 32 * APP.with_borrow(|a| a.dpi) / 96, ping);
+                APP.with_borrow_mut(|a| a.apps = Some(list));
+            }
             2 if ext::TEMP_BYTES.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX => {
                 ext::measure_temp(ping);
             }
@@ -2062,8 +2169,15 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         ping();
                     }
                     Cmd::AppsSort => {
-                        BY_DATE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                        let by = APPS_BY.load(std::sync::atomic::Ordering::Relaxed);
+                        APPS_BY.store((by + 1) % 3, std::sync::atomic::Ordering::Relaxed);
                         ping();
+                    }
+                    Cmd::App(name) => OPEN_APP
+                        .with_borrow_mut(|o| *o = if o.as_deref() == Some(name.as_str()) { None } else { Some(name) }),
+                    // on a thread: the file manager may take a moment to start
+                    Cmd::OpenDir(d) => {
+                        std::thread::spawn(move || winrust_common::launch::program(&folder_line(&d)));
                     }
                     Cmd::Install | Cmd::InstallPicked => {
                         wu::install(matches!(c, Cmd::InstallPicked), ping);

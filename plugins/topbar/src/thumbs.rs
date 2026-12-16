@@ -4,8 +4,9 @@ use super::*;
 use windows_sys::Win32::{
     Foundation::SIZE,
     Graphics::Dwm::{
-        DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
-        DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+        DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY,
+        DWM_TNP_VISIBLE, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+        DwmUpdateThumbnailProperties,
     },
 };
 
@@ -334,49 +335,153 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     InvalidateRect(pv, null(), 0);
 }
 
-/// Peek: resting on a preview shows that window where it is and turns the others to glass, as Windows' taskbar does.
-/// DWM does it through dwmapi's unnamed export 113 (DwmpActivateLivePreview), the call Explorer makes; its signature
-/// on Windows 10 and 11 is (on, window to show, window to keep in front, type, reserved). Type 3 is the taskbar's peek.
+/// Peek: resting on a preview shows that window where it is, over a darkened screen. Two click-through windows of ours: the
+/// veil (plain black, see-through) and the stage (the window's live DWM picture at its real place). DWM composes both on the
+/// graphics card, so nothing is drawn here, not even while they fade; hidden, they cost nothing.
 mod peek {
     use super::*;
-    type Live = unsafe extern "system" fn(i32, HWND, HWND, u32, usize) -> i32;
 
+    #[derive(Clone, Copy)]
+    struct State {
+        veil: HWND,
+        stage: HWND,
+        shown: HWND, // the window on the stage, null = none or on its way out
+        thumb: isize,
+        t0: u64,
+        from: f32, // how visible the peek was when this fade began
+    }
     thread_local! {
-        static LIVE: Cell<Option<Option<Live>>> = const { Cell::new(None) };
-        static SHOWN: Cell<HWND> = const { Cell::new(null_mut()) };
+        static STATE: Cell<State> = const { Cell::new(State { veil: null_mut(), stage: null_mut(), shown: null_mut(), thumb: 0, t0: 0, from: 0.0 }) };
         static RESTING: Cell<(usize, u64)> = const { Cell::new((usize::MAX, 0)) }; // card under the pointer, since when
     }
     const DELAY_MS: u64 = 300;
+    const DARK: f32 = 150.0; // the veil's opacity, of 255
+    const FADE: usize = 1;
 
-    /// With WINRUST_PEEK_LOG set: one line per peek turned on or off, in %LOCALAPPDATA%\WinRust\peek.log (the last 100): what DWM answered and why.
-    pub(super) fn log(line: &str) {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("WINRUST_PEEK_LOG").is_some());
-        if !*ON {
-            return;
-        } // the whole file was written again for every card the pointer crossed
-        let Some(f) = std::env::var_os("LOCALAPPDATA").map(|a| std::path::PathBuf::from(a).join(r"WinRust\peek.log"))
-        else {
-            return;
-        };
-        let old = std::fs::read_to_string(&f).unwrap_or_default();
-        let mut lines: Vec<&str> = old.lines().collect();
-        let skip = lines.len().saturating_sub(99);
-        lines.drain(..skip);
-        let now = unsafe { now_ms() };
-        let _ = std::fs::write(&f, lines.join("\n") + &format!("\n{now} {line}\n"));
+    /// How visible the peek is now, 0..1.
+    fn level(s: &State) -> f32 {
+        if s.shown.is_null() {
+            s.from * (1.0 - motion::leave(motion::progress(s.t0, 0.0, motion::OUT)))
+        } else {
+            s.from + (1.0 - s.from) * motion::enter(motion::progress(s.t0, 0.0, motion::MEDIUM))
+        }
     }
 
-    fn live() -> Option<Live> {
-        LIVE.get().unwrap_or_else(|| {
-            let f = unsafe {
-                let m = LoadLibraryW(wide("dwmapi.dll").as_ptr());
-                if m.is_null() { None } else { GetProcAddress(m, 113 as *const u8) }
+    /// The part of a DWM picture of size `src` that is the visible frame: the picture may have the invisible resize borders
+    /// around the frame, as the window's rectangle does.
+    pub(super) fn visible_part(src: SIZE, window: RECT, frame: RECT) -> RECT {
+        let (fw, fh) = (frame.right - frame.left, frame.bottom - frame.top);
+        let whole = src.cx == window.right - window.left && src.cy == window.bottom - window.top;
+        let (l, t) = if whole { (frame.left - window.left, frame.top - window.top) } else { (0, 0) };
+        RECT { left: l, top: t, right: (l + fw).min(src.cx), bottom: (t + fh).min(src.cy) }
+    }
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+            WM_TIMER if wp == FADE => {
+                fade();
+                0
             }
-            .map(|f| unsafe { std::mem::transmute::<_, Live>(f) });
-            LIVE.set(Some(f));
-            f
-        })
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    unsafe fn fade() {
+        let s = STATE.get();
+        let v = level(&s);
+        SetLayeredWindowAttributes(s.veil, 0, (DARK * v) as u8, LWA_ALPHA);
+        SetLayeredWindowAttributes(s.stage, 0, (255.0 * v) as u8, LWA_ALPHA);
+        if s.shown.is_null() && v <= 0.0 {
+            ShowWindow(s.stage, SW_HIDE);
+            ShowWindow(s.veil, SW_HIDE);
+            DwmUnregisterThumbnail(s.thumb);
+            STATE.set(State { thumb: 0, from: 0.0, ..s });
+        } else if v < 1.0 || s.shown.is_null() {
+            motion::frame(s.veil, FADE);
+        }
+    }
+
+    /// Makes the two windows, once. False when Windows refuses them.
+    unsafe fn ready() -> bool {
+        if !STATE.get().stage.is_null() {
+            return true;
+        }
+        let hi = GetModuleHandleW(null());
+        let class = wide("topbar_peek");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: hi,
+            lpszClassName: class.as_ptr(),
+            hbrBackground: GetStockObject(BLACK_BRUSH),
+            ..zeroed()
+        });
+        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let make = || {
+            let none = null_mut();
+            CreateWindowExW(ex, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, none, none, hi, null())
+        };
+        let (veil, stage) = (make(), make());
+        if veil.is_null() || stage.is_null() {
+            DestroyWindow(veil);
+            DestroyWindow(stage);
+            return false;
+        }
+        STATE.set(State { veil, stage, ..STATE.get() });
+        true
+    }
+
+    /// Puts `w` on the stage, right under the previews.
+    unsafe fn show(pv: HWND, w: HWND) {
+        let mut affinity = WDA_NONE;
+        if !ready() || (GetWindowDisplayAffinity(w, &mut affinity) != 0 && affinity != WDA_NONE) {
+            return stop(); // a window that forbids pictures of itself would be a black box
+        }
+        let s = STATE.get();
+        let mut window: RECT = zeroed();
+        GetWindowRect(w, &mut window);
+        let frame = frame(w);
+        let (fw, fh) = (frame.right - frame.left, frame.bottom - frame.top);
+        let (mut thumb, mut src) = (0isize, SIZE { cx: 0, cy: 0 });
+        if fw <= 0 || fh <= 0 || DwmRegisterThumbnail(s.stage, w, &mut thumb) < 0 {
+            return stop();
+        }
+        DwmQueryThumbnailSourceSize(thumb, &mut src);
+        let p = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT { left: 0, top: 0, right: fw, bottom: fh },
+            rcSource: visible_part(src, window, frame),
+            opacity: 255,
+            fVisible: 1,
+            fSourceClientAreaOnly: 0,
+        };
+        if DwmUpdateThumbnailProperties(thumb, &p) < 0 {
+            DwmUnregisterThumbnail(thumb);
+            return stop();
+        }
+        if s.thumb != 0 {
+            DwmUnregisterThumbnail(s.thumb);
+        }
+        // a peek already up changes windows at once; a new one, or one that was leaving, goes on from how visible it is
+        let (from, t0) = if s.shown.is_null() { (level(&s), now_ms()) } else { (s.from, s.t0) };
+        STATE.set(State { shown: w, thumb, from, t0, ..s });
+        fade();
+        let m = |i| GetSystemMetrics(i);
+        let (x, y, cx, cy) = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN), m(SM_CXVIRTUALSCREEN), m(SM_CYVIRTUALSCREEN));
+        // under the previews and every bar: the lowest of them, as they are stacked now
+        let mut above = vec![pv, BAR.load(Relaxed) as HWND];
+        above.extend(second::bars().iter().map(|b| b.0));
+        let (mut top, mut at) = (pv, GetTopWindow(null_mut()));
+        while !at.is_null() {
+            if above.contains(&at) {
+                top = at;
+            }
+            at = GetWindow(at, GW_HWNDNEXT);
+        }
+        SetWindowPos(s.stage, top, frame.left, frame.top, fw, fh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(s.veil, s.stage, x, y, cx, cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let corners = if IsZoomed(w) != 0 { 1i32 } else { 2 }; // DWMWCP_DONOTROUND / DWMWCP_ROUND
+        DwmSetWindowAttribute(s.stage, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, (&raw const corners).cast(), 4);
     }
 
     /// The pointer is over card `k` (None: over no card, or away). Called on every move and by the preview's timer.
@@ -385,38 +490,27 @@ mod peek {
         let key = k.unwrap_or(usize::MAX);
         if RESTING.get().0 != key {
             RESTING.set((key, now));
-            if let Some(k) = k {
-                log(&format!("pointer on card {k}, window {:?}", w.map(|w| w as usize)));
-            }
         }
-        let want = match w {
+        let shown = STATE.get().shown;
+        match w {
             // once a peek is on, moving to another card switches at once, as in Windows
             Some(w)
-                if IsIconic(w) == 0 && (!SHOWN.get().is_null() || now.saturating_sub(RESTING.get().1) >= DELAY_MS) =>
+                if IsWindowVisible(w) != 0
+                    && IsIconic(w) == 0
+                    && (!shown.is_null() || now.saturating_sub(RESTING.get().1) >= DELAY_MS) =>
             {
-                w
-            }
-            _ => null_mut(),
-        };
-        if want.is_null() {
-            if !SHOWN.get().is_null() {
-                log(&format!(
-                    "pointer off the cards (card {k:?}, window {:?}, minimized {})",
-                    w.map(|w| w as usize),
-                    w.is_some_and(|w| IsIconic(w) != 0)
-                ));
-            }
-            stop(); // the time resting on a card keeps counting: only a new card starts it again
-        } else if want != SHOWN.get() {
-            match live() {
-                Some(f) => {
-                    let hr = f(1, want, pv, 3, 0);
-                    log(&format!("on {:#x} keep {:#x}: {hr:#x}", want as usize, pv as usize));
-                    SHOWN.set(want);
+                if w != shown {
+                    show(pv, w);
                 }
-                None => log("on: no export 113 in dwmapi.dll"),
             }
+            _ => stop(), // the time resting on a card keeps counting: only a new card starts it again
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn windows() -> (HWND, HWND, HWND) {
+        let s = STATE.get();
+        (s.veil, s.stage, s.shown)
     }
 
     #[cfg(test)]
@@ -430,21 +524,17 @@ mod peek {
         stop();
     }
 
-    /// Ends the peek, if one is on.
+    /// Fades the peek out, if one is on.
     unsafe fn stop() {
-        if !SHOWN.replace(null_mut()).is_null()
-            && let Some(f) = live()
-        {
-            let hr = f(0, null_mut(), null_mut(), 3, 0);
-            log(&format!("off: {hr:#x}"));
+        let s = STATE.get();
+        if !s.shown.is_null() {
+            STATE.set(State { shown: null_mut(), from: level(&s), t0: now_ms(), ..s });
+            fade();
         }
     }
 }
 
 pub(crate) unsafe fn hide_preview() {
-    if IsWindowVisible(PVWND.get()) != 0 {
-        peek::log("previews hidden");
-    }
     peek::end();
     let pv = PVWND.get();
     if pv.is_null() || IsWindowVisible(pv) == 0 {
@@ -593,45 +683,61 @@ mod peek_live {
         }
     }
 
-    use super::*;
-
     #[test]
-    #[ignore]
-    fn dwm_takes_the_peek_call() {
-        unsafe {
-            let w = GetForegroundWindow();
-            let m = LoadLibraryW(wide("dwmapi.dll").as_ptr());
-            let f: unsafe extern "system" fn(i32, HWND, HWND, u32, usize) -> i32 =
-                std::mem::transmute(GetProcAddress(m, 113 as *const u8).expect("no export 113"));
-            // a sample of the screen: how many of its pixels change while the peek is on
-            let grab = || {
-                let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-                let scr = GetDC(null_mut());
-                let v: Vec<u32> = (0..40)
-                    .flat_map(|i| (0..40).map(move |j| (i, j)))
-                    .map(|(i, j)| GetPixel(scr, sw * i / 40 + 3, sh * j / 40 + 3))
-                    .collect();
-                ReleaseDC(null_mut(), scr);
-                v
+    fn the_picture_is_cut_to_the_visible_frame() {
+        use super::{RECT, SIZE};
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let part = |cx, cy| {
+            let p = super::peek::visible_part(SIZE { cx, cy }, r(93, 50, 507, 357), r(100, 50, 500, 350));
+            (p.left, p.top, p.right, p.bottom)
+        };
+        assert_eq!(part(414, 307), (7, 0, 407, 300), "a picture with the invisible borders");
+        assert_eq!(part(400, 300), (0, 0, 400, 300), "a picture of the frame alone");
+    }
+
+    /// On a desktop of its own, never shown: the peek comes up over a window, its windows let clicks through, and it leaves.
+    #[test]
+    fn the_peek_comes_and_goes() {
+        use super::*;
+        use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop};
+        std::thread::spawn(|| unsafe {
+            let name = wide(&format!("winrust-peek-{}", std::process::id()));
+            let desk = CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x1000_0000, null());
+            assert!(!desk.is_null() && SetThreadDesktop(desk) != 0);
+            let (class, none) = (wide("STATIC"), null_mut());
+            let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+            let w = CreateWindowExW(0, class.as_ptr(), null(), style, 50, 50, 400, 300, none, none, none, null());
+            let pump = |ms: u64| {
+                let end = now_ms() + ms;
+                let mut m: MSG = zeroed();
+                while now_ms() < end {
+                    while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
             };
-            // a window behind the one in front: the peek should hide the front one
-            let back = GetWindow(w, GW_HWNDNEXT);
-            let mut target = back;
-            while !target.is_null()
-                && (IsWindowVisible(target) == 0 || IsIconic(target) != 0 || GetWindowTextLengthW(target) == 0)
-            {
-                target = GetWindow(target, GW_HWNDNEXT);
+            super::peek::track(w, Some(0), Some(w));
+            std::thread::sleep(std::time::Duration::from_millis(330));
+            super::peek::track(w, Some(0), Some(w));
+            let up = super::peek::windows();
+            println!("peek windows {up:?}");
+            if !up.2.is_null() {
+                pump(400);
+                let at = WindowFromPoint(POINT { x: 200, y: 200 });
+                assert!(at != up.0 && at != up.1, "the peek takes clicks");
+                assert!(IsWindowVisible(up.0) != 0 && IsWindowVisible(up.1) != 0);
             }
-            for ty in [3u32, 1] {
-                let before = grab();
-                let on = f(1, target, null_mut(), ty, 0);
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                let during = grab();
-                let off = f(0, null_mut(), null_mut(), ty, 0);
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                let changed = before.iter().zip(&during).filter(|(a, b)| a != b).count();
-                println!("type {ty}: on {on:#x} off {off:#x}, {changed} of {} sample pixels changed", before.len());
+            super::peek::end();
+            pump(400);
+            let gone = super::peek::windows();
+            assert!(gone.2.is_null() && IsWindowVisible(gone.0) == 0 && IsWindowVisible(gone.1) == 0);
+            for h in [w, gone.0, gone.1] {
+                DestroyWindow(h);
             }
-        }
+            CloseDesktop(desk);
+        })
+        .join()
+        .unwrap();
     }
 }

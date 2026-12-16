@@ -23,6 +23,8 @@ e os créditos originais continuam aqui. Este fork não é do autor original nem
 | Marca "veio da internet" | Perdida ao extrair ZIP/7z | Repassada aos arquivos extraídos |
 | WSL | Distros no painel lateral | Também: "Abrir no Linux (WSL)", terminal na própria distro, VS Code no lado Linux, `wsl` no Executar |
 | Visual | Estilo de cada programa | Zinco (claro) e Brasa (escuro) em todos, com os mesmos tempos de animação e um logo por programa |
+| Apps instalados (Configurações) | Nome e tamanho | Ícone, o que faz, data, quem instalou, fabricante, tamanho, pasta e certificado (conferido sem internet) |
+| Janela ao passar o mouse na miniatura | Efeito de vidro do Windows | Tela escurecida com a janela nítida no lugar dela |
 | Notificações | Só os avisos | Painel por dia e programa, com "Não perturbe" por tempo |
 | IA | Nada | `winrust-mcp`, abaixo |
 

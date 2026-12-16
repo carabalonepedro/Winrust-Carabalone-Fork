@@ -15,8 +15,15 @@ pub struct Program {
     pub uninstall: String,
     pub date: String, // "YYYYMMDD", empty when the program did not say
     pub kb: u32,
-    dir: String,  // where it is installed, lower-case, no trailing backslash
-    icon: String, // the exe of its icon, lower-case
+    pub publisher: String,
+    pub place: String,    // the folder it says it is installed in, as written
+    pub picture: String,  // DisplayIcon as written: a file, maybe with ",index"
+    pub comments: String, // what some makers write about the program
+    pub id: String,       // the key's name; a product code for Windows Installer's programs
+    pub mine: bool,       // installed for this user only
+    pub guessed: bool,    // `date` is when the entry last changed: the program gave none
+    dir: String,          // where it is installed, lower-case, no trailing backslash
+    icon: String,         // the exe of its icon, lower-case
 }
 
 /// The programs of the classic list (HKLM 64/32-bit and HKCU), by name; components and updates are left out.
@@ -31,20 +38,43 @@ pub fn programs() -> Vec<Program> {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
+                let said = get("InstallDate").filter(|d| d.len() == 8 && d.bytes().all(|c| c.is_ascii_digit()));
+                let (place, picture) =
+                    (get("InstallLocation").unwrap_or_default(), get("DisplayIcon").unwrap_or_default());
                 out.push(Program {
+                    publisher: get("Publisher").unwrap_or_default(),
+                    comments: get("Comments").unwrap_or_default(),
+                    mine: base.starts_with("HKCU"),
+                    guessed: said.is_none(),
                     version: get("DisplayVersion").unwrap_or_default(),
-                    date: get("InstallDate").unwrap_or_default(),
+                    date: said.or_else(|| reg::changed(&key)).unwrap_or_default(),
                     kb: reg::get_dword(&key, "EstimatedSize").unwrap_or(0),
-                    dir: folder(&get("InstallLocation").unwrap_or_default()),
-                    icon: icon_exe(&get("DisplayIcon").unwrap_or_default()),
+                    dir: folder(&place),
+                    icon: icon_exe(&picture),
+                    place: place.trim().trim_matches('"').to_string(),
+                    picture,
                     name,
                     uninstall,
+                    id: sub,
                 });
             }
         }
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     out
+}
+
+impl Program {
+    /// The exe of its uninstaller.
+    pub fn uninstall_exe(&self) -> String {
+        split(&self.uninstall).0
+    }
+
+    /// Whether `d` can be this program's own folder: not a drive, not `Program Files`, not Windows' own.
+    pub fn owns(&self, d: &std::path::Path) -> bool {
+        let d = folder(&d.to_string_lossy());
+        own_folder(&d) && !d.contains(r"\package cache\")
+    }
 }
 
 /// `%ProgramFiles%\X` -> `C:\Program Files\X`

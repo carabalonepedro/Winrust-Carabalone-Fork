@@ -159,18 +159,22 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Limite:** só apps da Store mandam selo assim. Apps comuns que usam `SetOverlayIcon` falam com a barra do Explorer e ainda não aparecem.
 
 ### Mostrar a janela ao passar o mouse na miniatura (peek)
-- **Feito:** com o mouse parado meio segundo numa miniatura, a janela aparece na tela e as outras ficam transparentes. Passar para outra troca na hora; sair ou clicar desfaz. Usa a mesma chamada do DWM que o Explorer (exportação 113 do dwmapi.dll, tipo 3).
-- **Visto na tela:** funciona (a espera de meio segundo recomeçava a cada 150 ms; corrigido). O efeito do Windows (as outras janelas como vidro) ficou feio. **Falta:** trocar pelo próprio desenho da barra (camada escurecida com `DwmRegisterThumbnail`).
+- **Feito:** com o mouse parado 0,3 s numa miniatura, a tela escurece e a janela aparece no lugar dela, nítida, com entrada e saída suaves. Passar para outra miniatura troca na hora; sair ou clicar desfaz. É desenho próprio (`mod peek` em `plugins/topbar/src/thumbs.rs`): um véu preto e a miniatura viva do DWM em tamanho real. O efeito de vidro do Windows saiu.
+- **Falta ver na tela.** Janelas minimizadas e as que proíbem captura não aparecem.
 
-### Fundo do pedido de confirmação (UAC)
-- **Pedido:** quando o UAC pede confirmação, o fundo fica todo preto. No Windows, a tela atrás fica escurecida e translúcida.
-- **O que se descobriu:**
-  - Uma captura da tela sem as janelas em camada não sai preta, então a hipótese das camadas caiu.
-  - Desde o Windows 8, segundo relatos, o fundo do UAC é o **papel de parede** escurecido, não uma foto da tela.
-  - No PC, o papel de parede está registrado, mas o tipo de fundo é **apresentação de slides** (`BackgroundType = 2`) e a cor de fundo é preta (`0 0 0`). O WinRust não mexe nisso.
-- **Teste para confirmar (o usuário faz):** em Configurações > Personalização > Plano de fundo, trocar para "Imagem" e abrir algo como administrador. Se o fundo do UAC aparecer, a causa é a apresentação. Aí a correção é escolher um fundo fixo ou ajustar a cor de fundo.
+### Apps instalados (Configurações > Apps)
+- **Feito:** ícone, o que o app faz, tamanho e data na lista. Ao clicar: quem instalou, fabricante, versão, pasta, certificado e desinstalar. Ordena por nome, data ou tamanho. Ícones, certificados e tamanhos são lidos em outra thread (`progs.rs`).
+- **Limites:** o Windows só guarda se foi instalado para um usuário ou para todos, não o nome de quem rodou o instalador. O certificado é conferido sem internet, então uma revogação recente não aparece. Assinatura em catálogo à parte (alguns drivers) aparece como "O arquivo não tem certificado".
+- **Conferido neste PC:** de 109 programas, 86 com ícone, 85 com descrição e 86 com certificado válido.
+
+### Fundo preto no pedido de confirmação (UAC): sem conserto seguro
+- **Causa provada:** o `consent.exe` pede o papel de parede à "janela do shell" (`GetShellWindow`, mensagem 0x34). Sem o Explorer, essa janela é do `ShellAppRuntime.exe`, que não responde, e o Windows pinta de preto. A apresentação de slides, a cor de fundo e a opção de transparência não têm relação.
+- **Por que não dá para responder no lugar dele:** o Windows só libera essa vaga quando a janela dona é destruída (`SetShellWindow(0)` falha até para o dono). Pelo código do `ShellAppRuntime`, se a vaga já estiver ocupada, a janela dele não é criada; os apps da Loja (WhatsApp, Calculadora) dependem dele.
+- **Saída que existe:** manter o Explorer como shell por baixo (`ReplaceExplorer` desligado). Ele responde ao pedido, mas gasta mais memória.
 - **Não é solução:** desligar `PromptOnSecureDesktop` tira a proteção da área segura.
-- **Papel de parede do dia:** o Destaque do Windows parou em 30/08 (quem roda ele é o Explorer). A barra agora tem "Uma imagem nova todo dia" em Configurações da barra > Widgets > Papel de parede. Ela usa a imagem do dia do Bing, guarda as últimas 7 em `%LOCALAPPDATA%\WinRust\daily` e troca o papel de parede sozinha. Ligar isso também tira a apresentação de slides, e o fundo do UAC deve voltar.
+
+### Papel de parede do dia
+- **Feito:** o Destaque do Windows parou em 30/08 (quem roda ele é o Explorer). A barra agora tem "Uma imagem nova todo dia" em Configurações da barra > Widgets > Papel de parede. Ela usa a imagem do dia do Bing, guarda as últimas 7 em `%LOCALAPPDATA%\WinRust\daily` e troca o papel de parede sozinha. Ligar isso também tira a apresentação de slides.
 
 ### Menu Iniciar como hub
 - **Feito:** sem nada digitado, o Iniciar mostra **Fixados** em grade (6 × 2, a rolagem troca a página) e **Recomendados** (os 6 arquivos abertos por último, da pasta Recentes, com "há 5 min"). O botão **Todos os apps ›** leva à lista de todos os apps em ordem, com a loja de mods e "‹ Voltar". Ao digitar, a busca funciona como antes. Se "Mostrar itens abertos recentemente" estiver desligado no Windows, os Recomendados não aparecem.

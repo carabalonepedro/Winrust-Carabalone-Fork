@@ -59,6 +59,32 @@ pub fn subkeys(path: &str) -> Vec<String> {
     out
 }
 
+/// The day a key was last written, local time, as "YYYYMMDD".
+pub fn changed(path: &str) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::{
+            Registry::*,
+            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        },
+    };
+    let (root, sub) = split(path)?;
+    let (mut k, mut t) = (std::ptr::null_mut(), FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 });
+    let (n, w, r) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+    unsafe {
+        if RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut k) != 0 {
+            return None;
+        }
+        let rc = RegQueryInfoKeyW(k, w, n, r, n, n, n, n, n, n, n, &mut t);
+        RegCloseKey(k);
+        let (mut utc, mut st): (SYSTEMTIME, SYSTEMTIME) = (std::mem::zeroed(), std::mem::zeroed());
+        (rc == 0
+            && FileTimeToSystemTime(&t, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut st) != 0)
+            .then(|| format!("{:04}{:02}{:02}", st.wYear, st.wMonth, st.wDay))
+    }
+}
+
 /// `HKLM\x` -> (HKEY_LOCAL_MACHINE, "x" as UTF-16). None for an unknown root.
 fn split(path: &str) -> Option<(windows_sys::Win32::System::Registry::HKEY, Vec<u16>)> {
     use windows_sys::Win32::System::Registry::*;
