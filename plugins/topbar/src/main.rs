@@ -6273,16 +6273,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             HOT.set(-1);
             InvalidateRect(hwnd, null(), 0);
         }
-        WM_MOUSEWHEEL => {
-            add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
-            press(VOL_I); // the speaker flashes so it is clear what the wheel changed
-            KillTimer(hwnd, 2);
-            if !fly::any_open() {
-                hide_tip(hwnd);
-                volume::show(tip_cx(&bar_layout(hwnd), VOL_I), Some((wp >> 16) as i16 > 0)); // and the level shows above it for a moment
-            }
-            InvalidateRect(hwnd, null(), 0);
-        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
