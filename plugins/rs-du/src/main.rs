@@ -55,13 +55,31 @@ fn main() {
     if flag("--purge") {
         return clean::purge(drive, true);
     }
+    if flag("--clean") && !flag("--json") {
+        println!(
+            "{}",
+            tf!("Анализ диска {drive}:… подождите несколько секунд.", "Scanning drive {drive}:… please wait a few seconds.", pt: "Analisando o disco {drive}:… aguarde alguns segundos.", es: "Analizando la unidad {drive}:… espera unos segundos.")
+        );
+        let _ = std::io::stdout().flush();
+    }
     let t = std::time::Instant::now();
     let recs = scan(drive).unwrap_or_else(|e| {
         eprintln!("{e}");
+        if flag("--ask") {
+            let mut l = String::new();
+            let _ = std::io::stdin().read_line(&mut l);
+        }
         std::process::exit(1)
     });
     let tot = totals(&recs, logical);
     if flag("--clean") {
+        if !flag("--json") {
+            println!(
+                "{}",
+                t!("Подсчёт размеров папок и кешей…", "Calculating folder and cache sizes…", pt: "Calculando tamanhos de pastas e caches…", es: "Calculando tamaños de carpetas y cachés…")
+            );
+            let _ = std::io::stdout().flush();
+        }
         clean::clean(&recs, &tot, drive, flag("--apply"), flag("--ask"), flag("--all"), flag("--safe"));
         return;
     }

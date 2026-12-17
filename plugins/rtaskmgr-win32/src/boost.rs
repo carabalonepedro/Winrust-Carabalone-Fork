@@ -21,10 +21,11 @@ pub enum Id {
     Ntfs,
     Dns,
     Background,
+    Edge,
     Vbs,
 }
 
-pub const ALL: [Id; 11] = [
+pub const ALL: [Id; 12] = [
     Id::Game,
     Id::Work,
     Id::MemNow,
@@ -35,6 +36,7 @@ pub const ALL: [Id; 11] = [
     Id::Ntfs,
     Id::Dns,
     Id::Background,
+    Id::Edge,
     Id::Vbs,
 ];
 
@@ -51,6 +53,7 @@ impl Id {
             Id::Ntfs => "ntfs",
             Id::Dns => "dns",
             Id::Background => "background",
+            Id::Edge => "edge",
             Id::Vbs => "vbs",
         }
     }
@@ -89,6 +92,9 @@ impl Id {
             Id::Background => {
                 t!("Меньше фоновой работы", "Less background work", ja: "バックグラウンド処理を減らす", pt: "Menos trabalho em segundo plano", zh: "减少后台活动", es: "Menos trabajo en segundo plano", de: "Weniger Hintergrundarbeit", fr: "Réduire les tâches en arrière-plan", tr: "Arka planda daha az işlem", tw: "減少背景作業")
             }
+            Id::Edge => {
+                t!("Отключить фон Microsoft Edge", "Disable Microsoft Edge background", pt: "Desativar segundo plano do Edge", es: "Desactivar segundo plano de Edge")
+            }
             Id::Vbs => {
                 t!("Выключить VBS и целостность памяти", "Turn off VBS and memory integrity", ja: "VBS とメモリ整合性をオフ", pt: "Desligar VBS e integridade de memória", zh: "关闭 VBS 和内存完整性", es: "Desactivar VBS e integridad de memoria", de: "VBS und Speicherintegrität ausschalten", fr: "Désactiver VBS et l’intégrité de la mémoire", tr: "VBS ve bellek bütünlüğünü kapat", tw: "關閉 VBS 與記憶體完整性")
             }
@@ -126,6 +132,9 @@ impl Id {
             Id::Background => {
                 t!("Приложения Store не работают в фоне (закрытые не присылают уведомлений), Windows не раздаёт обновления другим компьютерам через ваш интернет, программы автозагрузки стартуют без задержки ~10 с.", "Store apps stay out of the background (closed ones send no notifications), Windows does not share updates with other PCs over your connection, startup apps start without the ~10 s delay.", ja: "ストア アプリをバックグラウンドで実行せず (閉じたアプリは通知を送りません)、Windows は回線経由で他の PC と更新を共有せず、スタートアップ アプリは約 10 秒の遅延なしで起動します。", pt: "Apps da Store ficam fora do segundo plano (os fechados não enviam notificações), o Windows não compartilha atualizações com outros PCs pela sua conexão e os apps de inicialização abrem sem o atraso de ~10 s.", zh: "商店应用不在后台运行（已关闭的应用不发送通知），Windows 不通过你的网络向其他电脑分享更新，启动应用不再延迟约 10 秒。", es: "Las apps de la Store no quedan en segundo plano (las cerradas no envían notificaciones), Windows no comparte actualizaciones con otros PC a través de tu conexión y las apps de inicio arrancan sin la espera de ~10 s.", de: "Store-Apps bleiben aus dem Hintergrund heraus (geschlossene senden keine Benachrichtigungen), Windows gibt Updates nicht über Ihre Verbindung an andere PCs weiter, Autostart-Apps starten ohne die Verzögerung von ca. 10 s.", fr: "Les applications du Store restent hors arrière-plan (les applications fermées n’envoient plus de notifications), Windows ne partage pas les mises à jour avec d’autres PC via votre connexion et les applications de démarrage se lancent sans délai d’environ 10 s.", tr: "Store uygulamaları arka planda çalışmaz (kapalıyken bildirim göndermez), Windows bağlantını başka bilgisayarlara güncelleme dağıtmak için kullanmaz, başlangıç uygulamaları yaklaşık 10 saniye beklemeden açılır.", tw: "Microsoft Store 應用程式不在背景執行（關閉後不傳送通知）、Windows 不透過您的網路向其他電腦分享更新，且開機啟動應用程式不再延遲約 10 秒。")
             }
+            Id::Edge => {
+                t!("Edge не подгружается при входе и не работает после закрытия. Побочный эффект: Edge покажет «управляется организацией».", "Edge does not preload at sign-in or stay running after close. Side effect: Edge will show 'managed by your organization'.", pt: "O Edge não é pré-carregado ao entrar nem continua em segundo plano após fechar. Efeito colateral: o Edge exibirá 'gerenciado pela sua organização'.", es: "Edge no se precarga al iniciar sesión ni sigue abierto tras cerrarlo. Efecto secundario: Edge mostrará 'administrado por tu organización'.")
+            }
             Id::Vbs => {
                 t!("Игры обычно на 5–10% быстрее, но защита ядра от вредоносных драйверов слабее (и Credential Guard, если он был). После перезагрузки. Не действует, если VBS закреплён в UEFI.", "Games are usually 5-10% faster, but the kernel is less protected from malicious drivers (and Credential Guard is off, if it was on). After a reboot. Has no effect when VBS is locked in UEFI.", ja: "ゲームは通常 5～10% 速くなりますが、悪意のあるドライバーからのカーネル保護は弱くなります (Credential Guard も無効)。再起動後に有効。UEFI で VBS がロックされている場合は効果がありません。", pt: "Jogos costumam ficar 5-10% mais rápidos, mas o kernel fica menos protegido contra drivers maliciosos (e o Credential Guard é desligado, se estava ativo). Após reiniciar. Sem efeito se o VBS estiver travado na UEFI.", zh: "游戏通常快 5-10%，但内核对恶意驱动的防护变弱（若启用了 Credential Guard 也会关闭）。重启后生效。若 VBS 在 UEFI 中锁定则无效。", es: "Los juegos suelen ir un 5-10 % más rápido, pero el kernel queda menos protegido frente a controladores maliciosos (y Credential Guard se desactiva, si estaba activo). Tras reiniciar. No tiene efecto si VBS está bloqueado en la UEFI.", de: "Spiele sind meist 5–10 % schneller, aber der Kernel ist weniger gegen schädliche Treiber geschützt (und Credential Guard ist aus, falls es an war). Nach einem Neustart. Ohne Wirkung, wenn VBS in UEFI gesperrt ist.", fr: "Les jeux sont généralement 5 à 10 % plus rapides, mais le noyau est moins protégé contre les pilotes malveillants (et Credential Guard est désactivé s’il était actif). Prend effet après redémarrage. Sans effet si VBS est verrouillé dans l’UEFI.", tr: "Oyunlar genelde %5-10 hızlanır; fakat çekirdek kötü amaçlı sürücülere karşı daha az korunur (açıksa Credential Guard da kapanır). Yeniden başlatınca uygulanır. VBS UEFI'de kilitliyse etkisi yoktur.", tw: "遊戲效能通常可提升 5–10%，但核心對惡意驅動程式的防護會降低（若原本有開啟 Credential Guard 也會一併關閉）。重新啟動後生效。若 UEFI 中已鎖定 VBS 則無效。")
             }
@@ -136,7 +145,8 @@ impl Id {
         !matches!(self, Id::Defender | Id::Vbs) || debloat_applied(self.key())
     }
     fn debloat_group(self) -> Option<&'static str> {
-        matches!(self, Id::Updaters | Id::Defender | Id::Ntfs | Id::Dns | Id::Background | Id::Vbs).then(|| self.key())
+        matches!(self, Id::Updaters | Id::Defender | Id::Ntfs | Id::Dns | Id::Background | Id::Edge | Id::Vbs)
+            .then(|| self.key())
     }
 }
 

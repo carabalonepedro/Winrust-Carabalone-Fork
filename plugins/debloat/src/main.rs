@@ -7,12 +7,13 @@
 //   ntfs       NTFS stops updating last-access times and creating 8.3 short names (after a reboot)
 //   dns        ad and tracker domains blocked in the hosts file
 //   background Store apps kept out of the background, no peer-to-peer update sharing, startup apps without Explorer's delay
+//   edge       Edge does not preload at sign-in or stay running after close (shows "managed by your organization" in Edge)
 //   vbs        virtualization-based security off: this fork only turns it back on (--undo, --status)
 // debloat --status <group>     prints on/off; exit code 0 = applied (its undo file exists)
 //
 // Only reversible things. Not touched on purpose: Windows Update, Print Spooler, Xbox/Game services, SysMain, installed apps,
-// browser updaters (a browser must patch itself quickly), Microsoft domains in hosts (Defender flags that as hijacking).
-// Side effect worth knowing: Edge shows "managed by your organization" while its two policies below are set.
+// browser updaters (a browser must patch itself quickly), Microsoft domains in hosts (Defender flags that as hijacking),
+// Edge (moved to the optional `edge` group so users who use Edge are not affected by default).
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -142,18 +143,6 @@ fn regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
             "AllowGameDVR",
             0,
             t!("фоновая запись Game Bar выключена", "Game Bar background capture off", ja: "Game Bar のバックグラウンド録画を無効化", pt: "captura em segundo plano do Game Bar desligada", zh: "关闭 Game Bar 后台录制", es: "captura en segundo plano de Game Bar apagada", de: "Hintergrundaufnahme der Game Bar aus", fr: "Capture en arrière-plan de la Game Bar désactivée", tr: "Game Bar arka plan kaydı kapalı", tw: "關閉 Game Bar 背景錄製"),
-        ),
-        (
-            r"HKLM\SOFTWARE\Policies\Microsoft\Edge",
-            "StartupBoostEnabled",
-            0,
-            t!("Edge не подгружается при входе", "Edge does not preload at sign-in", ja: "サインイン時に Edge を先読みしない", pt: "o Edge não é pré-carregado ao entrar", zh: "登录时不预加载 Edge", es: "Edge no se precarga al iniciar sesión", de: "Edge lädt sich bei der Anmeldung nicht vor", fr: "Edge ne se précharge pas à la connexion", tr: "Edge oturum açınca önceden yüklenmez", tw: "登入時不預先載入 Edge"),
-        ),
-        (
-            r"HKLM\SOFTWARE\Policies\Microsoft\Edge",
-            "BackgroundModeEnabled",
-            0,
-            t!("Edge не работает после закрытия", "Edge does not run after it is closed", ja: "閉じた後に Edge を実行しない", pt: "o Edge não continua após fechar", zh: "关闭 Edge 后不后台运行", es: "Edge no sigue en marcha tras cerrarlo", de: "Edge läuft nach dem Schließen nicht weiter", fr: "Edge ne s’exécute pas après sa fermeture", tr: "Edge kapatılınca çalışmaya devam etmez", tw: "關閉 Edge 後不在背景執行"),
         ),
         (
             r"HKCU\Software\Policies\Microsoft\Windows\Explorer",
@@ -317,6 +306,23 @@ fn bg_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
             "StartupDelayInMSec",
             0,
             t!("автозагрузка без задержки ~10 с после входа", "startup apps without the ~10 s delay after sign-in", ja: "サインイン後のスタートアップ アプリの約 10 秒の遅延をなくす", pt: "apps de inicialização sem o atraso de ~10 s após entrar", zh: "登录后启动应用不再延迟约 10 秒", es: "apps de inicio sin la espera de ~10 s tras iniciar sesión", de: "Autostart-Apps ohne die Verzögerung von ca. 10 s nach der Anmeldung", fr: "Applications au démarrage sans le délai d’environ 10 s après la connexion", tr: "oturum açılışındaki yaklaşık 10 sn gecikme olmadan başlangıç uygulamaları", tw: "登入後開機啟動應用程式不再延遲約 10 秒"),
+        ),
+    ]
+}
+
+fn edge_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
+    vec![
+        (
+            r"HKLM\SOFTWARE\Policies\Microsoft\Edge",
+            "StartupBoostEnabled",
+            0,
+            t!("Edge не подгружается при входе", "Edge does not preload at sign-in", ja: "サインイン時に Edge を先読みしない", pt: "o Edge não é pré-carregado ao entrar", zh: "登录时不预加载 Edge", es: "Edge no se precarga al iniciar sesión", de: "Edge lädt sich bei der Anmeldung nicht vor", fr: "Edge ne se précharge pas à la connexion", tr: "Edge oturum açınca önceden yüklenmez", tw: "登入時不預先載入 Edge"),
+        ),
+        (
+            r"HKLM\SOFTWARE\Policies\Microsoft\Edge",
+            "BackgroundModeEnabled",
+            0,
+            t!("Edge не работает после закрытия", "Edge does not run after it is closed", ja: "閉じた後に Edge を実行しない", pt: "o Edge não continua após fechar", zh: "关闭 Edge 后不后台运行", es: "Edge no sigue en marcha tras cerrarlo", de: "Edge läuft nach dem Schließen nicht weiter", fr: "Edge ne s’exécute pas après sa fermeture", tr: "Edge kapatılınca çalışmaya devam etmez", tw: "關閉 Edge 後不在背景執行"),
         ),
     ]
 }
@@ -503,6 +509,7 @@ enum Group {
     Ntfs,
     Dns,
     Background,
+    Edge,
     Vbs,
 }
 
@@ -514,6 +521,7 @@ impl Group {
             "ntfs" => Group::Ntfs,
             "dns" => Group::Dns,
             "background" => Group::Background,
+            "edge" => Group::Edge,
             "vbs" => Group::Vbs,
             _ => return None,
         })
@@ -526,6 +534,7 @@ impl Group {
             Group::Ntfs => "undo-ntfs.txt",
             Group::Dns => "undo-dns.txt",
             Group::Background => "undo-background.txt",
+            Group::Edge => "undo-edge.txt",
             Group::Vbs => "undo-vbs.txt",
         }
     }
@@ -648,6 +657,7 @@ fn plan(g: Group) {
         Group::Updaters => (upd_services(), vec![]),
         Group::Ntfs => (vec![], ntfs_regs()),
         Group::Background => (vec![], bg_regs()),
+        Group::Edge => (vec![], edge_regs()),
         _ => (vec![], vec![]),
     };
     for (svc, why) in svcs {
@@ -867,6 +877,7 @@ fn apply(g: Group) -> Result<(), String> {
         Group::Ntfs => apply_regs(&ntfs_regs(), &mut log)?,
         Group::Dns => apply_dns(&mut log)?,
         Group::Background => apply_regs(&bg_regs(), &mut log)?,
+        Group::Edge => apply_regs(&edge_regs(), &mut log)?,
         Group::Defender | Group::Vbs => {
             return Err(t!("в этой сборке доступны только --undo и --status", "only --undo and --status are available in this build", pt: "nesta versão só --undo e --status estão disponíveis").into());
         }
@@ -1247,7 +1258,7 @@ mod tests {
     #[test]
     fn every_registry_item_is_hkcu_or_hklm_and_unique() {
         let mut seen = std::collections::HashSet::new();
-        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()) {
+        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(edge_regs()) {
             assert!(k.starts_with("HKLM\\") || k.starts_with("HKCU\\"), "{k}");
             assert!(seen.insert((k, v)), "duplicate {k} {v}");
         }
@@ -1287,9 +1298,9 @@ mod tests {
 
     #[test]
     fn groups_parse_and_have_own_files() {
-        let gs = ["updaters", "defender", "ntfs", "dns", "background", "vbs"].map(|g| Group::parse(g).unwrap());
+        let gs = ["updaters", "defender", "ntfs", "dns", "background", "edge", "vbs"].map(|g| Group::parse(g).unwrap());
         let files: std::collections::HashSet<_> = gs.iter().map(|g| g.file()).chain([Group::Base.file()]).collect();
-        assert_eq!(files.len(), 7);
+        assert_eq!(files.len(), 8);
         assert_eq!(Group::parse("x"), None);
     }
 }
