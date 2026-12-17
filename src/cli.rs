@@ -174,7 +174,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             return if failed { 1 } else { 0 };
         }
         ["check-update"] => match winrust_common::updater::check() {
-            Ok(winrust_common::updater::CheckResult::UpToDate { tag }) => {
+            Ok(winrust_common::updater::CheckResult::UpToDate { tag, .. }) => {
                 say(&tf!("Установлена последняя версия ({})", "Up to date ({})", pt: "Atualizado ({})", tag));
                 return 0;
             }

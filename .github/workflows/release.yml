@@ -120,10 +120,17 @@ jobs:
         shell: pwsh
         run: |
           $sha = (Get-FileHash -Algorithm SHA256 release-final/WinRust-fork.exe).Hash.ToLowerInvariant()
-          $msg = (git log -1 --pretty=%s).Trim()
+          $prev = (git tag -l 'v0.8.3-fork.*' --sort=-v:refname | Select-Object -First 1)
+          $changes = if ($prev) {
+            (git log "$prev..HEAD" --pretty=format:"- %s") -join "`n"
+          } else {
+            "- " + (git log -1 --pretty=%s).Trim()
+          }
+          if (-not $changes) { $changes = "- " + (git log -1 --pretty=%s).Trim() }
           $signed = if ("${{ steps.signpath.outcome }}" -eq "success") { "Assinado via SignPath Foundation." } else { "Build automático via GitHub Actions (aguardando ativação da assinatura SignPath Foundation)." }
           $notes = @"
-          **Última alteração:** $msg
+          **Novidades desta versão:**
+          $changes
 
           $signed
 

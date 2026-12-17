@@ -180,6 +180,7 @@ enum Cmd {
     PickUpdate(String),
     WinRustCheck,
     WinRustUpdate,
+    WinRustChangelog,
     Wallpaper,
     Goto(usize, String), // a search result: the page and the row's name
 }
@@ -2192,6 +2193,7 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     }
                     Cmd::WinRustCheck => barra::check_update(ping),
                     Cmd::WinRustUpdate => barra::install_update(ping),
+                    Cmd::WinRustChangelog => barra::show_changelog(hwnd),
                     Cmd::AppsSort => {
                         let by = APPS_BY.load(std::sync::atomic::Ordering::Relaxed);
                         APPS_BY.store((by + 1) % 3, std::sync::atomic::Ordering::Relaxed);

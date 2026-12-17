@@ -134,10 +134,12 @@ use winrust_common::updater::{self, CheckResult, Release};
 struct UpdateState {
     busy: Option<String>,
     found: Option<Release>,
+    changelog: Option<(String, String)>,
     note: String,
 }
 
-static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState { busy: None, found: None, note: String::new() });
+static UPDATE: Mutex<UpdateState> =
+    Mutex::new(UpdateState { busy: None, found: None, changelog: None, note: String::new() });
 
 fn with_update(f: impl FnOnce(&mut UpdateState)) {
     if let Ok(mut s) = UPDATE.lock() {
@@ -160,14 +162,16 @@ pub fn check_update(done: impl FnOnce() + Send + 'static) {
     }
     std::thread::spawn(move || {
         match updater::check() {
-            Ok(CheckResult::UpToDate { tag }) => with_update(|s| {
+            Ok(CheckResult::UpToDate { tag, notes }) => with_update(|s| {
                 s.busy = None;
                 s.found = None;
+                s.changelog = (!notes.is_empty()).then(|| (tag.clone(), notes));
                 s.note = tf!("Установлена последняя версия ({})", "Up to date ({})", pt: "Atualizado ({})", es: "Actualizado ({})", tag);
             }),
             Ok(CheckResult::Available(rel)) => with_update(|s| {
                 s.busy = None;
                 s.note = tf!("Доступна версия {}", "Update available: {}", pt: "Nova versão disponível: {}", es: "Nueva versión disponible: {}", rel.tag);
+                s.changelog = (!rel.notes.is_empty()).then(|| (rel.tag.clone(), rel.notes.clone()));
                 s.found = Some(rel);
             }),
             Err(e) => with_update(|s| {
@@ -179,7 +183,7 @@ pub fn check_update(done: impl FnOnce() + Send + 'static) {
     });
 }
 
-pub fn install_update(done: impl FnOnce() + Send + 'static) {
+pub fn install_update(done: impl Fn() + Send + Sync + 'static) {
     let mut target = None;
     with_update(|s| {
         if s.busy.is_none()
@@ -191,17 +195,37 @@ pub fn install_update(done: impl FnOnce() + Send + 'static) {
     });
     let Some(rel) = target else { return };
     std::thread::spawn(move || {
-        let note = match updater::download_and_launch(&rel) {
-            Ok(_) => {
-                tf!("Установщик {} запущен (SHA-256 проверен)", "Installer {} launched (SHA-256 verified)", pt: "Instalador {} iniciado (SHA-256 verificado)", es: "Instalador {} iniciado (SHA-256 verificado)", rel.tag)
-            }
-            Err(e) => e,
-        };
-        with_update(|s| {
-            s.busy = None;
-            s.note = note;
+        let tag_inst = rel.tag.clone();
+        let res = updater::download_and_install(&rel, || {
+            with_update(|s| {
+                s.busy =
+                    Some(tf!("Установка {}…", "Installing {}…", pt: "Instalando {}…", es: "Instalando {}…", tag_inst));
+            });
+            done();
         });
+        match res {
+            Ok(_) => with_update(|s| {
+                s.busy = None;
+                s.found = None;
+                s.note = tf!("Обновление завершено ({})!", "Update complete ({})!", pt: "Atualização concluída ({})!", es: "¡Actualización completada ({})!", rel.tag);
+            }),
+            Err(e) => with_update(|s| {
+                s.busy = None;
+                s.note = e;
+            }),
+        }
         done();
+    });
+}
+
+pub fn show_changelog(hwnd: HWND) {
+    let Some((tag, notes)) = UPDATE.lock().ok().and_then(|s| s.changelog.clone()) else { return };
+    let title = tf!("Список изменений — {}", "Changelog — {}", pt: "Changelog — {}", es: "Cambios — {}", tag);
+    let t = wide(&title);
+    let b = wide(&notes);
+    let owner = hwnd as isize;
+    std::thread::spawn(move || unsafe {
+        MessageBoxW(owner as HWND, b.as_ptr(), t.as_ptr(), MB_OK | MB_ICONINFORMATION);
     });
 }
 
@@ -225,6 +249,13 @@ pub fn update_rows() -> Vec<Row> {
             tf!("Скачать и установить {}", "Download and install {}", pt: "Baixar e instalar {}", es: "Descargar e instalar {}", rel.tag),
             t!("Обновляет все установленные компоненты", "Updates all installed components", pt: "Atualiza todos os componentes instalados", es: "Actualiza todos los componentes instalados").into(),
             Cmd::WinRustUpdate,
+        ));
+    }
+    if let Some((tag, _)) = st.changelog {
+        out.push(Row::Item(
+            tf!("Список изменений ({})", "View changelog ({})", pt: "Ver changelog ({})", es: "Ver cambios ({})", tag),
+            t!("Открыть в окне", "Open in a window", pt: "Abrir em janela", es: "Abrir en ventana").into(),
+            Cmd::WinRustChangelog,
         ));
     }
     out

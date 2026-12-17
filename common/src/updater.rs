@@ -31,11 +31,12 @@ pub struct Release {
     pub tag: String,
     pub url: String,
     pub sha256: String,
+    pub notes: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckResult {
-    UpToDate { tag: String },
+    UpToDate { tag: String, notes: String },
     Available(Release),
 }
 
@@ -224,13 +225,25 @@ fn json_str_after(json: &str, from: usize, key: &str) -> Option<(String, usize)>
     None
 }
 
-/// Parses GitHub's `/releases/latest` JSON for `WinRust-fork.exe`, its HTTPS download URL and its SHA-256 digest.
+fn clean_notes(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .lines()
+        .map(|l| l.trim_end().replace("**", "").replace('`', ""))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        .trim()
+        .to_string()
+}
+
+/// Parses GitHub's `/releases/latest` JSON for `WinRust-fork.exe`, its HTTPS download URL, SHA-256 digest and changelog.
 pub fn parse_release(json: &str) -> Option<Release> {
     let (tag, _) = json_str_after(json, 0, "tag_name")?;
     let tag = tag.trim().to_string();
     if tag.is_empty() {
         return None;
     }
+    let raw_body = json_str_after(json, 0, "body").map(|(b, _)| b).unwrap_or_default();
+    let notes = clean_notes(&raw_body);
     let assets_at = json.find("\"assets\"")?;
     let mut pos = assets_at;
     while let Some((name, after_name)) = json_str_after(json, pos, "name") {
@@ -249,10 +262,12 @@ pub fn parse_release(json: &str) -> Option<Release> {
             .and_then(|(d, _)| d.strip_prefix("sha256:").map(|h| h.trim().to_ascii_lowercase()))
             .filter(|h| is_sha256_hex(h));
         let sha256 = digest.or_else(|| {
-            let (body, _) = json_str_after(json, 0, "body")?;
-            body.split(|c: char| !c.is_ascii_hexdigit()).find(|tok| is_sha256_hex(tok)).map(|h| h.to_ascii_lowercase())
+            raw_body
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .find(|tok| is_sha256_hex(tok))
+                .map(|h| h.to_ascii_lowercase())
         })?;
-        return Some(Release { tag, url, sha256 });
+        return Some(Release { tag, url, sha256, notes });
     }
     None
 }
@@ -288,7 +303,7 @@ pub fn check() -> Result<CheckResult, String> {
         t!("В последнем релизе не найден WinRust-fork.exe с SHA-256", "Latest release has no WinRust-fork.exe with SHA-256", pt: "A última release não tem WinRust-fork.exe com SHA-256").to_string()
     })?;
     if installed_sha256().is_some_and(|local| local.eq_ignore_ascii_case(&release.sha256)) {
-        Ok(CheckResult::UpToDate { tag: release.tag })
+        Ok(CheckResult::UpToDate { tag: release.tag, notes: release.notes })
     } else {
         Ok(CheckResult::Available(release))
     }
@@ -299,9 +314,9 @@ fn safe_tag(tag: &str) -> String {
     if s.is_empty() { "latest".into() } else { s }
 }
 
-/// Downloads `release`, verifies its SHA-256 against `release.sha256`, and launches it elevated (`update all` when
-/// WinRust is already installed, so every installed component—including optional ones—is updated together).
-pub fn download_and_launch(release: &Release) -> Result<PathBuf, String> {
+/// Downloads `release`, verifies its SHA-256 against `release.sha256`, launches it elevated (`update all` when
+/// WinRust is already installed) and waits for the installer to finish so the UI can report completion.
+pub fn download_and_install(release: &Release, on_installing: impl FnOnce()) -> Result<PathBuf, String> {
     if !release.url.starts_with(DOWNLOAD_PREFIX) || !is_sha256_hex(&release.sha256) {
         return Err(t!("Недопустимый адрес или хэш обновления", "Invalid update URL or hash", pt: "Endereço ou hash de atualização inválido").into());
     }
@@ -344,29 +359,46 @@ pub fn download_and_launch(release: &Release) -> Result<PathBuf, String> {
         e.to_string()
     })?;
 
+    on_installing();
     let args = if installed_exe().is_file() { "update all" } else { "" };
-    launch_elevated(&dest, args)?;
+    launch_elevated_and_wait(&dest, args)?;
     Ok(dest)
 }
 
-fn launch_elevated(exe: &Path, args: &str) -> Result<(), String> {
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+fn launch_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+        UI::{
+            Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     let verb = wide("runas");
     let file = wide(&exe.to_string_lossy());
     let params = wide(args);
-    let r = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            if args.is_empty() { std::ptr::null() } else { params.as_ptr() },
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if r <= 32 {
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = if args.is_empty() { std::ptr::null() } else { params.as_ptr() };
+    sei.nShow = SW_SHOWNORMAL;
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
         return Err(t!("Запуск установщика отменён или не удался", "Installer launch was cancelled or failed", pt: "A execução do instalador foi cancelada ou falhou").into());
+    }
+    if !sei.hProcess.is_null() {
+        unsafe {
+            WaitForSingleObject(sei.hProcess, INFINITE);
+            let mut code = 0u32;
+            let got = GetExitCodeProcess(sei.hProcess, &mut code) != 0;
+            CloseHandle(sei.hProcess);
+            if got && code != 0 {
+                return Err(t!("Установщик завершился с ошибкой", "Installer finished with an error", pt: "O instalador terminou com erro").into());
+            }
+        }
     }
     Ok(())
 }
