@@ -1,14 +1,17 @@
 name: release
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.8.3-fork.19)'
-        required: true
+        description: 'Optional release tag override (leave empty to auto-increment v0.8.3-fork.N)'
+        required: false
         type: string
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -18,6 +21,27 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}".Trim()
+          if (-not $tag) {
+            git fetch --tags --force
+            $max = 0
+            foreach ($t in (git tag -l 'v0.8.3-fork.*')) {
+              if ($t -match '^v0\.8\.3-fork\.(\d+)$') {
+                $n = [int]$Matches[1]
+                if ($n -gt $max) { $max = $n }
+              }
+            }
+            $tag = "v0.8.3-fork.$($max + 1)"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -27,7 +51,7 @@ jobs:
 
       - name: Build all (plugins, payload, installer)
         env:
-          WINRUST_FORK_VERSION: ${{ inputs.tag || github.ref_name }}
+          WINRUST_FORK_VERSION: ${{ steps.ver.outputs.tag }}
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 
       - name: Build winrust-mcp
@@ -92,12 +116,15 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ steps.ver.outputs.tag }}
         shell: pwsh
         run: |
           $sha = (Get-FileHash -Algorithm SHA256 release-final/WinRust-fork.exe).Hash.ToLowerInvariant()
+          $msg = (git log -1 --pretty=%s).Trim()
           $signed = if ("${{ steps.signpath.outcome }}" -eq "success") { "Assinado via SignPath Foundation." } else { "Build automático via GitHub Actions (aguardando ativação da assinatura SignPath Foundation)." }
           $notes = @"
+          **Última alteração:** $msg
+
           $signed
 
           SHA-256 de ``WinRust-fork.exe``: ``$sha``
@@ -108,4 +135,5 @@ jobs:
             release-final/SHA256SUMS.txt `
             --title "WinRust Carabalone Fork $env:TAG" `
             --notes "$notes" `
+            --target "${{ github.sha }}" `
             --latest
