@@ -41,6 +41,7 @@ jobs:
             $tag = "v0.8.3-fork.$($max + 1)"
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "WINRUST_FORK_VERSION=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Release tag: $tag"
 
       - uses: Swatinem/rust-cache@v2
@@ -50,8 +51,6 @@ jobs:
             plugins/rust-search
 
       - name: Build all (plugins, payload, installer)
-        env:
-          WINRUST_FORK_VERSION: ${{ steps.ver.outputs.tag }}
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 
       - name: Build winrust-mcp

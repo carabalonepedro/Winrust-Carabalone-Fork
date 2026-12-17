@@ -3527,7 +3527,6 @@ mod sh {
             let (tx, rx) = mpsc::channel();
             let (paths, main, menu_id, done) = (paths.to_vec(), h as usize, menu.0 as isize, ready.clone());
             std::thread::spawn(move || unsafe {
-                init();
                 let cls =
                     WNDCLASSW { lpfnWndProc: Some(full_proc), lpszClassName: w!("RxFullMenu"), ..Default::default() };
                 RegisterClassW(&cls); // fails the second time: it is there already
@@ -3547,9 +3546,9 @@ mod sh {
                 );
                 let _ = tx.send(me.as_ref().map_or(0, |h| h.0 as isize));
                 let Ok(me) = me else {
-                    OleUninitialize();
                     return;
                 };
+                init();
                 let (menu, main) = (HMENU(menu_id as *mut c_void), HWND(main as *mut c_void));
                 // what a command leaves running holds on to this thread through the count
                 let (mut refs, mut own) = (0i32, None);
@@ -5090,6 +5089,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     );
                 }
                 let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
+                if !desk() {
+                    // Warm up heavy first-use caches/DLLs (icons.bin, WSL check, shell icon list, OLE/COM) off the UI thread
+                    // so the first folder navigation and first right-click feel as fast as subsequent ones.
+                    std::thread::spawn(|| {
+                        let _ = icons::of("a.rs", false, 0);
+                        let _ = winrust_common::wsl::available();
+                        let _ = type_icon(Path::new("a.txt"), false);
+                        let _ = type_icon(Path::new("a"), true);
+                        let _ = windows::Win32::System::Ole::OleInitialize(None);
+                        windows::Win32::System::Ole::OleUninitialize();
+                    });
+                }
                 let list = CreateWindowExW(
                     0,
                     w("SysListView32").as_ptr(),
