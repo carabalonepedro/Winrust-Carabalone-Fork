@@ -441,9 +441,14 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 if r.icon < 0 && !r.hdr {
                     r.icon = icon_now(&dir.join(&r.name), r.dir);
                 }
-                Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr))
+                let key = if Path::new(&r.name).is_absolute() {
+                    r.name.to_ascii_lowercase()
+                } else {
+                    dir.join(&r.name).to_string_lossy().to_ascii_lowercase()
+                };
+                Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr, key))
             });
-            let Some((name, is_dir, time, size, icon, hdr)) = row else { return CDRF_DODEFAULT as isize };
+            let Some((name, is_dir, time, size, icon, hdr, full_key)) = row else { return CDRF_DODEFAULT as isize };
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             let row_r = rc(0, r.top, cr.right, r.bottom);
@@ -463,24 +468,38 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32
                 & (LVIS_SELECTED | LVIS_DROPHILITED)
                 != 0; // or a drag is over it
+            let is_cut = is_cut_path(&full_key);
+            let flash = clip_flash_level(list, &full_key);
             let th = row_fade(list, i as isize, ROWHOT.get() == i as isize);
             let focus = GetFocus() == list;
-            let pill = rc(sc(PAD), r.top, cr.right - sc(PAD), r.bottom);
-            let bg = if !sel {
+            let pill = rc(sc(PAD), r.top + sc(1), cr.right - sc(PAD), r.bottom - sc(1));
+            let mut bg = if !sel {
                 mix(listbg(), pal().hover, th)
             } else if winrust_common::style::style().own() {
-                pal().active
+                mix(pal().active, pal().accent, if focus { 0.22 } else { 0.10 })
             } else if focus {
-                mix(listbg(), pal().accent, 0.20)
+                mix(listbg(), pal().accent, 0.22)
             } else {
-                mix(listbg(), pal().text, 0.10)
+                mix(listbg(), pal().text, 0.12)
             };
+            if flash > 0.01 {
+                bg = mix(bg, pal().accent, 0.34 * flash);
+            }
             if bg != listbg() {
-                fill(dc, pill, bg, 0);
+                fill(dc, pill, bg, sc(6));
+            }
+            if sel {
+                fill(
+                    dc,
+                    rc(pill.left, pill.top + sc(5), pill.left + sc(3).max(2), pill.bottom - sc(5)),
+                    if focus { pal().accent } else { pal().dim },
+                    sc(2),
+                );
             }
             fill(dc, rc(pill.left, r.bottom - 1, pill.right, r.bottom), pal().line, 0);
             // a folder just entered: what it holds comes in from the side it lies on
             let (dx, fade) = enter_shift(list);
+            let eff_fade = if is_cut { fade * 0.45 } else { fade };
             let r = RECT { left: r.left + dx, ..r };
             // columns from the header widths (left of the row = minus the horizontal scroll)
             let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
@@ -496,15 +515,16 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                     dc,
                     g,
                     rc(left - sc(4), r.top, left + iw + sc(4), r.bottom),
-                    if is_dir { pal().text } else { pal().dim },
+                    if is_dir && !is_cut { pal().text } else { pal().dim },
                     DT_CENTER,
-                    fade,
+                    eff_fade,
                 );
                 SelectObject(dc, of);
             } else if let Some(t) = crate::icons::of(&name, is_dir, size).filter(|_| !drives) {
                 crate::icons::draw(dc, left, (r.top + r.bottom - ih) / 2, iw, t);
             } else if icon >= 0 {
-                ImageList_Draw(himl as _, icon, dc, left, (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT);
+                let flags = ILD_TRANSPARENT | if is_cut { ILD_BLEND50 } else { 0 };
+                ImageList_Draw(himl as _, icon, dc, left, (r.top + r.bottom - ih) / 2, flags);
             }
             let (f_name, f_det) = list_fonts();
             SetBkMode(dc, TRANSPARENT as i32);
@@ -523,17 +543,17 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 dc,
                 &shown,
                 rc(left + iw + sc(14), r.top, x[1] - sc(if git.is_some() { 32 } else { 8 }), r.bottom),
-                git.map_or(pal().text, |m| m.color()),
+                if is_cut { pal().dim } else { git.map_or(pal().text, |m| m.color()) },
                 DT_LEFT,
-                fade,
+                eff_fade,
             );
             if let Some(m) = git {
                 text(dc, m.letter(), rc(x[1] - sc(28), r.top, x[1] - sc(8), r.bottom), m.color(), DT_CENTER);
             }
             SelectObject(dc, f_det as HFONT);
-            let dim = if sel { pal().text } else { pal().dim };
+            let dim = if sel && !is_cut { pal().text } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
-            faded(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT, fade);
+            faded(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT, eff_fade);
             let kind = if drives {
                 drive_text(&name, 2)
             } else if hit_of_search {
@@ -541,10 +561,17 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             } else {
                 type_text(&name, is_dir)
             };
-            faded(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS, fade);
+            faded(
+                dc,
+                &kind,
+                rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom),
+                dim,
+                DT_LEFT | DT_PATH_ELLIPSIS,
+                eff_fade,
+            );
             if drives || !is_dir {
                 let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
-                faded(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(PAD + 12), r.bottom), dim, DT_RIGHT, fade);
+                faded(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(PAD + 12), r.bottom), dim, DT_RIGHT, eff_fade);
             }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
@@ -557,6 +584,90 @@ thread_local! {
     static FADES: RefCell<Vec<(isize, f32, u64)>> = const { RefCell::new(Vec::new()) }; // rows the pointer is on or just left
     static ENTERED: Cell<(i32, u64)> = const { Cell::new((0, 0)) }; // 1: deeper (from the right), -1: back (from the left); since
     static GLYPHS: Cell<isize> = const { Cell::new(0) };
+    static CLIP_CUT: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static CLIP_FLASH: RefCell<(std::collections::HashSet<String>, u64)> = RefCell::new((std::collections::HashSet::new(), 0));
+    static CLIP_TOAST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) };
+}
+
+fn is_cut_path(key: &str) -> bool {
+    CLIP_CUT.with_borrow(|c| c.contains(key))
+}
+
+unsafe fn clip_flash_level(list: HWND, key: &str) -> f32 {
+    let now = now();
+    let (level, active) = CLIP_FLASH.with_borrow_mut(|(set, since)| {
+        if set.is_empty() {
+            return (0.0, false);
+        }
+        let elapsed = now.saturating_sub(*since) as f32;
+        if elapsed >= motion::LONG {
+            set.clear();
+            return (0.0, false);
+        }
+        let t = (elapsed / motion::LONG).clamp(0.0, 1.0);
+        let v = if set.contains(key) { 1.0 - motion::blade(t) } else { 0.0 };
+        (v, true)
+    });
+    if active {
+        motion::frame(list, 5);
+    }
+    level
+}
+
+fn clip_toast_text() -> Option<String> {
+    CLIP_TOAST.with_borrow_mut(|(msg, since)| {
+        if msg.is_empty() {
+            return None;
+        }
+        if now().saturating_sub(*since) >= 2400 {
+            msg.clear();
+            return None;
+        }
+        Some(msg.clone())
+    })
+}
+
+/// Visual feedback when items are copied or cut: pulses the rows, dims cut items like Windows Explorer, and shows a brief status toast.
+pub unsafe fn notify_clip(h: HWND, paths: &[PathBuf], cut: bool) {
+    let set: std::collections::HashSet<String> =
+        paths.iter().map(|p| p.to_string_lossy().to_ascii_lowercase()).collect();
+    if cut {
+        CLIP_CUT.replace(set.clone());
+    } else {
+        CLIP_CUT.with_borrow_mut(|c| c.clear());
+    }
+    let n = paths.len();
+    let msg = if cut {
+        if n == 1 {
+            t!("1 элемент вырезан", "1 item cut", pt: "1 item recortado", es: "1 elemento cortado").into()
+        } else {
+            tf!("Вырезано элементов: {}", "{} items cut", pt: "{} itens recortados", es: "{} elementos cortados", n)
+        }
+    } else if n == 1 {
+        t!("1 элемент скопирован", "1 item copied", pt: "1 item copiado", es: "1 elemento copiado").into()
+    } else {
+        tf!("Скопировано элементов: {}", "{} items copied", pt: "{} itens copiados", es: "{} elementos copiados", n)
+    };
+    let t0 = now();
+    CLIP_FLASH.replace((set, t0));
+    CLIP_TOAST.replace((msg, t0));
+    let list = ST.with_borrow(|st| st.list);
+    if !list.is_null() {
+        motion::frame(list, 5);
+        SetTimer(list, 7, 2500, None);
+        InvalidateRect(list, ptr::null(), 0);
+    }
+    InvalidateRect(h, ptr::null(), 0);
+}
+
+/// Clears cut visual state after a paste completes.
+pub unsafe fn clear_cut(h: HWND) {
+    CLIP_CUT.with_borrow_mut(|c| c.clear());
+    let list = ST.with_borrow(|st| st.list);
+    if !list.is_null() {
+        InvalidateRect(list, ptr::null(), 0);
+    }
+    InvalidateRect(h, ptr::null(), 0);
 }
 
 /// Eased highlight of one row; the list repaints only the rows still moving.
@@ -757,6 +868,13 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         return 0;
     } else if m == WM_TIMER && wp == 5 {
         InvalidateRect(h, ptr::null(), 0);
+        return 0;
+    } else if m == WM_TIMER && wp == 7 {
+        KillTimer(h, 7);
+        let p = GetParent(h);
+        if !p.is_null() {
+            InvalidateRect(p, ptr::null(), 0);
+        }
         return 0;
     } else if m == LVM_EDITLABELW {
         // the name is drawn further right than the list thinks: its edit box goes there too
@@ -1376,7 +1494,9 @@ pub unsafe fn paint_status(h: HWND) {
             (s, 0) => format!("{}      {}", items_text(n), selected(s)),
             (s, b) => format!("{}      {}, {}", items_text(n), selected(s), size_text(b)),
         };
-        let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
+        let toast = clip_toast_text();
+        let left = crate::jobs::status_text().or_else(|| toast.clone()).unwrap_or(left); // a copy, packing, unpacking or clip toast
+        let left_col = if toast.is_some() && crate::jobs::status_text().is_none() { pal().accent } else { pal().dim };
         let by = [
             t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"),
             t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期", es: "Fecha", de: "Datum", tr: "Tarih", tw: "日期", ko: "날짜"),
@@ -1393,7 +1513,7 @@ pub unsafe fn paint_status(h: HWND) {
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
         let mid = (strip.left + strip.right) / 2;
-        text(dc, &left, rc(strip.left + sc(PAD), strip.top, mid, strip.bottom), pal().dim, DT_LEFT);
+        text(dc, &left, rc(strip.left + sc(PAD), strip.top, mid, strip.bottom), left_col, DT_LEFT);
         if !drives {
             text(
                 dc,

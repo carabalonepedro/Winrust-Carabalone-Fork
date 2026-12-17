@@ -2969,7 +2969,39 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
             match fly::typed().filter(|q| !q.is_empty()) {
-                Some(q) => text(dc, &pill_text(&q), at, pal().text, DT_LEFT),
+                Some(q) => {
+                    let s = pill_text(&q);
+                    let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    winrust_common::text::draw_text(
+                        dc,
+                        wide(&s).as_ptr(),
+                        -1,
+                        &mut tr,
+                        DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                    );
+                    let mid = (at.top + at.bottom) / 2;
+                    if fly::sel_all() {
+                        let sr = RECT {
+                            left: at.left - sc(2),
+                            top: mid - sc(9),
+                            right: (at.left + tr.right + sc(2)).min(at.right),
+                            bottom: mid + sc(9),
+                        };
+                        fill(dc, sr, pal().accent, sc(4));
+                        text(dc, &s, at, tok().on_accent, DT_LEFT);
+                    } else {
+                        text(dc, &s, at, pal().text, DT_LEFT);
+                        if fly::caret_on() {
+                            let cx = (at.left + tr.right).min(at.right - sc(1));
+                            fill(
+                                dc,
+                                RECT { left: cx, top: mid - sc(8), right: cx + sc(1).max(1), bottom: mid + sc(8) },
+                                pal().accent,
+                                0,
+                            );
+                        }
+                    }
+                }
                 None => text(
                     dc,
                     t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색"),
@@ -5844,10 +5876,10 @@ unsafe fn tile_windows() {
     TileWindows(null_mut(), MDITILE_VERTICAL, &wa, wins.len() as u32, wins.as_ptr());
 }
 
-/// The end of what was typed (the pill is narrow), with a caret.
+/// The end of what was typed (the pill is narrow); the blinking caret is drawn separately.
 fn pill_text(q: &str) -> String {
     let skip = q.chars().count().saturating_sub(16);
-    format!("{}|", q.chars().skip(skip).collect::<String>())
+    q.chars().skip(skip).collect()
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
@@ -7273,8 +7305,8 @@ mod restore_rect_tests {
 mod pill_tests {
     #[test]
     fn the_pill_shows_the_end_of_a_long_query() {
-        assert_eq!(super::pill_text("paint"), "paint|");
-        assert_eq!(super::pill_text("abcdefghijklmnopqrstuvwxyz"), "klmnopqrstuvwxyz|");
+        assert_eq!(super::pill_text("paint"), "paint");
+        assert_eq!(super::pill_text("abcdefghijklmnopqrstuvwxyz"), "klmnopqrstuvwxyz");
     }
 }
 

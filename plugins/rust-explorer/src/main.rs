@@ -636,7 +636,29 @@ fn paste(h: HWND, dir: &PathBuf) {
     }
     if cut {
         sh::clip_clear();
+        unsafe { ui::clear_cut(h) };
     }
+}
+
+/// UTF-16 length of the part to pre-select when renaming: the whole name for folders and dotfiles,
+/// or only the stem before the last `.` for files (matching Windows File Explorer).
+fn rename_stem_end(name: &str, is_dir: bool) -> usize {
+    if !is_dir
+        && let Some(dot) = name.rfind('.')
+        && dot > 0
+    {
+        return name[..dot].encode_utf16().count();
+    }
+    name.encode_utf16().count()
+}
+
+#[test]
+fn rename_selects_stem_without_extension_for_files() {
+    assert_eq!(rename_stem_end("relatorio.pdf", false), 9);
+    assert_eq!(rename_stem_end("foto.2026.png", false), 9);
+    assert_eq!(rename_stem_end(".gitignore", false), 10);
+    assert_eq!(rename_stem_end("README", false), 6);
+    assert_eq!(rename_stem_end("v1.0.pasta", true), 10);
 }
 
 const MENU_ZIP: u32 = 0x9001;
@@ -793,7 +815,9 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
         }
         2 => match materialize(&arc, &names) {
             Ok(v) => {
-                let _ = sh::clip_set(h, &v, false);
+                if sh::clip_set(h, &v, false).is_ok() {
+                    unsafe { ui::notify_clip(h, &v, false) };
+                }
             }
             Err(e) => warn(h, &e),
         },
@@ -1050,6 +1074,8 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
         Ok(sh::MenuChoice::Custom(id @ (MENU_CUT | MENU_COPY))) => {
             if let Err(e) = sh::clip_set(h, paths, id == MENU_CUT) {
                 warn(h, &e.message());
+            } else {
+                unsafe { ui::notify_clip(h, paths, id == MENU_CUT) };
             }
         }
         Ok(sh::MenuChoice::Custom(MENU_PASTE)) => {
@@ -5391,7 +5417,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         match wp {
                             10 | 11 if !paths.is_empty() => match real_paths(&paths) {
                                 Ok(p) => {
-                                    let _ = sh::clip_set(h, &p, wp == 10 && !in_zip());
+                                    let cut = wp == 10 && !in_zip();
+                                    if sh::clip_set(h, &p, cut).is_ok() {
+                                        ui::notify_clip(h, &p, cut);
+                                    }
                                 }
                                 Err(e) => warn(h, &e),
                             },
@@ -5767,7 +5796,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 // from a zip: real files in the temp folder, and only a copy (nothing can be cut out of an archive)
                                 match real_paths(&paths) {
                                     Ok(p) => {
-                                        let _ = sh::clip_set(h, &p, vk == 0x58 && !in_zip());
+                                        let cut = vk == 0x58 && !in_zip();
+                                        if sh::clip_set(h, &p, cut).is_ok() {
+                                            ui::notify_clip(h, &p, cut);
+                                        }
                                     }
                                     Err(e) => warn(h, &e),
                                 }
@@ -5838,12 +5870,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         {
                             return 1;
                         } // a heading or the Recycle Bin cannot be renamed
+                        let target = ST.with_borrow(|st| {
+                            usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem)
+                                .ok()
+                                .and_then(|i| st.rows.get(i))
+                                .map(|r| (r.name.clone(), r.dir))
+                        });
                         let e = SendMessageW(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) as HWND;
                         if e != 0 as HWND {
                             LABEL_OLD.store(
                                 SetWindowLongPtrW(e, GWLP_WNDPROC, label_proc as *const () as isize),
                                 std::sync::atomic::Ordering::Relaxed,
                             );
+                            if let Some((name, is_dir)) = target {
+                                let end = rename_stem_end(&name, is_dir);
+                                PostMessageW(e, EM_SETSEL, 0, end as isize);
+                            }
                         }
                         if desk() {
                             desk_alpha::request_render(list);

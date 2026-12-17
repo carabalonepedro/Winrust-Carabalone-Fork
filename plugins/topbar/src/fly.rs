@@ -346,6 +346,7 @@ thread_local! {
     static VIEW: Cell<u8> = const { Cell::new(0) }; // Start with nothing typed: 0 the hub, 1 All apps
     static PIN_PAGE: Cell<usize> = const { Cell::new(0) }; // the hub's page of pinned apps (12 to a page)
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
+    static CARET_AT: Cell<u64> = const { Cell::new(0) }; // last keypress: resets the 530 ms blink cycle
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
@@ -2256,6 +2257,7 @@ pub fn close() {
         kill_ghost();
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
+        KillTimer(h, 7);
         motion::cancel(h, 2);
         motion::frame(h, 3);
     }
@@ -2335,6 +2337,14 @@ pub fn toggle_click(k: Kind) {
 /// What is typed into Start's search while it is open: the bar's search pill shows it (#228).
 pub(crate) fn typed() -> Option<String> {
     (FLY.get() == Some(Kind::Start)).then(|| QUERY.with_borrow(|q| q.clone()))
+}
+
+pub(crate) fn sel_all() -> bool {
+    FLY.get() == Some(Kind::Start) && SELALL.get()
+}
+
+pub(crate) fn caret_on() -> bool {
+    !SELALL.get() && ((unsafe { now_ms() }.saturating_sub(CARET_AT.get())) / 530).is_multiple_of(2)
 }
 
 /// Puts the just opened Start panel over the bar's search pill, its left edge at screen `x` (#228).
@@ -2527,6 +2537,10 @@ pub fn toggle(k: Kind) {
         force_fg(hw);
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal | Kind::Ntf) {
             SetTimer(hw, 1, 1000, None);
+        }
+        if k == Kind::Start {
+            CARET_AT.set(now_ms());
+            SetTimer(hw, 7, 530, None);
         }
         motion::frame(hw, 3);
     }
@@ -3992,24 +4006,6 @@ unsafe fn paint(hw: HWND, k: Kind) {
             text(dc, "\u{E721}", r(SIDE + 10, 24, SIDE + 42, 74), pal().dim, DT_CENTER);
             SelectObject(dc, fnt(15, 400, false));
             let q = QUERY.with_borrow(|q| q.clone());
-            if q.is_empty() {
-                text(
-                    dc,
-                    t!("Поиск приложений, файлов и параметров", "Search apps, files and settings", ja: "アプリ、ファイル、設定を検索", pt: "Buscar apps, arquivos e ajustes", zh: "搜索应用、文件和设置", es: "Buscar aplicaciones, archivos y ajustes", de: "Apps, Dateien und Einstellungen suchen", fr: "Rechercher applications, fichiers et réglages", tr: "Uygulama, dosya ve ayar ara", tw: "搜尋應用程式、檔案和設定"),
-                    r(SIDE + 48, 24, w - 74, 74),
-                    pal().dim,
-                    DT_LEFT,
-                );
-            } else {
-                text(
-                    dc,
-                    &q,
-                    r(SIDE + 48, 24, w - 74, 74),
-                    if SELALL.get() { pal().accent } else { pal().text },
-                    DT_LEFT,
-                );
-            }
-            // a still caret: shows where the typing goes (#235)
             let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if !q.is_empty() {
                 winrust_common::text::draw_text(
@@ -4020,9 +4016,37 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
                 );
             }
+            if q.is_empty() {
+                text(
+                    dc,
+                    t!("Поиск приложений, файлов и параметров", "Search apps, files and settings", ja: "アプリ、ファイル、設定を検索", pt: "Buscar apps, arquivos e ajustes", zh: "搜索应用、文件和设置", es: "Buscar aplicaciones, archivos y ajustes", de: "Apps, Dateien und Einstellungen suchen", fr: "Rechercher applications, fichiers et réglages", tr: "Uygulama, dosya ve ayar ara", tw: "搜尋應用程式、檔案和設定"),
+                    r(SIDE + 48, 24, w - 74, 74),
+                    pal().dim,
+                    DT_LEFT,
+                );
+            } else {
+                if SELALL.get() {
+                    let sr = RECT {
+                        left: sc(SIDE + 46),
+                        top: sc(36),
+                        right: (sc(SIDE + 50) + tr.right).min(sc(w - 72)),
+                        bottom: sc(62),
+                    };
+                    fill(dc, sr, pal().accent, sc(4));
+                }
+                text(
+                    dc,
+                    &q,
+                    r(SIDE + 48, 24, w - 74, 74),
+                    if SELALL.get() { tok().on_accent } else { pal().text },
+                    DT_LEFT,
+                );
+            }
             SelectObject(dc, f_txt);
-            let cx = (sc(SIDE + 48) + tr.right).min(sc(w - 74)) + if q.is_empty() { -sc(3) } else { sc(1) };
-            fill(dc, RECT { left: cx, top: sc(39), right: cx + sc(1).max(1), bottom: sc(59) }, pal().accent, 0);
+            if caret_on() {
+                let cx = (sc(SIDE + 48) + tr.right).min(sc(w - 74));
+                fill(dc, RECT { left: cx, top: sc(39), right: cx + sc(1).max(1), bottom: sc(59) }, pal().accent, 0);
+            }
             if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
                 g(ka, kr, pal().hover, pal().active, sc(12));
                 SelectObject(dc, f_glyph);
@@ -4450,6 +4474,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_TIMER if wp == 2 => {
             InvalidateRect(hw, null(), 0);
         }
+        WM_TIMER if wp == 7 => {
+            InvalidateRect(hw, null(), 0);
+            repaint_bar();
+        }
         WM_TIMER => {
             if matches!(k, Kind::Cal | Kind::Ntf) {
                 crate::notif::refresh();
@@ -4706,6 +4734,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         return 0;
                     }
                 } else {
+                    CARET_AT.set(now_ms());
                     pop::close();
                     let mut changed = false;
                     QUERY.with_borrow_mut(|q| {
