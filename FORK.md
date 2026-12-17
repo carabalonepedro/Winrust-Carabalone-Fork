@@ -1,4 +1,4 @@
-# WinRust: fork local modificado
+# WinRust - Carabalone Fork
 
 Base: [Lemxy/WinRust](https://github.com/Lemxy/WinRust) v0.8.3 (commit `544e8c9`), licença MIT OR Apache-2.0. Os arquivos de licença
 e os créditos originais continuam aqui. Este fork não é do autor original nem tem o apoio dele: não peça suporte lá por esta versão.
