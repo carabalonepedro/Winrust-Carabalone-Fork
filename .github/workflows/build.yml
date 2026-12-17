@@ -1,7 +1,12 @@
-# Run by hand (Actions > build > Run workflow): in a private repository every run uses the account's minutes.
 name: build
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -15,12 +20,20 @@ jobs:
             plugins/rust-search
       - name: Build all (plugins, payload, installer)
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+      - name: Build winrust-mcp
+        run: cargo build --release -p winrust-mcp
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --release --workspace
       - name: Test rust-search
-        run: cargo test
+        run: cargo test --release
         working-directory: plugins/rust-search
+      - name: Stage artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/plugin-launcher.exe dist/WinRust-fork.exe
+          Copy-Item target/release/winrust-mcp.exe dist/winrust-mcp.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: WinRust
-          path: target/release/plugin-launcher.exe
+          name: WinRust-build
+          path: dist/

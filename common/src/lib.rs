@@ -34,6 +34,7 @@ pub mod tables;
 #[cfg(feature = "text")]
 pub mod text;
 pub mod uninstall;
+pub mod updater;
 pub mod usage;
 pub mod wallpaper;
 pub mod wpn;

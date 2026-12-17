@@ -3,6 +3,14 @@ target/
 /ripgrep
 /payload/*.exe
 *.log
+.env
+.env.*
+*.pfx
+*.p12
+*.pem
+*.key
+Thumbs.db
+.DS_Store
 .claude/*
 !.claude/settings.json
 !.claude/skills/

@@ -321,25 +321,6 @@ fn bg_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
     ]
 }
 
-fn vbs_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
-    vec![
-        (
-            r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard",
-            "EnableVirtualizationBasedSecurity",
-            0,
-            t!("безопасность на основе виртуализации выключена", "virtualization-based security off", ja: "仮想化ベースのセキュリティをオフ", pt: "segurança baseada em virtualização desligada", zh: "关闭基于虚拟化的安全性", es: "seguridad basada en virtualización desactivada", de: "virtualisierungsbasierte Sicherheit aus", fr: "Sécurité basée sur la virtualisation désactivée", tr: "sanallaştırma tabanlı güvenlik kapalı", tw: "關閉虛擬化型安全性"),
-        ),
-        (
-            r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
-            "Enabled",
-            0,
-            t!("целостность памяти (HVCI) выключена", "memory integrity (HVCI) off", ja: "メモリ整合性 (HVCI) をオフ", pt: "integridade de memória (HVCI) desligada", zh: "关闭内存完整性 (HVCI)", es: "integridad de memoria (HVCI) desactivada", de: "Speicherintegrität (HVCI) aus", fr: "Intégrité de la mémoire (HVCI) désactivée", tr: "bellek bütünlüğü (HVCI) kapalı", tw: "關閉記憶體完整性（HVCI）"),
-        ),
-    ]
-}
-
-const DEF_PROCS: &[&str] = &["cargo.exe", "rustc.exe"];
-
 const HOSTS_BEGIN: &str = "# >>> WinRust DNS block >>>";
 const HOSTS_END: &str = "# <<< WinRust DNS block <<<";
 
@@ -635,61 +616,6 @@ fn has_winget() -> bool {
     run("where.exe", &["winget"]).0
 }
 
-/// Folders where a build or a game reads thousands of files: caches of cargo, rustup, npm, pip, NuGet, and game libraries.
-fn defender_paths() -> Vec<String> {
-    let mut v = vec![];
-    if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
-        for d in [".cargo", ".rustup", r".nuget\packages", r".gradle\caches", r".m2\repository"] {
-            v.push(home.join(d));
-        }
-    }
-    if let Some(la) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        v.push(la.join("npm-cache"));
-        v.push(la.join(r"pip\cache"));
-        v.push(la.join(r"Yarn\Cache"));
-        v.push(la.join(r"pnpm\store"));
-    }
-    if let Some(pf) = env::var_os("ProgramFiles").map(PathBuf::from) {
-        v.push(pf.join("Epic Games"));
-    }
-    v.extend(steam_libraries());
-    // SteamPath is stored with forward slashes and in lower case: one spelling per folder
-    let mut seen = std::collections::HashSet::new();
-    v.into_iter()
-        .filter(|p| p.is_dir())
-        .map(|p| p.display().to_string().replace('/', "\\"))
-        .filter(|p| seen.insert(p.to_lowercase()))
-        .collect()
-}
-
-fn steam_libraries() -> Vec<PathBuf> {
-    let Some(root) = reg::get_text(&reg::user_path(r"HKCU\Software\Valve\Steam"), "SteamPath") else { return vec![] };
-    let root = root.as_str();
-    let vdf = fs::read_to_string(Path::new(root).join(r"steamapps\libraryfolders.vdf")).unwrap_or_default();
-    let mut libs = vec![PathBuf::from(root)];
-    libs.extend(parse_vdf_paths(&vdf).into_iter().map(PathBuf::from));
-    libs.into_iter().map(|l| l.join(r"steamapps\common")).collect()
-}
-
-/// `"path"  "D:\\SteamLibrary"` lines of libraryfolders.vdf (backslashes are escaped there).
-fn parse_vdf_paths(vdf: &str) -> Vec<String> {
-    vdf.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('"').collect();
-            (f.len() >= 4 && f[1] == "path").then(|| f[3].replace(r"\\", r"\"))
-        })
-        .collect()
-}
-
-/// Current Defender exclusions (paths and processes), lower case. Err when Defender is not running (another antivirus).
-fn defender_exclusions() -> Result<Vec<String>, String> {
-    let (ok, out) = ps("$p=Get-MpPreference -ErrorAction Stop; $p.ExclusionPath; $p.ExclusionProcess");
-    if !ok {
-        return Err(t!("Microsoft Defender здесь не активен (другой антивирус?): исключать нечего", "Microsoft Defender is not active here (another antivirus?): nothing to exclude", ja: "ここでは Microsoft Defender が動作していません (別のウイルス対策ソフト?)。除外するものはありません", pt: "O Microsoft Defender não está ativo aqui (outro antivírus?): nada a excluir", zh: "此处 Microsoft Defender 未启用（装了其他杀毒软件？）：没有可添加的排除项", es: "Microsoft Defender no está activo aquí (¿otro antivirus?): no hay nada que excluir", de: "Microsoft Defender ist hier nicht aktiv (anderes Antivirenprogramm?): nichts auszuschließen", fr: "Microsoft Defender n’est pas actif ici (un autre antivirus ?) : rien à exclure", tr: "Microsoft Defender burada etkin değil (başka antivirüs mü var?): istisna eklenecek bir şey yok").into());
-    }
-    Ok(out.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect())
-}
-
 fn hosts_block() -> String {
     let mut s = format!("{HOSTS_BEGIN}\r\n");
     for d in BLOCK {
@@ -722,7 +648,6 @@ fn plan(g: Group) {
         Group::Updaters => (upd_services(), vec![]),
         Group::Ntfs => (vec![], ntfs_regs()),
         Group::Background => (vec![], bg_regs()),
-        Group::Vbs => (vec![], vbs_regs()),
         _ => (vec![], vec![]),
     };
     for (svc, why) in svcs {
@@ -770,20 +695,6 @@ fn plan(g: Group) {
                 "{}",
                 tf!("  задача  {0}   {1}", "  task    {0}   {1}", ja: "  タスク  {0}   {1}", pt: "  tarefa  {0}   {1}", zh: "  任务    {0}   {1}", es: "  tarea   {0}   {1}", de: "  Aufgabe    {0}   {1}", fr: "  tâche    {0}   {1}", tr: "  görev   {0}   {1}", WINGET_TASK, winget)
             );
-        }
-        Group::Defender => {
-            for p in defender_paths() {
-                println!(
-                    "{}",
-                    tf!("  исключить {0}", "  exclude {0}", ja: "  除外 {0}", pt: "  excluir {0}", zh: "  排除 {0}", es: "  excluir {0}", de: "  Ausschluss {0}", fr: "  exclusion {0}", tr: "  istisna {0}", p)
-                );
-            }
-            for p in DEF_PROCS {
-                println!(
-                    "{}",
-                    tf!("  исключить процесс {0}", "  exclude process {0}", ja: "  除外プロセス {0}", pt: "  excluir processo {0}", zh: "  排除进程 {0}", es: "  excluir proceso {0}", de: "  Ausschluss Prozess {0}", fr: "  exclusion du processus {0}", tr: "  işlem istisnası {0}", p)
-                );
-            }
         }
         Group::Dns => println!(
             "{}",
@@ -921,41 +832,6 @@ fn apply_updaters(log: &mut Log) -> Result<u32, String> {
     Ok(failed)
 }
 
-fn apply_defender(log: &mut Log) -> Result<u32, String> {
-    let have = defender_exclusions()?;
-    let paths: Vec<String> = defender_paths().into_iter().filter(|p| !have.contains(&p.to_lowercase())).collect();
-    let procs: Vec<&str> = DEF_PROCS.iter().copied().filter(|p| !have.contains(&p.to_lowercase())).collect();
-    if paths.is_empty() && procs.is_empty() {
-        println!(
-            "{}",
-            t!("пропуск новых исключений нет", "skip   nothing new to exclude", ja: "スキップ 新しく除外するものはありません", pt: "ignorar nada novo para excluir", zh: "跳过   没有新的排除项", es: "omite  nada nuevo que excluir", de: "überspr. keine neuen Ausschlüsse", fr: "ignoré   rien de nouveau à exclure", tr: "atla   yeni istisna yok")
-        );
-        return Ok(0);
-    }
-    for p in &paths {
-        log.line(&format!("mpx|path|{p}"))?;
-    }
-    for p in &procs {
-        log.line(&format!("mpx|proc|{p}"))?;
-    }
-    let list = |v: &[&str]| v.iter().map(|s| psq(s)).collect::<Vec<_>>().join(",");
-    let mut cmd = "Add-MpPreference -ErrorAction Stop".to_string();
-    if !paths.is_empty() {
-        cmd += &format!(" -ExclusionPath {}", list(&paths.iter().map(String::as_str).collect::<Vec<_>>()));
-    }
-    if !procs.is_empty() {
-        cmd += &format!(" -ExclusionProcess {}", list(&procs));
-    }
-    let ok = ps(&cmd).0;
-    for p in paths.iter().map(String::as_str).chain(procs.iter().copied()) {
-        println!(
-            "{}",
-            tf!("{0}  исключить {1}", "{0}  exclude {1}", ja: "{0}  除外 {1}", pt: "{0}  excluir {1}", zh: "{0}  排除 {1}", es: "{0}  excluir {1}", de: "{0}  Ausschluss {1}", fr: "{0}  exclusion {1}", tr: "{0}  istisna {1}", done(ok), p)
-        );
-    }
-    Ok(!ok as u32)
-}
-
 fn apply_dns(log: &mut Log) -> Result<u32, String> {
     let path = hosts_path();
     let text = fs::read_to_string(&path).unwrap_or_default();
@@ -988,11 +864,12 @@ fn apply(g: Group) -> Result<(), String> {
     let failed = match g {
         Group::Base => apply_services(&services(), &mut log)? + apply_regs(&regs(), &mut log)?,
         Group::Updaters => apply_updaters(&mut log)?,
-        Group::Defender => apply_defender(&mut log)?,
         Group::Ntfs => apply_regs(&ntfs_regs(), &mut log)?,
         Group::Dns => apply_dns(&mut log)?,
         Group::Background => apply_regs(&bg_regs(), &mut log)?,
-        Group::Vbs => apply_regs(&vbs_regs(), &mut log)?,
+        Group::Defender | Group::Vbs => {
+            return Err(t!("в этой сборке доступны только --undo и --status", "only --undo and --status are available in this build", pt: "nesta versão só --undo e --status estão disponíveis").into());
+        }
     };
     drop(log);
     // nothing was changed (all skipped): no undo file, so the group does not show as applied
@@ -1370,7 +1247,7 @@ mod tests {
     #[test]
     fn every_registry_item_is_hkcu_or_hklm_and_unique() {
         let mut seen = std::collections::HashSet::new();
-        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(vbs_regs()) {
+        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()) {
             assert!(k.starts_with("HKLM\\") || k.starts_with("HKCU\\"), "{k}");
             assert!(seen.insert((k, v)), "duplicate {k} {v}");
         }
@@ -1383,12 +1260,6 @@ mod tests {
             parse_task_names(csv),
             vec![r"\Adobe Acrobat Update Task", r"\Mozilla\Firefox Background Update 308046B0AF4A39CB"]
         );
-    }
-
-    #[test]
-    fn steam_library_paths() {
-        let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n}";
-        assert_eq!(parse_vdf_paths(vdf), vec![r"C:\Program Files (x86)\Steam", r"D:\SteamLibrary"]);
     }
 
     #[test]

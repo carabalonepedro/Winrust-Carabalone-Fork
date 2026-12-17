@@ -1,0 +1,405 @@
+//! On-demand updater against GitHub Releases (never runs in the background as SYSTEM).
+//! Checks `releases/latest` over HTTPS via Windows' `System32\curl.exe`, compares the release asset's
+//! SHA-256 digest with the installed `C:\Program Files\WinRust\WinRust.exe`, and when the user asks,
+//! downloads the new installer, verifies its SHA-256 before executing, and launches it with `update all`
+//! (via UAC) so every installed component—including optional ones—is updated together.
+use crate::t;
+use std::{
+    fs::{self, File},
+    io::Read,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub const RELEASE_API: &str = "https://api.github.com/repos/carabalonepedro/Winrust-Carabalone-Fork/releases/latest";
+pub const DOWNLOAD_PREFIX: &str = "https://github.com/carabalonepedro/Winrust-Carabalone-Fork/releases/download/";
+pub const ASSET_NAME: &str = "WinRust-fork.exe";
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckResult {
+    UpToDate { tag: String },
+    Available(Release),
+}
+
+pub fn installed_exe() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
+        .join(r"WinRust\WinRust.exe")
+}
+
+pub fn installed_sha256() -> Option<String> {
+    sha256_file(&installed_exe()).ok()
+}
+
+fn curl_exe() -> PathBuf {
+    PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\curl.exe")
+}
+
+/// Pure-Rust SHA-256 (FIPS 180-4) so `winrust-common` stays dependency-free.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (s, v) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: [u8; 64] = data[..64].try_into().unwrap();
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bits = self.total_len * 8;
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            let pad = 64 - self.buf_len;
+            self.update(&vec![0u8; pad]);
+        }
+        let pad = 56 - self.buf_len;
+        if pad > 0 {
+            self.update(&vec![0u8; pad]);
+        }
+        self.update(&bits.to_be_bytes());
+        self.state.iter().map(|w| format!("{w:08x}")).collect()
+    }
+}
+
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finish_hex()
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish_hex())
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extracts a JSON string value for `"key"` starting at or after `from` (handles `\"` and `\\`).
+fn json_str_after(json: &str, from: usize, key: &str) -> Option<(String, usize)> {
+    let pat = format!("\"{key}\"");
+    let mut pos = from;
+    while let Some(rel) = json[pos..].find(&pat) {
+        let after_key = pos + rel + pat.len();
+        let rest = json[after_key..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            pos = after_key;
+            continue;
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('"') {
+            pos = after_key;
+            continue;
+        }
+        let start = json.len() - rest.len() + 1;
+        let bytes = json.as_bytes();
+        let mut out = String::new();
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    match bytes[i + 1] {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        other => out.push(other as char),
+                    }
+                    i += 2;
+                }
+                b'"' => return Some((out, i + 1)),
+                _ => {
+                    let ch = json[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Parses GitHub's `/releases/latest` JSON for `WinRust-fork.exe`, its HTTPS download URL and its SHA-256 digest.
+pub fn parse_release(json: &str) -> Option<Release> {
+    let (tag, _) = json_str_after(json, 0, "tag_name")?;
+    let tag = tag.trim().to_string();
+    if tag.is_empty() {
+        return None;
+    }
+    let assets_at = json.find("\"assets\"")?;
+    let mut pos = assets_at;
+    while let Some((name, after_name)) = json_str_after(json, pos, "name") {
+        pos = after_name;
+        if !name.eq_ignore_ascii_case(ASSET_NAME) {
+            continue;
+        }
+        let next_asset = json[after_name..].find("\"browser_download_url\"")?;
+        let slice_end = (after_name + next_asset + 512).min(json.len());
+        let (url, after_url) = json_str_after(json, after_name, "browser_download_url")?;
+        if !url.starts_with(DOWNLOAD_PREFIX) {
+            return None;
+        }
+        let digest = json_str_after(json, after_name, "digest")
+            .filter(|(_, end)| *end <= after_url.max(slice_end))
+            .and_then(|(d, _)| d.strip_prefix("sha256:").map(|h| h.trim().to_ascii_lowercase()))
+            .filter(|h| is_sha256_hex(h));
+        let sha256 = digest.or_else(|| {
+            let (body, _) = json_str_after(json, 0, "body")?;
+            body.split(|c: char| !c.is_ascii_hexdigit()).find(|tok| is_sha256_hex(tok)).map(|h| h.to_ascii_lowercase())
+        })?;
+        return Some(Release { tag, url, sha256 });
+    }
+    None
+}
+
+/// Queries GitHub Releases for the latest version and compares its SHA-256 with the installed `WinRust.exe`.
+pub fn check() -> Result<CheckResult, String> {
+    let o = Command::new(curl_exe())
+        .args([
+            "-fsSL",
+            "--max-time",
+            "15",
+            "--proto",
+            "=https",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: WinRust-Carabalone-Fork",
+            RELEASE_API,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            t!("Не удалось проверить обновления на GitHub", "Could not check GitHub for updates", pt: "Não foi possível verificar atualizações no GitHub").into()
+        } else {
+            err
+        });
+    }
+    let body = String::from_utf8_lossy(&o.stdout);
+    let release = parse_release(&body).ok_or_else(|| {
+        t!("В последнем релизе не найден WinRust-fork.exe с SHA-256", "Latest release has no WinRust-fork.exe with SHA-256", pt: "A última release não tem WinRust-fork.exe com SHA-256").to_string()
+    })?;
+    if installed_sha256().is_some_and(|local| local.eq_ignore_ascii_case(&release.sha256)) {
+        Ok(CheckResult::UpToDate { tag: release.tag })
+    } else {
+        Ok(CheckResult::Available(release))
+    }
+}
+
+fn safe_tag(tag: &str) -> String {
+    let s: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
+    if s.is_empty() { "latest".into() } else { s }
+}
+
+/// Downloads `release`, verifies its SHA-256 against `release.sha256`, and launches it elevated (`update all` when
+/// WinRust is already installed, so every installed component—including optional ones—is updated together).
+pub fn download_and_launch(release: &Release) -> Result<PathBuf, String> {
+    if !release.url.starts_with(DOWNLOAD_PREFIX) || !is_sha256_hex(&release.sha256) {
+        return Err(t!("Недопустимый адрес или хэш обновления", "Invalid update URL or hash", pt: "Endereço ou hash de atualização inválido").into());
+    }
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?).join(r"WinRust\updates");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(format!("WinRust-fork-{}.exe", safe_tag(&release.tag)));
+    let part = dir.join(format!("WinRust-fork-{}.exe.part", safe_tag(&release.tag)));
+    let _ = fs::remove_file(&part);
+
+    let o = Command::new(curl_exe())
+        .args([
+            "-fsSL",
+            "--max-time",
+            "300",
+            "--proto",
+            "=https",
+            "-H",
+            "User-Agent: WinRust-Carabalone-Fork",
+            "-o",
+            &part.to_string_lossy(),
+            &release.url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        let _ = fs::remove_file(&part);
+        return Err(t!("Не удалось скачать обновление", "Could not download the update", pt: "Não foi possível baixar a atualização").into());
+    }
+    let got = sha256_file(&part).inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })?;
+    if !got.eq_ignore_ascii_case(&release.sha256) {
+        let _ = fs::remove_file(&part);
+        return Err(t!("Контрольная сумма SHA-256 не совпала; файл удалён", "SHA-256 mismatch; downloaded file removed", pt: "SHA-256 não confere; arquivo baixado foi removido").into());
+    }
+    let _ = fs::remove_file(&dest);
+    fs::rename(&part, &dest).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        e.to_string()
+    })?;
+
+    let args = if installed_exe().is_file() { "update all" } else { "" };
+    launch_elevated(&dest, args)?;
+    Ok(dest)
+}
+
+fn launch_elevated(exe: &Path, args: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let params = wide(args);
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            if args.is_empty() { std::ptr::null() } else { params.as_ptr() },
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if r <= 32 {
+        return Err(t!("Запуск установщика отменён или не удался", "Installer launch was cancelled or failed", pt: "A execução do instalador foi cancelada ou falhou").into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(sha256_bytes(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_bytes(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn parses_github_release_and_rejects_foreign_urls() {
+        let json = r#"{
+            "tag_name": "v0.8.3-fork.19",
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "browser_download_url": "https://github.com/carabalonepedro/Winrust-Carabalone-Fork/releases/download/v0.8.3-fork.19/SHA256SUMS.txt"
+                },
+                {
+                    "name": "WinRust-fork.exe",
+                    "digest": "sha256:43603B981CF8BA8E6056C6696C028122103FCBF18485F46229E4B463DDCF821A",
+                    "browser_download_url": "https://github.com/carabalonepedro/Winrust-Carabalone-Fork/releases/download/v0.8.3-fork.19/WinRust-fork.exe"
+                }
+            ]
+        }"#;
+        let r = parse_release(json).unwrap();
+        assert_eq!(r.tag, "v0.8.3-fork.19");
+        assert_eq!(r.sha256, "43603b981cf8ba8e6056c6696c028122103fcbf18485f46229e4b463ddcf821a");
+        assert!(r.url.starts_with(DOWNLOAD_PREFIX));
+
+        let evil = json.replace(DOWNLOAD_PREFIX, "https://evil.example.com/");
+        assert!(parse_release(&evil).is_none());
+    }
+}

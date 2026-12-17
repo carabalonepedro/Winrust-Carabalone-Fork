@@ -1,6 +1,6 @@
 # WinRust Carabalone Fork
 
-Fork privado do Lemxy/WinRust: programas Win32 em Rust que substituem partes do Windows.
+Fork open source do Lemxy/WinRust: programas Win32 em Rust que substituem partes do Windows.
 O que mudou: `FORK.md`. O que falta: `PENDENTES.md`.
 
 ## Comandos
@@ -40,7 +40,7 @@ O que mudou: `FORK.md`. O que falta: `PENDENTES.md`.
 ## Regras
 
 - Nunca enviar nada ao `upstream` (Lemxy).
-- Commit, push e release só com aprovação, e só com o repositório privado.
+- Commit, push e release só com aprovação.
 - Testes não abrem janelas na tela nem mudam configurações reais.
 
 ## Publicar uma versão
@@ -51,7 +51,7 @@ Siga `.claude/skills/publicar/SKILL.md`, só com aprovação do usuário.
 
 ### Issue tracker
 
-Issues live in the private GitHub repo `carabalonepedro/Winrust-Carabalone-Fork`, never in the upstream one. See `docs/agents/issue-tracker.md`.
+Issues live in the GitHub repo `carabalonepedro/Winrust-Carabalone-Fork`, never in the upstream one. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

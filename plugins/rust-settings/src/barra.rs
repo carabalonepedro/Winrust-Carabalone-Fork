@@ -127,14 +127,122 @@ pub fn groups(want: &[(u8, usize)], say: bool) -> Vec<Row> {
     }
 }
 
-/// The bar's page: its picture, what it measures, where it is, what it shows, how windows behave, the island, the defaults.
+use std::sync::Mutex;
+use winrust_common::updater::{self, CheckResult, Release};
+
+#[derive(Clone, Default)]
+struct UpdateState {
+    busy: Option<String>,
+    found: Option<Release>,
+    note: String,
+}
+
+static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState { busy: None, found: None, note: String::new() });
+
+fn with_update(f: impl FnOnce(&mut UpdateState)) {
+    if let Ok(mut s) = UPDATE.lock() {
+        f(&mut s);
+    }
+}
+
+pub fn check_update(done: impl FnOnce() + Send + 'static) {
+    let mut busy = true;
+    with_update(|s| {
+        busy = s.busy.is_some();
+        if !busy {
+            s.busy = Some(
+                t!("Проверка обновлений…", "Checking for updates…", pt: "Verificando atualizações…", es: "Buscando actualizaciones…").into(),
+            );
+        }
+    });
+    if busy {
+        return;
+    }
+    std::thread::spawn(move || {
+        match updater::check() {
+            Ok(CheckResult::UpToDate { tag }) => with_update(|s| {
+                s.busy = None;
+                s.found = None;
+                s.note = tf!("Установлена последняя версия ({})", "Up to date ({})", pt: "Atualizado ({})", es: "Actualizado ({})", tag);
+            }),
+            Ok(CheckResult::Available(rel)) => with_update(|s| {
+                s.busy = None;
+                s.note = tf!("Доступна версия {}", "Update available: {}", pt: "Nova versão disponível: {}", es: "Nueva versión disponible: {}", rel.tag);
+                s.found = Some(rel);
+            }),
+            Err(e) => with_update(|s| {
+                s.busy = None;
+                s.note = e;
+            }),
+        }
+        done();
+    });
+}
+
+pub fn install_update(done: impl FnOnce() + Send + 'static) {
+    let mut target = None;
+    with_update(|s| {
+        if s.busy.is_none()
+            && let Some(rel) = s.found.clone()
+        {
+            s.busy = Some(tf!("Загрузка {}…", "Downloading {}…", pt: "Baixando {}…", es: "Descargando {}…", rel.tag));
+            target = Some(rel);
+        }
+    });
+    let Some(rel) = target else { return };
+    std::thread::spawn(move || {
+        let note = match updater::download_and_launch(&rel) {
+            Ok(_) => {
+                tf!("Установщик {} запущен (SHA-256 проверен)", "Installer {} launched (SHA-256 verified)", pt: "Instalador {} iniciado (SHA-256 verificado)", es: "Instalador {} iniciado (SHA-256 verificado)", rel.tag)
+            }
+            Err(e) => e,
+        };
+        with_update(|s| {
+            s.busy = None;
+            s.note = note;
+        });
+        done();
+    });
+}
+
+fn update_rows() -> Vec<Row> {
+    let st = UPDATE.lock().map(|s| s.clone()).unwrap_or_default();
+    let status = st.busy.unwrap_or_else(|| {
+        if st.note.is_empty() {
+            t!("GitHub Releases (SHA-256)", "GitHub Releases (SHA-256)", pt: "GitHub Releases (SHA-256)").into()
+        } else {
+            st.note
+        }
+    });
+    let mut out = vec![
+        Row::Header(
+            t!("Обновление WinRust", "WinRust updates", pt: "Atualização do WinRust", es: "Actualización de WinRust")
+                .into(),
+        ),
+        Row::Item(
+            t!("Проверить обновления", "Check for updates", pt: "Verificar atualizações", es: "Buscar actualizaciones")
+                .into(),
+            status,
+            Cmd::WinRustCheck,
+        ),
+    ];
+    if let Some(rel) = st.found {
+        out.push(Row::Item(
+            tf!("Скачать и установить {}", "Download and install {}", pt: "Baixar e instalar {}", es: "Descargar e instalar {}", rel.tag),
+            t!("Обновляет все установленные компоненты", "Updates all installed components", pt: "Atualiza todos os componentes instalados", es: "Actualiza todos los componentes instalados").into(),
+            Cmd::WinRustUpdate,
+        ));
+    }
+    out
+}
+
+/// The bar's page: its picture, what it measures, where it is, what it shows, how windows behave, the island, the defaults, and WinRust updates.
 pub fn rows() -> Vec<Row> {
     let list =
         groups(&[(3, 2), (2, usize::MAX), (3, 0), (3, 1), (4, 0), (4, 1), (5, usize::MAX), (7, usize::MAX)], true);
-    if list.len() < 2 {
-        return list;
-    }
-    (0..3).map(Row::BarPic).chain(list).collect()
+    let mut out: Vec<Row> = if list.len() < 2 { list } else { (0..3).map(Row::BarPic).chain(list).collect() };
+    out.extend(update_rows());
+    out
 }
 
 fn find(a: &App, sec: u8, row: u16) -> Option<&BarRow> {

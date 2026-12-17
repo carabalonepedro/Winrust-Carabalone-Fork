@@ -1,0 +1,109 @@
+name: release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.8.3-fork.19)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            plugins/rust-search
+
+      - name: Build all (plugins, payload, installer)
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+
+      - name: Build winrust-mcp
+        run: cargo build --release -p winrust-mcp
+
+      - name: Test workspace
+        run: cargo test --release --workspace
+
+      - name: Test rust-search
+        run: cargo test --release
+        working-directory: plugins/rust-search
+
+      - name: Stage unsigned release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-unsigned, release-final | Out-Null
+          Copy-Item target/release/plugin-launcher.exe release-unsigned/WinRust-fork.exe
+          Copy-Item target/release/winrust-mcp.exe release-unsigned/winrust-mcp.exe
+          Compress-Archive -Path release-unsigned/WinRust-fork.exe, release-unsigned/winrust-mcp.exe -DestinationPath release-unsigned/WinRust-unsigned.zip -Force
+
+      # SignPath Foundation code signing (activates automatically once SIGNPATH_API_TOKEN and SIGNPATH_ORGANIZATION_ID secrets are added)
+      - name: Submit to SignPath Foundation
+        id: signpath
+        if: ${{ env.SIGNPATH_ORG != '' && env.SIGNPATH_TOKEN != '' }}
+        env:
+          SIGNPATH_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: winrust-carabalone-fork
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: zip-binaries
+          github-artifact-id: ''
+          input-artifact-path: release-unsigned/WinRust-unsigned.zip
+          wait-for-completion: true
+          output-artifact-path: release-final/WinRust-signed.zip
+
+      - name: Prepare final release files
+        shell: pwsh
+        run: |
+          if (Test-Path release-final/WinRust-signed.zip) {
+            Expand-Archive -Path release-final/WinRust-signed.zip -DestinationPath release-final -Force
+            Remove-Item release-final/WinRust-signed.zip
+          } else {
+            Copy-Item release-unsigned/WinRust-fork.exe release-final/WinRust-fork.exe
+            Copy-Item release-unsigned/winrust-mcp.exe release-final/winrust-mcp.exe
+          }
+          $hashes = Get-ChildItem release-final/*.exe | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+            "$h *$($_.Name)"
+          }
+          $hashes | Set-Content -Encoding ascii release-final/SHA256SUMS.txt
+          Get-Content release-final/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinRust-release
+          path: release-final/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          $sha = (Get-FileHash -Algorithm SHA256 release-final/WinRust-fork.exe).Hash.ToLowerInvariant()
+          $signed = if ("${{ steps.signpath.outcome }}" -eq "success") { "Assinado via SignPath Foundation." } else { "Build automático via GitHub Actions (aguardando ativação da assinatura SignPath Foundation)." }
+          $notes = @"
+          $signed
+
+          SHA-256 de ``WinRust-fork.exe``: ``$sha``
+          "@
+          gh release create "$env:TAG" `
+            release-final/WinRust-fork.exe `
+            release-final/winrust-mcp.exe `
+            release-final/SHA256SUMS.txt `
+            --title "WinRust Carabalone Fork $env:TAG" `
+            --notes "$notes" `
+            --latest

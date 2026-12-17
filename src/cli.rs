@@ -173,6 +173,22 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             }
             return if failed { 1 } else { 0 };
         }
+        ["check-update"] => match winrust_common::updater::check() {
+            Ok(winrust_common::updater::CheckResult::UpToDate { tag }) => {
+                say(&tf!("Установлена последняя версия ({})", "Up to date ({})", pt: "Atualizado ({})", tag));
+                return 0;
+            }
+            Ok(winrust_common::updater::CheckResult::Available(rel)) => {
+                say(
+                    &tf!("Доступна версия {} (SHA-256: {})", "Update available: {} (SHA-256: {})", pt: "Nova versão disponível: {} (SHA-256: {})", rel.tag, rel.sha256),
+                );
+                return 0;
+            }
+            Err(e) => {
+                say(&e);
+                return 1;
+            }
+        },
         // every installed plugin in table order (one UAC prompt for all); one that fails does not stop the rest
         ["update", "all"] => {
             let mut failed = false;

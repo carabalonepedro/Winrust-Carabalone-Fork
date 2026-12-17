@@ -96,9 +96,9 @@ fn register() -> Result<(), String> {
     let exe = self_exe().display().to_string();
     let uninstall = format!("\"{exe}\" rollback --yes");
     let vals = [
-        ("DisplayName", "REG_SZ", "WinRust (local fork)"),
+        ("DisplayName", "REG_SZ", "WinRust (Carabalone Fork)"),
         ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")),
-        ("Publisher", "REG_SZ", "Lemxy (modified local build)"),
+        ("Publisher", "REG_SZ", "Lemxy / Pedro Carabalone (modified fork)"),
         ("DisplayIcon", "REG_SZ", &exe),
         ("UninstallString", "REG_SZ", &uninstall),
         ("NoModify", "REG_DWORD", "1"),

@@ -178,6 +178,8 @@ enum Cmd {
     Install,
     InstallPicked,
     PickUpdate(String),
+    WinRustCheck,
+    WinRustUpdate,
     Wallpaper,
     Goto(usize, String), // a search result: the page and the row's name
 }
@@ -2168,6 +2170,14 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     }
                     Cmd::Check => {
                         wu::check(ping);
+                        ping();
+                    }
+                    Cmd::WinRustCheck => {
+                        barra::check_update(ping);
+                        ping();
+                    }
+                    Cmd::WinRustUpdate => {
+                        barra::install_update(ping);
                         ping();
                     }
                     Cmd::AppsSort => {
