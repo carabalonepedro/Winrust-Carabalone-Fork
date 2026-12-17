@@ -464,6 +464,7 @@ thread_local! {
     static TICK: Cell<u32> = const { Cell::new(0) };
     static EP: RefCell<Option<IAudioEndpointVolume>> = const { RefCell::new(None) };
     static TB_MSG: Cell<u32> = const { Cell::new(0) }; // "TaskbarCreated"
+    static BADGE_MSG: Cell<u32> = const { Cell::new(0) }; // "WinRustBadgeChanged"
     static SH_MSG: Cell<u32> = const { Cell::new(0) }; // "SHELLHOOK": window events for the shell (we are the shell hook window without explorer)
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) }; // explorer's taskbar we registered with
     static FLASH: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows asking for attention (FlashWindowEx) until activated (#129)
@@ -2643,9 +2644,36 @@ unsafe fn pkg_family(w: HWND) -> String {
     f
 }
 
-/// The badge an app put on its button (WhatsApp's unread count), found by its windows' AppUserModelID and package and
-/// by its pin's.
+/// Direct badge set by a desktop/Tauri app via `SetPropW(hwnd, "WinRustBadge", count)`:
+/// 0 = cleared, 1..=u32::MAX-1 = count, usize::MAX = dot glyph.
+unsafe fn win_prop_badge(w: HWND) -> Option<badges::Badge> {
+    static PROP: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let name = PROP.get_or_init(|| wide("WinRustBadge"));
+    match GetPropW(w, name.as_ptr()) as usize {
+        0 => None,
+        usize::MAX => Some(badges::Badge::Glyph),
+        n => Some(badges::Badge::Count(n.min(u32::MAX as usize) as u32)),
+    }
+}
+
+/// The badge an app put on its button (WhatsApp's unread count), found by its windows' `WinRustBadge` property or
+/// by its AppUserModelID / package in Windows' notification database.
 unsafe fn badge_of(b: &Btn) -> Option<badges::Badge> {
+    let mut sum = 0u32;
+    let mut glyph = false;
+    for &w in &b.wins {
+        match win_prop_badge(w) {
+            Some(badges::Badge::Count(n)) => sum = sum.saturating_add(n),
+            Some(badges::Badge::Glyph) => glyph = true,
+            None => {}
+        }
+    }
+    if sum > 0 {
+        return Some(badges::Badge::Count(sum));
+    }
+    if glyph {
+        return Some(badges::Badge::Glyph);
+    }
     let mut ids: Vec<String> = b.wins.iter().flat_map(|&w| [win_meta(w).0, pkg_family(w)]).collect();
     if let Some(p) = b.pin {
         PINS.with_borrow(|pins| ids.extend(pins.get(p).map(|p| p.aumid.clone())));
@@ -6070,6 +6098,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         second::invalidate();
         return 0;
     }
+    if msg != 0 && msg == BADGE_MSG.get() {
+        InvalidateRect(hwnd, null(), 0);
+        second::invalidate();
+        return 0;
+    }
     if msg != 0 && msg == TB_MSG.get() {
         // also our own announce(): act only when explorer's taskbar is a new window (explorer restarted / came back)
         let t = tray()[0];
@@ -6523,6 +6556,7 @@ fn main() {
         gin.GdiplusVersion = 1;
         GdiplusStartup(&mut gtok, &gin, null_mut()); // anti-aliased shapes; fill() falls back to GDI if this failed
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+        BADGE_MSG.set(RegisterWindowMessageW(wide("WinRustBadgeChanged").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
         SetProcessDPIAware();
         let dc = GetDC(null_mut());
@@ -6595,6 +6629,7 @@ fn main() {
         ChangeWindowMessageFilterEx(HOST.get(), SH_MSG.get(), MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, TB_MSG.get(), MSGFLT_ALLOW, null_mut()); // explorer restarted (it runs unelevated)
+        ChangeWindowMessageFilterEx(hwnd, BADGE_MSG.get(), MSGFLT_ALLOW, null_mut()); // desktop/Tauri apps reporting badge changes
         // files dragged from a normal-rights app onto the (elevated) bar: Start button = add to Start, elsewhere = pin
         DragAcceptFiles(hwnd, 1);
         for m in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */, WM_COPYDATA] {
