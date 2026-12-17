@@ -179,7 +179,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("winrust-mcp-{n}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("work")).unwrap();
-        Dir(d)
+        Dir(os::canonical(&d).unwrap_or(d))
     }
     /// A policy whose root skips the checks of `new` (%TEMP% is under AppData, /tmp is a system folder).
     fn policy(d: &Dir) -> Policy {
