@@ -2209,18 +2209,19 @@ pub fn context_menu(x: i32) {
         MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理", es: "Limpiador de disco", de: "Datenträgerbereinigung", fr: "Nettoyage de disque", tr: "Disk Temizleyici", tw: "磁碟清理工具")),
         MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件", es: "Quitar hardware de forma segura", de: "Hardware sicher entfernen", fr: "Retirer le périphérique en toute sécurité", tr: "Donanımı güvenle kaldır", tw: "安全地移除硬體")),
         MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", es: "Configuración de la barra", de: "Leisteneinstellungen", fr: "Paramètres de la barre", tr: "Çubuk ayarları", tw: "工作列設定", ko: "작업 표시줄 설정")),
+        MItem::new(t!("Обновления WinRust", "WinRust updates", pt: "Atualizações do WinRust", es: "Actualizaciones de WinRust")),
         MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "关闭任务栏", es: "Cerrar la barra", de: "Leiste schließen", fr: "Fermer la barre", tr: "Çubuğu kapat", tw: "關閉工作列")).danger().sep(),
     ];
     // one click steps the bar through 100 / 85 / 70 / 55 / 40 %, no need to open the settings
     let op = i18n::style::bar_opacity();
-    items.insert(6, MItem::new(tf!("Прозрачность панели: {} % (сменить)", "Bar opacity: {} % (next)", ja: "バーの不透明度: {} % (次へ)", pt: "Opacidade da barra: {} % (próxima)", zh: "任务栏不透明度：{} %（切换）", op)));
+    items.insert(7, MItem::new(tf!("Прозрачность панели: {} % (сменить)", "Bar opacity: {} % (next)", ja: "バーの不透明度: {} % (次へ)", pt: "Opacidade da barra: {} % (próxima)", zh: "任务栏不透明度：{} %（切换）", op)));
     if pu {
-        items.insert(7, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）", es: "Quitar la basura de Windows (irreversible)", de: "Windows-Ballast entfernen (nicht umkehrbar)", fr: "Supprimer les éléments superflus de Windows (irréversible)", tr: "Windows kalıntılarını sil (geri alınamaz)", tw: "清除 Windows 垃圾檔案（無法復原）")).danger());
+        items.insert(8, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）", es: "Quitar la basura de Windows (irreversible)", de: "Windows-Ballast entfernen (nicht umkehrbar)", fr: "Supprimer les éléments superflus de Windows (irréversible)", tr: "Windows kalıntılarını sil (geri alınamaz)", tw: "清除 Windows 垃圾檔案（無法復原）")).danger());
     }
     menu(x, None, items, move |i| unsafe {
-        let i = if pu && i == 7 { 99 } else { i };
+        let i = if pu && i == 8 { 99 } else { i };
         match i {
-            6 => {
+            7 => {
                 let steps = [100u8, 85, 70, 55, 40];
                 let next = steps.iter().position(|&v| v == op).map_or(0, |k| (k + 1) % steps.len());
                 i18n::style::set_bar_opacity(steps[next]);
@@ -2234,6 +2235,7 @@ pub fn context_menu(x: i32) {
             // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
             4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
             5 => crate::bar_settings(),
+            6 => winrust_common::settings::open("ms-settings:about"),
             _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
         }
     });

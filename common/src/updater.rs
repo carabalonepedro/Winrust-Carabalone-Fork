@@ -16,6 +16,14 @@ pub const RELEASE_API: &str = "https://api.github.com/repos/carabalonepedro/Winr
 pub const DOWNLOAD_PREFIX: &str = "https://github.com/carabalonepedro/Winrust-Carabalone-Fork/releases/download/";
 pub const ASSET_NAME: &str = "WinRust-fork.exe";
 
+/// Fork version embedded at build time (set by CI from the release tag via `WINRUST_FORK_VERSION`).
+pub fn fork_version() -> &'static str {
+    match option_env!("WINRUST_FORK_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => "v0.8.3-fork.20",
+    }
+}
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

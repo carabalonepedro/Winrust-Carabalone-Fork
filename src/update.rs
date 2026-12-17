@@ -94,10 +94,12 @@ fn register() -> Result<(), String> {
         put(&me, &self_exe())?;
     }
     let exe = self_exe().display().to_string();
+    let ver = winrust_common::updater::fork_version();
+    let _ = fs::write(home().join("version.txt"), ver);
     let uninstall = format!("\"{exe}\" rollback --yes");
     let vals = [
         ("DisplayName", "REG_SZ", "WinRust (Carabalone Fork)"),
-        ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")),
+        ("DisplayVersion", "REG_SZ", ver),
         ("Publisher", "REG_SZ", "Lemxy / Pedro Carabalone (modified fork)"),
         ("DisplayIcon", "REG_SZ", &exe),
         ("UninstallString", "REG_SZ", &uninstall),

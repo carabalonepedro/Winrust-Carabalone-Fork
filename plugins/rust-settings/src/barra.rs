@@ -205,7 +205,7 @@ pub fn install_update(done: impl FnOnce() + Send + 'static) {
     });
 }
 
-fn update_rows() -> Vec<Row> {
+pub fn update_rows() -> Vec<Row> {
     let st = UPDATE.lock().map(|s| s.clone()).unwrap_or_default();
     let status = st.busy.unwrap_or_else(|| {
         if st.note.is_empty() {
@@ -214,18 +214,12 @@ fn update_rows() -> Vec<Row> {
             st.note
         }
     });
-    let mut out = vec![
-        Row::Header(
-            t!("Обновление WinRust", "WinRust updates", pt: "Atualização do WinRust", es: "Actualización de WinRust")
-                .into(),
-        ),
-        Row::Item(
-            t!("Проверить обновления", "Check for updates", pt: "Verificar atualizações", es: "Buscar actualizaciones")
-                .into(),
-            status,
-            Cmd::WinRustCheck,
-        ),
-    ];
+    let mut out = vec![Row::Item(
+        t!("Проверить обновления", "Check for updates", pt: "Verificar atualizações", es: "Buscar actualizaciones")
+            .into(),
+        status,
+        Cmd::WinRustCheck,
+    )];
     if let Some(rel) = st.found {
         out.push(Row::Item(
             tf!("Скачать и установить {}", "Download and install {}", pt: "Baixar e instalar {}", es: "Descargar e instalar {}", rel.tag),
@@ -236,13 +230,14 @@ fn update_rows() -> Vec<Row> {
     out
 }
 
-/// The bar's page: its picture, what it measures, where it is, what it shows, how windows behave, the island, the defaults, and WinRust updates.
+/// The bar's page: its picture, what it measures, where it is, what it shows, how windows behave, the island, the defaults.
 pub fn rows() -> Vec<Row> {
     let list =
         groups(&[(3, 2), (2, usize::MAX), (3, 0), (3, 1), (4, 0), (4, 1), (5, usize::MAX), (7, usize::MAX)], true);
-    let mut out: Vec<Row> = if list.len() < 2 { list } else { (0..3).map(Row::BarPic).chain(list).collect() };
-    out.extend(update_rows());
-    out
+    if list.len() < 2 {
+        return list;
+    }
+    (0..3).map(Row::BarPic).chain(list).collect()
 }
 
 fn find(a: &App, sec: u8, row: u16) -> Option<&BarRow> {

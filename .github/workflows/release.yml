@@ -26,6 +26,8 @@ jobs:
             plugins/rust-search
 
       - name: Build all (plugins, payload, installer)
+        env:
+          WINRUST_FORK_VERSION: ${{ inputs.tag || github.ref_name }}
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 
       - name: Build winrust-mcp

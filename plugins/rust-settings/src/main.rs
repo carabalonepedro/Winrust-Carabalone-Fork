@@ -598,6 +598,7 @@ const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
 const MENU_PAGE: usize = 8;
 const PERSONAL_PAGE: usize = 7;
+const ABOUT_PAGE: usize = 9;
 const NOTIFY_PAGE: usize = 10;
 const BAR_PAGE: usize = 11;
 const SEARCH_PAGE: usize = 12; // what the search field found, not in the rail
@@ -1040,6 +1041,7 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
         APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
+        ABOUT_PAGE => Some(about_rows()),
         NOTIFY_PAGE => Some(notify_rows()),
         PERSONAL_PAGE => Some(personal_rows()),
         BAR_PAGE => Some(barra::rows()),
@@ -1047,13 +1049,39 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
     }
 }
 
-fn pages() -> Vec<Page> {
-    let reg = |n| sys::string(HKEY_LOCAL_MACHINE, NT, n).unwrap_or_default();
-    let build: u32 = reg("CurrentBuild").parse().unwrap_or(0);
-    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    let ram = if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 { gb(mem.ullTotalPhys) } else { "?".into() };
+fn about_rows() -> Vec<Row> {
+    static STATIC: std::sync::OnceLock<(String, String, String, String, String)> = std::sync::OnceLock::new();
+    let (host, ram, ed, ver, bld) = STATIC.get_or_init(|| {
+        let reg = |n| sys::string(HKEY_LOCAL_MACHINE, NT, n).unwrap_or_default();
+        let build: u32 = reg("CurrentBuild").parse().unwrap_or(0);
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let ram = if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 { gb(mem.ullTotalPhys) } else { "?".into() };
+        (
+            std::env::var("COMPUTERNAME").unwrap_or_default(),
+            ram,
+            os_name(&reg("ProductName"), build),
+            reg("DisplayVersion"),
+            reg("CurrentBuild"),
+        )
+    });
     let head = |s: &str| Row::Header(s.into());
+    let mut rows = vec![
+        head(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备", es: "Dispositivo", de: "Gerät", fr: "Appareil", tr: "Aygıt", tw: "裝置")),
+        Row::Info(t!("Имя компьютера", "Computer name", ja: "コンピューター名", pt: "Nome do computador", zh: "计算机名", es: "Nombre del equipo", de: "Computername", fr: "Nom de l’ordinateur", tr: "Bilgisayar adı", tw: "電腦名稱").into(), host.clone()),
+        Row::Info(t!("Оперативная память", "Memory", ja: "メモリ", pt: "Memória", zh: "内存", es: "Memoria", de: "Arbeitsspeicher", fr: "Mémoire", tr: "Bellek", tw: "記憶體").into(), ram.clone()),
+        head("Windows"),
+        Row::Info(t!("Выпуск", "Edition", ja: "エディション", pt: "Edição", zh: "发行版", es: "Edición", fr: "Édition", tr: "Sürüm", tw: "發行版本").into(), ed.clone()),
+        Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), ver.clone()),
+        Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建").into(), bld.clone()),
+        head("WinRust — Carabalone Fork"),
+        Row::Info(t!("Версия форка", "Fork version", pt: "Versão da fork", es: "Versión del fork").into(), winrust_version()),
+    ];
+    rows.extend(barra::update_rows());
+    rows
+}
+
+fn pages() -> Vec<Page> {
     vec![
         Page { title: t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이").into(), rows: display_rows() },
         Page { title: t!("Звук", "Sound", ja: "サウンド", pt: "Som", zh: "声音", es: "Sonido", fr: "Son", tr: "Ses", tw: "音效", ko: "소리").into(), rows: sound_rows() },
@@ -1069,17 +1097,7 @@ fn pages() -> Vec<Page> {
         Page { title: t!("Меню правой кнопки", "Right-click menu", ja: "右クリック メニュー", pt: "Botão direito", zh: "右键菜单", es: "Menú contextual", de: "Kontextmenü", fr: "Menu contextuel", tr: "Sağ tık menüsü", tw: "右鍵選單", ko: "마우스 오른쪽 버튼 메뉴").into(), rows: menu_rows() },
         Page {
             title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于", es: "Acerca de", de: "Info", fr: "À propos", tr: "Hakkında", tw: "關於", ko: "정보").into(),
-            rows: vec![
-                head(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备", es: "Dispositivo", de: "Gerät", fr: "Appareil", tr: "Aygıt", tw: "裝置")),
-                Row::Info(t!("Имя компьютера", "Computer name", ja: "コンピューター名", pt: "Nome do computador", zh: "计算机名", es: "Nombre del equipo", de: "Computername", fr: "Nom de l’ordinateur", tr: "Bilgisayar adı", tw: "電腦名稱").into(), std::env::var("COMPUTERNAME").unwrap_or_default()),
-                Row::Info(t!("Оперативная память", "Memory", ja: "メモリ", pt: "Memória", zh: "内存", es: "Memoria", de: "Arbeitsspeicher", fr: "Mémoire", tr: "Bellek", tw: "記憶體").into(), ram),
-                head("Windows"),
-                Row::Info(t!("Выпуск", "Edition", ja: "エディション", pt: "Edição", zh: "发行版", es: "Edición", fr: "Édition", tr: "Sürüm", tw: "發行版本").into(), os_name(&reg("ProductName"), build)),
-                Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), reg("DisplayVersion")),
-                Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建").into(), reg("CurrentBuild")),
-                head("WinRust"),
-                Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
-            ],
+            rows: about_rows(),
         },
         Page { title: t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", fr: "Notifications", tr: "Bildirimler", tw: "通知").into(), rows: notify_rows() },
         Page { title: t!("Панель", "Taskbar", ja: "バー", pt: "Barra", zh: "任务栏", es: "Barra", de: "Leiste", fr: "Barre", tr: "Çubuk", tw: "工作列", ko: "표시줄").into(), rows: vec![] },
@@ -1095,17 +1113,17 @@ fn winrust_home() -> std::path::PathBuf {
 fn winrust_version() -> String {
     if let Ok(v) = std::fs::read_to_string(winrust_home().join("version.txt")) {
         let v = v.trim();
-        if !v.is_empty() {
+        if !v.is_empty() && v.contains("fork") {
             return v.to_string();
         }
     }
     if let Some(v) = sys::string(HKEY_LOCAL_MACHINE, WINRUST_ARP, "DisplayVersion") {
         let v = v.trim();
-        if !v.is_empty() {
+        if !v.is_empty() && v.contains("fork") {
             return if v.starts_with('v') { v.to_string() } else { format!("v{v}") };
         }
     }
-    "-".into()
+    winrust_common::updater::fork_version().into()
 }
 
 /// `a` -> `b` by `t` (0..1), per channel.
@@ -2172,14 +2190,8 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         wu::check(ping);
                         ping();
                     }
-                    Cmd::WinRustCheck => {
-                        barra::check_update(ping);
-                        ping();
-                    }
-                    Cmd::WinRustUpdate => {
-                        barra::install_update(ping);
-                        ping();
-                    }
+                    Cmd::WinRustCheck => barra::check_update(ping),
+                    Cmd::WinRustUpdate => barra::install_update(ping),
                     Cmd::AppsSort => {
                         let by = APPS_BY.load(std::sync::atomic::Ordering::Relaxed);
                         APPS_BY.store((by + 1) % 3, std::sync::atomic::Ordering::Relaxed);
