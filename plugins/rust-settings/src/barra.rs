@@ -133,13 +133,14 @@ use winrust_common::updater::{self, CheckResult, Release};
 #[derive(Clone, Default)]
 struct UpdateState {
     busy: Option<String>,
+    progress: Option<f32>,
     found: Option<Release>,
     changelog: Option<(String, String)>,
     note: String,
 }
 
 static UPDATE: Mutex<UpdateState> =
-    Mutex::new(UpdateState { busy: None, found: None, changelog: None, note: String::new() });
+    Mutex::new(UpdateState { busy: None, progress: None, found: None, changelog: None, note: String::new() });
 
 fn with_update(f: impl FnOnce(&mut UpdateState)) {
     if let Ok(mut s) = UPDATE.lock() {
@@ -152,6 +153,7 @@ pub fn check_update(done: impl FnOnce() + Send + 'static) {
     with_update(|s| {
         busy = s.busy.is_some();
         if !busy {
+            s.progress = None;
             s.busy = Some(
                 t!("Проверка обновлений…", "Checking for updates…", pt: "Verificando atualizações…", es: "Buscando actualizaciones…").into(),
             );
@@ -190,27 +192,39 @@ pub fn install_update(done: impl Fn() + Send + Sync + 'static) {
             && let Some(rel) = s.found.clone()
         {
             s.busy = Some(tf!("Загрузка {}…", "Downloading {}…", pt: "Baixando {}…", es: "Descargando {}…", rel.tag));
+            s.progress = Some(0.0);
             target = Some(rel);
         }
     });
     let Some(rel) = target else { return };
     std::thread::spawn(move || {
         let tag_inst = rel.tag.clone();
-        let res = updater::download_and_install(&rel, || {
-            with_update(|s| {
-                s.busy =
-                    Some(tf!("Установка {}…", "Installing {}…", pt: "Instalando {}…", es: "Instalando {}…", tag_inst));
-            });
-            done();
-        });
+        let res = updater::download_and_install(
+            &rel,
+            |frac| {
+                with_update(|s| s.progress = frac);
+                done();
+            },
+            || {
+                with_update(|s| {
+                    s.progress = None;
+                    s.busy = Some(
+                        tf!("Установка {}…", "Installing {}…", pt: "Instalando {}…", es: "Instalando {}…", tag_inst),
+                    );
+                });
+                done();
+            },
+        );
         match res {
             Ok(_) => with_update(|s| {
                 s.busy = None;
+                s.progress = None;
                 s.found = None;
                 s.note = tf!("Обновление завершено ({})!", "Update complete ({})!", pt: "Atualização concluída ({})!", es: "¡Actualización completada ({})!", rel.tag);
             }),
             Err(e) => with_update(|s| {
                 s.busy = None;
+                s.progress = None;
                 s.note = e;
             }),
         }
@@ -231,13 +245,26 @@ pub fn show_changelog(hwnd: HWND) {
 
 pub fn update_rows() -> Vec<Row> {
     let st = UPDATE.lock().map(|s| s.clone()).unwrap_or_default();
-    let status = st.busy.unwrap_or_else(|| {
-        if st.note.is_empty() {
-            t!("GitHub Releases (SHA-256)", "GitHub Releases (SHA-256)", pt: "GitHub Releases (SHA-256)").into()
-        } else {
-            st.note
+    if let Some(busy) = st.busy {
+        let right = match st.progress {
+            Some(f) => format!("{}%", (f * 100.0).round() as u32),
+            None => t!("Пожалуйста, подождите", "Please wait", pt: "Aguarde…", es: "Espera…").into(),
+        };
+        let mut out = vec![Row::Progress(busy, right, st.progress)];
+        if let Some((tag, _)) = st.changelog {
+            out.push(Row::Item(
+                tf!("Список изменений ({})", "View changelog ({})", pt: "Ver changelog ({})", es: "Ver cambios ({})", tag),
+                t!("Открыть в окне", "Open in a window", pt: "Abrir em janela", es: "Abrir en ventana").into(),
+                Cmd::WinRustChangelog,
+            ));
         }
-    });
+        return out;
+    }
+    let status = if st.note.is_empty() {
+        t!("GitHub Releases (SHA-256)", "GitHub Releases (SHA-256)", pt: "GitHub Releases (SHA-256)").into()
+    } else {
+        st.note
+    };
     let mut out = vec![Row::Item(
         t!("Проверить обновления", "Check for updates", pt: "Verificar atualizações", es: "Buscar actualizaciones")
             .into(),

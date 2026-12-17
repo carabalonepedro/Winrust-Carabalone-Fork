@@ -31,6 +31,7 @@ pub struct Release {
     pub tag: String,
     pub url: String,
     pub sha256: String,
+    pub size: u64,
     pub notes: String,
 }
 
@@ -235,7 +236,27 @@ fn clean_notes(raw: &str) -> String {
         .to_string()
 }
 
-/// Parses GitHub's `/releases/latest` JSON for `WinRust-fork.exe`, its HTTPS download URL, SHA-256 digest and changelog.
+fn json_u64_after(json: &str, from: usize, key: &str) -> Option<(u64, usize)> {
+    let pat = format!("\"{key}\"");
+    let mut pos = from;
+    while let Some(rel) = json[pos..].find(&pat) {
+        let after_key = pos + rel + pat.len();
+        let rest = json[after_key..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            pos = after_key;
+            continue;
+        };
+        let rest = rest.trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(v) = digits.parse::<u64>() {
+            return Some((v, json.len() - rest.len() + digits.len()));
+        }
+        pos = after_key;
+    }
+    None
+}
+
+/// Parses GitHub's `/releases/latest` JSON for `WinRust-fork.exe`, its HTTPS download URL, SHA-256 digest, size and changelog.
 pub fn parse_release(json: &str) -> Option<Release> {
     let (tag, _) = json_str_after(json, 0, "tag_name")?;
     let tag = tag.trim().to_string();
@@ -257,6 +278,9 @@ pub fn parse_release(json: &str) -> Option<Release> {
         if !url.starts_with(DOWNLOAD_PREFIX) {
             return None;
         }
+        let size = json_u64_after(json, after_name, "size")
+            .filter(|(_, end)| *end <= after_url.max(slice_end))
+            .map_or(0, |(v, _)| v);
         let digest = json_str_after(json, after_name, "digest")
             .filter(|(_, end)| *end <= after_url.max(slice_end))
             .and_then(|(d, _)| d.strip_prefix("sha256:").map(|h| h.trim().to_ascii_lowercase()))
@@ -267,7 +291,7 @@ pub fn parse_release(json: &str) -> Option<Release> {
                 .find(|tok| is_sha256_hex(tok))
                 .map(|h| h.to_ascii_lowercase())
         })?;
-        return Some(Release { tag, url, sha256, notes });
+        return Some(Release { tag, url, sha256, size, notes });
     }
     None
 }
@@ -314,9 +338,13 @@ fn safe_tag(tag: &str) -> String {
     if s.is_empty() { "latest".into() } else { s }
 }
 
-/// Downloads `release`, verifies its SHA-256 against `release.sha256`, launches it elevated (`update all` when
-/// WinRust is already installed) and waits for the installer to finish so the UI can report completion.
-pub fn download_and_install(release: &Release, on_installing: impl FnOnce()) -> Result<PathBuf, String> {
+/// Downloads `release` (reporting 0.0..=1.0 progress when asset size is known), verifies its SHA-256 against
+/// `release.sha256`, launches it elevated (`update all` when WinRust is already installed) and waits for completion.
+pub fn download_and_install(
+    release: &Release,
+    on_download: impl Fn(Option<f32>),
+    on_installing: impl FnOnce(),
+) -> Result<PathBuf, String> {
     if !release.url.starts_with(DOWNLOAD_PREFIX) || !is_sha256_hex(&release.sha256) {
         return Err(t!("Недопустимый адрес или хэш обновления", "Invalid update URL or hash", pt: "Endereço ou hash de atualização inválido").into());
     }
@@ -326,7 +354,7 @@ pub fn download_and_install(release: &Release, on_installing: impl FnOnce()) -> 
     let part = dir.join(format!("WinRust-fork-{}.exe.part", safe_tag(&release.tag)));
     let _ = fs::remove_file(&part);
 
-    let o = Command::new(curl_exe())
+    let mut child = Command::new(curl_exe())
         .args([
             "-fsSL",
             "--max-time",
@@ -340,12 +368,25 @@ pub fn download_and_install(release: &Release, on_installing: impl FnOnce()) -> 
             &release.url,
         ])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .map_err(|e| e.to_string())?;
-    if !o.status.success() {
+
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        if release.size > 0
+            && let Ok(m) = fs::metadata(&part)
+        {
+            on_download(Some((m.len() as f32 / release.size as f32).clamp(0.0, 0.99)));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    };
+    if !status.success() {
         let _ = fs::remove_file(&part);
         return Err(t!("Не удалось скачать обновление", "Could not download the update", pt: "Não foi possível baixar a atualização").into());
     }
+    on_download(Some(1.0));
     let got = sha256_file(&part).inspect_err(|_| {
         let _ = fs::remove_file(&part);
     })?;

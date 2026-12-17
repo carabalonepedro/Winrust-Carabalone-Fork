@@ -90,6 +90,8 @@ enum Row {
     Bar(barra::BarRow),
     /// One of the three slots of the picture of the bar.
     BarPic(u8),
+    /// An animated progress bar row: label, right text (e.g. "64%"), and fraction (`None` = smooth indeterminate).
+    Progress(String, String, Option<f32>),
 }
 
 /// What the row is called, for the search.
@@ -942,7 +944,16 @@ fn wu_rows() -> Vec<Row> {
         (_, Some(_)) if wu::available(&found) == 0 => t!("Всё установлено", "Up to date", ja: "最新の状態です", pt: "Atualizado", zh: "已是最新", es: "Al día", de: "Auf dem neuesten Stand", fr: "À jour", tr: "Güncel", tw: "已是最新狀態").into(),
         (_, Some(_)) => tf!("Доступно обновлений: {}", "Updates available: {}", ja: "利用可能な更新プログラム: {}", pt: "Atualizações disponíveis: {}", zh: "可用更新：{}", es: "Actualizaciones disponibles: {}", de: "Verfügbare Updates: {}", fr: "Mises à jour disponibles : {}", tr: "Mevcut güncellemeler: {}", tw: "有可用更新：{}", wu::available(&found)),
     };
-    let mut rows = vec![Row::Header(t!("Центр обновления Windows", "Windows Update", ja: "Windows Update", pt: "Windows Update", zh: "Windows 更新").into()), Row::Info(t!("Состояние", "Status", ja: "状態", pt: "Status", zh: "状态", es: "Estado", fr: "État", tr: "Durum", tw: "狀態").into(), status)];
+    let mut rows = vec![Row::Header(t!("Центр обновления Windows", "Windows Update", ja: "Windows Update", pt: "Windows Update", zh: "Windows 更新").into())];
+    if let Some(b) = &s.busy {
+        rows.push(Row::Progress(
+            b.clone(),
+            t!("Пожалуйста, подождите", "Please wait", pt: "Aguarde…", es: "Espera…").into(),
+            None,
+        ));
+    } else {
+        rows.push(Row::Info(t!("Состояние", "Status", ja: "状態", pt: "Status", zh: "状态", es: "Estado", fr: "État", tr: "Durum", tw: "狀態").into(), status));
+    }
     if !s.note.is_empty() {
         rows.push(Row::Info(t!("Результат", "Result", ja: "結果", pt: "Resultado", zh: "结果", es: "Resultado", de: "Ergebnis", fr: "Résultat", tr: "Sonuç", tw: "結果").into(), s.note.clone()));
     }
@@ -1629,6 +1640,37 @@ unsafe fn paint(hwnd: HWND) {
                         }
                     }
                     Row::BarPic(k) => barra::picture(mem, r, *k, &t, a, &p),
+                    Row::Progress(label, right, frac) => {
+                        let tok = winrust_common::style::tok();
+                        let top_r = RECT { top: inner.top + p(4), bottom: inner.top + p(28), ..inner };
+                        let lw = text_width(mem, section, label).min((inner.right - inner.left) * 2 / 3);
+                        text(mem, section, label, RECT { right: inner.left + lw, ..top_r }, t.fg, DT_LEFT);
+                        text(mem, body, right, RECT { left: inner.left + lw + p(12), ..top_r }, t.accent, DT_RIGHT);
+                        let bar = RECT { left: inner.left, top: inner.bottom - p(14), right: inner.right, bottom: inner.bottom - p(9) };
+                        let bw = (bar.right - bar.left).max(1);
+                        shape(mem, bar, tok.track, p(4));
+                        match *frac {
+                            Some(f) => {
+                                let fill_w = ((bw as f32) * f.clamp(0.0, 1.0)).round() as i32;
+                                if fill_w > 0 {
+                                    shape(mem, RECT { right: bar.left + fill_w.max(p(6)).min(bw), ..bar }, t.accent, p(4));
+                                }
+                            }
+                            None => {
+                                let phase = (winrust_common::motion::now() % 1400) as f32 / 1400.0;
+                                let eased = winrust_common::motion::blade(phase);
+                                let pill_w = (bw as f32 * 0.30).round() as i32;
+                                let travel = bw + pill_w;
+                                let x0 = bar.left - pill_w + (travel as f32 * eased).round() as i32;
+                                let l = x0.max(bar.left);
+                                let r_end = (x0 + pill_w).min(bar.right);
+                                if r_end > l {
+                                    shape(mem, RECT { left: l, right: r_end, ..bar }, t.accent, p(4));
+                                }
+                            }
+                        }
+                        winrust_common::motion::frame(hwnd, 8);
+                    }
                     Row::Bar(b) => {
                         let armed = a.armed.as_deref() == Some(b.label.as_str());
                         let mut l = inner.left;
@@ -1907,7 +1949,7 @@ fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
             Row::Bar(b) if b.kind == 'c' => Some(Act::Pick(Op::Bar(b.sec, b.row), row_at_scrolled(a, y)?)),
             Row::Bar(b) => Some(Act::Bar(b.sec, b.row, (b.confirm || b.kind == 'd').then(|| b.label.clone()))),
-            Row::Info(..) | Row::Header(_) | Row::BarPic(_) => None,
+            Row::Info(..) | Row::Header(_) | Row::BarPic(_) | Row::Progress(..) => None,
         }
     })
 }
@@ -2695,6 +2737,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     winrust_common::motion::frame(hwnd, 4);
                 }
                 InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_TIMER if wp == 8 => {
+                let active = APP.with_borrow(|a| {
+                    a.pages.get(a.page).is_some_and(|pg| pg.rows.iter().any(|r| matches!(r, Row::Progress(..))))
+                });
+                if active {
+                    winrust_common::motion::frame(hwnd, 8);
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 0
             }
             WM_MOUSEWHEEL if APP.with_borrow(|a| a.pick.is_some()) => {
