@@ -107,6 +107,13 @@ pub fn set_dword(path: &str, name: &str, v: u32) -> bool {
     unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_DWORD, b.as_ptr().cast(), 4) == 0 }
 }
 
+/// Writes a REG_BINARY natively, creating the key when missing. true on success.
+pub fn set_binary(path: &str, name: &str, b: &[u8]) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = split(path) else { return false };
+    unsafe { RegSetKeyValueW(root, sub.as_ptr(), w(name).as_ptr(), REG_BINARY, b.as_ptr().cast(), b.len() as u32) == 0 }
+}
+
 /// Deletes a value natively. true when it is gone (also when it never existed).
 pub fn delete_value(path: &str, name: &str) -> bool {
     use windows_sys::Win32::{

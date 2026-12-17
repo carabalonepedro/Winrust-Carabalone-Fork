@@ -721,6 +721,10 @@ const GOOD: u32 = rgb(48, 209, 88);
 const WARN: u32 = rgb(255, 214, 10);
 const BAD: u32 = rgb(255, 69, 58);
 
+pub fn pal_of(s: Style) -> &'static Pal {
+    &PALS[ALL.iter().position(|&v| v == s).unwrap_or(0)]
+}
+
 pub fn pal() -> &'static Pal {
     let base = &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)];
     let Some(o) = custom_colors() else { return base };

@@ -1,5 +1,5 @@
 //! Replacement for SuperSaver.ps1: 60 Hz, Power Saver-based scheme, launchers closed.
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, os::windows::process::CommandExt, path::PathBuf, process::Command};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 const NAME: &str = "SuperSaver";
@@ -47,9 +47,12 @@ fn set_hz(hz: u32) -> bool {
     }
 }
 
+const NO_WINDOW: u32 = 0x0800_0000;
+
 fn powercfg(args: &[&str]) -> String {
     Command::new("powercfg")
         .args(args)
+        .creation_flags(NO_WINDOW)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
@@ -89,7 +92,7 @@ pub fn run(on: bool) -> i32 {
         }
     }
     let mut kill = Command::new("taskkill");
-    kill.arg("/F");
+    kill.arg("/F").creation_flags(NO_WINDOW);
     for n in LAUNCHERS {
         kill.args(["/IM", &format!("{n}.exe")]);
     }

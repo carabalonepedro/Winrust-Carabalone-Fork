@@ -52,7 +52,7 @@ pub(crate) fn install() -> Result<(), String> {
         let dst = prog_dir().join("rs-launcher.exe"); // must live somewhere stable: --autostart registers its own path
         let _ = run("taskkill", &["/f", "/im", "rs-launcher.exe"]);
         put(&src.join("rs-launcher.exe"), &dst)?;
-        if logon_task("rs-launcher", &dst) {
+        if logon_task("rs-launcher", &dst, 20) {
             let _ = run(
                 "reg",
                 &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/f"],

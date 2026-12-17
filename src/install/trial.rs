@@ -43,6 +43,7 @@ pub(crate) fn trial(minutes: u64) -> Result<String, String> {
             )
         };
         let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
+        accent_restore(&bar);
         run(&bar.to_string_lossy(), &["--restore"])?; // the killed bar cannot put the taskbar back itself
         log("trial: ended");
         Ok(t!("Пробный режим закончен, всё как было", "Trial ended, everything is as it was", ja: "試用を終了しました。すべて元どおりです", pt: "Teste encerrado, tudo está como antes", zh: "试用已结束，一切恢复原样", es: "Prueba terminada, todo está como antes", de: "Testmodus beendet, alles ist wieder wie vorher", fr: "L’essai est terminé, tout est revenu à l’état initial", tr: "Deneme bitti; her şey eski hâlinde", tw: "試用已結束，一切已恢復原狀").into())

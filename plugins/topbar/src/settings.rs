@@ -261,6 +261,13 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 st::reset_custom();
                 relook(false);
             }));
+            let follow = opt(Opt::OwnWinAccent) == 0;
+            v.push(toggle(t!("Цвет Windows следует теме", "Windows' accent follows the theme", pt: "A cor do Windows segue o tema", es: "El color de Windows sigue el tema"), follow, || {
+                flip(Opt::OwnWinAccent);
+                if opt(Opt::OwnWinAccent) != 0 {
+                    std::thread::spawn(accent::restore); // the colour from before
+                }
+            }));
             v.push(head(t!("Прозрачность", "Transparency", ja: "透明度", pt: "Transparência", zh: "透明度", es: "Transparencia", de: "Transparenz", fr: "Transparence", tr: "Saydamlık", tw: "透明度", ko: "투명도")));
             let opts: Vec<_> = [100u8, 85, 70, 55, 40].into_iter().map(|v| (v, pct(v))).collect();
             v.push(choice(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", es: "Opacidad de la barra", de: "Deckkraft der Leiste", fr: "Opacité de la barre", tr: "Çubuk opaklığı", tw: "工作列不透明度", ko: "작업 표시줄 불투명도"), &opts, st::bar_opacity(), |v| {

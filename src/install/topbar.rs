@@ -67,7 +67,7 @@ pub(crate) fn bar_install() -> Result<(), String> {
         let rsh = bar_dir().join("reshell.exe"); // Win+1/2/3 desktop hotkeys, no args = hotkeys
         let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
         put(&d.join("reshell.exe"), &rsh)?;
-        if logon_task("reshell", &rsh) {
+        if logon_task("reshell", &rsh, 15) {
             let _ = run("reg", &["delete", RUN_KEY, "/v", "reshell", "/f"]);
         } else {
             run(
@@ -108,6 +108,26 @@ pub(crate) fn bar_install() -> Result<(), String> {
     })
 }
 
+/// Windows' accent colour from before the bar, put back by the bar's own exe (already ended as a bar). As the desktop user:
+/// the colours and the file that keeps them are theirs, whoever answered the administrator prompt. An older bar does not know
+/// the switch and would start as a bar, so only an exe that has the file's name in it is asked.
+pub(crate) fn accent_restore(bar: &std::path::Path) {
+    let name = b"topbar-windows-accent.txt";
+    if !fs::read(bar).is_ok_and(|b| b.windows(name.len()).any(|w| w == name)) {
+        return;
+    }
+    if winrust_common::launch::executable_args(bar, &["--accent-restore"]) {
+        // its exe is about to be deleted
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for _ in 0..20 {
+            if winrust_common::proc::pids("topbar.exe").is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
 pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = run("reg", &["delete", RUN_KEY, "/v", "topbar", "/f"]);
     let _ = run("schtasks", &["/delete", "/tn", "topbar", "/f"]);
@@ -116,6 +136,7 @@ pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
     let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
     let _ = profile_uninstall();
+    accent_restore(&bar_dir().join("topbar.exe"));
     let r = run(bar_dir().join("topbar.exe").to_str().unwrap(), &["--restore"]); // a killed bar cannot restore the taskbar itself
     if !rx_dir().join("rust-explorer.exe").is_file() {
         winrust_common::settings::ensure_explorer_shell(); // with rust-explorer still there, rs-shell keeps the session

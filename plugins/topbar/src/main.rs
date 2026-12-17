@@ -43,6 +43,7 @@ impl Drop for BarInk {
 fn pal() -> &'static winrust_common::style::Pal {
     if ON_BAR.get() { winrust_common::style::bar_pal() } else { winrust_common::style::pal() }
 }
+mod accent; // Windows' accent colour follows ours
 mod badges;
 mod claude; // the Claude limits widget
 mod clip;
@@ -322,8 +323,9 @@ pub(crate) enum Opt {
     ClaudeWidget,
     DailyWallpaper,
     NoTailscale,
+    OwnWinAccent,
 }
-pub(crate) const OPTS: [(Opt, &str); 27] = [
+pub(crate) const OPTS: [(Opt, &str); 28] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -351,6 +353,7 @@ pub(crate) const OPTS: [(Opt, &str); 27] = [
     (Opt::ClaudeWidget, "topbar-widget-claude.txt"), // 1: Claude's usage limits, with Claude Code's login
     (Opt::DailyWallpaper, "topbar-daily-wallpaper.txt"), // 1: Bing's image of the day as the wallpaper
     (Opt::NoTailscale, "topbar-no-tailscale.txt"), // 1: no Tailscale widget, and the bar does not connect it
+    (Opt::OwnWinAccent, "topbar-own-windows-accent.txt"), // 1: Windows keeps an accent colour of its own
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -1545,8 +1548,29 @@ fn drift_gate((start, n): (u64, u32), now: u64) -> ((u64, u32), bool) {
     if n == 0 || now.saturating_sub(start) > 60_000 { ((now, 1), true) } else { ((start, n.min(3) + 1), n < 3) }
 }
 
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new(); // not the clock: a sign-in may set it
+
+/// While a sign-in settles, Explorer is only there for the autostart and resets the work area again and again: after the third
+/// time apps lay under the bar for the rest of the minute. Until it is gone every reset is put right, twice a second at most.
+fn settling(up_for: u64, since_last: u64, replacing: bool, explorer_up: bool) -> Option<bool> {
+    (replacing && explorer_up && up_for < 180_000).then_some(since_last >= 500)
+}
+
 unsafe fn may_fix_drift() -> bool {
-    thread_local! { static GATE: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; }
+    thread_local! {
+        static GATE: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
+        static FIXED: Cell<u64> = const { Cell::new(0) };
+    }
+    let now = now_ms();
+    let replacing = winrust_common::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)
+        && winrust_common::reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") != Some(1);
+    let up_for = STARTED.get().map_or(u64::MAX, |t| t.elapsed().as_millis() as u64);
+    if let Some(ok) = settling(up_for, now.saturating_sub(FIXED.get()), replacing, EXPLORER_UP.load(Relaxed)) {
+        if ok {
+            FIXED.set(now);
+        }
+        return ok;
+    }
     let (next, ok) = drift_gate(GATE.get(), now_ms());
     GATE.set(next);
     ok
@@ -3291,6 +3315,24 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 
 fn ease(t: f32) -> f32 {
     motion::blade(t)
+}
+
+/// Milliseconds since this process was created.
+fn process_age() -> u64 {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            SystemInformation::GetSystemTimeAsFileTime,
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    let t = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    unsafe {
+        let (mut born, mut a, mut b, mut c, mut now): (FILETIME, FILETIME, FILETIME, FILETIME, FILETIME) = zeroed();
+        GetProcessTimes(GetCurrentProcess(), &mut born, &mut a, &mut b, &mut c);
+        GetSystemTimeAsFileTime(&mut now);
+        t(now).saturating_sub(t(born)) / 10_000
+    }
 }
 
 unsafe fn now_ms() -> u64 {
@@ -6153,6 +6195,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() {
                 place(hwnd);
             }
+            accent::tick();
             refresh_status();
             usage::net_tick();
             if widgets::poll() {
@@ -6351,6 +6394,9 @@ fn main() {
             announce(); // a killed bar took its tray icons with it; apps re-register with explorer
             return;
         }
+        if std::env::args().any(|a| a == "--accent-restore") {
+            return accent::restore();
+        }
         if std::env::args().any(|a| a == "--shot") {
             SetProcessDPIAware();
             let dc = GetDC(null_mut());
@@ -6470,7 +6516,8 @@ fn main() {
             return; // already running
         }
         winrust_common::eco::startup();
-        tailscale::start(); // now, not when the bar is drawn: the network takes a few seconds
+        let _ = STARTED.set(std::time::Instant::now());
+        let opened = process_age(); // Windows reading the exe, the antivirus included
         // our Shell_TrayWnd up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
         winrust_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -6500,7 +6547,7 @@ fn main() {
         );
         load_pins();
         fly::init(GetModuleHandleW(null()));
-        thread::spawn(fly::load_apps);
+        // (what only the panels and the widgets need starts once the bar is on screen, below)
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());
@@ -6654,6 +6701,9 @@ fn main() {
         badges::watch(hwnd as isize); // the badges apps put on their buttons
         island::update(); // the Dynamic Island, when it is switched on
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
+        work_log(&format!("a barra subiu: {opened} ms até abrir, {} ms até aparecer", process_age()));
+        tailscale::start();
+        thread::spawn(fly::load_apps);
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
         // Foreground includes our own popups, so opening Start or another panel dismisses the tray.
@@ -6692,6 +6742,20 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+    }
+}
+
+#[cfg(test)]
+mod settling_tests {
+    use super::settling;
+
+    #[test]
+    fn explorer_on_its_way_out_never_keeps_the_work_area() {
+        assert_eq!(settling(20_000, 8_000, true, true), Some(true));
+        assert_eq!(settling(20_000, 100, true, true), Some(false)); // the next tick
+        assert_eq!(settling(200_000, 8_000, true, true), None); // settled: the usual limit (#312)
+        assert_eq!(settling(20_000, 8_000, false, true), None); // Explorer stays the shell
+        assert_eq!(settling(20_000, 8_000, true, false), None);
     }
 }
 

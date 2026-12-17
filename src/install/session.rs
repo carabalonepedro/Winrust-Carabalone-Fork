@@ -230,9 +230,10 @@ pub(crate) fn task_user() -> String {
 /// PowerShell: `$p` = this shell's CurrentUserCurrentHost profile of the target user (Documents may be redirected: the
 /// User Shell Folders value of that user's hive says where).
 /// Logon task (Limited) for the signed-in user: unlike a HKCU Run value it cannot land in an MSIX package's private registry copy.
-pub(crate) fn logon_task(name: &str, exe: &Path) -> bool {
+/// It starts `delay` seconds after the sign-in: the bar comes up first, undisturbed.
+pub(crate) fn logon_task(name: &str, exe: &Path, delay: u32) -> bool {
     let task = format!(
-        "{} Register-ScheduledTask -TaskName {name} -Force -Action (New-ScheduledTaskAction -Execute '{}') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 1) | Out-Null",
+        "{} $t=New-ScheduledTaskTrigger -AtLogOn -User $u; $t.Delay='PT{delay}S'; Register-ScheduledTask -TaskName {name} -Force -Action (New-ScheduledTaskAction -Execute '{}') -Trigger $t -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 1) | Out-Null",
         task_user(),
         exe.display()
     );

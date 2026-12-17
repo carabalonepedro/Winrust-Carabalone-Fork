@@ -5,6 +5,9 @@
 use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
 
+/// A sign-in is slow, and rs-shell hides Windows' taskbar while the bar is still on its way: no crash to repair yet. Only
+/// until the bar has been seen once, and only where rs-shell does that.
+const SETTLE: Duration = Duration::from_secs(60);
 const MAX_RESTARTS: u32 = 3;
 const STABLE_CHECKS: u32 = 12; // ~60 s of a running bar: it was a one-off crash, the tries start over
 
@@ -51,6 +54,14 @@ impl Guard {
 
 pub fn run() {
     let mut g = Guard::default();
+    let t = std::time::Instant::now();
+    let replaces = winrust_common::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1);
+    while replaces
+        && t.elapsed() < SETTLE
+        && unsafe { FindWindowW(wide("topbar").as_ptr(), std::ptr::null()) }.is_null()
+    {
+        thread::sleep(Duration::from_secs(1));
+    }
     loop {
         thread::sleep(Duration::from_secs(5));
         let (bar, tray) = unsafe {

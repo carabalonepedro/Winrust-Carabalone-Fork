@@ -8,16 +8,21 @@
 // then `rs-shell --disable`; or sign in as another admin and run `reg delete` on the key printed by --enable.
 // Also: starts `rust-explorer.exe --desktop` (desktop icons), Win+D = show desktop / bring the windows back (winrust-common),
 // Win+E = file manager (rust-explorer.exe if next to us). Put rust-explorer.exe next to rs-shell.exe.
+// A windowed program: as a console one, each sign-in opened a black command window before it could be let go of.
 // shortcuts: Win+D only minimizes ordinary top-level windows (no per-monitor / virtual-desktop logic),
 // Run/Startup entries are started through `cmd /c start` (no RunOnce, no startup-delay rules, no disabled-list in
 // StartupApproved), topbar's "open" still shells out to explorer.exe for /select; upgrade when those matter.
+#![windows_subsystem = "windows"]
 use std::{
     collections::HashSet,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
     ptr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -36,7 +41,7 @@ use winrust_common::reg;
 const WINLOGON: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const NO_WINDOW: u32 = 0x0800_0000;
 
-/// A Command with null std handles. After FreeConsole() the shell has no valid ones, and spawn() inheriting
+/// A Command with null std handles. The shell has no console and so no valid ones, and spawn() inheriting
 /// them fails with "The handle is invalid" (this broke every start the first time).
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new(program);
@@ -275,7 +280,6 @@ fn log(msg: &str) {
 }
 
 fn run_shell() {
-    unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     log("start");
     start_app_runtime();
     watch_stray_windows(); // Explorer is gone here: keep its dialogs (the "open this file" chooser) on screen (#191)
@@ -498,13 +502,18 @@ fn wants_admin(exe: &str) -> bool {
 /// This session began a moment ago: Explorer is about to go through the autostart. Not so when an update starts us anew in
 /// the middle of the day, and then a program that is not running is one the user closed.
 fn just_signed_in() -> bool {
+    signed_in_for().is_some_and(|t| t < Duration::from_secs(180))
+}
+
+/// How long ago this session began.
+fn signed_in_for() -> Option<Duration> {
     use windows_sys::Win32::System::RemoteDesktop::*;
     let (mut p, mut n) = (ptr::null_mut(), 0u32);
     let ok = unsafe {
         WTSQuerySessionInformationW(ptr::null_mut(), WTS_CURRENT_SESSION, WTSSessionInfo, &mut p, &mut n) != 0
     };
     if !ok || p.is_null() {
-        return false;
+        return None;
     }
     let (mut logon, mut now) = (0, 0);
     unsafe {
@@ -514,7 +523,67 @@ fn just_signed_in() -> bool {
         }
         WTSFreeMemory(p.cast());
     }
-    logon > 0 && now - logon < 180 * 10_000_000 // 100 ns units
+    // 100 ns units
+    (logon > 0).then(|| Duration::from_millis(((now - logon) / 10_000).max(0) as u64))
+}
+
+/// The installer's logon task starts the bar, with the rights it needs. Without one (user mode) it is ours to start.
+/// (Its file: the registry's list of tasks is for administrators only, and the overlay runs without those rights.)
+fn bar_has_task() -> bool {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::fs::File::open(PathBuf::from(root).join(r"System32\Tasks\topbar")).is_ok()
+}
+
+/// The bar was given up and Windows' taskbar is back: nothing may hide it again.
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// At a sign-in: how long the bar's own task has to bring it up before we start it ourselves.
+const BAR_TASK: Duration = Duration::from_secs(25);
+/// And how long Windows' taskbar stays hidden while ours is still on its way.
+const BAR_LATE: Duration = Duration::from_secs(45);
+
+fn wait_bar(max: Duration) {
+    let t = Instant::now();
+    while !bar_up() && t.elapsed() < max {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Explorer's taskbar (the bar has a window of that class too).
+fn explorer_taskbar() -> Option<HWND> {
+    let class = wide("Shell_TrayWnd");
+    let mut t = ptr::null_mut();
+    loop {
+        t = unsafe { FindWindowExW(ptr::null_mut(), t, class.as_ptr(), ptr::null()) };
+        if t.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(t, &mut pid) };
+        if winrust_common::proc::exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")) {
+            return Some(t);
+        }
+    }
+}
+
+/// Sign-in: Windows' taskbar does not show first and then make way for ours. The bar takes over from here once it is up;
+/// if it does not come, the user gets Windows' one back.
+fn hide_taskbar_until_bar() {
+    let t = Instant::now();
+    while !bar_up() && !GAVE_UP.load(Relaxed) {
+        let tray = explorer_taskbar();
+        if t.elapsed() >= BAR_LATE {
+            if let Some(h) = tray {
+                unsafe { ShowWindow(h, SW_SHOWNA) };
+            }
+            log("the bar is late: Windows' taskbar shown again");
+            return;
+        }
+        if let Some(h) = tray.filter(|&h| unsafe { IsWindowVisible(h) } != 0) {
+            unsafe { ShowWindow(h, SW_HIDE) };
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
 }
 
 /// The names (lowercase) of the programs of this session: a service may carry the name of the app it belongs to.
@@ -599,11 +668,19 @@ fn first(exe: &std::path::Path, args: &[&str]) -> std::io::Result<()> {
 
 fn overlay() {
     winrust_common::eco::startup();
-    unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    let began = Instant::now();
+    let fresh = just_signed_in();
     let policy =
         DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1));
     let replace = policy.replace;
-    log(&format!("overlay start (replace explorer: {replace}, native desktop: {})", !policy.custom_desktop));
+    log(&format!(
+        "overlay start (replace explorer: {replace}, native desktop: {}), {} s after the sign-in",
+        !policy.custom_desktop,
+        signed_in_for().unwrap_or_default().as_secs()
+    ));
+    if replace && fresh {
+        thread::spawn(hide_taskbar_until_bar);
+    }
     if !policy.custom_desktop && winrust_common::proc::shell_explorers().is_empty() {
         start_native_explorer();
     }
@@ -634,8 +711,20 @@ fn overlay() {
     let wp = thread::spawn(|| winrust_common::wallpaper::bmp(false)); // the BMP the desktop window paints; the system wallpaper stays Explorer's
     let desktop = dir().join("rust-explorer.exe");
     let up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
-    // side by side: at a cold sign-in starting one program took 12 s (the antivirus reads it first), and the desktop waited
-    // for the bar and the hotkeys
+    // The bar first and alone: at a cold sign-in each program takes seconds to start (12 s measured), longer the more of them
+    // start at once, and this one is what the user waits for. Its own task is already on it; a second copy only got in its way,
+    // and one that won the race ran without the rights the task gives.
+    if fresh {
+        if bar_has_task() {
+            wait_bar(BAR_TASK);
+        }
+        if !bar_up() {
+            log(&format!("topbar spawn -> {:?}", first(&find_exe("topbar.exe"), &[])));
+            wait_bar(Duration::from_secs(10));
+        }
+        log(&format!("bar up: {}, {} s after the overlay", bar_up(), began.elapsed().as_secs()));
+    }
+    // the rest side by side
     thread::scope(|s| {
         s.spawn(|| {
             let _ = wp.join(); // the BMP conversion (only on a fresh install or a new wallpaper) finishes before the desktop paints it
@@ -644,7 +733,7 @@ fn overlay() {
             }
         });
         s.spawn(|| {
-            if !bar_up() {
+            if !fresh && !bar_up() {
                 log(&format!("topbar spawn -> {:?}", first(&find_exe("topbar.exe"), &[])));
             }
         });
@@ -657,10 +746,10 @@ fn overlay() {
     });
     if replace {
         // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E
-        thread::spawn(move || overlay_watch(policy, desktop, up, seen));
+        thread::spawn(move || overlay_watch(policy, desktop, up, seen, began, fresh));
         hotkey_loop();
     } else {
-        overlay_watch(policy, desktop, up, seen);
+        overlay_watch(policy, desktop, up, seen, began, fresh);
     }
 }
 
@@ -671,17 +760,23 @@ const CALM: Duration = Duration::from_secs(600);
 
 /// Keeps topbar and the desktop alive. With `replace` it also ends the shell Explorer once both are up, and gives it back
 /// (so the user is never left without a shell) if the bar will not stay up.
-fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool, seen: Arc<Mutex<HashSet<String>>>) {
+fn overlay_watch(
+    policy: DesktopPolicy,
+    desktop: PathBuf,
+    up: impl Fn() -> bool,
+    seen: Arc<Mutex<HashSet<String>>>,
+    began: Instant,
+    fresh: bool,
+) {
     let mut seen = Some(seen); // let go of once Explorer is ended, which stops the sampling
 
     let replace = policy.replace;
     let mut native_retry = Instant::now();
     let (mut starts, mut misses, mut dmiss, mut stable, mut killed, mut runtime) = (0, 0, 0, 0, false, false);
-    let began = Instant::now();
     // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
     let list = if replace { autostart() } else { vec![] };
     let (expected, untracked) = expected_autostart(&list);
-    let fresh = replace && just_signed_in();
+    let fresh = replace && fresh;
     if replace {
         log(&format!(
             "autostart to wait for: {} exe(s) {:?}, {} other entr(ies), just signed in: {fresh}",
@@ -692,10 +787,10 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool,
     }
     // what the shell Explorer has started so far, and when it last started something (Startup folder shortcuts and Store
     // apps' startup tasks are its children too, even though we cannot name them in advance)
-    let (mut kids, mut last) = (vec![], began);
+    let (mut kids, mut last) = (vec![], Instant::now());
     // looks in a row with no shell window, and with Explorer back uninvited; how often that was put right, and when last
     let (mut empty, mut back, mut repairs, mut repaired) = (0, 0, 0, began);
-    let mut bar_since = began;
+    let mut bar_since = Instant::now();
     loop {
         thread::sleep(Duration::from_secs(3));
         if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
@@ -814,6 +909,7 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool,
         }
         starts += 1;
         if starts > 3 || quiet(find_exe("topbar.exe")).spawn().is_err() {
+            GAVE_UP.store(true, Relaxed);
             // the bar will not stay up: give the system's taskbar (and, if we ended it, Explorer) back and stop
             let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
             if replace {
@@ -858,6 +954,13 @@ fn bootstrap() -> bool {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().is_some_and(|a| a != "--overlay") {
+        // typed in a terminal: the answer goes there
+        unsafe {
+            use windows_sys::Win32::System::Console::*;
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => {
             if !bootstrap() {
