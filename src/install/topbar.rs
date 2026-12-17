@@ -59,6 +59,11 @@ pub(crate) fn shells_run(script: &str) -> Result<(), String> {
 pub(crate) fn bar_install() -> Result<(), String> {
     with_payload(&["topbar.exe", "rs-du.exe", "reshell.exe"], |d| {
         let dst = bar_dir().join("topbar.exe");
+        // Pause rs-shell while replacing topbar so its watchdog never panics and launches explorer.exe mid-update.
+        let had_rs_shell = !winrust_common::proc::pids("rs-shell.exe").is_empty();
+        if had_rs_shell {
+            let _ = run("taskkill", &["/f", "/im", "rs-shell.exe"]);
+        }
         let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
         fs::create_dir_all(bar_dir()).map_err(|e| e.to_string())?;
         put(&d.join("topbar.exe"), &dst)?;
@@ -79,7 +84,9 @@ pub(crate) fn bar_install() -> Result<(), String> {
         winrust_common::style::adopt_own_look(
             t!("До нового вида", "Before the new look", pt: "Antes do novo visual", es: "Antes del nuevo aspecto"),
         ); // once per PC
-        run(dst.to_str().unwrap(), &["--restore"])?; // clean state in case a killed instance left the taskbar hidden
+        if !rx_dir().join("rust-explorer.exe").is_file() {
+            run(dst.to_str().unwrap(), &["--restore"])?; // clean state in case a killed instance left the taskbar hidden
+        }
         // The bar runs elevated (a task with the highest run level starts it at logon without a UAC prompt): that lets it close
         // elevated windows and click elevated apps' tray icons. It starts everything else through explorer, i.e. unelevated.
         // Fallback when the task cannot be made: the plain Run key and a normal-rights bar.
@@ -104,6 +111,12 @@ pub(crate) fn bar_install() -> Result<(), String> {
             t!("профиль PowerShell не записан", "PowerShell profile was not written", ja: "PowerShell プロファイルを書き込めませんでした", pt: "o perfil do PowerShell não foi gravado", zh: "PowerShell 配置文件未写入", es: "no se escribió el perfil de PowerShell", de: "Das PowerShell-Profil wurde nicht geschrieben", fr: "le profil PowerShell n’a pas été écrit", tr: "PowerShell profili yazılamadı", tw: "未寫入 PowerShell 設定檔"),
             profile_install(),
         ); // a shell nicety, must not fail the bar install
+        if had_rs_shell {
+            let sh = rx_dir().join("rs-shell.exe");
+            if sh.is_file() && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_err() {
+                let _ = winrust_common::launch::executable_args(&sh, &["--overlay"]);
+            }
+        }
         Ok(())
     })
 }

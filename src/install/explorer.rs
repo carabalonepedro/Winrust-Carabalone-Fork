@@ -527,7 +527,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
             shortcut(&lnk, &sh, "--overlay"),
         );
         if !(task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
-            let _ = Command::new("explorer.exe").arg(&lnk).spawn();
+            let _ = winrust_common::launch::executable_args(&sh, &["--overlay"]);
         }
         Ok(())
     })
