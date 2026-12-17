@@ -729,6 +729,9 @@ impl App {
                     let i = i.floor() as usize;
                     if i < ui.rows.len() {
                         let r = &ui.rows[i];
+                        if r.section {
+                            return Hit::Chevron(i);
+                        }
                         let chev_x =
                             lay.col_x[0] + (12.0 * self.scale) as i32 + r.depth as i32 * (22.0 * self.scale) as i32;
                         if matches!(ui.page, Page::Processes | Page::Users)

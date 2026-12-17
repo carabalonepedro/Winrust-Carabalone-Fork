@@ -222,8 +222,18 @@ impl App {
             let selected = ui.sel.as_deref() == Some(row.key.as_str());
             let hovered = matches!(ui.hit, Hit::Row(j) | Hit::Chevron(j) if j == i);
             let lit = hv(1000 + i as i32, hovered);
-            let base = if selected { th.sel } else { th.bg.lerp(th.hover, lit) };
+            let base = if row.section {
+                th.bg.lerp(th.hover, 0.45 + 0.35 * lit)
+            } else if selected {
+                th.sel
+            } else {
+                th.bg.lerp(th.hover, lit)
+            };
             g.fill(R::new(xs[0], y, xs[cols.len()].min(area.r), y + row_h), base);
+            if row.section {
+                g.hline(xs[0], xs[cols.len()].min(area.r), y, th.border);
+                g.hline(xs[0], xs[cols.len()].min(area.r), y + row_h - 1, th.border);
+            }
             for (ci, c) in cols.iter().enumerate() {
                 let cell = R::new(xs[ci], y, xs[ci + 1], y + row_h);
                 let mut tc = th.text;
@@ -251,7 +261,11 @@ impl App {
                         }
                         x += g.px(18.0);
                     }
-                    if row.icon_path.is_some() || page == Page::Processes || (page == Page::Users && row.depth > 0) {
+                    if !row.section
+                        && (row.icon_path.is_some()
+                            || page == Page::Processes
+                            || (page == Page::Users && row.depth > 0))
+                    {
                         let sz = g.px(16.0);
                         let ico = row.icon_path.as_deref().and_then(|p| d.res.get(p)).map_or(0, |r| r.icon);
                         g.icon(if ico != 0 { ico } else { d.res.generic_icon }, x, y + (row_h - sz) / 2, sz);

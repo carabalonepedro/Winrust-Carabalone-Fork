@@ -338,6 +338,7 @@ pub fn default_sort(p: Page) -> (usize, bool) {
 pub struct Row {
     pub key: String,
     pub depth: u8,
+    pub section: bool,
     pub expandable: bool,
     pub expanded: bool,
     pub icon_path: Option<String>,
@@ -478,6 +479,7 @@ fn proc_row(
     Row {
         key,
         depth,
+        section: false,
         expandable,
         expanded,
         icon_path: members.iter().find_map(|p| p.exe.clone()),
@@ -524,6 +526,105 @@ fn matches(d: &Data, p: &Proc, q: &str) -> bool {
         || p.title.as_deref().is_some_and(|t| t.to_lowercase().contains(q))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcCat {
+    Apps,
+    Background,
+    Windows,
+}
+
+fn is_windows_proc(d: &Data, p: &Proc) -> bool {
+    if d.svc_pids.contains_key(&p.pid) {
+        return true;
+    }
+    let name = p.name.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "svchost.exe"
+            | "system"
+            | "registry"
+            | "memory compression"
+            | "idle"
+            | "system idle process"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "lsaiso.exe"
+            | "winlogon.exe"
+            | "dwm.exe"
+            | "fontdrvhost.exe"
+            | "sihost.exe"
+            | "taskhostw.exe"
+            | "ctfmon.exe"
+            | "conhost.exe"
+            | "dllhost.exe"
+            | "runtimebroker.exe"
+            | "spoolsv.exe"
+            | "searchindexer.exe"
+            | "wudfhost.exe"
+            | "audiodg.exe"
+            | "dashost.exe"
+            | "wlanext.exe"
+            | "securityhealthservice.exe"
+            | "msmpeng.exe"
+            | "nissrv.exe"
+            | "sgrmbroker.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "shellhost.exe"
+            | "textinputhost.exe"
+            | "searchhost.exe"
+            | "lockapp.exe"
+            | "applicationframehost.exe"
+            | "smartscreen.exe"
+            | "werfault.exe"
+            | "wmiprvse.exe"
+    ) {
+        return true;
+    }
+    let sys_user =
+        matches!(p.user.as_str(), "СИСТЕМА" | "SYSTEM" | "LOCAL SERVICE" | "NETWORK SERVICE" | "NT AUTHORITY\\SYSTEM");
+    if sys_user && let Some(exe) = p.exe.as_deref() {
+        let e = exe.to_ascii_lowercase();
+        if e.contains(r"\windows\system32\") || e.contains(r"\windows\syswow64\") {
+            return true;
+        }
+    }
+    false
+}
+
+fn proc_cat(d: &Data, members: &[&Proc]) -> ProcCat {
+    if members.iter().any(|p| p.title.is_some()) {
+        ProcCat::Apps
+    } else if members.iter().any(|p| is_windows_proc(d, p)) {
+        ProcCat::Windows
+    } else {
+        ProcCat::Background
+    }
+}
+
+fn section_row(key: &str, label: &str, count: usize, open: bool, ncols: usize) -> Row {
+    let mut cells = vec![String::new(); ncols];
+    cells[0] = format!("{label} ({count})");
+    Row {
+        key: key.to_string(),
+        depth: 0,
+        section: true,
+        expandable: true,
+        expanded: open,
+        icon_path: None,
+        cells,
+        heat: vec![None; ncols],
+        sortv: vec![f64::NAN; ncols],
+        sev: 0,
+        tip: String::new(),
+        pids: vec![],
+        aux: String::new(),
+    }
+}
+
 pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
     let q = c.search.trim().to_lowercase();
     let mut rows: Vec<Row> = match c.page {
@@ -532,12 +633,15 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
             for p in &d.procs {
                 groups.entry(group_key(&p.name)).or_default().push(p);
             }
-            let mut out: Vec<(Row, Vec<Row>)> = vec![];
+            let mut apps: Vec<(Row, Vec<Row>)> = vec![];
+            let mut bg: Vec<(Row, Vec<Row>)> = vec![];
+            let mut win: Vec<(Row, Vec<Row>)> = vec![];
             for (key, mut members) in groups {
                 if !q.is_empty() && !members.iter().any(|p| matches(d, p, &q) || suspect::label(p.reasons.iter().map(|r| r.sev).max().unwrap_or(0)).to_lowercase().contains(&q)) {
                     continue;
                 }
                 members.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+                let cat = proc_cat(d, &members);
                 let multi = members.len() > 1;
                 let base = if members[0].name.eq_ignore_ascii_case("svchost.exe") { t!("Узел службы", "Service host", ja: "サービス ホスト", pt: "Host de serviço", zh: "服务主机", es: "Host de servicio", de: "Dienst-Host", fr: "Hôte de service", tr: "Hizmet ana bilgisayarı", tw: "服務主機").to_string() } else { friendly(d, members[0]) };
                 let name = if multi { format!("{base} ({})", members.len()) } else if members[0].name.eq_ignore_ascii_case("svchost.exe") { child_name(d, members[0]) } else { members[0].title.clone().filter(|_| false).unwrap_or(base) };
@@ -548,10 +652,34 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
                 } else {
                     vec![]
                 };
-                out.push((head, kids));
+                match cat {
+                    ProcCat::Apps => apps.push((head, kids)),
+                    ProcCat::Background => bg.push((head, kids)),
+                    ProcCat::Windows => win.push((head, kids)),
+                }
             }
-            sort_pairs(&mut out, c.sort);
-            out.into_iter().flat_map(|(h, k)| std::iter::once(h).chain(k)).collect()
+            let ncols = columns(Page::Processes).len();
+            let mut all = Vec::new();
+            let sections = [
+                ("cat:apps", t!("Приложения", "Apps", ja: "アプリ", pt: "Aplicativos", zh: "应用", es: "Aplicaciones", de: "Apps", fr: "Applications", tr: "Uygulamalar", tw: "應用程式"), apps),
+                ("cat:bg", t!("Фоновые процессы", "Background processes", ja: "バックグラウンド プロセス", pt: "Processos em segundo plano", zh: "后台进程", es: "Procesos en segundo plano", de: "Hintergrundprozesse", fr: "Processus en arrière-plan", tr: "Arka plan işlemleri", tw: "背景處理程序"), bg),
+                ("cat:win", t!("Процессы Windows и службы", "Windows processes and services", ja: "Windows プロセスとサービス", pt: "Processos do Windows e serviços", zh: "Windows 进程和服务", es: "Procesos de Windows y servicios", de: "Windows-Prozesse und Dienste", fr: "Processus Windows et services", tr: "Windows işlemleri ve hizmetler", tw: "Windows 處理程序與服務"), win),
+            ];
+            for (cat_key, label, mut bucket) in sections {
+                if bucket.is_empty() {
+                    continue;
+                }
+                sort_pairs(&mut bucket, c.sort);
+                let open = !c.expanded.contains(cat_key);
+                all.push(section_row(cat_key, label, bucket.len(), open, ncols));
+                if open {
+                    for (h, k) in bucket {
+                        all.push(h);
+                        all.extend(k);
+                    }
+                }
+            }
+            all
         }
         Page::Users => {
             let mut groups: HashMap<String, Vec<&Proc>> = HashMap::new();
@@ -812,13 +940,23 @@ mod tests {
         let ctx = BuildCtx { page: Page::Processes, search: "", expanded: &exp, sort: default_sort(Page::Processes) };
         let rows = build_rows(&d, &ctx);
         assert!(!rows.is_empty() && rows.iter().all(|r| r.depth == 0));
-        let multi = rows.iter().find(|r| r.expandable).expect("есть группа из нескольких процессов");
+        assert!(rows.iter().any(|r| r.section), "deve haver cabeçalhos de categoria");
+        let multi = rows.iter().find(|r| !r.section && r.expandable).expect("есть группа из нескольких процессов");
         let mut exp2 = HashSet::new();
         exp2.insert(multi.key.clone());
         let ctx2 = BuildCtx { page: Page::Processes, search: "", expanded: &exp2, sort: default_sort(Page::Processes) };
         let rows2 = build_rows(&d, &ctx2);
         assert!(rows2.len() > rows.len());
         assert!(rows2.iter().any(|r| r.depth == 1));
+        // recolher uma categoria esconde os processos dela
+        let first_sec = rows.iter().find(|r| r.section).unwrap().key.clone();
+        let mut exp_col = HashSet::new();
+        exp_col.insert(first_sec);
+        let rows_col = build_rows(
+            &d,
+            &BuildCtx { page: Page::Processes, search: "", expanded: &exp_col, sort: default_sort(Page::Processes) },
+        );
+        assert!(rows_col.len() < rows.len());
         // поиск по PID находит нужную группу
         let pid = std::process::id().to_string();
         let ctx3 =
