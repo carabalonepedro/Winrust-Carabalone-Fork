@@ -290,9 +290,11 @@ pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, then_delete: bool) -> boo
 
 fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Result<(), String> {
     let mut entries = vec![];
+    let mut top_pairs = vec![];
     for src in from {
         let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
         let top = free_name(to, &name, src.is_dir());
+        top_pairs.push((src.clone(), top.clone()));
         walk(src, PathBuf::from(top.file_name().unwrap()), &mut entries)
             .map_err(|e| format!("{}: {e}", src.display()))?;
     }
@@ -344,6 +346,9 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
             };
             r.map_err(|e| format!("Copied, but {} could not be removed: {e}", src.display()))?;
         }
+        super::undo::record(super::undo::Action::Move(top_pairs));
+    } else {
+        super::undo::record(super::undo::Action::Copy(top_pairs));
     }
     Ok(())
 }

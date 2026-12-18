@@ -660,7 +660,22 @@ pub unsafe fn notify_clip(h: HWND, paths: &[PathBuf], cut: bool) {
     InvalidateRect(h, ptr::null(), 0);
 }
 
-/// Clears cut visual state after a paste completes.
+/// Returns true when items are currently marked as cut (dimmed) in the explorer.
+pub fn has_cut() -> bool {
+    CLIP_CUT.with_borrow(|c| !c.is_empty())
+}
+
+/// Shows a brief status-bar toast (2.4 s), reusing the clipboard toast slot.
+pub unsafe fn toast(h: HWND, msg: String) {
+    CLIP_TOAST.replace((msg, now()));
+    let list = ST.with_borrow(|st| st.list);
+    if !list.is_null() {
+        SetTimer(list, 7, 2500, None);
+    }
+    InvalidateRect(h, ptr::null(), 0);
+}
+
+/// Clears cut visual state after a paste completes or when a cut is cancelled.
 pub unsafe fn clear_cut(h: HWND) {
     CLIP_CUT.with_borrow_mut(|c| c.clear());
     let list = ST.with_borrow(|st| st.list);
