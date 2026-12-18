@@ -59,6 +59,7 @@ mod recents; // the folders opened last
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
+mod undo; // in-process undo/redo stack for file operations (Ctrl+Z / Ctrl+Y)
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod zone; // which files came from the internet // unified 32-bit ARGB dirty-rect desktop compositor (live wallpapers + static)
 
@@ -596,6 +597,7 @@ fn new_entry(dir: &Path, base: &str, folder: bool) -> Option<String> {
         .find(|p| !p.exists());
     let p = path?;
     if folder { fs::create_dir(&p) } else { fs::File::create(&p).map(drop) }.ok()?;
+    undo::record(undo::Action::Create { path: p.clone(), is_dir: folder });
     p.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
@@ -632,12 +634,299 @@ fn paste(h: HWND, dir: &PathBuf) {
     if fast && !jobs::busy() {
         jobs::copy(h as isize, paths, dir.clone(), cut);
     } else {
-        let _ = sh::fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
+        do_fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
     }
     if cut {
         sh::clip_clear();
         unsafe { ui::clear_cut(h) };
     }
+}
+
+/// Runs a Shell file operation and records the actual disk changes in the undo stack (except permanent Erase).
+fn do_fileop(h: HWND, op: sh::Op, from: &[PathBuf], to: &PathBuf) {
+    match op {
+        sh::Op::Erase => {
+            let _ = sh::fileop(h as _, op, from, to);
+        }
+        sh::Op::Delete => {
+            let existed: Vec<bool> = from.iter().map(|p| fs::symlink_metadata(p).is_ok()).collect();
+            let _ = sh::fileop(h as _, op, from, to);
+            let gone = undo::deleted_paths(from, &existed);
+            undo::record(undo::Action::Delete(gone));
+        }
+        sh::Op::Move => {
+            let before = undo::snapshot_dir(to);
+            let _ = sh::fileop(h as _, op, from, to);
+            let pairs = undo::moved_pairs(from, to, &before);
+            undo::record(undo::Action::Move(pairs));
+        }
+        sh::Op::Copy => {
+            let before = undo::snapshot_dir(to);
+            let _ = sh::fileop(h as _, op, from, to);
+            let pairs = undo::copied_pairs(from, to, &before);
+            undo::record(undo::Action::Copy(pairs));
+        }
+    }
+}
+
+/// Renames an item through the Shell and records the change in the undo stack if it succeeded.
+fn do_rename(h: HWND, from: &PathBuf, new: &str) {
+    let to = from.with_file_name(new);
+    let _ = sh::rename(h as _, from, new);
+    if undo::rename_succeeded(from, &to) {
+        undo::record(undo::Action::Rename { from: from.clone(), to });
+    }
+}
+
+/// Cancels a pending Ctrl+X cut (clears the clipboard and restores normal icon opacity).
+/// If another app already replaced the clipboard, clears only the stale dimmed UI and returns false.
+fn cancel_cut(h: HWND) -> bool {
+    if !ui::has_cut() {
+        return false;
+    }
+    let still_cut = sh::clip_get().is_some_and(|(_, cut)| cut);
+    unsafe { ui::clear_cut(h) };
+    if !still_cut {
+        return false;
+    }
+    sh::clip_clear();
+    unsafe {
+        ui::toast(
+            h,
+            t!("Вырезание отменено", "Cut cancelled", pt: "Recorte cancelado", es: "Corte cancelado").into(),
+        );
+    }
+    true
+}
+
+fn kind_name(kind: undo::Kind) -> &'static str {
+    match kind {
+        undo::Kind::Move => t!("перемещение", "move", pt: "mover", es: "mover"),
+        undo::Kind::Copy => t!("копирование", "copy", pt: "copiar", es: "copiar"),
+        undo::Kind::Rename => t!("переименование", "rename", pt: "renomear", es: "renombrar"),
+        undo::Kind::Delete => t!("удаление", "delete", pt: "excluir", es: "eliminar"),
+        undo::Kind::Create => t!("создание", "create", pt: "criar", es: "crear"),
+    }
+}
+
+/// Restores the most recently recycled entries matching `paths` (case-insensitively on Windows).
+fn restore_from_bin(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut bin = recycle::list();
+    bin.sort_by(|a, b| b.deleted.cmp(&a.deleted));
+    let mut used = vec![false; bin.len()];
+    let mut restored = Vec::new();
+    for p in paths {
+        if let Some(idx) = bin.iter().enumerate().position(|(i, it)| !used[i] && undo::eq_path_ci(&it.orig, p)) {
+            used[idx] = true;
+            if let Ok(to) = recycle::restore(&bin[idx]) {
+                restored.push(to);
+            }
+        }
+    }
+    restored
+}
+
+/// Undoes either a pending Ctrl+X cut or the latest recorded file operation (Ctrl+Z).
+fn undo_last(h: HWND) {
+    if cancel_cut(h) {
+        return;
+    }
+    let Some(action) = undo::pop_undo() else { return };
+    let kind = action.kind();
+    let done = match action {
+        undo::Action::Move(pairs) => {
+            let rev: Vec<(PathBuf, PathBuf)> = pairs
+                .iter()
+                .filter(|(_, dst)| fs::symlink_metadata(dst).is_ok())
+                .map(|(src, dst)| (dst.clone(), src.clone()))
+                .collect();
+            if rev.is_empty() {
+                false
+            } else {
+                let _ = sh::move_exact(h as _, &rev);
+                let moved_back: Vec<(PathBuf, PathBuf)> = pairs
+                    .iter()
+                    .filter(|(src, dst)| fs::symlink_metadata(dst).is_err() && fs::symlink_metadata(src).is_ok())
+                    .cloned()
+                    .collect();
+                if moved_back.is_empty() {
+                    undo::push_undo_keep_redo(undo::Action::Move(pairs));
+                    return;
+                }
+                undo::push_redo(undo::Action::Move(moved_back));
+                true
+            }
+        }
+        undo::Action::Copy(pairs) => {
+            let dsts: Vec<PathBuf> =
+                pairs.iter().map(|(_, dst)| dst.clone()).filter(|p| fs::symlink_metadata(p).is_ok()).collect();
+            if dsts.is_empty() {
+                false
+            } else {
+                let parent = dsts[0].parent().map(Path::to_path_buf).unwrap_or_else(cur_dir);
+                let _ = sh::fileop(h as _, sh::Op::Delete, &dsts, &parent);
+                let removed: Vec<(PathBuf, PathBuf)> =
+                    pairs.iter().filter(|(_, dst)| fs::symlink_metadata(dst).is_err()).cloned().collect();
+                if removed.is_empty() {
+                    undo::push_undo_keep_redo(undo::Action::Copy(pairs));
+                    return;
+                }
+                undo::push_redo(undo::Action::Copy(removed));
+                true
+            }
+        }
+        undo::Action::Rename { from, to } => {
+            let ok = if let Some(old_name) = from.file_name().and_then(|n| n.to_str())
+                && fs::symlink_metadata(&to).is_ok()
+            {
+                let _ = sh::rename(h as _, &to, old_name);
+                undo::rename_succeeded(&to, &from)
+            } else {
+                false
+            };
+            if ok {
+                undo::push_redo(undo::Action::Rename { from, to });
+                true
+            } else if fs::symlink_metadata(&to).is_ok() {
+                undo::push_undo_keep_redo(undo::Action::Rename { from, to });
+                return;
+            } else {
+                false
+            }
+        }
+        undo::Action::Delete(paths) => {
+            let restored = restore_from_bin(&paths);
+            if restored.is_empty() {
+                false
+            } else {
+                undo::push_redo(undo::Action::Delete(restored));
+                true
+            }
+        }
+        undo::Action::Create { path, is_dir } => {
+            if fs::symlink_metadata(&path).is_err() {
+                false
+            } else {
+                let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(cur_dir);
+                let _ = sh::fileop(h as _, sh::Op::Delete, std::slice::from_ref(&path), &parent);
+                if fs::symlink_metadata(&path).is_err() {
+                    undo::push_redo(undo::Action::Create { path, is_dir });
+                    true
+                } else {
+                    undo::push_undo_keep_redo(undo::Action::Create { path, is_dir });
+                    return;
+                }
+            }
+        }
+    };
+    let msg = if done {
+        tf!("Отменено: {}", "Undone: {}", pt: "Desfeito: {}", es: "Deshecho: {}", kind_name(kind))
+    } else {
+        t!("Нечего отменять", "Nothing to undo", pt: "Nada para desfazer", es: "Nada que deshacer").into()
+    };
+    unsafe { ui::toast(h, msg) };
+    reload(h);
+}
+
+/// Re-applies the latest undone file operation (Ctrl+Y / Ctrl+Shift+Z).
+fn redo_last(h: HWND) {
+    let Some(action) = undo::pop_redo() else { return };
+    let kind = action.kind();
+    let done = match action {
+        undo::Action::Move(pairs) => {
+            let todo: Vec<(PathBuf, PathBuf)> =
+                pairs.iter().filter(|(src, _)| fs::symlink_metadata(src).is_ok()).cloned().collect();
+            if todo.is_empty() {
+                false
+            } else {
+                let _ = sh::move_exact(h as _, &todo);
+                let moved: Vec<(PathBuf, PathBuf)> = todo
+                    .into_iter()
+                    .filter(|(src, dst)| fs::symlink_metadata(src).is_err() && fs::symlink_metadata(dst).is_ok())
+                    .collect();
+                if moved.is_empty() {
+                    undo::push_redo(undo::Action::Move(pairs));
+                    return;
+                }
+                undo::push_undo_keep_redo(undo::Action::Move(moved));
+                true
+            }
+        }
+        undo::Action::Copy(pairs) => {
+            let todo: Vec<(PathBuf, PathBuf)> =
+                pairs.iter().filter(|(src, _)| fs::symlink_metadata(src).is_ok()).cloned().collect();
+            if todo.is_empty() {
+                false
+            } else {
+                let _ = sh::copy_exact(h as _, &todo);
+                let copied: Vec<(PathBuf, PathBuf)> =
+                    todo.into_iter().filter(|(_, dst)| fs::symlink_metadata(dst).is_ok()).collect();
+                if copied.is_empty() {
+                    undo::push_redo(undo::Action::Copy(pairs));
+                    return;
+                }
+                undo::push_undo_keep_redo(undo::Action::Copy(copied));
+                true
+            }
+        }
+        undo::Action::Rename { from, to } => {
+            let ok = if let Some(new_name) = to.file_name().and_then(|n| n.to_str())
+                && fs::symlink_metadata(&from).is_ok()
+            {
+                let _ = sh::rename(h as _, &from, new_name);
+                undo::rename_succeeded(&from, &to)
+            } else {
+                false
+            };
+            if ok {
+                undo::push_undo_keep_redo(undo::Action::Rename { from, to });
+                true
+            } else if fs::symlink_metadata(&from).is_ok() {
+                undo::push_redo(undo::Action::Rename { from, to });
+                return;
+            } else {
+                false
+            }
+        }
+        undo::Action::Delete(paths) => {
+            let todo: Vec<PathBuf> = paths.iter().filter(|p| fs::symlink_metadata(p).is_ok()).cloned().collect();
+            if todo.is_empty() {
+                false
+            } else {
+                let parent = todo[0].parent().map(Path::to_path_buf).unwrap_or_else(cur_dir);
+                let _ = sh::fileop(h as _, sh::Op::Delete, &todo, &parent);
+                let gone: Vec<PathBuf> = todo.into_iter().filter(|p| fs::symlink_metadata(p).is_err()).collect();
+                if gone.is_empty() {
+                    undo::push_redo(undo::Action::Delete(paths));
+                    return;
+                }
+                undo::push_undo_keep_redo(undo::Action::Delete(gone));
+                true
+            }
+        }
+        undo::Action::Create { path, is_dir } => {
+            let restored = restore_from_bin(std::slice::from_ref(&path));
+            let ok = if let Some(p) = restored.into_iter().next() {
+                undo::push_undo_keep_redo(undo::Action::Create { path: p, is_dir });
+                true
+            } else if fs::symlink_metadata(&path).is_err()
+                && if is_dir { fs::create_dir(&path) } else { fs::File::create(&path).map(drop) }.is_ok()
+            {
+                undo::push_undo_keep_redo(undo::Action::Create { path, is_dir });
+                true
+            } else {
+                false
+            };
+            ok
+        }
+    };
+    let msg = if done {
+        tf!("Повторено: {}", "Redone: {}", pt: "Refeito: {}", es: "Rehecho: {}", kind_name(kind))
+    } else {
+        t!("Нечего повторять", "Nothing to redo", pt: "Nada para refazer", es: "Nada que rehacer").into()
+    };
+    unsafe { ui::toast(h, msg) };
+    reload(h);
 }
 
 /// UTF-16 length of the part to pre-select when renaming: the whole name for folders and dotfiles,
@@ -1083,7 +1372,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
             reload(h);
         }
         Ok(sh::MenuChoice::Custom(MENU_DELETE)) => {
-            let _ = sh::fileop(h, sh::Op::Delete, paths, &dir.to_path_buf());
+            do_fileop(h, sh::Op::Delete, paths, &dir.to_path_buf());
             reload(h);
         }
         Ok(sh::MenuChoice::Custom(MENU_PROPS)) => sh::props(paths),
@@ -1524,6 +1813,37 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     } else {
         menu::item_off(m, 3, "\u{E77F}", paste_lbl);
     }
+    if ui::has_cut() && sh::clip_get().is_some_and(|(_, cut)| cut) {
+        menu::item(
+            m,
+            47,
+            "\u{E7A7}",
+            t!("Отменить вырезание", "Cancel cut", pt: "Cancelar recorte", es: "Cancelar corte"),
+            false,
+        );
+    } else if let Some(kind) = undo::peek_undo() {
+        let lbl = tf!(
+            "Отменить: {}",
+            "Undo {}",
+            pt: "Desfazer: {}",
+            es: "Deshacer: {}",
+            kind_name(kind)
+        );
+        menu::item(m, 47, "\u{E7A7}", &lbl, false);
+    } else {
+        let undo_lbl = t!("Отменить", "Undo", ja: "元に戻す", pt: "Desfazer", zh: "撤消", es: "Deshacer", de: "Rückgängig", fr: "Annuler", tr: "Geri al", tw: "復原");
+        menu::item_off(m, 47, "\u{E7A7}", undo_lbl);
+    }
+    if let Some(kind) = undo::peek_redo() {
+        let lbl = tf!(
+            "Повторить: {}",
+            "Redo {}",
+            pt: "Refazer: {}",
+            es: "Rehacer: {}",
+            kind_name(kind)
+        );
+        menu::item(m, 48, "\u{E7A6}", &lbl, false);
+    }
     if console_dir(&cur_dir()) {
         menu::item(
             m,
@@ -1785,6 +2105,14 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             return;
         }
         3 => paste(h, &dir),
+        47 => {
+            undo_last(h);
+            return;
+        }
+        48 => {
+            redo_last(h);
+            return;
+        }
         5 => properties(&dir),
         _ => {}
     }
@@ -3115,6 +3443,50 @@ mod sh {
             fo.SetOperationFlags(FOF_ALLOWUNDO)?;
             fo.RenameItem(&item(from)?, PCWSTR(wide(&PathBuf::from(new)).as_ptr()), None)?;
             fo.PerformOperations()
+        }
+    }
+
+    /// Moves each `(src, dst)` pair to its exact destination path and filename via IFileOperation (used by undo/redo).
+    pub fn move_exact(h: *mut c_void, pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+        let _hold = super::pane::hold();
+        unsafe {
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            fo.SetOwnerWindow(HWND(h))?;
+            fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+            let mut names = Vec::with_capacity(pairs.len());
+            for (src, dst) in pairs {
+                let Some(parent) = dst.parent() else { continue };
+                let Some(name) = dst.file_name() else { continue };
+                let _ = std::fs::create_dir_all(parent);
+                names.push(wide(std::path::Path::new(name)));
+                let ptr = PCWSTR(names.last().unwrap().as_ptr());
+                fo.MoveItem(&item(src)?, &item(&parent.to_path_buf())?, ptr, None)?;
+            }
+            let r = fo.PerformOperations();
+            drop(names);
+            r
+        }
+    }
+
+    /// Copies each `(src, dst)` pair to its exact destination path and filename via IFileOperation (used by redo).
+    pub fn copy_exact(h: *mut c_void, pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+        let _hold = super::pane::hold();
+        unsafe {
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            fo.SetOwnerWindow(HWND(h))?;
+            fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+            let mut names = Vec::with_capacity(pairs.len());
+            for (src, dst) in pairs {
+                let Some(parent) = dst.parent() else { continue };
+                let Some(name) = dst.file_name() else { continue };
+                let _ = std::fs::create_dir_all(parent);
+                names.push(wide(std::path::Path::new(name)));
+                let ptr = PCWSTR(names.last().unwrap().as_ptr());
+                fo.CopyItem(&item(src)?, &item(&parent.to_path_buf())?, ptr, None)?;
+            }
+            let r = fo.PerformOperations();
+            drop(names);
+            r
         }
     }
 
@@ -4695,7 +5067,7 @@ mod desk {
             });
             if let Some(t) = target.filter(|_| !paths.is_empty()) {
                 let op = if is_bin(&t) { sh::Op::Delete } else { sh::Op::Move }; // onto the Recycle Bin icon: into the bin
-                let _ = sh::fileop(h as _, op, &paths, &t);
+                do_fileop(h, op, &paths, &t);
                 let _ = dir;
                 unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here
                 return true;
@@ -5447,7 +5819,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 }
                             }
                             14 if !paths.is_empty() && !in_zip() => {
-                                let _ = sh::fileop(h, sh::Op::Delete, &paths, &dir);
+                                do_fileop(h, sh::Op::Delete, &paths, &dir);
                                 reload(h);
                             }
                             _ => {}
@@ -5774,8 +6146,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 jobs::cancel();
                                 return 0;
                             } // Esc stops packing / unpacking
+                            0x1B if cancel_cut(h) => return 0,
                             0x2E if !paths.is_empty() && !in_zip() => {
-                                let _ = sh::fileop(h, if shift { sh::Op::Erase } else { sh::Op::Delete }, &paths, &dir);
+                                do_fileop(h, if shift { sh::Op::Erase } else { sh::Op::Delete }, &paths, &dir);
                             }
                             // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
                             0x20 if !desk() => {
@@ -5825,6 +6198,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 return 0;
                             }
                             0x56 if ctrl && !this_pc(&dir) => paste(h, &dir),
+                            0x5A if ctrl && !shift => {
+                                undo_last(h);
+                                return 0;
+                            } // Ctrl+Z: cancel pending cut or undo last file operation
+                            0x59 | 0x5A if ctrl && ((vk == 0x59 && !shift) || (vk == 0x5A && shift)) => {
+                                redo_last(h);
+                                return 0;
+                            } // Ctrl+Y / Ctrl+Shift+Z: redo last undone file operation
                             // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
                             // folder with its name box open, as in Explorer
                             0x42 if ctrl && !shift && !desk() => ui::toggle_rail(h),
@@ -5915,7 +6296,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                         .map(|r| st.dir.join(&r.name))
                                 });
                                 if let Some(from) = from {
-                                    let _ = sh::rename(h as _, &from, &new);
+                                    do_rename(h, &from, &new);
                                 } // the shell reports failures itself
                                 PostMessageW(h, WM_APP, 0, 0); // reload after the edit control is gone
                             }
