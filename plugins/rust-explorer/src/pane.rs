@@ -204,18 +204,26 @@ pub unsafe fn tick(h: HWND) {
 }
 
 fn selection() -> Sel {
-    let (_, _, mut paths) = super::selected();
-    if paths.len() != 1 {
-        return if paths.is_empty() { Sel::None } else { Sel::Many(paths.len()) };
-    }
-    let path = paths.remove(0);
     super::ST.with_borrow(|st| {
-        st.rows.iter().find(|r| !r.hdr && st.dir.join(&r.name) == path).map_or(Sel::None, |r| Sel::One {
-            path: path.clone(),
-            dir: r.dir,
-            size: r.size,
-            time: r.time,
-        })
+        if super::this_pc(&st.dir) && !super::ui::searching() {
+            return Sel::None;
+        }
+        let (mut i, mut count, mut first) = (-1isize, 0usize, None);
+        loop {
+            i = super::put(st.list, super::LVM_GETNEXTITEM, i as usize, super::LVNI_SELECTED as isize);
+            let Some(row) = usize::try_from(i).ok().and_then(|i| st.rows.get(i)) else { break };
+            if !row.hdr && row.name != super::BIN {
+                count += 1;
+                if count == 1 {
+                    first = Some(row);
+                }
+            }
+        }
+        match (count, first) {
+            (0, _) => Sel::None,
+            (1, Some(r)) => Sel::One { path: st.dir.join(&r.name), dir: r.dir, size: r.size, time: r.time },
+            (n, _) => Sel::Many(n),
+        }
     })
 }
 
@@ -309,14 +317,20 @@ unsafe fn ask(allow: bool, handler: bool) {
         let tx = l.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel::<Ask>();
             std::thread::spawn(move || {
+                use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+                // Association queries and CLSID parsing use COM on this worker thread.
+                let com_ready = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 for a in rx {
                     if a.id != LATEST.load(Relaxed) {
                         continue;
                     }
-                    let got = Box::into_raw(Box::new(load(&a)));
+                    let got = Box::into_raw(Box::new(if com_ready { load(&a) } else { load_with(&a, |_| None) }));
                     if PostMessageW(a.to as HWND, WM_LOADED, a.id, got as isize) == 0 {
                         drop(Box::from_raw(got));
                     }
+                }
+                if com_ready {
+                    unsafe { CoUninitialize() };
                 }
             });
             tx
@@ -327,6 +341,10 @@ unsafe fn ask(allow: bool, handler: bool) {
 
 /// What to show for a file. Worker thread.
 fn load(a: &Ask) -> Loaded {
+    load_with(a, handler_of)
+}
+
+fn load_with(a: &Ask, handler: impl Fn(&Path) -> Option<GUID>) -> Loaded {
     let thumb = |own: bool| match super::sh::image(&a.path, a.px) {
         Some(b) if own => Loaded::Picture(b),
         Some(b) => Loaded::Icon(b),
@@ -344,7 +362,7 @@ fn load(a: &Ask) -> Loaded {
     }
     if a.handler
         && m.len() <= MAX_HANDLER
-        && let Some(clsid) = handler_of(&a.path)
+        && let Some(clsid) = handler(&a.path)
     {
         return if !a.allow && super::zone::untrusted(&a.path) { Loaded::Blocked } else { Loaded::Handler(clsid) };
     }
@@ -899,6 +917,34 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 mod tests {
     use super::*;
 
+    /// Native association stress probe. RX_ASSOC_COM=1 initializes each worker as MTA.
+    #[test]
+    #[ignore]
+    fn native_association_stress() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        let com = std::env::var_os("RX_ASSOC_COM").is_some();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let threads: Vec<_> = (0..12)
+            .map(|_| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let init = if com { unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() } } else { false };
+                    start.wait();
+                    let mut found = 0;
+                    for _ in 0..500 {
+                        found += usize::from(handler_of(Path::new("example.txt")).is_some());
+                    }
+                    if init {
+                        unsafe { CoUninitialize() };
+                    }
+                    found
+                })
+            })
+            .collect();
+        let found: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        println!("COM initialized: {com}; successful queries: {found}/6000");
+    }
+
     #[test]
     fn the_list_keeps_its_room() {
         assert_eq!(fit(360, 1000, 240, 360), 360);
@@ -934,8 +980,12 @@ mod tests {
         let f = std::env::temp_dir().join(format!("rx-wait-{}.txt", std::process::id()));
         fs::write(&f, "x").unwrap();
         fs::write(format!("{}:Zone.Identifier", f.display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
-        let a = Ask { id: 0, to: 0, path: f.clone(), dir: false, px: 64, allow: false, handler: true };
-        assert_eq!(matches!(load(&a), Loaded::Blocked), handler_of(&f).is_some());
+        let mut a = Ask { id: 0, to: 0, path: f.clone(), dir: false, px: 64, allow: false, handler: true };
+        let id = GUID::from_u128(0x8895b1c6_b41f_4c1c_a562_0d564250836f);
+        assert!(matches!(load_with(&a, |_| Some(id)), Loaded::Blocked));
+        assert!(matches!(load_with(&a, |_| None), Loaded::Text(_)));
+        a.allow = true;
+        assert!(matches!(load_with(&a, |_| Some(id)), Loaded::Handler(got) if got == id));
         let _ = fs::remove_file(f);
     }
 

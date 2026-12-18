@@ -170,9 +170,7 @@ pub fn snapshot_dir(dir: &Path) -> HashSet<String> {
     let Ok(rd) = fs::read_dir(dir) else {
         return HashSet::new();
     };
-    rd.flatten()
-        .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
-        .collect()
+    rd.flatten().map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).collect()
 }
 
 fn new_entries(dir: &Path, before: &HashSet<String>) -> Vec<PathBuf> {
@@ -242,9 +240,7 @@ pub fn deleted_paths(from: &[PathBuf], existed: &[bool]) -> Vec<PathBuf> {
 
 /// Returns true if a rename from `from` to `to` actually took effect on disk (including case-only NTFS renames).
 pub fn rename_succeeded(from: &Path, to: &Path) -> bool {
-    from != to
-        && fs::symlink_metadata(to).is_ok()
-        && (eq_path_ci(from, to) || fs::symlink_metadata(from).is_err())
+    from != to && fs::symlink_metadata(to).is_ok() && (eq_path_ci(from, to) || fs::symlink_metadata(from).is_err())
 }
 
 #[cfg(test)]
@@ -255,10 +251,7 @@ mod tests {
         let p = std::env::temp_dir().join(format!(
             "winrust-undo-test-{tag}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();

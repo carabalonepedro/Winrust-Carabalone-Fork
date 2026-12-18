@@ -434,6 +434,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
         }
         CDDS_ITEMPREPAINT => {
             let i = cd.nmcd.dwItemSpec;
+            if drives {
+                return drive_card_draw(list, dc, i);
+            }
             let row = ST.with(|c| {
                 let mut st = c.try_borrow_mut().ok()?;
                 let State { dir, rows, .. } = &mut *st;
@@ -504,9 +507,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             // columns from the header widths (left of the row = minus the horizontal scroll)
             let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
             let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
-            let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+            let himl = ensure_small_icon_list(list);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
+            // The system image list may be unavailable during view transitions. Reserve a
+            // full icon cell anyway; otherwise line icons are clipped to an 8 px sliver.
+            (iw, ih) = icon_cell_size(iw, ih);
             let left = x[0] + sc(PAD + 12);
             if let Some(g) = line_icon(&name, is_dir, icon).filter(|_| !drives) {
                 let of = SelectObject(dc, glyph_font() as HFONT);
@@ -553,7 +559,27 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             SelectObject(dc, f_det as HFONT);
             let dim = if sel && !is_cut { pal().text } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
-            faded(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT, eff_fade);
+            let cap = if drives { drive_capacity(&name) } else { None };
+            let details_bottom = if cap.is_some() { r.bottom - sc(6) } else { r.bottom };
+            faded(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), details_bottom), dim, DT_LEFT, eff_fade);
+            if let Some((free, total)) = cap {
+                let left = x[1] + sc(10);
+                let right = x[2] - sc(12);
+                if right > left && total > 0 {
+                    let used = 1.0 - (free.min(total) as f64 / total as f64);
+                    let bar = rc(left, r.bottom - sc(7), right, r.bottom - sc(3));
+                    fill(dc, bar, winrust_common::style::tok().track, sc(3));
+                    let end = left + ((right - left) as f64 * used) as i32;
+                    if end > left {
+                        fill(
+                            dc,
+                            rc(left, bar.top, end, bar.bottom),
+                            if used > 0.9 { winrust_common::style::bad() } else { pal().accent },
+                            sc(3),
+                        );
+                    }
+                }
+            }
             let kind = if drives {
                 drive_text(&name, 2)
             } else if hit_of_search {
@@ -578,6 +604,106 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
         }
         _ => CDRF_DODEFAULT as isize,
     }
+}
+
+/// Drive tiles retain the native owner-data list for selection, keyboard and shell actions.
+unsafe fn drive_card_draw(list: HWND, dc: HDC, i: usize) -> isize {
+    let Some(name) = ST.with(|c| c.try_borrow().ok().and_then(|s| s.rows.get(i).map(|r| r.name.clone()))) else {
+        return CDRF_DODEFAULT as isize;
+    };
+    let mut bounds = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+    if SendMessageW(list, LVM_GETITEMRECT, i, &mut bounds as *mut _ as isize) == 0 {
+        return CDRF_DODEFAULT as isize;
+    }
+    let width = sc(304);
+    let left = bounds.left + sc(8);
+    let card = rc(left, bounds.top + sc(4), left + width, bounds.bottom - sc(4));
+    let selected = SendMessageW(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
+    let hot = row_fade(list, i as isize, ROWHOT.get() == i as isize);
+    let base = if selected { pal().active } else { pal().hover };
+    fill(dc, card, mix(base, pal().active, hot), sc(8));
+    if selected {
+        fill(dc, rc(card.left, card.top + sc(12), card.left + sc(3), card.bottom - sc(12)), pal().accent, sc(2));
+    }
+    let folder = pc_folder(&name);
+    let glyph = folder.as_ref().map(|(_, glyph)| *glyph).unwrap_or_else(|| drive_glyph(&name));
+    SetBkMode(dc, TRANSPARENT as i32);
+    let icon_font = SelectObject(dc, glyph_font() as HFONT);
+    text(
+        dc,
+        glyph,
+        rc(card.left + sc(12), card.top + sc(10), card.left + sc(38), card.top + sc(36)),
+        pal().accent,
+        DT_CENTER,
+    );
+    SelectObject(dc, icon_font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let (bold, normal) = list_fonts();
+    let old = SelectObject(dc, bold as HFONT);
+    text(
+        dc,
+        &drive_text(&name, 0),
+        rc(card.left + sc(44), card.top + sc(9), card.right - sc(14), card.top + sc(34)),
+        pal().text,
+        DT_LEFT,
+    );
+    SelectObject(dc, normal as HFONT);
+    text(
+        dc,
+        &drive_text(&name, 2),
+        rc(card.left + sc(44), card.top + sc(33), card.right - sc(14), card.top + sc(55)),
+        pal().dim,
+        DT_LEFT,
+    );
+    if folder.is_some() {
+        text(
+            dc,
+            &name,
+            rc(card.left + sc(16), card.top + sc(60), card.right - sc(16), card.top + sc(90)),
+            pal().dim,
+            DT_LEFT | DT_PATH_ELLIPSIS,
+        );
+    } else if let Some((free, total)) = drive_capacity(&name).filter(|(_, total)| *total > 0) {
+        let used = 1.0 - free.min(total) as f64 / total as f64;
+        let label = tf!("{} свободно из {}", "{} free of {}", pt: "{} livres de {}", es: "{} libres de {}", size_text(free), size_text(total));
+        text(
+            dc,
+            &label,
+            rc(card.left + sc(16), card.top + sc(57), card.right - sc(16), card.top + sc(79)),
+            pal().text,
+            DT_LEFT,
+        );
+        let bar = rc(card.left + sc(16), card.top + sc(82), card.right - sc(16), card.top + sc(88));
+        fill(dc, bar, winrust_common::style::tok().track, sc(3));
+        let end = bar.left + ((bar.right - bar.left) as f64 * used) as i32;
+        if end > bar.left {
+            fill(
+                dc,
+                rc(bar.left, bar.top, end, bar.bottom),
+                if used > 0.9 { winrust_common::style::bad() } else { pal().accent },
+                sc(3),
+            );
+        }
+        if used > 0.9 {
+            text(
+                dc,
+                t!("Мало места", "Low disk space", pt: "Pouco espaço", es: "Poco espacio"),
+                rc(card.left + sc(16), card.top + sc(89), card.right - sc(16), card.bottom),
+                winrust_common::style::bad(),
+                DT_LEFT,
+            );
+        }
+    } else {
+        text(
+            dc,
+            t!("Нет данных о ёмкости", "Capacity unavailable", pt: "Capacidade indisponível", es: "Capacidad no disponible"),
+            rc(card.left + sc(16), card.top + sc(60), card.right - sc(16), card.top + sc(84)),
+            pal().dim,
+            DT_LEFT,
+        );
+    }
+    SelectObject(dc, old);
+    CDRF_SKIPDEFAULT as isize
 }
 
 thread_local! {
@@ -751,6 +877,10 @@ fn glyph_font() -> isize {
         GLYPHS.set(font(17, 400, winrust_common::style::icon_face()));
     }
     GLYPHS.get()
+}
+
+fn icon_cell_size(width: i32, height: i32) -> (i32, i32) {
+    (width.max(sc(16)), height.max(sc(16)))
 }
 
 /// The fork's own looks draw folders as plain lines; a file wears the icon of the program that opens it (`icon`), and a
@@ -1567,6 +1697,28 @@ pub unsafe fn status_dirty(h: HWND) {
     crate::pane::dirty(h); // what it shows follows the selection too
 }
 
+// Selection changes can arrive once per item during a marquee drag. Keep the list's native
+// selection feedback immediate, but redraw its summary at most once per timer interval.
+const SELECTION_STATUS_TIMER: usize = 13;
+thread_local! { static SELECTION_STATUS_PENDING: Cell<bool> = const { Cell::new(false) }; }
+
+pub unsafe fn selection_status_dirty(h: HWND) {
+    if !SELECTION_STATUS_PENDING.replace(true) && SetTimer(h, SELECTION_STATUS_TIMER, 60, None) == 0 {
+        SELECTION_STATUS_PENDING.set(false);
+        status_dirty(h);
+    }
+}
+
+pub unsafe fn selection_status_tick(h: HWND) {
+    KillTimer(h, SELECTION_STATUS_TIMER);
+    SELECTION_STATUS_PENDING.set(false);
+    status_dirty(h);
+}
+
+pub fn is_selection_status_timer(id: usize) -> bool {
+    id == SELECTION_STATUS_TIMER
+}
+
 // ---------- chrome window ----------
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2018,7 +2170,7 @@ fn drive_inventory() -> Vec<Drive> {
 }
 
 pub fn drive_rows() -> Vec<Row> {
-    DRIVES.with_borrow(|drives| {
+    let mut rows = DRIVES.with_borrow(|drives| {
         drives
             .iter()
             .map(|d| {
@@ -2030,19 +2182,60 @@ pub fn drive_rows() -> Vec<Row> {
                 };
                 Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon, thumb: -1, hdr: false, cloud: false }
             })
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    });
+    KNOWN_FOLDERS.with(|cell| {
+        for folder in cell.get_or_init(pins::known_folders) {
+            rows.push(Row {
+                name: folder.path.to_string_lossy().into_owned(),
+                dir: true,
+                size: 0,
+                time: 0,
+                icon: -1,
+                thumb: -1,
+                hdr: false,
+                cloud: false,
+            });
+        }
+    });
+    rows
 }
 
 pub fn drive_text(root: &str, column: i32) -> String {
-    DRIVES.with_borrow(|drives| {
-        drives.iter().find(|d| d.root == root).map_or_else(String::new, |d| match column {
+    if let Some(text) = DRIVES.with_borrow(|drives| {
+        drives.iter().find(|d| d.root == root).map(|d| match column {
             0 => d.title.clone(),
             1 => d.cap.map_or_else(String::new, |(free, _)| size_text(free)),
             2 => d.kind.into(),
             _ => d.cap.map_or_else(String::new, |(_, total)| size_text(total)),
         })
+    }) {
+        return text;
+    }
+    pc_folder(root).map_or_else(String::new, |(label, _)| match column {
+        0 => label,
+        2 => t!("Папка", "Folder", pt: "Pasta", es: "Carpeta").into(),
+        _ => String::new(),
     })
+}
+
+fn pc_folder(path: &str) -> Option<(String, &'static str)> {
+    KNOWN_FOLDERS.with(|cell| {
+        cell.get_or_init(pins::known_folders)
+            .iter()
+            .find(|folder| folder.path == Path::new(path))
+            .map(|folder| (folder.label.to_string(), folder.glyph))
+    })
+}
+
+fn drive_glyph(root: &str) -> &'static str {
+    DRIVES.with_borrow(|drives| {
+        if drives.iter().any(|d| d.root == root && d.icon == SIID_DRIVENET) { "\u{E8CE}" } else { "\u{EDA2}" }
+    })
+}
+
+pub(crate) fn drive_capacity(root: &str) -> Option<(u64, u64)> {
+    DRIVES.with_borrow(|drives| drives.iter().find(|d| d.root == root).and_then(|d| d.cap))
 }
 
 pub fn nav_init(h: HWND) {
@@ -2500,6 +2693,40 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 mod nav_tests {
+    #[test]
+    fn folder_glyph_keeps_a_full_icon_cell_when_the_image_list_is_unavailable() {
+        let minimum = super::sc(16);
+        assert_eq!(super::icon_cell_size(0, 0), (minimum, minimum));
+        assert_eq!(super::icon_cell_size(minimum * 2, minimum * 2), (minimum * 2, minimum * 2));
+    }
+    #[test]
+    fn this_pc_includes_known_folders_after_drives() {
+        use super::*;
+        KNOWN_FOLDERS.with(|cell| {
+            assert!(
+                cell.set(vec![pins::KnownFolder {
+                    path: PathBuf::from(r"C:\Users\Test\Downloads"),
+                    label: "Downloads",
+                    glyph: "\u{E896}",
+                }])
+                .is_ok()
+            );
+        });
+        DRIVES.set(vec![Drive {
+            root: r"C:\".into(),
+            title: "Disco (C:)".into(),
+            kind: "Disk",
+            cap: Some((20, 100)),
+            icon: SIID_DRIVEFIXED,
+        }]);
+        let rows = drive_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, r"C:\");
+        assert_eq!(rows[1].name, r"C:\Users\Test\Downloads");
+        assert_eq!(drive_text(&rows[1].name, 0), "Downloads");
+        assert_eq!(drive_capacity(&rows[1].name), None);
+        assert_eq!(pc_folder(&rows[1].name).unwrap().1, "\u{E896}");
+    }
     #[test]
     fn a_drive_tells_how_much_is_taken() {
         let s = super::taken(120 << 30, 480 << 30);

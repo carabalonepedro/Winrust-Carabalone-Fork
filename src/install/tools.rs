@@ -201,6 +201,9 @@ fn wt_open_with() -> Result<(), String> {
     };
     for (prog, app, tool, what, exts) in WT_TYPES {
         add(&format!(r"HKLM\SOFTWARE\Classes\{prog}"), None, what)?;
+        let icon_index =
+            WT_LINKS.iter().position(|(_, _, name)| *name == tool).ok_or_else(|| format!("Missing icon for {tool}"))?;
+        add(&format!(r"HKLM\SOFTWARE\Classes\{prog}\DefaultIcon"), None, &format!("\"{exe}\",{icon_index}"))?;
         add(&format!(r"HKLM\SOFTWARE\Classes\{prog}\shell\open\command"), None, &format!("\"{exe}\" {tool} \"%1\""))?;
         let caps = format!(r"SOFTWARE\WinRust\wintools\{tool}\Capabilities");
         add(&format!(r"HKLM\{caps}"), Some("ApplicationName"), app)?;

@@ -160,17 +160,7 @@ fn ago(t: std::time::SystemTime) -> String {
 /// The drive Windows is on, beside the page's field: its name, what is free and a bar.
 pub unsafe fn disk(dc: HDC, r: RECT, bold: HFONT, plain: HFONT) {
     let root = format!("{}\\", env::var("SystemDrive").unwrap_or("C:".into()));
-    let (mut free, mut total) = (0u64, 0u64);
-    if windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-        w(&root).as_ptr(),
-        &mut free,
-        &mut total,
-        ptr::null_mut(),
-    ) == 0
-        || total == 0
-    {
-        return;
-    }
+    let Some((free, total)) = ui::drive_capacity(&root).filter(|(_, total)| *total != 0) else { return };
     let line = RECT { bottom: r.top + sc(34), ..r };
     SelectObject(dc, bold);
     text(
@@ -200,9 +190,11 @@ pub unsafe fn disk(dc: HDC, r: RECT, bold: HFONT, plain: HFONT) {
 }
 
 struct Places {
+    intro: RECT,
     cards: Vec<RECT>,
     heads: [RECT; 2],
     rows: Vec<RECT>,
+    storage: RECT,
     height: i32,
 }
 
@@ -211,6 +203,8 @@ fn places(cw: i32) -> Places {
     let (nc, nr) = (CARDS.with_borrow(|c| c.len()) as i32, LAST.with_borrow(|c| c.len()) as i32);
     let cols = if ui::settled(cw) >= sc(660) { 4 } else { 2 };
     let mut y = -SCROLL.get();
+    let intro = RECT { left: l, top: y, right: r, bottom: y + sc(80) };
+    y = intro.bottom;
     let gap = sc(12);
     let cwid = (r - l - gap * (cols - 1)) / cols;
     let h0 = RECT { left: l, top: y, right: r, bottom: y + sc(HEAD) };
@@ -226,8 +220,10 @@ fn places(cw: i32) -> Places {
     y += sc(HEAD);
     let rows: Vec<RECT> =
         (0..nr).map(|i| RECT { left: l, top: y + i * sc(ROW), right: r, bottom: y + (i + 1) * sc(ROW) }).collect();
-    let height = rows.last().map_or(y, |c| c.bottom) + SCROLL.get() + sc(24);
-    Places { cards, heads: [h0, h1], rows, height }
+    y = rows.last().map_or(y + sc(28), |c| c.bottom) + sc(20);
+    let storage = RECT { left: l, top: y, right: r, bottom: y + sc(104) };
+    let height = storage.bottom + SCROLL.get() + sc(24);
+    Places { intro, cards, heads: [h0, h1], rows, storage, height }
 }
 
 unsafe fn client(h: HWND) -> RECT {
@@ -306,6 +302,18 @@ unsafe fn paint(h: HWND) {
     let of = SelectObject(dc, f_head);
     let mv = |r: RECT| RECT { left: r.left + dx, right: r.right + dx, ..r };
     let (bg, txt, dim) = (pal().bg, pal().text, pal().dim);
+    let intro = mv(p.intro);
+    faded(dc, home_label(), RECT { bottom: intro.top + sc(34), ..intro }, txt, DT_LEFT, k);
+    SelectObject(dc, f_note);
+    faded(
+        dc,
+        t!("Закреплённые папки и последние файлы", "Pinned folders and recent files", pt: "Pastas fixadas e arquivos recentes", es: "Carpetas ancladas y archivos recientes"),
+        RECT { top: intro.top + sc(35), bottom: intro.top + sc(58), ..intro },
+        dim,
+        DT_LEFT,
+        k,
+    );
+    SelectObject(dc, f_head);
     faded(
         dc,
         t!("Закреплённые", "Pinned", pt: "Fixados", es: "Anclados", de: "Angeheftet", fr: "Épinglés"),
@@ -350,7 +358,7 @@ unsafe fn paint(h: HWND) {
     });
     LAST.with_borrow(|last| {
         SelectObject(dc, f_head);
-        faded(dc, t!("Недавние", "Recent", pt: "Recentes", es: "Recientes", de: "Zuletzt verwendet", fr: "Récents"), mv(p.heads[1]), txt, DT_LEFT, k);
+        faded(dc, t!("Недавние", "Recent", pt: "Últimos acessados", es: "Recientes", de: "Zuletzt verwendet", fr: "Récents"), mv(p.heads[1]), txt, DT_LEFT, k);
         if last.is_empty() {
             SelectObject(dc, f_note);
             let why = if recents::allowed() {
@@ -388,6 +396,35 @@ unsafe fn paint(h: HWND) {
             faded(dc, &f.when, RECT { left: c2, right: r.right - sc(8), ..r }, dim, DT_LEFT, k);
         }
     });
+    let storage = mv(p.storage);
+    SelectObject(dc, f_head);
+    faded(
+        dc,
+        t!("Хранилище", "Storage", pt: "Armazenamento", es: "Almacenamiento"),
+        RECT { bottom: storage.top + sc(32), ..storage },
+        txt,
+        DT_LEFT,
+        k,
+    );
+    let card = RECT { top: storage.top + sc(38), ..storage };
+    fill(dc, card, pal().hover, sc(8));
+    let inner =
+        RECT { left: card.left + sc(14), top: card.top + sc(8), right: card.right - sc(14), bottom: card.bottom };
+    if inner.right > inner.left {
+        let root = format!("{}\\", env::var("SystemDrive").unwrap_or("C:".into()));
+        if ui::drive_capacity(&root).is_some() {
+            disk(dc, inner, f_name, f_note);
+        } else {
+            SelectObject(dc, f_note);
+            text(
+                dc,
+                t!("Нет данных о ёмкости", "Capacity unavailable", pt: "Capacidade indisponível", es: "Capacidad no disponible"),
+                inner,
+                dim,
+                DT_LEFT,
+            );
+        }
+    }
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
     for f in [f_head, f_name, f_note, f_glyph, f_small] {

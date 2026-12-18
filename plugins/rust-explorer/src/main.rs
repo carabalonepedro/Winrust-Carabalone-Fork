@@ -691,10 +691,7 @@ fn cancel_cut(h: HWND) -> bool {
     }
     sh::clip_clear();
     unsafe {
-        ui::toast(
-            h,
-            t!("Вырезание отменено", "Cut cancelled", pt: "Recorte cancelado", es: "Corte cancelado").into(),
-        );
+        ui::toast(h, t!("Вырезание отменено", "Cut cancelled", pt: "Recorte cancelado", es: "Corte cancelado").into());
     }
     true
 }
@@ -2282,6 +2279,28 @@ fn put(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe { SendMessageW(h, msg, wp, lp) }
 }
 
+/// Attach the Shell's shared small icon list, retrying if it was unavailable during startup.
+fn ensure_small_icon_list(list: HWND) -> isize {
+    let existing = put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+    if existing != 0 {
+        return existing;
+    }
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let images = unsafe {
+        SHGetFileInfoW(
+            w("file.txt").as_ptr(),
+            0x80,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    } as isize;
+    if images != 0 {
+        put(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images);
+    }
+    images
+}
+
 fn wstr(p: *const u16) -> String {
     let mut n = 0;
     while unsafe { *p.add(n) } != 0 {
@@ -2543,6 +2562,242 @@ fn folder_times() {
 
 #[cfg(test)]
 #[test]
+fn missing_small_icon_list_is_restored() {
+    unsafe {
+        sh::init();
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        });
+        let inst = GetModuleHandleW(ptr::null());
+        let parent = CreateWindowExW(
+            0,
+            w("STATIC").as_ptr(),
+            ptr::null(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            800,
+            600,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+        let list = CreateWindowExW(
+            0,
+            w("SysListView32").as_ptr(),
+            ptr::null(),
+            WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_SHAREIMAGELISTS,
+            0,
+            0,
+            800,
+            600,
+            parent,
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+        assert!(!list.is_null());
+        assert_eq!(put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0), 0);
+        let system = ensure_small_icon_list(list);
+        assert_ne!(system, 0);
+        assert_eq!(put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0), system);
+        ui::row_height(list, true);
+        assert_eq!(ensure_small_icon_list(list), system);
+        let index = type_icon(Path::new("test.txt"), false);
+        let icon = ImageList_GetIcon(system as _, index, ILD_NORMAL);
+        assert!(!icon.is_null());
+        DestroyIcon(icon);
+        DestroyWindow(parent);
+    }
+}
+
+/// A repeatable native-list microbenchmark, run explicitly with `--ignored --nocapture`.
+/// This does not measure mouse input, painting, thumbnails, or end-to-end frame latency.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn selection_times() {
+    use std::time::Instant;
+    unsafe {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        });
+        let inst = GetModuleHandleW(ptr::null());
+        let parent = CreateWindowExW(
+            0,
+            w("STATIC").as_ptr(),
+            ptr::null(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            800,
+            600,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+        assert!(!parent.is_null());
+        let list = CreateWindowExW(
+            0,
+            w("SysListView32").as_ptr(),
+            ptr::null(),
+            WS_CHILD | LVS_REPORT | LVS_OWNERDATA,
+            0,
+            0,
+            800,
+            600,
+            parent,
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+        assert!(!list.is_null());
+        for n in [1_000usize, 5_000, 10_000] {
+            ST.with_borrow_mut(|st| {
+                st.list = list;
+                st.dir = PathBuf::from(r"C:\fixture");
+                st.rows = (0..n).map(|i| row(format!("item-{i}.txt"), None)).collect();
+            });
+            put(list, LVM_SETITEMCOUNT, n, 0);
+            let mut item = LVITEMW { stateMask: LVIS_SELECTED, state: LVIS_SELECTED, ..Default::default() };
+            let t = Instant::now();
+            put(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+            let select = t.elapsed();
+            let t = Instant::now();
+            let (_, _, paths) = selected();
+            let collect = t.elapsed();
+            assert_eq!(paths.len(), n);
+            println!("{n} items: native select-all {select:?}, collect selected paths {collect:?}");
+            item.state = 0;
+            put(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+        }
+        ST.with_borrow_mut(|st| {
+            st.list = ptr::null_mut();
+            st.rows.clear();
+        });
+        DestroyWindow(parent);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn drive_grid_geometry() {
+    unsafe {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        });
+        let inst = GetModuleHandleW(ptr::null());
+        let parent = CreateWindowExW(
+            0,
+            w("STATIC").as_ptr(),
+            ptr::null(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            1000,
+            600,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+        assert!(!parent.is_null());
+        let list = CreateWindowExW(
+            0,
+            w("SysListView32").as_ptr(),
+            ptr::null(),
+            WS_CHILD | LVS_ICON | LVS_OWNERDATA,
+            0,
+            0,
+            1000,
+            600,
+            parent,
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+        assert!(!list.is_null());
+        let images = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 1, 1);
+        put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images as isize);
+        put(list, LVM_SETICONSPACING, 0, ((ui::sc(144) as isize) << 16) | ui::sc(320) as isize);
+        put(list, LVM_SETITEMCOUNT, 3, 0);
+        for i in 0..3 {
+            let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+            assert_ne!(put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize), 0);
+            let x = r.left + ui::sc(8);
+            let mut hit =
+                LVHITTESTINFO { pt: POINT { x: x + ui::sc(152), y: r.top + ui::sc(65) }, ..std::mem::zeroed() };
+            let h = put(list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+            assert_eq!(h, i as isize);
+            for (dx, dy) in [(12, 12), (290, 12), (12, 95), (290, 95)] {
+                let mut hit =
+                    LVHITTESTINFO { pt: POINT { x: x + ui::sc(dx), y: r.top + ui::sc(dy) }, ..std::mem::zeroed() };
+                assert_eq!(
+                    put(list, LVM_HITTEST, 0, &mut hit as *mut _ as isize),
+                    i as isize,
+                    "card {i}, point {dx},{dy}"
+                );
+            }
+        }
+        DestroyWindow(parent);
+        ImageList_Destroy(images);
+    }
+}
+
+/// Measures Shell image requests, not the thumbnail queue or UI repaint latency.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn thumbnail_times() {
+    use std::time::Instant;
+    let dir = PathBuf::from(env::var_os("RX_DIR").expect("set RX_DIR to a synthetic image folder"));
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp")))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    let load = |items: &[PathBuf]| -> usize {
+        items
+            .iter()
+            .filter(|p| {
+                if let Some(bmp) = sh::image(p, THUMB) {
+                    unsafe {
+                        windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .count()
+    };
+    for round in 0..3 {
+        let t = Instant::now();
+        let n = load(&paths);
+        let single = t.elapsed();
+        let t = Instant::now();
+        let mid = paths.len() / 2;
+        let total = std::thread::scope(|s| {
+            let other = s.spawn(|| load(&paths[..mid]));
+            load(&paths[mid..]) + other.join().unwrap()
+        });
+        let two = t.elapsed();
+        println!("round {round}: {n} images, one worker {single:?}, two workers {two:?}");
+        assert_eq!(n, paths.len());
+        assert_eq!(total, paths.len());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn this_pc_addresses_and_navigation_stay_in_the_supported_drive_view() {
     for alias in [
         THIS_PC,
@@ -2791,12 +3046,17 @@ fn load(h: HWND, dir: PathBuf) {
 }
 
 fn list_view(list: HWND, drives: bool) {
+    ensure_small_icon_list(list);
     ui::drive_columns(list, drives);
     let thumbs = ST.with_borrow(|st| st.thumbs) && !drives;
-    let mode = if thumbs { LV_VIEW_ICON } else { LV_VIEW_DETAILS };
+    let mode = if thumbs || drives { LV_VIEW_ICON } else { LV_VIEW_DETAILS };
     if put(list, LVM_GETVIEW, 0, 0) != mode as isize {
-        ui::row_height(list, !thumbs);
+        ui::row_height(list, !thumbs && !drives);
         put(list, LVM_SETVIEW, mode as usize, 0);
+    }
+    if thumbs || drives {
+        let (width, height) = if drives { (ui::sc(320), ui::sc(144)) } else { (THUMB + 24, grid_row_height(list)) };
+        put(list, LVM_SETICONSPACING, 0, ((height as isize) << 16) | width as isize);
     }
 }
 
@@ -3493,34 +3753,50 @@ mod sh {
     /// Background thumbnail loader: GetImage for each (era, row, path) asked for, result posted to the main window.
     pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(u32, usize, PathBuf)> {
         let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf)>();
-        std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            for (era, row, path) in rx {
-                if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) {
-                    continue;
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            std::thread::spawn(move || unsafe {
+                let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                loop {
+                    let request = match rx.lock() {
+                        Ok(rx) => rx.recv(),
+                        Err(_) => break,
+                    };
+                    let Ok((era, row, path)) = request else { break };
+                    if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+                    let Ok(f) =
+                        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&path).as_ptr()), None)
+                    else {
+                        continue;
+                    };
+                    let Ok(bmp) = f.GetImage(SIZE { cx: super::THUMB, cy: super::THUMB }, SIIGBF_BIGGERSIZEOK) else {
+                        continue;
+                    };
+                    let padded = pad(bmp.0);
+                    windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
+                    if padded.is_null() {
+                        continue;
+                    }
+                    if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                        windows_sys::Win32::Graphics::Gdi::DeleteObject(padded as _);
+                        continue;
+                    }
+                    let b = Box::into_raw(Box::new((era, row, padded as isize)));
+                    if PostMessageW(Some(HWND(main as *mut c_void)), super::WM_THUMB, WPARAM(b as usize), LPARAM(0))
+                        .is_err()
+                    {
+                        drop(Box::from_raw(b));
+                        windows_sys::Win32::Graphics::Gdi::DeleteObject(padded as _);
+                    }
                 }
-                let Ok(f) =
-                    SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&path).as_ptr()), None)
-                else {
-                    continue;
-                };
-                let Ok(bmp) = f.GetImage(SIZE { cx: super::THUMB, cy: super::THUMB }, SIIGBF_BIGGERSIZEOK) else {
-                    continue;
-                };
-                let padded = pad(bmp.0);
-                windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
-                if padded.is_null() {
-                    continue;
+                if initialized {
+                    CoUninitialize();
                 }
-                let b = Box::new((era, row, padded as isize));
-                let _ = PostMessageW(
-                    Some(HWND(main as *mut c_void)),
-                    super::WM_THUMB,
-                    WPARAM(Box::into_raw(b) as usize),
-                    LPARAM(0),
-                );
-            }
-        });
+            });
+        }
         tx
     }
 
@@ -5495,15 +5771,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     ptr::null(),
                 );
                 put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-                let mut fi: SHFILEINFOW = std::mem::zeroed();
-                let il = SHGetFileInfoW(
-                    w("C:\\").as_ptr(),
-                    0,
-                    &mut fi,
-                    size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
-                );
-                put(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
+                ensure_small_icon_list(list);
                 let _ = ICON_TX.set(start_icons(h as isize));
                 if desk() {
                     SetWindowTheme(list, w("Explorer").as_ptr(), ptr::null()); // modern translucent selection instead of classic solid blue
@@ -5878,8 +6146,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let list = ST.with_borrow(|st| st.list);
                 match nm.code {
                     NM_CUSTOMDRAW if nm.hwndFrom == list && !desk() => return ui::list_draw(lp), // the rows are painted by hand
-                    LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
-                        ui::status_dirty(h);
+                    LVN_ITEMCHANGED | LVN_ODSTATECHANGED if nm.hwndFrom == list => {
+                        if !desk() {
+                            ui::selection_status_dirty(h);
+                        }
                         if desk() {
                             desk_alpha::request_render(list);
                         }
@@ -6483,6 +6753,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             } // debounce
             WM_TIMER if !desk() && wp == pane::TIMER => {
                 pane::tick(h);
+                0
+            }
+            WM_TIMER if !desk() && ui::is_selection_status_timer(wp) => {
+                ui::selection_status_tick(h);
                 0
             }
             WM_TIMER if !desk() && wp == 11 => {
