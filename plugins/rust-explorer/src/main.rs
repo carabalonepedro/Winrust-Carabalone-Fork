@@ -239,7 +239,7 @@ const THUMB: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale thumbnails are dropped
 static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
-const WM_ICON: u32 = WM_APP + 12; // icon worker -> UI: wp = Box<(path, icon index)>
+const WM_ICON: u32 = WM_APP + 12; // icon worker -> UI: wp = Box<(generation, path, icon index)>
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
@@ -2323,7 +2323,7 @@ fn own_icon(p: &Path, dir: bool) -> bool {
 static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, PathBuf)>> = std::sync::OnceLock::new();
 
 thread_local! {
-    static OWN_ICONS: RefCell<std::collections::HashMap<PathBuf, i32>> = RefCell::default();
+    static OWN_ICONS: RefCell<std::collections::HashMap<PathBuf, (i32, u64)>> = RefCell::default();
     static TYPE_ICONS: RefCell<std::collections::HashMap<(bool, String), i32>> = RefCell::default(); // by extension; emptied with a listing, at most once a minute
 }
 
@@ -2331,19 +2331,26 @@ thread_local! {
 /// the antivirus looks too), and a folder of them froze the list while it was drawn.
 fn start_icons(main: isize) -> std::sync::mpsc::Sender<(u32, PathBuf)> {
     let (tx, rx) = std::sync::mpsc::channel::<(u32, PathBuf)>();
-    std::thread::spawn(move || {
-        sh::init();
-        for (era, path) in rx {
-            if era != GEN.load(Relaxed) {
-                continue;
-            } // another folder by now; what is still shown is asked for again
-            let icon = icon_of(&path, false);
-            let p = Box::into_raw(Box::new((path, icon)));
-            if unsafe { PostMessageW(main as HWND, WM_ICON, p as usize, 0) } == 0 {
-                drop(unsafe { Box::from_raw(p) });
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    for _ in 0..3 {
+        let rx = rx.clone();
+        std::thread::spawn(move || {
+            sh::init();
+            loop {
+                // Release the receiver before asking Shell to resolve a potentially slow shortcut.
+                let job = rx.lock().unwrap().recv();
+                let Ok((era, path)) = job else { break };
+                if era != GEN.load(Relaxed) {
+                    continue;
+                }
+                let icon = icon_of(&path, false);
+                let p = Box::into_raw(Box::new((era, path, icon)));
+                if unsafe { PostMessageW(main as HWND, WM_ICON, p as usize, 0) } == 0 {
+                    drop(unsafe { Box::from_raw(p) });
+                }
             }
-        }
-    });
+        });
+    }
     tx
 }
 
@@ -2353,17 +2360,29 @@ fn icon_now(p: &PathBuf, dir: bool) -> i32 {
         return icon_of(p, dir);
     }
     if own_icon(p, dir) {
-        // read again with every listing: the program behind a shortcut may have a new icon
+        let cached = OWN_ICONS.with_borrow(|m| m.get(p).copied());
+        if let Some((icon, at)) = cached {
+            if winrust_common::motion::now().saturating_sub(at) < 30_000 {
+                return icon;
+            }
+        }
         if let Some(tx) = ICON_TX.get() {
             let _ = tx.send((GEN.load(Relaxed), p.clone()));
         } else {
             return icon_of(p, dir);
         }
-        if let Some(i) = OWN_ICONS.with_borrow(|m| m.get(p).copied()) {
+        if let Some((i, _)) = cached {
             return i;
         }
     }
     type_icon_kept(p, dir)
+}
+
+#[test]
+fn recent_shortcut_icon_is_reused_without_shell_lookup() {
+    let path = PathBuf::from(r"C:\Example Files\shortcut.lnk");
+    OWN_ICONS.with_borrow_mut(|m| m.insert(path.clone(), (123456, winrust_common::motion::now())));
+    assert_eq!(icon_now(&path, false), 123456);
 }
 
 /// The blank page Windows shows for a type no program opens.
@@ -6669,7 +6688,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_ICON => {
-                let (path, icon) = *Box::from_raw(wp as *mut (PathBuf, i32));
+                let (era, path, icon) = *Box::from_raw(wp as *mut (u32, PathBuf, i32));
+                if era != GEN.load(Relaxed) {
+                    return 0;
+                }
+                // A refresh that confirms the displayed index needs no row scan or repaint.
+                let unchanged = OWN_ICONS.with_borrow_mut(|m| {
+                    if m.len() > 4000 {
+                        m.clear();
+                    }
+                    m.insert(path.clone(), (icon, winrust_common::motion::now())).is_some_and(|(old, _)| old == icon)
+                });
+                if unchanged {
+                    return 0;
+                }
                 let (list, hit) = ST.with_borrow_mut(|st| {
                     let dir = &st.dir;
                     let hit = st
@@ -6682,12 +6714,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             i
                         });
                     (st.list, hit)
-                });
-                OWN_ICONS.with_borrow_mut(|m| {
-                    if m.len() > 4000 {
-                        m.clear();
-                    }
-                    m.insert(path, icon);
                 });
                 if let Some(i) = hit {
                     if desk() {
