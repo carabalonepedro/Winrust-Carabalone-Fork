@@ -91,7 +91,33 @@ fn exe_path(cmd: &str) -> Option<String> {
     path.to_lowercase().ends_with(".exe").then_some(path)
 }
 
-/// Everything the shell should start at logon (commands for `cmd /c start ""`).
+fn entry_line(c: &str) -> String {
+    let c = c.trim();
+    if !c.starts_with('"') && (PathBuf::from(c).is_absolute() || c.starts_with('%')) {
+        for (i, _) in c.match_indices('.') {
+            if c.get(i..i + 4).is_some_and(|e| e.eq_ignore_ascii_case(".exe")) {
+                let (path, args) = c.split_at(i + 4);
+                if args.is_empty() || args.starts_with(char::is_whitespace) {
+                    return format!(r#""{path}"{args}"#);
+                }
+            }
+        }
+    }
+    c.to_owned()
+}
+
+fn start_entry(c: &str) -> std::io::Result<std::process::Child> {
+    quiet("cmd").raw_arg(format!(r#"/d /c start "" /b {}"#, entry_line(c))).creation_flags(NO_WINDOW).spawn()
+}
+
+#[test]
+fn startup_preserves_arguments() {
+    let quoted = r#""C:\Program Files\App.exe" --file "a b""#;
+    assert_eq!(entry_line(r#"C:\Program Files\App.exe --file "a b""#), quoted);
+    assert_eq!(entry_line(quoted), quoted);
+}
+
+/// Everything the shell should start at logon.
 fn autostart() -> Vec<String> {
     let mut v = vec![];
     let off = |key: String| parse_disabled(&reg::values(&key));
@@ -298,7 +324,7 @@ fn run_shell() {
     let list = autostart();
     log(&format!("autostart: {} entries", list.len()));
     for c in list {
-        let r = quiet("cmd").raw_arg(format!("/c start \"\" {c}")).creation_flags(NO_WINDOW).spawn();
+        let r = start_entry(&c);
         log(&format!("start {c} -> {:?}", r.map(|_| ())));
     }
     thread::sleep(Duration::from_secs(4)); // topbar may already have been started by its own Run entry
@@ -833,7 +859,7 @@ fn overlay_watch(
                 for c in list.iter().filter(|_| fresh) {
                     let late = started_exe(c).is_some_and(|e| !had.contains(&e));
                     if late && !program_of(c).is_some_and(|p| wants_admin(&p)) {
-                        let r = quiet("cmd").raw_arg(format!("/c start \"\" {c}")).creation_flags(NO_WINDOW).spawn();
+                        let r = start_entry(c);
                         log(&format!("autostart left over: {c} -> {:?}", r.map(|_| ())));
                     }
                 }

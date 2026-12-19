@@ -3054,8 +3054,10 @@ fn list_view(list: HWND, drives: bool) {
         ui::row_height(list, !thumbs && !drives);
         put(list, LVM_SETVIEW, mode as usize, 0);
     }
-    if thumbs || drives {
-        let (width, height) = if drives { (ui::sc(320), ui::sc(144)) } else { (THUMB + 24, grid_row_height(list)) };
+    if drives {
+        unsafe { ui::fit_drive_grid(list) };
+    } else if thumbs {
+        let (width, height) = (THUMB + 24, grid_row_height(list));
         put(list, LVM_SETICONSPACING, 0, ((height as isize) << 16) | width as isize);
     }
 }

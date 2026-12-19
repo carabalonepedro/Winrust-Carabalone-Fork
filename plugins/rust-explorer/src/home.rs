@@ -60,6 +60,14 @@ pub unsafe fn create(h: HWND) {
 }
 
 pub fn show(on: bool) {
+    let list = ST.with_borrow(|s| s.list);
+    unsafe {
+        let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        if !header.is_null() {
+            let details = SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize;
+            ShowWindow(header, if !on && details { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
     let h = window();
     unsafe {
         if on {

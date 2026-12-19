@@ -653,7 +653,9 @@ fn bench(drive: char, args: &[String]) -> Result<(), String> {
 const TASK: &str = "rs-search";
 
 fn ps(script: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
     let o = std::process::Command::new("powershell")
+        .creation_flags(0x0800_0000)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .map_err(|e| format!("cannot run powershell: {e}"))?;

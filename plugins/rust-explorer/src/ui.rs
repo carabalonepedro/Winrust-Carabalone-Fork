@@ -293,7 +293,8 @@ fn style_list_with_font(list: HWND, body: isize) {
             ptr::null(),
         );
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-        SetWindowTheme(hdr, w("DarkMode_ItemsView").as_ptr(), ptr::null());
+        let theme = if winrust_common::style::style().light() { "ItemsView" } else { "DarkMode_ItemsView" };
+        SetWindowTheme(hdr, w(theme).as_ptr(), ptr::null());
         SetWindowSubclass(hdr, Some(head_sub), 3, 0);
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] {
             SendMessageW(list, m, 0, c as isize);
@@ -606,6 +607,26 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     }
 }
 
+thread_local! {
+    static DRIVE_GRID: Cell<(i32, usize, usize)> = const { Cell::new((320, 1, 0)) };
+}
+
+// Finish the last drive row before starting folders, without inserting selectable spacers.
+pub unsafe fn fit_drive_grid(list: HWND) {
+    let mut client = RECT::default();
+    GetClientRect(list, &mut client);
+    let drives = DRIVES.with_borrow(Vec::len);
+    let limit = ((client.right - sc(24)) / sc(280)).clamp(1, 6) as usize;
+    let cols = (1..=limit).rev().find(|n| drives % n == 0).unwrap_or(1);
+    let width = ((client.right - sc(24)) / cols as i32).max(sc(160));
+    DRIVE_GRID.set((width, cols, drives));
+    let spacing = ((sc(176) as isize) << 16) | width as isize;
+    if SendMessageW(list, LVM_GETITEMSPACING, 0, 0) != spacing {
+        SendMessageW(list, LVM_SETICONSPACING, 0, spacing);
+        InvalidateRect(list, ptr::null(), 1);
+    }
+}
+
 /// Drive tiles retain the native owner-data list for selection, keyboard and shell actions.
 unsafe fn drive_card_draw(list: HWND, dc: HDC, i: usize) -> isize {
     let Some(name) = ST.with(|c| c.try_borrow().ok().and_then(|s| s.rows.get(i).map(|r| r.name.clone()))) else {
@@ -615,55 +636,52 @@ unsafe fn drive_card_draw(list: HWND, dc: HDC, i: usize) -> isize {
     if SendMessageW(list, LVM_GETITEMRECT, i, &mut bounds as *mut _ as isize) == 0 {
         return CDRF_DODEFAULT as isize;
     }
-    let width = sc(304);
-    let left = bounds.left + sc(8);
-    let card = rc(left, bounds.top + sc(4), left + width, bounds.bottom - sc(4));
+    let (pitch, cols, drives) = DRIVE_GRID.get();
+    let left = bounds.left + sc(20);
+    let first = if i < drives { 0 } else { drives };
+    let heading = i - first < cols;
+    if i == first {
+        let title = if i < drives {
+            t!("Диски", "Drives", pt: "Unidades de disco", es: "Unidades de disco")
+        } else {
+            t!("Папки", "Folders", pt: "Pastas", es: "Carpetas")
+        };
+        let face = font(20, 600, ui_face()) as HFONT;
+        let prev = SelectObject(dc, face);
+        SetBkMode(dc, TRANSPARENT as i32);
+        text(dc, title, rc(left, bounds.top, left + pitch - sc(24), bounds.top + sc(42)), pal().text, DT_LEFT);
+        SelectObject(dc, prev);
+        DeleteObject(face);
+    }
+    let top = bounds.top + sc(if heading { 44 } else { 4 });
+    let card = rc(left, top, left + pitch - sc(16), top + sc(114));
     let selected = SendMessageW(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
     let hot = row_fade(list, i as isize, ROWHOT.get() == i as isize);
-    let base = if selected { pal().active } else { pal().hover };
-    fill(dc, card, mix(base, pal().active, hot), sc(8));
+    let folder = pc_folder(&name);
+    let base = if folder.is_some() { listbg() } else { pal().hover };
+    let surface = if selected { pal().active } else { mix(base, pal().active, hot) };
+    fill(dc, card, surface, sc(8));
     if selected {
         fill(dc, rc(card.left, card.top + sc(12), card.left + sc(3), card.bottom - sc(12)), pal().accent, sc(2));
     }
-    let folder = pc_folder(&name);
     let glyph = folder.as_ref().map(|(_, glyph)| *glyph).unwrap_or_else(|| drive_glyph(&name));
     SetBkMode(dc, TRANSPARENT as i32);
-    let icon_font = SelectObject(dc, glyph_font() as HFONT);
-    text(
-        dc,
-        glyph,
-        rc(card.left + sc(12), card.top + sc(10), card.left + sc(38), card.top + sc(36)),
-        pal().accent,
-        DT_CENTER,
-    );
-    SelectObject(dc, icon_font);
-    SetBkMode(dc, TRANSPARENT as i32);
+    let old = SelectObject(dc, glyph_font() as HFONT);
+    let x = card.left + sc(16);
+    let right = card.right - sc(16);
+    let y = card.top + sc(14);
+    text(dc, glyph, rc(x, y, x + sc(26), y + sc(26)), pal().accent, DT_CENTER);
     let (bold, normal) = list_fonts();
-    let old = SelectObject(dc, bold as HFONT);
-    text(
-        dc,
-        &drive_text(&name, 0),
-        rc(card.left + sc(44), card.top + sc(9), card.right - sc(14), card.top + sc(34)),
-        pal().text,
-        DT_LEFT,
-    );
+    SelectObject(dc, bold as HFONT);
+    if let Some((label, _)) = folder {
+        text(dc, &label, rc(x, y + sc(36), right, y + sc(64)), pal().text, DT_LEFT);
+        fill(dc, rc(x, card.bottom - 1, right, card.bottom), pal().line, 0);
+        SelectObject(dc, old);
+        return CDRF_SKIPDEFAULT as isize;
+    }
+    text(dc, &drive_text(&name, 0), rc(x + sc(34), y, right, y + sc(26)), pal().text, DT_LEFT);
     SelectObject(dc, normal as HFONT);
-    text(
-        dc,
-        &drive_text(&name, 2),
-        rc(card.left + sc(44), card.top + sc(33), card.right - sc(14), card.top + sc(55)),
-        pal().dim,
-        DT_LEFT,
-    );
-    if folder.is_some() {
-        text(
-            dc,
-            &name,
-            rc(card.left + sc(16), card.top + sc(60), card.right - sc(16), card.top + sc(90)),
-            pal().dim,
-            DT_LEFT | DT_PATH_ELLIPSIS,
-        );
-    } else if let Some((free, total)) = drive_capacity(&name).filter(|(_, total)| *total > 0) {
+    if let Some((free, total)) = drive_capacity(&name).filter(|(_, total)| *total > 0) {
         let used = 1.0 - free.min(total) as f64 / total as f64;
         let label = tf!("{} свободно из {}", "{} free of {}", pt: "{} livres de {}", es: "{} libres de {}", size_text(free), size_text(total));
         text(
@@ -1052,7 +1070,24 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     let b = CreateSolidBrush(listbg()); // the bar behind the columns too
                     FillRect(nm.hdc, &nm.rc, b);
                     DeleteObject(b);
-                    CDRF_NOTIFYITEMDRAW as isize
+                    (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
+                }
+                CDDS_POSTPAINT => {
+                    // Native header painting can overwrite the strip after the last visible column.
+                    let mut tail = RECT::default();
+                    GetClientRect(hdr, &mut tail);
+                    let count = SendMessageW(hdr, HDM_GETITEMCOUNT, 0, 0);
+                    for i in 0..count {
+                        let mut item = RECT::default();
+                        if SendMessageW(hdr, HDM_GETITEMRECT, i as usize, &mut item as *mut _ as isize) == 0 {
+                            return CDRF_DODEFAULT as isize;
+                        }
+                        tail.left = tail.left.max(item.right);
+                    }
+                    if count >= 0 && tail.left < tail.right {
+                        fill(nm.hdc, tail, listbg(), 0);
+                    }
+                    CDRF_DODEFAULT as isize
                 }
                 CDDS_ITEMPREPAINT => {
                     let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);
@@ -2325,6 +2360,9 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
         EndDeferWindowPos(d);
     }
     crate::pane::place(cw - pw, top, pw, h);
+    if ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir))) && !searching() {
+        fit_drive_grid(list);
+    }
     fit_columns(list);
     if rail_at() != WIDTH.get().1 {
         motion::frame(nav, 6);
