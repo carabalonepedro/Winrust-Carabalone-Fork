@@ -1094,6 +1094,7 @@ name = "wiztree"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
+ "rs-du",
  "windows-sys",
  "winrust-common",
 ]

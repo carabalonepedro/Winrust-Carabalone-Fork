@@ -17,6 +17,15 @@ pub fn label() -> &'static str {
 }
 
 pub fn executable() -> Option<PathBuf> {
+    disk_app().or_else(console_app)
+}
+
+fn disk_app() -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("ProgramFiles")?);
+    [root.join(r"topbar\winrust-disk.exe"), root.join(r"winrust-disk\wiztree.exe")].into_iter().find(|p| p.is_file())
+}
+
+fn console_app() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"rtaskmgr\rs-du.exe");
     path.is_file().then_some(path)
 }
@@ -80,11 +89,13 @@ pub fn volumes() -> Vec<(char, String)> {
 
 pub fn open(owner: HWND, drive: char) {
     if let Some(exe) = executable().filter(|_| volume_label(drive).is_some()) {
-        let args = wide(&format!("{drive}: --clean --ask"));
+        let gui = !exe.ends_with("rs-du.exe");
+        let args = if gui { format!("{drive}: --cleanup") } else { format!("{drive}: --clean --ask") };
+        let args = wide(&args);
         unsafe {
             ShellExecuteW(
                 owner,
-                wide("runas").as_ptr(),
+                if gui { null() } else { wide("runas").as_ptr() },
                 wide(&exe.to_string_lossy()).as_ptr(),
                 args.as_ptr(),
                 null(),

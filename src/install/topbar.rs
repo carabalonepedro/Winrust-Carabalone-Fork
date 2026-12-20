@@ -57,7 +57,7 @@ pub(crate) fn shells_run(script: &str) -> Result<(), String> {
 }
 
 pub(crate) fn bar_install() -> Result<(), String> {
-    with_payload(&["topbar.exe", "rs-du.exe", "reshell.exe"], |d| {
+    with_payload(&["topbar.exe", "rs-du.exe", "reshell.exe", "wiztree.exe"], |d| {
         let dst = bar_dir().join("topbar.exe");
         // Pause rs-shell while replacing topbar so its watchdog never panics and launches explorer.exe mid-update.
         let had_rs_shell = !winrust_common::proc::pids("rs-shell.exe").is_empty();
@@ -69,6 +69,8 @@ pub(crate) fn bar_install() -> Result<(), String> {
         put(&d.join("topbar.exe"), &dst)?;
         fs::create_dir_all(tm_dir()).map_err(|e| e.to_string())?;
         put(&d.join("rs-du.exe"), &tm_dir().join("rs-du.exe"))?; // topbar menu "Чистильщик диска"
+        let disk = bar_dir().join("winrust-disk.exe");
+        soft(&disk.display().to_string(), put(&d.join("wiztree.exe"), &disk));
         let rsh = bar_dir().join("reshell.exe"); // Win+1/2/3 desktop hotkeys, no args = hotkeys
         let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
         put(&d.join("reshell.exe"), &rsh)?;

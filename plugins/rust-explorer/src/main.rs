@@ -35,8 +35,8 @@ use windows_sys::Win32::{
         Controls::*,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN,
-            VK_MENU, VK_RWIN, VK_SHIFT,
+            GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_F3, VK_F6,
+            VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
         },
         Shell::*,
         WindowsAndMessaging::*,
@@ -58,6 +58,7 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod recents; // the folders opened last
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
+mod split_pane;
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod undo; // in-process undo/redo stack for file operations (Ctrl+Z / Ctrl+Y)
 mod zipx; // our own ZIP engine (deflate, inflate, container)
@@ -626,19 +627,25 @@ fn paste(h: HWND, dir: &PathBuf) {
         let _ = sh::paste_items(h, dir);
         return;
     };
+    transfer_paths(h, paths, dir, cut);
+    if cut {
+        sh::clip_clear();
+        unsafe { ui::clear_cut(h) };
+    }
+}
+
+/// Transfers via the background copier when possible. True when completion arrives through WM_JOB.
+fn transfer_paths(h: HWND, paths: Vec<PathBuf>, dir: &PathBuf, cut: bool) -> bool {
     // a name already in `dir` goes to the shell, which asks what to do with it; our copier would only rename (#433)
     let fast = jobs::can_fast_copy(&paths, dir)
         && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir)))
         && !jobs::clashes(&paths, dir)
         && jobs::writable(dir);
     if fast && !jobs::busy() {
-        jobs::copy(h as isize, paths, dir.clone(), cut);
+        jobs::copy(h as isize, paths, dir.clone(), cut)
     } else {
         do_fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
-    }
-    if cut {
-        sh::clip_clear();
-        unsafe { ui::clear_cut(h) };
+        false
     }
 }
 
@@ -1792,9 +1799,20 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"),
             false,
         );
-        if menu::track(h, menu) == 1 {
-            ui::nav_refresh();
-            reload(h);
+        menu::item(
+            menu,
+            54,
+            "\u{E8A9}",
+            t!("Две панели", "Dual pane", pt: "Dois painéis", es: "Dos paneles"),
+            split_pane::is_open(),
+        );
+        match menu::track_at(h, menu, at) {
+            1 => {
+                ui::nav_refresh();
+                reload(h);
+            }
+            54 => split_pane::toggle(h),
+            _ => {}
         }
         return;
     }
@@ -1878,6 +1896,13 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     }
     menu::sep(m);
     if !desk() {
+        menu::item(
+            m,
+            54,
+            "\u{E8A9}",
+            t!("Две панели", "Dual pane", pt: "Dois painéis", es: "Dos paneles"),
+            split_pane::is_open(),
+        );
         let sort = CreatePopupMenu();
         sort_items(sort);
         menu::submenu(
@@ -2038,6 +2063,10 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         list
     });
     let id = menu::track_at(h, m, at);
+    if id == 54 {
+        split_pane::toggle(h);
+        return;
+    }
     if id == MENU_CLEAN_DISK as i32 {
         if let Some(drive) = cleanup_drive {
             winrust_common::disk_cleanup::open(h, drive);
@@ -6655,6 +6684,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_JOB => {
                 let err = *Box::from_raw(wp as *mut Option<String>);
                 reload(h);
+                split_pane::refresh();
                 ui::status_dirty(h);
                 if let Some(e) = err {
                     MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING);
@@ -7070,6 +7100,22 @@ fn main() {
         };
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
+            if !desk() && split_pane::key(&msg) {
+                continue;
+            }
+            if msg.message == WM_KEYDOWN
+                && !browser.is_null()
+                && GetAncestor(msg.hwnd, GA_ROOT) == browser
+                && IsWindowEnabled(browser) != 0
+            {
+                if msg.wParam == VK_F3 as usize && msg.lParam & (1 << 30) == 0 {
+                    split_pane::toggle(browser);
+                    continue;
+                }
+                if msg.wParam == VK_F6 as usize && split_pane::focus() {
+                    continue;
+                }
+            }
             // Before translating or dispatching to the focused child: the list, address/search
             // edit and navigation all share this shortcut, but owned dialogs have their own root.
             if msg.message == WM_KEYDOWN

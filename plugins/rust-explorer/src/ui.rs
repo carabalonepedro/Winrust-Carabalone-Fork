@@ -2344,13 +2344,14 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let nw = nav_width(cw);
     LAID.set((nw, WIDTH.get().1 as i32 - nw));
     let h = (ch - top - status).max(0);
-    let pw = crate::pane::width(cw - nw);
+    let sw = crate::split_pane::width(cw - nw);
+    let pw = if sw == 0 { crate::pane::width(cw - nw) } else { 0 };
     let mut d = BeginDeferWindowPos(4);
     for (w, x, y, cx, cy) in [
         (chrome, nw, 0, cw - nw, top),
         (nav, 0, 0, nw, ch),
-        (list, nw, top, cw - nw - pw, h),
-        (crate::home::window(), nw, top, cw - nw, ch - top),
+        (list, nw, top, cw - nw - pw - sw, h),
+        (crate::home::window(), nw, top, cw - nw - sw, ch - top),
     ] {
         if !w.is_null() && !d.is_null() {
             d = DeferWindowPos(d, w, ptr::null_mut(), x, y, cx.max(0), cy.max(0), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2360,6 +2361,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
         EndDeferWindowPos(d);
     }
     crate::pane::place(cw - pw, top, pw, h);
+    crate::split_pane::place(cw - sw, top, sw, h);
     if ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir))) && !searching() {
         fit_drive_grid(list);
     }

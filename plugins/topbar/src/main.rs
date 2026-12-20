@@ -65,6 +65,7 @@ mod second; // a bar on every other monitor
 mod settings;
 mod shot;
 mod status;
+mod symbols;
 mod tailscale; // the Tailscale widget, and its connection at sign-in
 mod thumbs;
 mod tray;
@@ -73,6 +74,7 @@ mod usage; // what uses the memory, the processor and Claude's limits
 mod volume; // the card that answers the wheel and the volume keys
 mod widgets; // the mods' widgets on the bar
 mod wmi;
+mod workspaces;
 use windows::{
     Win32::{
         Media::Audio::{Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
@@ -243,6 +245,8 @@ const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+
 pub(crate) const TASK_MANAGER: u32 = WM_APP + 22; // posted by the keyboard hook: Ctrl+Shift+Esc, with WinRust's task manager installed
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
+const WIN_SYMBOLS: u32 = WM_APP + 24;
+const WORKSPACE_TIMER: usize = 0x574B;
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc (wp 1) or Win+Shift+S (wp 0)
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (Ctrl, Shift and Alt+PrtSc are Windows' then); refreshed by the bar
 static SHELL_EXPLORER: AtomicBool = AtomicBool::new(true); // Explorer is the shell, even without a taskbar of its own
@@ -6184,6 +6188,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
+        WIN_SYMBOLS => {
+            symbols::show(hwnd);
+        }
         WIN_V => {
             let (x, w) = bar_x_w();
             hist::show(hwnd, x + w / 2);
@@ -6238,6 +6245,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             hide_taskbar_if_shown();
             refresh_windows();
             repaint_if_changed(hwnd, false);
+        }
+        WM_TIMER if wp == WORKSPACE_TIMER => {
+            workspaces::tick(hwnd);
         }
         WM_TIMER => {
             hide_taskbar_if_shown();
@@ -6780,6 +6790,9 @@ fn main() {
         });
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if symbols::key(&m) {
+                continue;
+            }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }

@@ -4,38 +4,12 @@
 // rs-du [X:] --restore | --purge   bring quarantined files back | empty the quarantine now (it also empties itself after 30 days)
 #[macro_use]
 extern crate winrust_common;
-mod clean;
+use rs_du::{clean, largest_entries, print_entries};
 use winrust_common::mft::*;
 // Reads the NTFS MFT (see mft.rs), sums sizes up the parent chain, prints the biggest folders and files. Needs admin (raw volume handle).
 // shortcuts: attribute lists / extension records are ignored (very fragmented files are undercounted),
 // folder index sizes are not counted; upgrade if numbers drift from Explorer.
-use std::{
-    collections::{HashMap, HashSet},
-    env, fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
-
-/// Bytes under `p`, not following symlinks/junctions.
-fn dir_size(p: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(p) else { return 0 };
-    rd.flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => dir_size(&e.path()),
-            Ok(t) if t.is_symlink() => 0,
-            _ => e.metadata().map_or(0, |m| m.len()),
-        })
-        .sum()
-}
-
-fn wipe(p: &Path) {
-    if let Ok(rd) = fs::read_dir(p) {
-        for e in rd.flatten() {
-            let q = e.path();
-            let _ = if e.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&q) } else { fs::remove_file(&q) }; // locked/in-use: skipped
-        }
-    }
-}
+use std::{env, io::Write};
 
 fn main() {
     winrust_common::utf8_console();
@@ -50,7 +24,10 @@ fn main() {
         .to_ascii_uppercase();
     let (top, depth, logical, json) = (val("--top", 20), val("--depth", 2), flag("--logical"), flag("--json"));
     if flag("--restore") {
-        return clean::restore(drive);
+        if let Err(message) = clean::restore(drive) {
+            eprintln!("{message}");
+        }
+        return;
     }
     if flag("--purge") {
         return clean::purge(drive, true);
@@ -103,53 +80,10 @@ fn main() {
     }
 }
 
-type Entries = Vec<(String, u64)>;
-
-fn largest_entries(
-    recs: &HashMap<u32, Rec>,
-    tot: &HashMap<u32, u64>,
-    drive: char,
-    top: usize,
-    depth: usize,
-) -> (Entries, Entries) {
-    let mut dirs: Vec<(u32, u64)> = vec![];
-    let mut files: Vec<(u32, u64)> = vec![];
-    for (&id, &s) in tot {
-        match recs.get(&id) {
-            Some(r) if r.dir && id != ROOT => dirs.push((id, s)),
-            Some(_) if id != ROOT => files.push((id, s)),
-            _ => {}
-        }
-    }
-    dirs.retain(|&(id, _)| path_of(recs, id, drive).1 <= depth);
-    dirs.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
-    files.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
-    let rows = |v: &[(u32, u64)]| -> Vec<(String, u64)> {
-        v.iter().take(top).map(|&(id, s)| (path_of(recs, id, drive).0, s)).collect()
-    };
-    (rows(&dirs), rows(&files))
-}
-
-fn print_entries(d: &[(String, u64)], f: &[(String, u64)], depth: usize) {
-    println!(
-        "{}",
-        tf!("\nПапки (глубина <= {depth}):", "\nFolders (depth <= {depth}):", ja: "\nフォルダー (深さ <= {depth}):", pt: "\nPastas (profundidade <= {depth}):", zh: "\n文件夹（深度 <= {depth}）：", es: "\nCarpetas (profundidad <= {depth}):", de: "\nOrdner (Tiefe <= {depth}):", fr: "\nDossiers (profondeur <= {depth}) :", tr: "\nKlasörler (derinlik <= {depth}):", tw: "\n資料夾（深度 <= {depth}）：")
-    );
-    for (p, s) in d {
-        println!("{:>10}  {p}", human(*s));
-    }
-    println!(
-        "{}",
-        t!("\nФайлы:", "\nFiles:", ja: "\nファイル:", pt: "\nArquivos:", zh: "\n文件：", es: "\nArchivos:", de: "\nDateien:", fr: "\nFichiers :", tr: "\nDosyalar:", tw: "\n檔案：")
-    );
-    for (p, s) in f {
-        println!("{:>10}  {p}", human(*s));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn disk_usage_can_show_large_files_outside_users_on_a_secondary_volume() {
@@ -211,19 +145,6 @@ mod tests {
         let mut b = record();
         b[0x16] = 0;
         assert!(parse(&mut b).is_none());
-    }
-
-    #[test]
-    fn wipe_empties_dir_but_keeps_it() {
-        let d = env::temp_dir().join("rs-du-test-wipe");
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(d.join("a/b")).unwrap();
-        fs::write(d.join("a/b/f"), [0u8; 100]).unwrap();
-        fs::write(d.join("g"), [0u8; 50]).unwrap();
-        assert_eq!(dir_size(&d), 150);
-        wipe(&d);
-        assert!(d.is_dir() && dir_size(&d) == 0 && fs::read_dir(&d).unwrap().count() == 0);
-        fs::remove_dir(&d).unwrap();
     }
 
     #[test]

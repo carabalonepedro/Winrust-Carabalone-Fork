@@ -15,25 +15,25 @@ use windows_sys::Win32::System::Console::{
 const QUAR_DAYS: u64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Risk {
+pub enum Risk {
     Safe,
     Rebuild,
     Ask,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum How {
+pub enum How {
     Wipe,
     Remove,
     Quarantine,
 }
 
-struct Item {
-    risk: Risk,
-    how: How,
-    label: String,
-    note: &'static str,
+pub struct Item {
+    pub risk: Risk,
+    pub how: How,
+    pub label: String,
+    pub note: &'static str,
     paths: Vec<PathBuf>,
-    bytes: u64,
+    pub bytes: u64,
 }
 
 fn size_of(p: &Path) -> u64 {
@@ -373,35 +373,42 @@ fn qroot(drive: char) -> PathBuf {
 /// The list of quarantined items lives next to rs-du.exe (Program Files, admin-only), not in the quarantine folder: under a
 /// drive root any user can create and edit files, and a forged row would make this elevated process delete or move any path.
 fn mpath(drive: char) -> PathBuf {
-    env::current_exe().expect("exe path").with_file_name(format!("quarantine-{}.tsv", drive.to_ascii_uppercase()))
+    let exe = env::current_exe().expect("exe path");
+    let gui = exe.parent().filter(|p| p.ends_with("winrust-disk") || p.ends_with("topbar"));
+    let cli = gui.and_then(Path::parent).map(|p| p.join(r"rtaskmgr\rs-du.exe"));
+    cli.unwrap_or(exe).with_file_name(format!("quarantine-{}.tsv", drive.to_ascii_uppercase()))
 }
 
 /// Closes the quarantine folder to everyone but administrators and SYSTEM (inherited from a drive root, users could edit it).
 // shortcut: a folder a user created before rs-du ever ran stays owned by them; the trusted list above keeps that harmless.
-fn lock(root: &Path) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = std::process::Command::new("icacls")
+fn lock(root: &Path) -> bool {
+    use std::os::windows::{fs::MetadataExt, process::CommandExt};
+    const REPARSE_POINT: u32 = 0x400;
+    fs::create_dir_all(root).is_ok()
+        && fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE_POINT == 0)
+        && std::process::Command::new("icacls")
             .arg(root)
             .args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"])
-            .output();
-    });
+            .creation_flags(0x0800_0000)
+            .output()
+            .is_ok_and(|out| out.status.success())
 }
 
 fn quarantine(p: &Path, stamp: u64, n: usize) -> bool {
     let drive = p.to_string_lossy().chars().next().unwrap_or('C');
     let root = qroot(drive);
-    let dir = root.join(stamp.to_string());
+    let dir = root.join(format!("{stamp}-{}", std::process::id()));
     let to = dir.join(format!("{n}_{}", p.file_name().unwrap_or_default().to_string_lossy()));
-    let made = fs::create_dir_all(&dir).is_ok();
-    if made {
-        lock(&root);
+    let manifest = mpath(drive);
+    let Some(parent) = manifest.parent() else { return false };
+    if fs::create_dir_all(parent).is_err() || fs::create_dir_all(&dir).is_err() || to.exists() {
+        return false;
     }
-    let ok = made && fs::rename(p, &to).is_ok();
-    if ok && let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(mpath(drive)) {
-        let _ = writeln!(f, "{stamp}\t{}\t{}", p.display(), to.display());
-    }
-    ok
+    let Ok(mut file) = fs::OpenOptions::new().append(true).create(true).open(&manifest) else { return false };
+    // Record the original location before moving anything. A failed move leaves a harmless row that restore skips.
+    writeln!(file, "{stamp}\t{}\t{}", p.display(), to.display()).is_ok()
+        && file.sync_data().is_ok()
+        && fs::rename(p, &to).is_ok()
 }
 
 type Row = (u64, PathBuf, PathBuf); // (when, original path, quarantined path)
@@ -414,8 +421,20 @@ fn parse(text: &str, drive: char) -> Vec<Row> {
             let mut s = l.splitn(3, '\t');
             Some((s.next()?.parse().ok()?, s.next()?.into(), s.next()?.into()))
         })
-        .filter(|r: &Row| r.2.starts_with(&root) && !r.2.components().any(|c| c == std::path::Component::ParentDir))
+        .filter(|r: &Row| {
+            winrust_common::disk_cleanup::drive_letter(&r.1) == Some(drive.to_ascii_uppercase())
+                && r.2.starts_with(&root)
+                && [&r.1, &r.2].iter().all(|p| !p.components().any(|c| c == std::path::Component::ParentDir))
+        })
         .collect()
+}
+
+fn ordinary_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    path.ancestors().all(|p| match fs::symlink_metadata(p) {
+        Ok(m) => m.file_attributes() & 0x400 == 0, // FILE_ATTRIBUTE_REPARSE_POINT
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    })
 }
 
 fn manifest(drive: char) -> (PathBuf, Vec<Row>) {
@@ -435,12 +454,52 @@ fn remove(p: &Path) {
     let _ = if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
 }
 
+struct CleanupLock(windows_sys::Win32::Foundation::HANDLE);
+
+impl CleanupLock {
+    fn acquire() -> Result<Self, &'static str> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
+            System::Threading::{CreateMutexW, WaitForSingleObject},
+        };
+        let name = windows_sys::w!("Local\\WinRust-DiskCleanup");
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, name);
+            if !h.is_null() {
+                if matches!(WaitForSingleObject(h, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                    return Ok(Self(h));
+                }
+                CloseHandle(h);
+            }
+        }
+        Err(
+            t!("Другая очистка уже выполняется.", "Another cleanup operation is already running.", pt: "Já existe uma operação de limpeza em andamento."),
+        )
+    }
+}
+
+impl Drop for CleanupLock {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 /// Deletes quarantined items older than 30 days (all of them with `all`). This is when the space really comes back.
 pub fn purge(drive: char, all: bool) {
+    match CleanupLock::acquire() {
+        Ok(_lock) => purge_locked(drive, all),
+        Err(message) => eprintln!("{message}"),
+    }
+}
+
+fn purge_locked(drive: char, all: bool) {
     let (m, rows) = manifest(drive);
     let (mut keep, mut freed) = (vec![], 0);
     for r in rows {
-        if all || now().saturating_sub(r.0) > QUAR_DAYS * 86400 {
+        if (all || now().saturating_sub(r.0) > QUAR_DAYS * 86400) && ordinary_path(&r.2) {
             let before = size_of(&r.2);
             remove(&r.2);
             freed += before.saturating_sub(size_of(&r.2));
@@ -463,10 +522,16 @@ pub fn purge(drive: char, all: bool) {
 }
 
 /// Puts quarantined items back where they were.
-pub fn restore(drive: char) {
+pub fn restore(drive: char) -> Result<(usize, usize), &'static str> {
+    let _lock = CleanupLock::acquire()?;
     let (m, rows) = manifest(drive);
     let mut keep = vec![];
+    let mut restored = 0;
     for r in rows {
+        if !ordinary_path(&r.1) || !ordinary_path(&r.2) {
+            keep.push(r);
+            continue;
+        }
         if !r.2.exists() {
             continue;
         }
@@ -488,11 +553,14 @@ pub fn restore(drive: char) {
             },
             r.1.display()
         );
-        if !moved {
+        if moved {
+            restored += 1;
+        } else {
             keep.push(r);
         }
     }
     save(&m, &keep);
+    Ok((restored, keep.len()))
 }
 
 fn path_on_drive(path: &Path, drive: char) -> bool {
@@ -500,15 +568,7 @@ fn path_on_drive(path: &Path, drive: char) -> bool {
     drive_letter(path) == Some(drive) && path.canonicalize().is_ok_and(|actual| drive_letter(&actual) == Some(drive))
 }
 
-pub fn clean(
-    recs: &HashMap<u32, Rec>,
-    tot: &HashMap<u32, u64>,
-    drive: char,
-    apply: bool,
-    ask: bool,
-    all: bool,
-    safe_only: bool,
-) {
+pub fn candidates(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char) -> Vec<Item> {
     let mut items = rules();
     let (proj, pb) = projects(recs, tot, drive);
     items.push(Item { risk: Risk::Rebuild, how: How::Remove, label: t!("Папки сборки проектов (target, node_modules)", "Project build folders (target, node_modules)", ja: "プロジェクトのビルド フォルダー (target、node_modules)", pt: "Pastas de compilação de projetos (target, node_modules)", zh: "项目构建文件夹（target、node_modules）", es: "Carpetas de compilación de proyectos (target, node_modules)", de: "Build-Ordner von Projekten (target, node_modules)", fr: "Dossiers de compilation des projets (target, node_modules)", tr: "Proje derleme klasörleri (target, node_modules)", tw: "專案建置資料夾（target、node_modules）").into(), note: t!("Пересоберутся при следующей сборке или npm install.", "They are rebuilt on the next build or npm install.", ja: "次回のビルドまたは npm install で再作成されます。", pt: "São recriadas na próxima compilação ou npm install.", zh: "会在下次构建或 npm install 时重新生成。", es: "Se regeneran en la próxima compilación o con npm install.", de: "Sie werden beim nächsten Build oder npm install neu erstellt.", fr: "Ils seront recréés à la prochaine compilation ou à la prochaine exécution de npm install.", tr: "Sonraki derlemede veya npm install sırasında yeniden oluşturulur.", tw: "會在下次建置或執行 npm install 時重新產生。"), paths: proj, bytes: pb });
@@ -529,6 +589,19 @@ pub fn clean(
         i.bytes >= 1 << 20 // crumbs (an "empty" recycle bin is 987 bytes) are noise
     });
     items.sort_by_key(|i| (i.risk as u8, Reverse(i.bytes)));
+    items
+}
+
+pub fn clean(
+    recs: &HashMap<u32, Rec>,
+    tot: &HashMap<u32, u64>,
+    drive: char,
+    apply: bool,
+    ask: bool,
+    all: bool,
+    safe_only: bool,
+) {
+    let items = candidates(recs, tot, drive);
     if items.is_empty() {
         println!(
             "{}",
@@ -632,25 +705,62 @@ pub fn clean(
         return;
     }
 
-    purge(drive, false);
-    let log = env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("rs-du")).unwrap_or_default();
+    let (freed, held) = match apply_selection(&items, &sel, drive) {
+        Ok(totals) => totals,
+        Err(message) => {
+            eprintln!("{message}");
+            return;
+        }
+    };
+    let log = log_dir();
+    println!(
+        "{}",
+        tf!("\nОсвобождено: {}. В карантине: {} (место вернётся через {QUAR_DAYS} дней или после rs-du --purge).", "\nFreed: {}. In quarantine: {} (the space returns in {QUAR_DAYS} days or after rs-du --purge).", ja: "\n解放: {}。隔離中: {} ({QUAR_DAYS} 日後、または rs-du --purge の後に容量が戻ります)。", pt: "\nLiberado: {}. Em quarentena: {} (o espaço volta em {QUAR_DAYS} dias ou após rs-du --purge).", zh: "已释放：{}。隔离区中：{}（这部分空间将在 {QUAR_DAYS} 天后或执行 rs-du --purge 后收回）。", es: "\nLiberado: {}. En cuarentena: {} (el espacio vuelve en {QUAR_DAYS} días o tras rs-du --purge).", de: "\nFreigegeben: {}. In Quarantäne: {} (der Platz wird in {QUAR_DAYS} Tagen oder nach rs-du --purge frei).", fr: "\nEspace libéré : {}. En quarantaine : {} (l’espace sera récupéré dans {QUAR_DAYS} jours ou après rs-du --purge).", tr: "\nAçılan alan: {}. Karantinada: {} (alan {QUAR_DAYS} gün sonra veya rs-du --purge ile geri alınır).", tw: "\n已釋放：{}。隔離區中：{}（空間將於 {QUAR_DAYS} 天後或執行 rs-du --purge 後釋出）。", human(freed), human(held))
+    );
+    println!(
+        "{}",
+        tf!("Список: {}", "List: {}", ja: "一覧: {}", pt: "Lista: {}", zh: "列表：{}", es: "Lista: {}", de: "Liste: {}", fr: "Liste : {}", tr: "Liste: {}", tw: "清單：{}", log.join("clean-log.txt").display())
+    );
+    if ask {
+        line(
+            t!("Нажмите Enter, чтобы закрыть.", "Press Enter to close.", ja: "Enter キーを押すと閉じます。", pt: "Pressione Enter para fechar.", zh: "按 Enter 关闭。", es: "Pulsa Enter para cerrar.", de: "Drücken Sie Enter zum Schließen.", fr: "Appuyez sur Entrée pour fermer.", tr: "Kapatmak için Enter'a bas.", tw: "按 Enter 鍵關閉。"),
+        );
+    }
+}
+
+fn log_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("rs-du")).unwrap_or_default()
+}
+
+pub fn apply_selection(items: &[Item], sel: &[bool], drive: char) -> Result<(u64, u64), &'static str> {
+    if items.len() != sel.len() || !sel.contains(&true) {
+        return Ok((0, 0));
+    }
+    let _lock = CleanupLock::acquire()?;
+    purge_locked(drive, false);
+    let log = log_dir();
     let _ = fs::create_dir_all(&log);
     if let Ok(mut f) = fs::File::create(log.join("clean-log.txt")) {
-        for (i, _) in items.iter().zip(&sel).filter(|(_, s)| **s) {
+        for (i, _) in items.iter().zip(sel).filter(|(_, s)| **s) {
             for p in &i.paths {
                 let _ = writeln!(f, "{}\t{}", i.bytes, p.display());
             }
         }
     }
     let (stamp, mut seq, mut freed, mut held) = (now(), 0, 0u64, 0u64);
-    for (i, _) in items.iter().zip(&sel).filter(|(_, s)| **s) {
+    let needs_quarantine = items.iter().zip(sel).any(|(i, &s)| s && i.how == How::Quarantine);
+    let quarantine_ready = needs_quarantine && lock(&qroot(drive));
+    for (i, _) in items.iter().zip(sel).filter(|(_, s)| **s) {
         for p in &i.paths {
+            if !path_on_drive(p, drive) {
+                continue;
+            }
             match i.how {
                 How::Wipe => wipe(p),
                 How::Remove => remove(p),
                 How::Quarantine => {
                     seq += 1;
-                    if !quarantine(p, stamp, seq) {
+                    if !quarantine_ready || !quarantine(p, stamp, seq) {
                         println!(
                             "{}",
                             tf!("не удалось убрать: {}", "could not remove: {}", ja: "削除できませんでした: {}", pt: "não foi possível remover: {}", zh: "无法移除：{}", es: "no se pudo eliminar: {}", de: "konnte nicht entfernt werden: {}", fr: "impossible de supprimer : {}", tr: "kaldırılamadı: {}", tw: "無法移除：{}", p.display())
@@ -673,24 +783,24 @@ pub fn clean(
             );
         }
     }
-    println!(
-        "{}",
-        tf!("\nОсвобождено: {}. В карантине: {} (место вернётся через {QUAR_DAYS} дней или после rs-du --purge).", "\nFreed: {}. In quarantine: {} (the space returns in {QUAR_DAYS} days or after rs-du --purge).", ja: "\n解放: {}。隔離中: {} ({QUAR_DAYS} 日後、または rs-du --purge の後に容量が戻ります)。", pt: "\nLiberado: {}. Em quarentena: {} (o espaço volta em {QUAR_DAYS} dias ou após rs-du --purge).", zh: "已释放：{}。隔离区中：{}（这部分空间将在 {QUAR_DAYS} 天后或执行 rs-du --purge 后收回）。", es: "\nLiberado: {}. En cuarentena: {} (el espacio vuelve en {QUAR_DAYS} días o tras rs-du --purge).", de: "\nFreigegeben: {}. In Quarantäne: {} (der Platz wird in {QUAR_DAYS} Tagen oder nach rs-du --purge frei).", fr: "\nEspace libéré : {}. En quarantaine : {} (l’espace sera récupéré dans {QUAR_DAYS} jours ou après rs-du --purge).", tr: "\nAçılan alan: {}. Karantinada: {} (alan {QUAR_DAYS} gün sonra veya rs-du --purge ile geri alınır).", tw: "\n已釋放：{}。隔離區中：{}（空間將於 {QUAR_DAYS} 天後或執行 rs-du --purge 後釋出）。", human(freed), human(held))
-    );
-    println!(
-        "{}",
-        tf!("Список: {}", "List: {}", ja: "一覧: {}", pt: "Lista: {}", zh: "列表：{}", es: "Lista: {}", de: "Liste: {}", fr: "Liste : {}", tr: "Liste: {}", tw: "清單：{}", log.join("clean-log.txt").display())
-    );
-    if ask {
-        line(
-            t!("Нажмите Enter, чтобы закрыть.", "Press Enter to close.", ja: "Enter キーを押すと閉じます。", pt: "Pressione Enter para fechar.", zh: "按 Enter 关闭。", es: "Pulsa Enter para cerrar.", de: "Drücken Sie Enter zum Schließen.", fr: "Appuyez sur Entrée pour fermer.", tr: "Kapatmak için Enter'a bas.", tw: "按 Enter 鍵關閉。"),
-        );
-    }
+    Ok((freed, held))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_empties_dir_but_keeps_it() {
+        let d = env::temp_dir().join(format!("rs-du-test-wipe-{}", std::process::id()));
+        fs::create_dir_all(d.join("a/b")).unwrap();
+        fs::write(d.join("a/b/f"), [0u8; 100]).unwrap();
+        fs::write(d.join("g"), [0u8; 50]).unwrap();
+        assert_eq!(dir_size(&d), 150);
+        wipe(&d);
+        assert!(d.is_dir() && dir_size(&d) == 0 && fs::read_dir(&d).unwrap().count() == 0);
+        fs::remove_dir(&d).unwrap();
+    }
 
     #[test]
     fn downloads_review_uses_the_resolved_folder_and_its_drive() {
@@ -770,5 +880,6 @@ mod tests {
             .map(|q| format!("0\tC:\\x\t{q}"))
             .join("\n");
         assert!(parse(&t, 'C').is_empty());
+        assert!(parse("0\tD:\\x\tC:\\.rs-du-quarantine\\1\\a", 'C').is_empty());
     }
 }

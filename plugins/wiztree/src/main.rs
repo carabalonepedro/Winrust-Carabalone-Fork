@@ -7,12 +7,12 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ptr::{null, null_mut},
+    sync::Arc,
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Dwm::*,
     Graphics::Gdi::*,
-    Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::*,
@@ -24,7 +24,7 @@ use winrust_common::mft::*;
 use winrust_common::{frame, motion, t, tf};
 
 const WM_DONE: u32 = WM_APP + 1; // lparam = Box<Result<Tree, String>>
-const DRIVE_FIXED: u32 = 3;
+mod cleanup_view;
 const MAX_CELLS: usize = 300;
 
 const CAP: i32 = 44; // the strip with the path, which also moves the window
@@ -88,7 +88,7 @@ fn sample() -> Tree {
 
 #[derive(Default)]
 struct App {
-    tree: Option<Tree>,
+    tree: Option<Arc<Tree>>,
     drive: char,
     cur: u32,
     status: String,
@@ -98,6 +98,7 @@ struct App {
     font: isize,
     bold: isize,
     since: u64, // this folder has been shown since
+    generation: usize,
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App { drive: 'C', cur: ROOT, dpi: 96, ..Default::default() }) }
 
@@ -171,25 +172,31 @@ fn ink(c: u32) -> u32 {
 }
 
 fn fixed_drives() -> Vec<char> {
-    let mask = unsafe { GetLogicalDrives() };
-    ('A'..='Z')
-        .filter(|c| {
-            mask & (1 << (*c as u8 - b'A')) != 0
-                && unsafe { GetDriveTypeW(wide(&format!("{c}:\\")).as_ptr()) } == DRIVE_FIXED
-        })
-        .collect()
+    winrust_common::disk_cleanup::volumes().into_iter().map(|(drive, _)| drive).collect()
 }
 
 fn rescan(hwnd: HWND, drive: char) {
-    APP.with_borrow_mut(|a| {
+    if cleanup_view::applying() {
+        return;
+    }
+    let generation = APP.with_borrow_mut(|a| {
         (a.tree, a.drive, a.cur, a.hot, a.cells, a.since) = (None, drive, ROOT, None, vec![], motion::now());
         a.status = tf!("Чтение MFT диска {drive}: ...", "Reading the MFT of {drive}: ...", ja: "ドライブ {drive}: の MFT を読み込んでいます...", pt: "Lendo a MFT de {drive}: ...", zh: "正在读取 {drive}: 的 MFT…", es: "Leyendo la MFT de {drive}: ...", de: "MFT von {drive} wird gelesen: ...", fr: "Lecture de la MFT de {drive}…", tr: "{drive} sürücüsünün MFT'si okunuyor: ...", tw: "正在讀取 {drive}: 的 MFT…");
+        a.generation += 1;
+        a.generation
     });
+    unsafe { cleanup_view::reset(hwnd, drive) };
     unsafe { InvalidateRect(hwnd, null(), 0) };
     let h = hwnd as isize;
     std::thread::spawn(move || {
+        cleanup_view::read_capacity(h as HWND, drive, generation);
         let r: Result<Tree, String> = scan(drive).map(build);
-        unsafe { PostMessageW(h as HWND, WM_DONE, 0, Box::into_raw(Box::new(r)) as isize) };
+        let result = Box::into_raw(Box::new(r));
+        unsafe {
+            if PostMessageW(h as HWND, WM_DONE, generation, result as isize) == 0 {
+                drop(Box::from_raw(result));
+            }
+        }
     });
 }
 
@@ -211,7 +218,7 @@ unsafe fn paint(hwnd: HWND) {
         let old = SelectObject(mem, bmp);
         APP.with_borrow_mut(|a| {
             let k = a.dpi as f64 / 96.0;
-            let (top, bot) = ((CAP as f64 * k) as i32, (36.0 * k) as i32);
+            let (cap, top, bot) = ((CAP as f64 * k) as i32, ((CAP + 44) as f64 * k) as i32, (36.0 * k) as i32);
             let fill = |r: &RECT, c: u32| {
                 let b = CreateSolidBrush(c);
                 FillRect(mem, r, b);
@@ -231,7 +238,7 @@ unsafe fn paint(hwnd: HWND) {
             a.cells.clear();
             let mut head = format!("{}:", a.drive);
             let mut foot = a.status.clone();
-            if let Some(t) = &a.tree {
+            if let Some(t) = &a.tree && !cleanup_view::active() {
                 head = path_of(&t.recs, a.cur, a.drive).0;
                 let items: Vec<(u32, u64)> = t.kids.get(&a.cur).map_or(vec![], |v| v.iter().take(MAX_CELLS).map(|&id| (id, t.tot[&id])).collect());
                 let pad = 8.0 * k;
@@ -271,15 +278,15 @@ unsafe fn paint(hwnd: HWND) {
                 };
             }
             if fade < 1.0 { motion::BUSY.set(true); }
-            if a.tree.is_none() {
+            if a.tree.is_none() && !cleanup_view::active() {
                 // reading, or why it could not
                 text(&a.status, RECT { left: (48.0 * k) as i32, top, right: w - (48.0 * k) as i32, bottom: h - bot }, pal.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 foot.clear();
             }
             SelectObject(mem, a.bold as _);
-            text(&head, RECT { left: (16.0 * k) as i32, top: 0, right: w - ((3 * frame::BTN_W + 12) as f64 * k) as i32, bottom: top }, pal.text, one);
+            text(&head, RECT { left: (16.0 * k) as i32, top: 0, right: w - ((3 * frame::BTN_W + 12) as f64 * k) as i32, bottom: cap }, pal.text, one);
             SelectObject(mem, a.font as _);
-            if frame::buttons(mem, hwnd, w, top, pal.bg) { motion::BUSY.set(true); }
+            if frame::buttons(mem, hwnd, w, cap, pal.bg) { motion::BUSY.set(true); }
             text(&foot, RECT { left: (16.0 * k) as i32, top: h - bot, right: w - (16.0 * k) as i32, bottom: h }, pal.dim, one);
         });
         BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -346,6 +353,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_CREATE => {
                 fonts(winrust_common::window_dpi(hwnd) as i32);
+                cleanup_view::create(hwnd);
+                0
+            }
+            WM_SIZE => {
+                cleanup_view::layout(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_COMMAND => {
+                cleanup_view::command(hwnd, wp);
                 0
             }
             WM_PAINT => {
@@ -353,21 +370,47 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
+                let dc = wp as HDC;
+                let pal = winrust_common::style::pal();
+                SetTextColor(dc, pal.text);
+                SetBkColor(dc, pal.bg);
+                SetDCBrushColor(dc, pal.bg);
+                GetStockObject(DC_BRUSH) as isize
+            }
             0x02E0 => {
                 // WM_DPICHANGED: moved to a monitor with another scale; the font is made again at it
                 fonts(winrust_common::dpi_changed(hwnd, wp, lp) as i32);
+                cleanup_view::layout(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
             WM_DONE => {
-                match *Box::from_raw(lp as *mut Result<Tree, String>) {
+                let outcome = *Box::from_raw(lp as *mut Result<Tree, String>);
+                if !APP.with_borrow(|a| a.generation == wp) {
+                    return 0;
+                }
+                match outcome {
                     Ok(t) => APP.with_borrow_mut(|a| {
                         a.status = String::new();
-                        (a.tree, a.since) = (Some(t), motion::now());
+                        (a.tree, a.since) = (Some(Arc::new(t)), motion::now());
                     }),
                     Err(e) => APP.with_borrow_mut(|a| a.status = e),
                 }
+                cleanup_view::scan_ready(hwnd);
                 InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            cleanup_view::WM_CANDIDATES => {
+                cleanup_view::candidates_ready(hwnd, wp, lp);
+                0
+            }
+            cleanup_view::WM_CAPACITY => {
+                cleanup_view::capacity_ready(hwnd, wp, lp);
+                0
+            }
+            cleanup_view::WM_APPLIED => {
+                cleanup_view::applied(hwnd, lp);
                 0
             }
             WM_MOUSEMOVE => {
@@ -415,7 +458,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_KEYDOWN => {
                 match wp as u16 {
-                    VK_ESCAPE => {
+                    VK_ESCAPE if !cleanup_view::applying() => {
                         DestroyWindow(hwnd);
                     }
                     VK_BACK => up(hwnd),
@@ -430,6 +473,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
+            WM_CLOSE if cleanup_view::applying() => 0,
             WM_DESTROY => {
                 PostQuitMessage(0);
                 0
@@ -505,11 +549,12 @@ fn main() {
             .filter(char::is_ascii_alphabetic)
             .map_or('C', |c| c.to_ascii_uppercase());
         let preview = has("--preview"); // a made-up drive, for pictures of the window: nothing is read
+        let cleanup = has("--cleanup");
+        let mode = format!("{drive}:{}", if cleanup { " --cleanup" } else { "" });
         if !preview && IsUserAnAdmin() == 0 {
             // raw volume access needs admin. Asked for once at most: on a PC that elevates without a prompt, a copy that
             // could not be raised started the next one forever (the cursor spun, nothing opened)
             let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-            let mode = format!("{drive}:");
             if has("--elevated") {
                 let msg = t!("WinRust Disk нужны права администратора, чтобы читать диски, а Windows их не дала. Откройте его из меню «Пуск».", "WinRust Disk needs administrator rights to read the drives, and Windows did not give them. Open it from the Start menu.", ja: "WinRust Disk はドライブを読み取るために管理者権限が必要ですが、Windows から付与されませんでした。スタート メニューから開いてください。", pt: "O WinRust Disk precisa de direitos de administrador para ler as unidades, e o Windows não os concedeu. Abra-o pelo menu Iniciar.", zh: "WinRust Disk 需要管理员权限才能读取磁盘，但 Windows 没有授予。请从开始菜单打开它。", es: "WinRust Disk necesita permisos de administrador para leer las unidades y Windows no los concedió. Ábrelo desde el menú Inicio.", de: "WinRust Disk benötigt Administratorrechte, um die Laufwerke zu lesen, und Windows hat sie nicht erteilt. Öffnen Sie es über das Startmenü.", fr: "WinRust Disk a besoin des droits d’administrateur pour lire les lecteurs, mais Windows ne les lui a pas accordés. Ouvrez-le depuis le menu Démarrer.", tr: "WinRust Disk sürücüleri okumak için yönetici izni istiyor, Windows vermedi. Başlat menüsünden aç.", tw: "WinRust Disk 需要系統管理員權限才能讀取磁碟機，但 Windows 未授予該權限。請從「開始」功能表開啟它。");
                 MessageBoxW(null_mut(), wide(msg).as_ptr(), wide("WinRust Disk").as_ptr(), MB_ICONWARNING);
@@ -570,13 +615,26 @@ fn main() {
         title_bar(hwnd);
         frame::init(hwnd);
         if preview {
-            APP.with_borrow_mut(|a| (a.drive, a.tree, a.since) = (drive, Some(sample()), motion::now()));
+            APP.with_borrow_mut(|a| (a.drive, a.tree, a.since) = (drive, Some(Arc::new(sample())), motion::now()));
+            cleanup_view::reset(hwnd, drive);
             InvalidateRect(hwnd, null(), 0);
         } else {
             rescan(hwnd, drive);
         }
+        if cleanup {
+            cleanup_view::show(hwnd, true, preview);
+        }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if m.message == WM_KEYDOWN && m.hwnd != hwnd && IsChild(hwnd, m.hwnd) != 0 {
+                if matches!(m.wParam as u16, VK_ESCAPE | VK_F5) {
+                    SendMessageW(hwnd, m.message, m.wParam, m.lParam);
+                    continue;
+                }
+                if m.wParam as u16 == VK_TAB && IsDialogMessageW(hwnd, &mut m) != 0 {
+                    continue;
+                }
+            }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }

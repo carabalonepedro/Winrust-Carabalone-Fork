@@ -2258,7 +2258,33 @@ pub fn context_menu(x: i32) {
     if pu {
         items.insert(8, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）", es: "Quitar la basura de Windows (irreversible)", de: "Windows-Ballast entfernen (nicht umkehrbar)", fr: "Supprimer les éléments superflus de Windows (irréversible)", tr: "Windows kalıntılarını sil (geri alınamaz)", tw: "清除 Windows 垃圾檔案（無法復原）")).danger());
     }
+    let workspace = items.len() - 1;
+    items.insert(
+        workspace,
+        MItem::new(t!("Рабочие наборы", "Workspaces", pt: "Espaços de trabalho", es: "Espacios de trabajo")).sep(),
+    );
+    let shell_key = r"HKCU\Software\rs-shell";
+    let compatibility = winrust_common::reg::get_dword(shell_key, "ReplaceExplorer")
+        .filter(|_| winrust_common::reg::get_dword(shell_key, "NativeDesktop") != Some(1));
+    if compatibility.is_some() {
+        items.insert(workspace + 1, MItem::new(t!("Совместимость с Проводником", "Explorer compatibility", pt: "Compatibilidade com o Explorer", es: "Compatibilidad con Explorer")).on(compatibility == Some(0)));
+    }
     menu(x, None, items, move |i| unsafe {
+        if i == workspace {
+            return crate::workspaces::menu(x);
+        }
+        if i == workspace + 1
+            && let Some(old) = compatibility
+        {
+            let owner = BAR.load(Relaxed) as HWND;
+            let text = if winrust_common::reg::set_dword(shell_key, "ReplaceExplorer", u32::from(old == 0)) {
+                t!("Выйдите и войдите снова, чтобы применить настройку.", "Sign out and back in to apply this setting.", pt: "Saia da sessão e entre novamente para aplicar. No modo de compatibilidade, o Explorer fica ativo por baixo da barra do WinRust.", es: "Cierra sesión y vuelve a entrar para aplicar este ajuste.")
+            } else {
+                t!("Не удалось сохранить настройку.", "Could not save the setting.", pt: "Não foi possível salvar a configuração.", es: "No se pudo guardar el ajuste.")
+            };
+            MessageBoxW(owner, wide(text).as_ptr(), wide("WinRust").as_ptr(), MB_OK | MB_ICONINFORMATION);
+            return;
+        }
         let i = if pu && i == 8 { 99 } else { i };
         match i {
             7 => {

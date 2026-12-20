@@ -297,6 +297,21 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+            if !EXPLORER_UP.load(Relaxed)
+                && matches!(k.vkCode as u16, VK_OEM_PERIOD | VK_OEM_1)
+                && (held(VK_LWIN) || held(VK_RWIN))
+                && !held(VK_CONTROL)
+                && !held(VK_MENU)
+                && !held(VK_SHIFT)
+            {
+                if down0 {
+                    WIN_ALONE.store(false, Relaxed);
+                    keybd_event(0xE8, 0, 0, 0);
+                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_SYMBOLS, 0, 0);
+                }
+                return 1;
+            }
             // Win+V: clipboard history is Explorer's; without it, ours (#171)
             if !EXPLORER_UP.load(Relaxed)
                 && k.vkCode == b'V' as u32
