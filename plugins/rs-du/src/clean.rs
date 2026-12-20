@@ -266,11 +266,31 @@ fn projects(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char) -> (
     (out, bytes)
 }
 
-/// Old installers and archives lying in Downloads (top level only).
-fn old_downloads() -> Option<Item> {
+fn downloads_dir() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut, slice::from_raw_parts};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
+    };
+    unsafe {
+        let mut raw = null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, null_mut(), &mut raw);
+        let path = (hr >= 0 && !raw.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            PathBuf::from(OsString::from_wide(from_raw_parts(raw, len)))
+        });
+        CoTaskMemFree(raw.cast());
+        path
+    }
+}
+
+/// Old installers and archives in the actual Windows Downloads folder, including when moved to another drive.
+fn old_downloads(dl: &Path, drive: char) -> Option<Item> {
     const EXT: [&str; 7] = ["exe", "msi", "msix", "iso", "zip", "rar", "7z"];
-    let dl = env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"))?;
-    let paths: Vec<PathBuf> = fs::read_dir(&dl)
+    if !path_on_drive(dl, drive) {
+        return None;
+    }
+    let paths: Vec<PathBuf> = fs::read_dir(dl)
         .ok()?
         .flatten()
         .filter(|e| {
@@ -493,7 +513,7 @@ pub fn clean(
     let (proj, pb) = projects(recs, tot, drive);
     items.push(Item { risk: Risk::Rebuild, how: How::Remove, label: t!("Папки сборки проектов (target, node_modules)", "Project build folders (target, node_modules)", ja: "プロジェクトのビルド フォルダー (target、node_modules)", pt: "Pastas de compilação de projetos (target, node_modules)", zh: "项目构建文件夹（target、node_modules）", es: "Carpetas de compilación de proyectos (target, node_modules)", de: "Build-Ordner von Projekten (target, node_modules)", fr: "Dossiers de compilation des projets (target, node_modules)", tr: "Proje derleme klasörleri (target, node_modules)", tw: "專案建置資料夾（target、node_modules）").into(), note: t!("Пересоберутся при следующей сборке или npm install.", "They are rebuilt on the next build or npm install.", ja: "次回のビルドまたは npm install で再作成されます。", pt: "São recriadas na próxima compilação ou npm install.", zh: "会在下次构建或 npm install 时重新生成。", es: "Se regeneran en la próxima compilación o con npm install.", de: "Sie werden beim nächsten Build oder npm install neu erstellt.", fr: "Ils seront recréés à la prochaine compilation ou à la prochaine exécution de npm install.", tr: "Sonraki derlemede veya npm install sırasında yeniden oluşturulur.", tw: "會在下次建置或執行 npm install 時重新產生。"), paths: proj, bytes: pb });
     items.push(Item { risk: Risk::Ask, how: How::Wipe, label: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), note: t!("Файлы, которые вы уже удалили.", "Files you have already deleted.", ja: "すでに削除したファイルです。", pt: "Arquivos que você já excluiu.", zh: "你已经删除的文件。", es: "Archivos que ya eliminaste.", de: "Dateien, die Sie bereits gelöscht haben.", fr: "Fichiers que vous avez déjà supprimés.", tr: "Zaten silmiş olduğun dosyalar.", tw: "您已經刪除的檔案。"), paths: vec![PathBuf::from(format!("{drive}:\\$Recycle.Bin"))], bytes: 0 }); // per-user subfolders need admin
-    let dl = old_downloads();
+    let dl = downloads_dir().and_then(|path| old_downloads(&path, drive));
     let skip = dl.as_ref().map(|d| d.paths.clone()).unwrap_or_default();
     items.extend(dl);
     items.extend(big_old(recs, tot, drive, &skip));
@@ -509,6 +529,28 @@ pub fn clean(
         i.bytes >= 1 << 20 // crumbs (an "empty" recycle bin is 987 bytes) are noise
     });
     items.sort_by_key(|i| (i.risk as u8, Reverse(i.bytes)));
+    if items.is_empty() {
+        println!(
+            "{}",
+            tf!("На диске {drive}: нет элементов, подходящих под правила очистки.", "No items on {drive}: match the cleanup rules.", pt: "Nenhum item em {drive}: atende aos critérios de limpeza.", es: "Ningún elemento de {drive}: cumple las reglas de limpieza.")
+        );
+        if ask {
+            let (folders, files) = largest_entries(recs, tot, drive, 5, 2);
+            if !folders.is_empty() || !files.is_empty() {
+                println!(
+                    "{}",
+                    t!("Занятое место (только для просмотра)", "Disk usage (review only)", pt: "Uso do disco (somente para consulta)", es: "Uso del disco (solo consulta)")
+                );
+                print_entries(&folders, &files, 2);
+            }
+            println!(
+                "{}",
+                t!("Нажмите Enter, чтобы закрыть.", "Press Enter to close.", pt: "Pressione Enter para fechar.", es: "Pulsa Enter para cerrar.")
+            );
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        return;
+    }
 
     let c = vt();
     let (rst, col) = (if c { "\x1b[0m" } else { "" }, |r: Risk| {
@@ -649,6 +691,30 @@ pub fn clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_review_uses_the_resolved_folder_and_its_drive() {
+        use std::{fs::FileTimes, os::windows::fs::FileTimesExt};
+        let dir = env::temp_dir().join(format!("rs-du-relocated-downloads-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("old-installer.msi");
+        let recent = dir.join("new-installer.msi");
+        let time = SystemTime::now() - Duration::from_secs(100 * 86400);
+        fs::File::create(&old)
+            .unwrap()
+            .set_times(FileTimes::new().set_created(time).set_accessed(time).set_modified(time))
+            .unwrap();
+        fs::File::create(&recent).unwrap();
+        let drive = winrust_common::disk_cleanup::drive_letter(&dir).unwrap();
+        let other = if drive == 'C' { 'D' } else { 'C' };
+        let item = old_downloads(&dir, drive).unwrap();
+        assert_eq!(item.paths.as_slice(), std::slice::from_ref(&old));
+        assert!(item.risk == Risk::Ask && item.how == How::Quarantine);
+        assert!(old_downloads(&dir, other).is_none());
+        fs::remove_file(old).unwrap();
+        fs::remove_file(recent).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn cleanup_candidates_must_belong_to_the_selected_drive() {
