@@ -272,19 +272,40 @@ fn explorer_is_configured_shell() -> bool {
     shell.is_none_or(|s| s.trim().is_empty() || s.to_ascii_lowercase().trim_matches('"').ends_with("explorer.exe"))
 }
 
-/// At sign-in Explorer and WinRust start together, and Explorer becomes the shell only if no other desktop (Progman) or
-/// taskbar (Shell_TrayWnd) is there yet: with the bar or the rust-explorer desktop up first, the session had no shell
-/// Explorer at all, and so no Settings (Win+I did nothing or left the desktop black). While Explorer is meant to stay the
-/// shell (ReplaceExplorer off), our windows wait for it. Returns at once in every other case, gives up when no explorer.exe
-/// has appeared within 10 s (it is not coming) and after `max` in any case. True when Explorer is the shell.
+/// How long ago Windows logged on the current session.
+pub fn signed_in_for() -> Option<Duration> {
+    use windows_sys::Win32::System::RemoteDesktop::*;
+    let (mut p, mut n) = (std::ptr::null_mut(), 0);
+    let ok = unsafe {
+        WTSQuerySessionInformationW(std::ptr::null_mut(), WTS_CURRENT_SESSION, WTSSessionInfo, &mut p, &mut n)
+    };
+    if ok == 0 || p.is_null() {
+        return None;
+    }
+    let info = unsafe {
+        let info = (n as usize >= size_of::<WTSINFOW>()).then(|| p.cast::<WTSINFOW>().read_unaligned());
+        WTSFreeMemory(p.cast());
+        info
+    }?;
+    (info.LogonTime > 0).then(|| Duration::from_millis(((info.CurrentTime - info.LogonTime) / 10_000).max(0) as u64))
+}
+
+fn explorer_wait_budget(max: Duration, replace: bool, session_age: Option<Duration>) -> Duration {
+    if replace { max.saturating_sub(session_age.unwrap_or_default()) } else { max }
+}
+
+/// Give the configured Explorer shell the first Progman and Shell_TrayWnd at sign-in. If our desktop or taskbar gets there
+/// first, the Explorer instance launched by Windows can open a folder window instead of becoming the shell and running
+/// startup apps. Replacement mode only waits during the initial logon window, so later WinRust restarts can proceed.
 pub fn wait_for_explorer(max: Duration) -> bool {
     let up = || explorer_shell() && explorer_tray();
-    if up()
-        || crate::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)
-        || !explorer_is_configured_shell()
-    {
+    if up() || !explorer_is_configured_shell() {
         return up();
     }
+    let key = r"HKCU\Software\rs-shell";
+    let replace = crate::reg::get_dword(key, "ReplaceExplorer") == Some(1)
+        && crate::reg::get_dword(key, "NativeDesktop") != Some(1);
+    let max = explorer_wait_budget(max, replace, signed_in_for());
     let t = std::time::Instant::now();
     while !up() {
         let e = t.elapsed();
@@ -459,6 +480,15 @@ pub fn open_and_wait(uri: &str) {
 #[cfg(test)]
 mod tests {
     use super::own_page;
+
+    #[test]
+    fn explorer_gets_the_startup_window_even_when_it_will_be_replaced() {
+        use super::{Duration, explorer_wait_budget};
+        let seconds = Duration::from_secs;
+        assert_eq!(explorer_wait_budget(seconds(45), true, Some(seconds(1))), seconds(44));
+        assert_eq!(explorer_wait_budget(seconds(45), true, Some(seconds(120))), Duration::ZERO);
+        assert_eq!(explorer_wait_budget(seconds(45), false, Some(seconds(120))), seconds(45));
+    }
 
     #[test]
     fn lent_marker_lives_as_long_as_its_handle() {

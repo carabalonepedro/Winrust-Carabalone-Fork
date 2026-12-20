@@ -525,34 +525,6 @@ fn wants_admin(exe: &str) -> bool {
     }
 }
 
-/// This session began a moment ago: Explorer is about to go through the autostart. Not so when an update starts us anew in
-/// the middle of the day, and then a program that is not running is one the user closed.
-fn just_signed_in() -> bool {
-    signed_in_for().is_some_and(|t| t < Duration::from_secs(180))
-}
-
-/// How long ago this session began.
-fn signed_in_for() -> Option<Duration> {
-    use windows_sys::Win32::System::RemoteDesktop::*;
-    let (mut p, mut n) = (ptr::null_mut(), 0u32);
-    let ok = unsafe {
-        WTSQuerySessionInformationW(ptr::null_mut(), WTS_CURRENT_SESSION, WTSSessionInfo, &mut p, &mut n) != 0
-    };
-    if !ok || p.is_null() {
-        return None;
-    }
-    let (mut logon, mut now) = (0, 0);
-    unsafe {
-        if n as usize >= size_of::<WTSINFOW>() {
-            let i = p.cast::<WTSINFOW>().read_unaligned();
-            (logon, now) = (i.LogonTime, i.CurrentTime);
-        }
-        WTSFreeMemory(p.cast());
-    }
-    // 100 ns units
-    (logon > 0).then(|| Duration::from_millis(((now - logon) / 10_000).max(0) as u64))
-}
-
 /// The installer's logon task starts the bar, with the rights it needs. Without one (user mode) it is ours to start.
 /// (Its file: the registry's list of tasks is for administrators only, and the overlay runs without those rights.)
 fn bar_has_task() -> bool {
@@ -695,14 +667,16 @@ fn first(exe: &std::path::Path, args: &[&str]) -> std::io::Result<()> {
 fn overlay() {
     winrust_common::eco::startup();
     let began = Instant::now();
-    let fresh = just_signed_in();
+    let session_age = winrust_common::settings::signed_in_for();
+    // Missing startup programs can be launched at sign-in. Later, they may have been closed deliberately.
+    let fresh = session_age.is_some_and(|t| t < Duration::from_secs(180));
     let policy =
         DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1));
     let replace = policy.replace;
     log(&format!(
         "overlay start (replace explorer: {replace}, native desktop: {}), {} s after the sign-in",
         !policy.custom_desktop,
-        signed_in_for().unwrap_or_default().as_secs()
+        session_age.unwrap_or_default().as_secs()
     ));
     if replace && fresh {
         thread::spawn(hide_taskbar_until_bar);
