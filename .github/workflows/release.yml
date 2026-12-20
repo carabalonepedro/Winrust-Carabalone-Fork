@@ -126,12 +126,9 @@ jobs:
             "- " + (git log -1 --pretty=%s).Trim()
           }
           if (-not $changes) { $changes = "- " + (git log -1 --pretty=%s).Trim() }
-          $signed = if ("${{ steps.signpath.outcome }}" -eq "success") { "Assinado via SignPath Foundation." } else { "Build automático via GitHub Actions (aguardando ativação da assinatura SignPath Foundation)." }
           $notes = @"
           **Novidades desta versão:**
           $changes
-
-          $signed
 
           SHA-256 de ``WinRust-fork.exe``: ``$sha``
           "@
