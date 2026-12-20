@@ -350,6 +350,8 @@ thread_local! {
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
+    // a pinned app held down: index in the filtered list, where it went down, pointer still on it
+    static PIN_PRESS: Cell<Option<(usize, (i32, i32), bool)>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
     static MENU_X: Cell<i32> = const { Cell::new(0) };
     static USE_X: Cell<i32> = const { Cell::new(0) }; // the gauge the usage panel stands over
@@ -2004,6 +2006,18 @@ fn pin_cell(pw: i32, c: i32, row: i32) -> RECT {
     r(x + 5, y, x + pw - 5, y + PIN_H - 6)
 }
 
+/// The hub's pinned apps wait for the button to come up, so their tiles can react while held; every other row acts at once.
+fn pin_pressed(k: Kind, a: Act) -> Option<usize> {
+    if k == Kind::Start
+        && hub()
+        && let Act::App(i) = a
+    {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 /// The button next to the title: to the list of every app, and back.
 fn all_label() -> &'static str {
     if hub() {
@@ -2244,6 +2258,8 @@ pub fn context_menu(x: i32) {
 
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
+    let pin_held = PIN_PRESS.take().is_some();
+    motion::forget(|k| (715_000..716_000).contains(&k)); // the next Start opens with no pinned tile still pressed
     let h = FH.replace(null_mut());
     FLY.set(None);
     START_HW.store(0, Relaxed);
@@ -2253,6 +2269,9 @@ pub fn close() {
         return;
     }
     unsafe {
+        if pin_held {
+            ReleaseCapture();
+        }
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
         GHOST.set((h, now_ms(), FIN.get()));
@@ -4181,15 +4200,36 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         // the list is reloaded on a background thread: an index from a moment ago may be gone
                         let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
                         if hub() {
-                            // a pinned app: the icon over its name, on a card that lights up as one
-                            g(*a, *rc, pal().bg, pal().hover, sc(14));
-                            let tile = RECT { top: rc.top + sc(6), bottom: rc.top + sc(6 + PIN_TILE), ..*rc };
+                            // a pinned app: the icon over its name, on a card that lights under the pointer and sinks while
+                            // held, opening when the button comes up
+                            let held = PIN_PRESS.get().is_some_and(|(pi, _, on)| pi == i && on);
+                            let pk = 715_000 + i as i32;
+                            let press = motion::hover(pk, held);
+                            let lit = hv(rc.top * 4096 + rc.left + 1_000_000, hot(*a) || held);
+                            let dx = (sc(3) as f32 * press).round() as i32;
+                            let sink = (sc(1).max(1) as f32 * press).round() as i32;
+                            let card = RECT {
+                                left: rc.left + dx,
+                                top: rc.top + dx,
+                                right: rc.right - dx,
+                                bottom: rc.bottom - dx,
+                            };
+                            if lit > 0.01 || press > 0.0 {
+                                let base = mix(pal().bg, pal().hover, lit);
+                                let face = mix(mix(base, pal().active, press), pal().accent, 0.14 * press);
+                                fill(dc, card, face, sc(14));
+                            }
+                            let tile = RECT {
+                                top: card.top + sc(6) + sink,
+                                bottom: card.top + sc(6 + PIN_TILE) + sink,
+                                ..card
+                            };
                             let px = icon_px();
                             let ic = app_icon(&app.path);
                             if !ic.is_null() {
                                 DrawIconEx(
                                     dc,
-                                    (rc.left + rc.right - px) / 2,
+                                    (tile.left + tile.right - px) / 2,
                                     (tile.top + tile.bottom - px) / 2,
                                     ic,
                                     px,
@@ -4203,10 +4243,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
                                 dc,
                                 &app.name,
                                 RECT {
-                                    left: rc.left + sc(3),
+                                    left: card.left + sc(3),
                                     top: tile.bottom,
-                                    right: rc.right - sc(3),
-                                    bottom: rc.bottom - sc(4),
+                                    right: card.right - sc(3),
+                                    bottom: card.bottom - sc(4),
                                 },
                                 pal().text,
                                 DT_CENTER,
@@ -4512,8 +4552,17 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 dwHoverTime: 0,
             };
             TrackMouseEvent(&mut tme);
-            let o = act_at(k, x, y).map(|a| a.1);
-            if OVER.replace(o) != o || DRAG.get() != 0 {
+            let at = act_at(k, x, y);
+            let mut repaint = false;
+            if let Some((pi, down, over)) = PIN_PRESS.get() {
+                let still = matches!(at, Some((_, Act::App(j))) if j == pi);
+                if still != over {
+                    PIN_PRESS.set(Some((pi, down, still)));
+                    repaint = true;
+                }
+            }
+            let o = at.map(|a| a.1);
+            if OVER.replace(o) != o || DRAG.get() != 0 || repaint {
                 InvalidateRect(hw, null(), 0);
             }
         }
@@ -4528,6 +4577,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if let Act::Tile(i) = a {
                     TILE_GRAB.set(Some((i, (x, y), (x, y))));
                     SetCapture(hw);
+                } else if let Some(i) = pin_pressed(k, a) {
+                    // a pinned app sinks while the button is held and opens when it comes up on it
+                    PIN_PRESS.set(Some((i, (x, y), true)));
+                    SetCapture(hw);
                 } else {
                     run_act(a, rc, x);
                 }
@@ -4537,6 +4590,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_RBUTTONUP => {
+            if PIN_PRESS.take().is_some() {
+                ReleaseCapture();
+            }
             let restart = matches!(act_at(k, x, y), Some((_, Act::Pop(j))) if pop::is_restart(j as usize));
             pop::close(); // another right click opens the menu of what is under it
             match (k, act_at(k, x, y)) {
@@ -4582,6 +4638,17 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_LBUTTONUP => {
+            if let Some((i, _, _)) = PIN_PRESS.take() {
+                ReleaseCapture();
+                if let Some((rc, a)) = act_at(k, x, y)
+                    && a == Act::App(i)
+                {
+                    run_act(a, rc, x);
+                }
+                if FLY.get().is_some() {
+                    InvalidateRect(hw, null(), 0);
+                }
+            }
             if let Some(g) = TILE_GRAB.take() {
                 ReleaseCapture();
                 match tile_under(x, y) {
@@ -4606,7 +4673,17 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_MOUSELEAVE => {
-            if OVER.replace(None).is_some() {
+            let mut changed = OVER.replace(None).is_some();
+            if let Some((i, down, true)) = PIN_PRESS.get() {
+                PIN_PRESS.set(Some((i, down, false)));
+                changed = true;
+            }
+            if changed {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if PIN_PRESS.take().is_some() && FLY.get().is_some() {
                 InvalidateRect(hw, null(), 0);
             }
         }
@@ -4946,6 +5023,19 @@ mod tests {
             FLY.set(None);
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn pinned_apps_wait_for_the_button_to_come_up() {
+        use super::{Act, QUERY, VIEW, pin_pressed};
+        VIEW.set(0);
+        QUERY.with_borrow_mut(|q| q.clear());
+        assert_eq!(pin_pressed(Kind::Start, Act::App(3)), Some(3));
+        assert_eq!(pin_pressed(Kind::Start, Act::AllApps), None);
+        assert_eq!(pin_pressed(Kind::Quick, Act::App(3)), None);
+        VIEW.set(1);
+        assert_eq!(pin_pressed(Kind::Start, Act::App(3)), None);
+        VIEW.set(0);
     }
 
     /// The Win button always opens Start: a press right after a close is not dropped, and a state left saying "open" with no
