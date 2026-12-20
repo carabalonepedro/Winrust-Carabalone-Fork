@@ -957,6 +957,7 @@ const MENU_CODE: u32 = 0x9007;
 const MENU_CMD_ADMIN: u32 = 0x9008;
 const MENU_PS_ADMIN: u32 = 0x9009;
 const MENU_WSL: u32 = 0x900A;
+const MENU_CLEAN_DISK: u32 = 0x900B;
 const MENU_OPEN: u32 = 0x9020;
 const MENU_OPEN_WITH: u32 = 0x9021;
 const MENU_RUNAS: u32 = 0x9022;
@@ -1772,6 +1773,14 @@ unsafe fn sort_items(sort: HMENU) {
     );
 }
 
+fn cleanup_drive(path: &Path) -> Option<char> {
+    use winrust_common::disk_cleanup;
+    let drive = disk_cleanup::drive_letter(path)?;
+    disk_cleanup::executable()?;
+    disk_cleanup::volume_label(drive)?;
+    Some(drive)
+}
+
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     if this_pc(&cur_dir()) {
@@ -1790,6 +1799,12 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         return;
     }
     let m = CreatePopupMenu();
+    let cleanup_drive = if !desk() && !in_zip() && !ui::searching() { cleanup_drive(&cur_dir()) } else { None };
+    if let Some(drive) = cleanup_drive {
+        let label = format!("{} ({drive}:)", winrust_common::disk_cleanup::label());
+        menu::item(m, MENU_CLEAN_DISK as usize, "\u{E7B8}", &label, false);
+        menu::sep(m);
+    }
     menu::item(
         m,
         1,
@@ -2023,6 +2038,12 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         list
     });
     let id = menu::track_at(h, m, at);
+    if id == MENU_CLEAN_DISK as i32 {
+        if let Some(drive) = cleanup_drive {
+            winrust_common::disk_cleanup::open(h, drive);
+        }
+        return;
+    }
     if branches.is_some_and(|b| git::picked(h, id, &b)) {
         return;
     }
@@ -6333,9 +6354,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                     t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"),
                                     false,
                                 );
+                                let cleanup = cleanup_drive(&drive);
+                                if cleanup.is_some() {
+                                    menu::item(
+                                        menu,
+                                        MENU_CLEAN_DISK as usize,
+                                        "\u{E7B8}",
+                                        winrust_common::disk_cleanup::label(),
+                                        false,
+                                    );
+                                }
                                 match menu::track(h, menu) {
                                     1 => load(h, drive),
                                     2 => properties(&drive),
+                                    id if id == MENU_CLEAN_DISK as i32 => {
+                                        if let Some(letter) = cleanup {
+                                            winrust_common::disk_cleanup::open(h, letter);
+                                        }
+                                    }
                                     _ => {}
                                 }
                             } else {

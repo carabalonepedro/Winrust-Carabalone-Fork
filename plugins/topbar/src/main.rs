@@ -5034,7 +5034,6 @@ unsafe fn open(path: &[u16]) {
     let _ = Command::new("explorer.exe").arg(&p).spawn();
 }
 
-/// Starts the disk cleaner (rs-du, installed next to the task manager) elevated: it reads the raw volume.
 /// Right-click menu of an app button, like the Windows taskbar's jump list: pin / unpin, close, end process.
 fn wstr_of(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
@@ -5549,21 +5548,6 @@ unsafe fn open_purge() {
             wide("runas").as_ptr(),
             wide(&exe.to_string_lossy()).as_ptr(),
             wide("--ask").as_ptr(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-    }
-}
-
-unsafe fn open_cleaner() {
-    let Some(pf) = std::env::var_os("ProgramFiles") else { return };
-    let exe = PathBuf::from(pf).join(r"rtaskmgr\rs-du.exe");
-    if exe.is_file() {
-        ShellExecuteW(
-            null_mut(),
-            wide("runas").as_ptr(),
-            wide(&exe.to_string_lossy()).as_ptr(),
-            wide("C: --clean --ask").as_ptr(),
             null(),
             SW_SHOWNORMAL,
         );

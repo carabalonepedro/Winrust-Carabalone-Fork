@@ -2214,6 +2214,31 @@ fn menu_rows() -> (Vec<(i32, i32)>, i32) {
     (rows, y + 6)
 }
 
+fn cleanup_menu(x: i32) {
+    use winrust_common::disk_cleanup;
+    let (volumes, unavailable) = if disk_cleanup::executable().is_some() {
+        (
+            disk_cleanup::volumes(),
+            t!("Нет доступных дисков NTFS", "No NTFS drives available", pt: "Nenhum disco NTFS disponível", es: "No hay discos NTFS disponibles"),
+        )
+    } else {
+        (
+            Vec::new(),
+            t!("Очистка диска не установлена", "Disk Cleaner is not installed", pt: "O Limpador de Disco não está instalado", es: "El Limpiador de disco no está instalado"),
+        )
+    };
+    let items = if volumes.is_empty() {
+        vec![MItem::new(unavailable)]
+    } else {
+        volumes.iter().map(|(_, label)| MItem::new(label)).collect()
+    };
+    menu(x, None, items, move |i| {
+        if let Some(&(drive, _)) = volumes.get(i) {
+            disk_cleanup::open(null_mut(), drive);
+        }
+    });
+}
+
 /// Right-click menu of an empty spot of the bar.
 pub fn context_menu(x: i32) {
     let pu = crate::purge_installed();
@@ -2221,7 +2246,7 @@ pub fn context_menu(x: i32) {
         MItem::new(t!("Параметры Windows", "Windows Settings", ja: "Windows の設定", pt: "Configurações do Windows", zh: "Windows 设置", es: "Configuración de Windows", de: "Windows-Einstellungen", fr: "Paramètres Windows", tr: "Windows Ayarları", tw: "Windows 設定")).hint("Win+I"),
         MItem::new(t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化", es: "Personalización", de: "Personalisierung", fr: "Personnalisation", tr: "Kişiselleştirme", tw: "個人化", ko: "개인 설정")),
         MItem::new(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員")).hint("Ctrl+Shift+Esc").sep(),
-        MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理", es: "Limpiador de disco", de: "Datenträgerbereinigung", fr: "Nettoyage de disque", tr: "Disk Temizleyici", tw: "磁碟清理工具")),
+        MItem::new(winrust_common::disk_cleanup::label()),
         MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件", es: "Quitar hardware de forma segura", de: "Hardware sicher entfernen", fr: "Retirer le périphérique en toute sécurité", tr: "Donanımı güvenle kaldır", tw: "安全地移除硬體")),
         MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", es: "Configuración de la barra", de: "Leisteneinstellungen", fr: "Paramètres de la barre", tr: "Çubuk ayarları", tw: "工作列設定", ko: "작업 표시줄 설정")),
         MItem::new(t!("Обновления WinRust", "WinRust updates", pt: "Atualizações do WinRust", es: "Actualizaciones de WinRust")),
@@ -2245,7 +2270,7 @@ pub fn context_menu(x: i32) {
             0 => open(&wide("ms-settings:")),
             1 => open(&wide("ms-settings:personalization")),
             2 => crate::run::open_task_manager(),
-            3 => open_cleaner(),
+            3 => cleanup_menu(x),
             99 => crate::open_purge(),
             // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
             4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),

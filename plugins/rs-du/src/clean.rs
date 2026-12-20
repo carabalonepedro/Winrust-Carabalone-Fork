@@ -475,6 +475,11 @@ pub fn restore(drive: char) {
     save(&m, &keep);
 }
 
+fn path_on_drive(path: &Path, drive: char) -> bool {
+    use winrust_common::disk_cleanup::drive_letter;
+    drive_letter(path) == Some(drive) && path.canonicalize().is_ok_and(|actual| drive_letter(&actual) == Some(drive))
+}
+
 pub fn clean(
     recs: &HashMap<u32, Rec>,
     tot: &HashMap<u32, u64>,
@@ -493,7 +498,11 @@ pub fn clean(
     items.extend(dl);
     items.extend(big_old(recs, tot, drive, &skip));
     items.retain_mut(|i| {
-        i.paths.retain(|p| p.exists());
+        let count = i.paths.len();
+        i.paths.retain(|p| path_on_drive(p, drive));
+        if i.paths.len() != count {
+            i.bytes = 0;
+        }
         if i.bytes == 0 {
             i.bytes = i.paths.iter().map(|p| size_of(p)).sum();
         }
@@ -552,7 +561,9 @@ pub fn clean(
         print!("{p}");
         let _ = std::io::stdout().flush();
         let mut l = String::new();
-        let _ = std::io::stdin().read_line(&mut l);
+        if !std::io::stdin().read_line(&mut l).is_ok_and(|n| n > 0) {
+            return "n".into();
+        }
         l
     };
     if !apply && !ask {
@@ -638,6 +649,16 @@ pub fn clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_candidates_must_belong_to_the_selected_drive() {
+        let exe = env::current_exe().unwrap();
+        let drive = winrust_common::disk_cleanup::drive_letter(&exe).unwrap();
+        let other = if drive == 'C' { 'D' } else { 'C' };
+        assert!(path_on_drive(&exe, drive));
+        assert!(!path_on_drive(&exe, other));
+        assert!(!path_on_drive(Path::new("relative"), drive));
+    }
 
     #[test]
     fn select_defaults_all_none_and_numbers() {
