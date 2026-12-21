@@ -19,6 +19,7 @@
 //   shortcuts: wallpaper is loaded once (changing it needs a restart), icon labels are always white, no background menu /
 //   drag-to-position / auto-arrange, items from the public desktop can't be renamed.
 #![windows_subsystem = "windows"]
+use listing::{Listing, Then};
 use place::{BIN, HOME, Place, address_text, bin_label, here, is_bin, is_pc, label, pc_label, up_target};
 use row::{Kind, Row};
 use std::{
@@ -52,6 +53,7 @@ mod git; // the branch, what changed and the everyday actions of a repository
 mod home; // the first page: pinned folders and what was opened last
 mod icons; // icons for code files
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
+mod listing; // reading a folder off the window's thread, and which read is still wanted
 mod menu; // the folder's own menu, painted in our colours
 mod ops; // every change to the user's files: paste, drop, delete, rename, create, undo
 mod pane; // the preview pane on the right
@@ -292,6 +294,12 @@ impl Hist {
         self.v.push(p);
         self.pos = self.v.len() - 1;
     }
+    /// Back to where the window really is, after a step that led nowhere.
+    fn settle(&mut self, shown: &Path) {
+        if let Some(i) = (0..self.v.len()).filter(|&i| self.v[i] == shown).min_by_key(|i| i.abs_diff(self.pos)) {
+            self.pos = i;
+        }
+    }
     fn back(&mut self) -> Option<PathBuf> {
         if self.pos > 0 {
             self.pos -= 1;
@@ -335,7 +343,6 @@ thread_local! {
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
 static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false); // Ctrl+H
-static NAV: AtomicBool = AtomicBool::new(false); // loading from the back / forward trail: do not record it again
 const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up (sent from the message loop for Alt+key)
 const WM_DESKCHANGED: u32 = WM_APP + 9; // something appeared or vanished on the desktop
 /// The desktop follows its folders without F5 (#286).
@@ -559,13 +566,25 @@ fn properties(path: &Path) {
     unsafe { ShellExecuteExW(&mut sei) };
 }
 
-/// After the reload that shows it: selects the new entry `name` and opens the name box on it, as Explorer does.
+/// Selects the new entry `name` and opens the name box on it, as Explorer does.
 fn rename_new(name: Option<String>) {
-    let Some(name) = name else { return };
-    let Some(i) = select_row(&name) else { return };
-    let list = ST.with_borrow(|st| st.list);
-    unsafe { SetFocus(list) };
-    put(list, LVM_EDITLABELW, i, 0);
+    if let Some(name) = name {
+        when_listed(Then::Rename(name));
+    }
+}
+
+/// Now, or as soon as the read under way is on the screen.
+fn when_listed(then: Then) {
+    match listing::leave(then) {
+        Some(Then::Select(name)) => _ = select_now(&name),
+        Some(Then::Rename(name)) => {
+            let Some(i) = select_now(&name) else { return };
+            let list = ST.with_borrow(|st| st.list);
+            unsafe { SetFocus(list) };
+            put(list, LVM_EDITLABELW, i, 0);
+        }
+        Some(Then::Nothing) | None => {}
+    }
 }
 
 /// Cancels a pending Ctrl+X cut (clears the clipboard and restores normal icon opacity).
@@ -1272,7 +1291,7 @@ fn set_icons_hidden(hide: bool) {
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn new_folder(h: HWND) {
     let dir = cur_dir();
-    if !here().takes_files() || ui::searching() {
+    if !here().takes_files() || ui::searching() || listing::leaving() {
         return;
     }
     let made = ops::create(
@@ -1282,15 +1301,7 @@ unsafe fn new_folder(h: HWND) {
         true,
     );
     match made {
-        Some(name) => {
-            select_row(&name);
-            let list = ST.with_borrow(|st| st.list);
-            let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-            SetFocus(list);
-            if i >= 0 {
-                put(list, LVM_EDITLABELW, i as usize, 0);
-            }
-        }
+        Some(name) => rename_new(Some(name)),
         None => warn(
             h,
             t!("Не удалось создать папку", "Could not create the folder", pt: "Não foi possível criar a pasta", es: "No se pudo crear la carpeta", de: "Der Ordner konnte nicht erstellt werden", fr: "Impossible de créer le dossier"),
@@ -1306,8 +1317,8 @@ unsafe fn arrow_menu(h: HWND, i: usize) {
     let mut dirs: Vec<(String, PathBuf)> = if pc {
         ui::drive_rows().into_iter().map(|d| (d.shown(false), d.path(&dir))).collect()
     } else {
-        rows_of(&dir)
-            .unwrap_or_default()
+        listing::read(&dir)
+            .map_or(vec![], |l| l.rows)
             .into_iter()
             .filter(Row::is_dir)
             .map(|r| (r.shown(false), r.path(&dir)))
@@ -1865,7 +1876,9 @@ fn parse_start_target(args: impl Iterator<Item = String>) -> (PathBuf, Option<St
         }
         return (p, None);
     }
-    match (p.is_file(), p.parent()) {
+    // a server may take long to answer: the window opens first and finds out by itself
+    let server = p.to_string_lossy().starts_with(r"\\");
+    match (!server && p.is_file(), p.parent()) {
         (true, Some(d)) => (d.to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned())),
         _ => (p, None),
     }
@@ -1913,7 +1926,7 @@ fn give_to_open_window() -> bool {
 fn shell_select(h: isize, p: PathBuf) {
     let h = h as HWND;
     let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
-    if !cur_dir().as_os_str().eq_ignore_ascii_case(dir.as_os_str()) {
+    if !heading().as_os_str().eq_ignore_ascii_case(dir.as_os_str()) {
         load(h, dir.to_path_buf());
     }
     select_row(&name.to_string_lossy());
@@ -1925,8 +1938,13 @@ fn shell_select(h: isize, p: PathBuf) {
     }
 }
 
+/// Selects the row called `name` once the folder is listed.
+fn select_row(name: &str) {
+    when_listed(Then::Select(name.into()));
+}
+
 /// Selects and scrolls to the row called `name` in the current folder; returns its index.
-fn select_row(name: &str) -> Option<usize> {
+fn select_now(name: &str) -> Option<usize> {
     let (list, i) = ST
         .with_borrow(|st| (st.list, st.rows.iter().position(|r| !r.is_heading() && r.name.eq_ignore_ascii_case(name))));
     let i = i?;
@@ -1945,9 +1963,7 @@ fn select_row(name: &str) -> Option<usize> {
 fn nav(h: HWND, back: bool) {
     let to = ST.with_borrow_mut(|st| if back { st.hist.back() } else { st.hist.forward() });
     if let Some(p) = to {
-        NAV.store(true, Relaxed);
-        load(h, p);
-        NAV.store(false, Relaxed);
+        go(h, p, true, false);
     }
 }
 
@@ -1991,6 +2007,11 @@ fn wstr(p: *const u16) -> String {
 
 pub fn cur_dir() -> PathBuf {
     ST.with_borrow(|st| st.dir.clone())
+}
+
+/// Where the window is going: the folder being read, else the one shown.
+fn heading() -> PathBuf {
+    listing::target().unwrap_or_else(cur_dir)
 }
 
 fn own_icon(p: &Path, dir: bool) -> bool {
@@ -2149,7 +2170,7 @@ fn folder_times() {
     let d = PathBuf::from(env::var_os("RX_DIR").unwrap());
     for round in 0..2 {
         let t = Instant::now();
-        let rows = rows_of(&d).unwrap();
+        let rows = listing::read(&d).unwrap().rows;
         println!("round {round}: {} rows {:?}", rows.len(), t.elapsed());
         let all = Instant::now();
         for r in &rows {
@@ -2461,58 +2482,6 @@ fn drive_at(i: isize) -> Option<PathBuf> {
     ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).map(|r| PathBuf::from(&r.name)))
 }
 
-/// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
-/// None = `dir` itself is unreadable.
-fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
-    match Place::of(dir) {
-        Place::Home => return Some(vec![]),
-        Place::ThisPc => return Some(ui::drive_rows()),
-        Place::Phone => {
-            let mut rows: Vec<Row> =
-                sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row::entry(folder, name)).collect();
-            sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-            return Some(rows);
-        }
-        Place::Zip => {
-            let (arc, inner) = zipx::split_zip(dir)?;
-            let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner)
-                .ok()?
-                .into_iter()
-                .map(|i| Row { size: i.size, time: zipx::dos_to_filetime(i.time), ..Row::entry(i.dir, i.name) })
-                .collect();
-            sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-            add_headers(&mut rows);
-            return Some(rows);
-        }
-        Place::Bin => return None, // has a window of its own
-        Place::Folder => {}
-    }
-    let mut dirs = vec![dir.clone()];
-    if desk() {
-        dirs.extend(sh::desktop_dirs().into_iter().skip(1));
-    }
-    // the desktop shows the Recycle Bin like Explorer's (#219): a row named by its shell address, opened by Explorer
-    let mut rows = if desk() { vec![Row::new(Kind::Bin, BIN.into())] } else { vec![] };
-    for (n, d) in dirs.iter().enumerate() {
-        let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
-        for e in rd.flatten() {
-            let m = e.metadata().ok();
-            if (desk() || !SHOW_HIDDEN.load(Relaxed)) && m.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) {
-                continue;
-            } // FILE_ATTRIBUTE_HIDDEN
-            let name = if n == 0 {
-                e.file_name().to_string_lossy().into_owned()
-            } else {
-                e.path().to_string_lossy().into_owned()
-            };
-            rows.push(Row::of(name, m.as_ref()));
-        }
-    }
-    sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-    add_headers(&mut rows);
-    Some(rows)
-}
-
 /// Opens `\\server\share`, asking for a login when needed. Blocks while the server answers.
 fn net_connect(h: HWND, unc: &std::path::Path) -> bool {
     use windows_sys::Win32::NetworkManagement::WNet::{
@@ -2537,8 +2506,6 @@ fn map_drive_dialog(h: HWND) {
     }
 }
 
-/// Loads `dir` into the virtual list and the active tab. Unreadable dir (access denied, gone) leaves the view unchanged.
-/// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
 fn changed_at(dir: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
@@ -2549,8 +2516,8 @@ thread_local!(static SEEN_CHANGE: std::cell::Cell<Option<std::time::SystemTime>>
 /// that would block renaming a parent or ejecting a drive.
 // shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
 unsafe fn refresh_if_changed(h: HWND) {
-    let (list, dir, paths) = selected();
-    if ui::searching() || here() != Place::Folder || dir.to_string_lossy().starts_with(r"\\") {
+    let dir = cur_dir();
+    if ui::searching() || listing::pending() || here() != Place::Folder || dir.to_string_lossy().starts_with(r"\\") {
         return;
     }
     let root: PathBuf = dir.components().take(2).collect();
@@ -2560,38 +2527,130 @@ unsafe fn refresh_if_changed(h: HWND) {
     if changed_at(&dir) == SEEN_CHANGE.get() {
         return;
     }
-    // not under a drag, an open menu or a name box: the next tick
-    let busy = unsafe { !windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture().is_null() }
-        || unsafe { IsWindowVisible(FindWindowW(w("#32768").as_ptr(), ptr::null())) } != 0
-        || put(list, LVM_GETEDITCONTROL, 0, 0) != 0;
-    if busy {
-        return;
-    }
     reload(h);
-    let again: Vec<usize> = ST.with_borrow(|st| {
-        st.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.is_file_item() && paths.contains(&r.path(&st.dir)))
-            .map(|(i, _)| i)
-            .collect()
-    });
-    for i in again {
-        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
-        (item.stateMask, item.state) = (LVIS_SELECTED, LVIS_SELECTED);
-        put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize);
+}
+
+/// Under a drag, an open menu or a name box: rows that move now would put the action on another file.
+fn hands_on() -> bool {
+    let list = ST.with_borrow(|st| st.list);
+    (desk() && desk::dragging())
+        || unsafe { !GetCapture().is_null() }
+        || unsafe { IsWindowVisible(FindWindowW(w("#32768").as_ptr(), ptr::null())) } != 0
+        || put(list, LVM_GETEDITCONTROL, 0, 0) != 0
+}
+
+/// Goes to `dir`: the list and the active tab show it once it is read, until then they stay as they are. An unreadable one
+/// (access denied, gone) changes nothing.
+/// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
+fn load(h: HWND, dir: PathBuf) {
+    go(h, dir, false, false);
+}
+
+/// `trail`: a step along the back / forward trail. `login`: typed by hand, a server may ask for a password.
+fn go(h: HWND, dir: PathBuf, trail: bool, login: bool) {
+    if !trail {
+        ST.with_borrow_mut(|st| st.hist.settle(&st.dir)); // a step back that was still being read is off
+    }
+    if !listing::on_window_thread(&dir) {
+        return listing::ask(h, dir, trail, login);
+    }
+    listing::forget(h);
+    match listing::read(&dir) {
+        Ok(l) => show(h, dir, l, trail),
+        Err(e) => refused(h, &dir, &e),
     }
 }
 
-fn load(h: HWND, dir: PathBuf) {
-    let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
-    let Some(rows) = rows_of(&dir) else { return };
-    SEEN_CHANGE.set(seen);
-    let place = Place::of(&dir);
+/// WM_LISTED: a folder was read.
+fn listed(h: HWND, id: usize, got: std::io::Result<Listing>) {
+    if !listing::wanted(id) {
+        return;
+    }
+    if !listing::leaving() && hands_on() {
+        return listing::hold(h, id, got);
+    }
+    let Some(read) = listing::landed(h, id) else { return };
+    match got {
+        Ok(l) => show(h, read.dir.clone(), l, read.trail),
+        Err(e) => return refused(h, &read.dir, &e),
+    }
+    if read.again {
+        listing::ask(h, read.dir, false, false);
+    }
+    when_listed(read.then);
+}
+
+fn refused(h: HWND, dir: &Path, e: &std::io::Error) {
+    if *dir == cur_dir() {
+        return;
+    }
+    // a file, given by its path: shown in its folder
+    if e.kind() == std::io::ErrorKind::NotADirectory
+        && let (Some(folder), Some(name)) = (dir.parent(), dir.file_name())
+    {
+        load(h, folder.to_path_buf());
+        return select_row(&name.to_string_lossy());
+    }
+    stay(h);
+    let text = tf!("Не удалось открыть «{}»: {}", "Could not open \u{201C}{}\u{201D}: {}", pt: "Não foi possível abrir \u{201C}{}\u{201D}: {}", es: "No se pudo abrir «{}»: {}", de: "„{}“ konnte nicht geöffnet werden: {}", fr: "Impossible d’ouvrir « {} » : {}", label(dir), e);
+    unsafe { ui::toast(h, text) };
+}
+
+/// Gives up going elsewhere: the tab, the trail and the address are again those of the folder shown.
+fn stay(h: HWND) {
+    give_up(h);
+    let edit = ST.with_borrow(|st| st.edit);
+    unsafe { SetWindowTextW(edit, w(&address_text(&cur_dir())).as_ptr()) };
+}
+
+/// `stay` that leaves the address box alone.
+fn give_up(h: HWND) {
+    listing::forget(h);
+    if cur_dir().as_os_str().is_empty() && !desk() {
+        return load(h, HOME.into()); // the window has just opened: there is no folder to stay in
+    }
+    let tab = ST.with_borrow_mut(|st| {
+        st.hist.settle(&st.dir);
+        if st.tabs.get(st.active).is_some_and(|t| *t != st.dir) {
+            match st.tabs.iter().position(|t| *t == st.dir) {
+                Some(i) => st.active = i,
+                None => st.tabs[st.active] = st.dir.clone(),
+            }
+        }
+        st.tab
+    });
+    tab_text(tab, 0, "", false);
+}
+
+/// What the list does not answer while another folder is on its way: opening, dragging and changing files. Going
+/// elsewhere, searching and the views still work.
+unsafe fn refuses(nm: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
+    match nm.code {
+        LVN_ITEMACTIVATE | LVN_BEGINDRAG => Some(0),
+        NM_RCLICK | LVN_BEGINLABELEDITW => Some(1),
+        LVN_KEYDOWN => {
+            let vk = unsafe { (*(lp as *const NMLVKEYDOWN)).wVKey };
+            let (ctrl, shift) = unsafe { (GetKeyState(VK_CONTROL as i32) < 0, GetKeyState(VK_SHIFT as i32) < 0) };
+            // Del, F2, Space, Menu; Ctrl+A C V X Y Z; Ctrl+Shift+N
+            let acts = matches!(vk, 0x2E | 0x71 | 0x20 | 0x5D)
+                || ctrl && matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5A)
+                || ctrl && shift && vk == 0x4E;
+            acts.then_some(0)
+        }
+        _ => None,
+    }
+}
+
+/// Puts a folder that was read into the list and the active tab.
+fn show(h: HWND, dir: PathBuf, l: Listing, trail: bool) {
+    let Listing { place, rows, changed, .. } = l.in_order();
+    SEEN_CHANGE.set(changed);
     if !desk() {
         unsafe { SetWindowTextW(h, w(&label(&dir)).as_ptr()) };
     }
-    let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
+    let first = cur_dir().as_os_str().is_empty(); // the window has just opened
+    let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281) and the selection
+    let kept = (same && !desk()).then(marked);
     let way = ST.with_borrow(|st| if st.dir != dir && st.dir.starts_with(&dir) { -1 } else { 1 });
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) {
@@ -2600,13 +2659,16 @@ fn load(h: HWND, dir: PathBuf) {
         st.dir = dir.clone();
         st.place = place;
         st.rows = rows;
-        if !NAV.load(Relaxed) {
+        if !trail {
             st.hist.visit(dir.clone());
         }
         (st.list, st.tab, st.edit, st.active, st.rows.len())
     });
     unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
     shellwin::navigated(&dir);
+    if first && !desk() {
+        shellwin::register(h as isize);
+    }
     ui::set_search(None); // a folder again: the pill shows its path
     if !desk() {
         list_view(list, place.is_pc());
@@ -2620,11 +2682,18 @@ fn load(h: HWND, dir: PathBuf) {
         }
     }
     reset_thumbs();
-    if same && !desk() {
+    let width = || {
+        let mut r = RECT::default();
+        unsafe { GetClientRect(list, &mut r) };
+        r.right
+    };
+    let before = width();
+    if let Some(kept) = kept {
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
         put(list, LVM_SETITEMSTATE, usize::MAX, &none as *const _ as isize); // rows moved: selection would hit others
         put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL
+        mark(list, kept);
     } else {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         if desk() {
@@ -2632,6 +2701,10 @@ fn load(h: HWND, dir: PathBuf) {
         } else {
             put(list, LVM_SETITEMCOUNT, n, 0);
         }
+    }
+    // the scroll bar came or went: without this a second one appears below the columns
+    if !desk() && !place.is_pc() && width() != before {
+        unsafe { ui::fit_columns(list) };
     }
     if !place.is_pc() {
         folder_sizes(
@@ -2647,6 +2720,39 @@ fn load(h: HWND, dir: PathBuf) {
         git::ask(h, &cur_dir());
     }
     ui::nav_dirty(); // the pane highlights where we are
+}
+
+/// (paths of the selected rows, path of the focused one)
+type Marks = (std::collections::HashSet<PathBuf>, Option<PathBuf>);
+
+fn marked() -> Marks {
+    let (list, _, paths) = selected();
+    let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+    let focus = ST.with_borrow(|st| {
+        let row = usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.is_heading());
+        row.map(|r| r.path(&st.dir))
+    });
+    (paths.into_iter().collect(), focus)
+}
+
+fn mark(list: HWND, (paths, focus): Marks) {
+    if paths.is_empty() && focus.is_none() {
+        return;
+    }
+    let states: Vec<(usize, u32)> = ST.with_borrow(|st| {
+        let state = |r: &Row| {
+            let p = r.path(&st.dir);
+            (if paths.contains(&p) { LVIS_SELECTED } else { 0 })
+                | if focus.as_ref() == Some(&p) { LVIS_FOCUSED } else { 0 }
+        };
+        let rows = st.rows.iter().enumerate().filter(|(_, r)| !r.is_heading());
+        rows.map(|(i, r)| (i, state(r))).filter(|x| x.1 != 0).collect()
+    });
+    for (i, state) in states {
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+        (item.stateMask, item.state) = (state, state);
+        put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize);
+    }
 }
 
 fn list_view(list: HWND, drives: bool) {
@@ -2676,6 +2782,9 @@ fn ask(d: char, q: &str) -> Option<String> {
 /// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
 /// Never call with ST borrowed.
 fn search(h: HWND, q: &str) {
+    if listing::pending() {
+        give_up(h); // what was being read would take the place of the hits
+    }
     let mut rows = vec![];
     let mut more = String::new();
     let mut indexed = false; // some drive had a rust-search service
@@ -2850,8 +2959,11 @@ fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
     let _ = tx.send((GEN.load(Relaxed), h as usize, dir, names));
 }
 
+/// Reads the folder shown again; on the way to another one, that one: it may have changed after its files were read.
 fn reload(h: HWND) {
-    load(h, cur_dir());
+    if !listing::again() {
+        load(h, cur_dir());
+    }
 }
 
 /// (list, current dir, full paths of the selected rows)
@@ -2879,10 +2991,14 @@ fn col(list: HWND, i: i32, text: &str, width: i32, right: bool) {
     put(list, LVM_INSERTCOLUMNW, i as usize, &c as *const _ as isize);
 }
 
-/// Opens a new tab on the current folder.
+/// Opens a new tab on the current folder, or on the one being read.
 fn tab_new() {
+    let dir = heading();
     let tab = ST.with_borrow_mut(|st| {
-        st.tabs.push(st.dir.clone());
+        if let Some(t) = st.tabs.get_mut(st.active) {
+            *t = dir.clone();
+        }
+        st.tabs.push(dir);
         st.active = st.tabs.len() - 1;
         st.tab
     });
@@ -4379,9 +4495,9 @@ mod sh {
             let row = row.filter(|t| !self.dragged.borrow().contains(t));
             self.light(if row.is_some() { i } else { -1 });
             let here = super::here();
-            if here == super::Place::Zip {
+            if here == super::Place::Zip || super::listing::leaving() {
                 return None;
-            } // nothing can be dropped into an archive
+            } // nothing can be dropped into an archive, nor into a folder the window is leaving
             row.or_else(|| here.takes_files().then(super::cur_dir))
         }
 
@@ -5408,6 +5524,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 } else {
                     window_target()
                 };
+                ST.with_borrow_mut(|st| st.tabs[0] = start.clone()); // named while it is being read
                 load(h, start);
                 // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
                 if let Some(name) = pick {
@@ -5431,9 +5548,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     .collect();
                     dirs.extend(pins::load(&[]));
                     shellwin::register_resident(&dirs);
-                } else {
-                    shellwin::navigated(&cur_dir());
-                    shellwin::register(h as isize);
                 }
                 0
             }
@@ -5567,6 +5681,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             ui::WM_UI => {
                 match wp {
+                    10..=14 | 23 if listing::leaving() => {}
                     22 => arrow_menu(h, lp as usize),
                     24 => new_folder(h),
                     25 => sort_menu(h),
@@ -5582,7 +5697,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     4 => nav(h, true),
                     5 => nav(h, false),
                     6 => {
-                        if let Some(p) = up_target(&cur_dir()) {
+                        if let Some(p) = up_target(&heading()) {
                             load(h, p)
                         }
                     }
@@ -5671,6 +5786,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_NOTIFY => {
                 let nm = &*(lp as *const NMHDR);
                 let list = ST.with_borrow(|st| st.list);
+                if nm.hwndFrom == list
+                    && listing::leaving()
+                    && let Some(answer) = refuses(nm, lp)
+                {
+                    return answer;
+                }
                 match nm.code {
                     NM_CUSTOMDRAW if nm.hwndFrom == list && !desk() => return ui::list_draw(lp), // the rows are painted by hand
                     LVN_ITEMCHANGED | LVN_ODSTATECHANGED if nm.hwndFrom == list => {
@@ -5916,7 +6037,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let (list, dir, paths) = selected();
                         match vk {
                             0x08 => {
-                                if let Some(p) = up_target(&dir) {
+                                if let Some(p) = up_target(&heading()) {
                                     load(h, p)
                                 }
                             }
@@ -5924,6 +6045,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 jobs::cancel();
                                 return 0;
                             } // Esc stops packing / unpacking
+                            0x1B if listing::leaving() => {
+                                stay(h);
+                                return 0;
+                            } // Esc stays in the folder shown
                             0x1B if cancel_cut(h) => return 0,
                             0x2E if !paths.is_empty() && here() != Place::Zip => {
                                 ops::delete(h, &paths, shift);
@@ -6095,6 +6220,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 match wp {
                     1 => nav(h, true),
                     2 => nav(h, false),
+                    3 if listing::leaving() => {}
                     3 if showing_drives() => {
                         let list = ST.with_borrow(|s| s.list);
                         if let Some(drive) = drive_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)) {
@@ -6107,7 +6233,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                     5 => pane::toggle(h),
                     _ => {
-                        if let Some(p) = up_target(&cur_dir()) {
+                        if let Some(p) = up_target(&heading()) {
                             load(h, p)
                         }
                     }
@@ -6217,22 +6343,33 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             SetFocus(list);
                             return 0;
                         }
-                        // \\server\share that is not open yet: Windows asks for the login (#23)
-                        let s = p.to_string_lossy();
-                        if s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !p.is_dir() {
-                            net_connect(h, &p);
+                        // also a .zip, a path inside one, and \\server\share that asks for a login
+                        if !text.is_empty() {
+                            go(h, p, false, true);
                         }
-                        if p.is_dir() || Place::of(&p) == Place::Zip {
-                            load(h, p);
-                        } // also a path inside a .zip
                     }
                 }
-                SetWindowTextW(edit, w(&address_text(&cur_dir())).as_ptr()); // also undoes a bad path / Esc
+                SetWindowTextW(edit, w(&address_text(&heading())).as_ptr()); // also undoes Esc
                 SetFocus(list);
                 0
             }
             WM_CONTEXTMENU if desk() => {
                 desk::context_menu(h, ST.with_borrow(|st| st.list), lp);
+                0
+            }
+            listing::WM_LISTED => {
+                listed(h, wp, *Box::from_raw(lp as *mut std::io::Result<Listing>));
+                0
+            }
+            WM_TIMER if wp == listing::SLOW => {
+                listing::slow(h);
+                0
+            }
+            WM_TIMER if wp == listing::HELD => {
+                KillTimer(h, listing::HELD);
+                if let Some((id, got)) = listing::held() {
+                    listed(h, id, got);
+                }
                 0
             }
             WM_TIMER if !desk() && wp == 9 => {
@@ -6256,6 +6393,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 ui::selection_status_tick(h);
                 0
             }
+            WM_TIMER if !desk() && wp == 11 && listing::leaving() => 0,
             WM_TIMER if !desk() && wp == 11 => {
                 refresh_if_changed(h);
                 git::tick(h);
@@ -6669,15 +6807,16 @@ mod tests {
         w.add_prepared(zipx::prepare("top.txt".into(), &d.join("f.txt")).unwrap()).unwrap();
         w.finish().unwrap();
         let names = |dir: &PathBuf| {
-            rows_of(dir)
+            listing::read(dir)
                 .unwrap()
+                .rows
                 .into_iter()
                 .map(|r| format!("{}{}", r.name, if r.is_dir() { "/" } else { "" }))
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&z), ["inner/", "top.txt"]); // folders first
         assert_eq!(names(&z.join("inner")), ["f.txt"]);
-        assert!(rows_of(&d.join("nothing.zip")).is_none());
+        assert!(listing::read(&d.join("nothing.zip")).is_err());
         let paths = [z.join("inner").join("f.txt"), z.join("top.txt")];
         let real = real_paths(&paths).unwrap();
         assert!(real.iter().all(|p| p.is_file() && fs::read_to_string(p).unwrap() == "hello"), "{real:?}");

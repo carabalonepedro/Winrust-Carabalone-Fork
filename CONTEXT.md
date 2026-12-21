@@ -26,3 +26,7 @@ _Evitar_: comparar o endereço com um texto fixo
 **Linha**:
 Um item da lista: arquivo, pasta, unidade, título de data ou a Lixeira da área de trabalho. O nome guardado pode ser um caminho inteiro; o nome mostrado e o que se pode fazer com a linha são perguntados a `row.rs`.
 _Evitar_: item (é o do menu e o do trilho)
+
+**Leitura**:
+Buscar as linhas de um lugar, fora da thread da janela (`listing.rs`). Até ela chegar, a lista anterior continua na tela sem aceitar ações. Só a última pedida vale.
+_Evitar_: carregamento

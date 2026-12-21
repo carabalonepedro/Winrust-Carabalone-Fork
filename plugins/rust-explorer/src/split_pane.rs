@@ -22,19 +22,12 @@ const MOVE_RIGHT: usize = 9;
 const COPY_LEFT: usize = 10;
 const MOVE_LEFT: usize = 11;
 const STATUS: usize = 12;
-const WM_ROWS: u32 = WM_APP + 1;
-
-struct Entry {
-    name: std::ffi::OsString,
-    dir: bool,
-    icon: i32,
-}
 
 #[derive(Default)]
 struct Pane {
     paths: Vec<PathBuf>,
     active: usize,
-    rows: Vec<Entry>,
+    rows: Vec<Row>,
     generation: usize,
     ready: bool,
 }
@@ -187,19 +180,26 @@ unsafe fn paint_list(list: HWND, draw: &NMLVCUSTOMDRAW) -> LRESULT {
             ui::fill(c.hdc, RECT { top: r.bottom - 1, ..r }, p.line, 0);
             VIEW.with_borrow(|v| {
                 let Some(row) = v.rows.get(c.dwItemSpec) else { return };
-                let name = row.name.to_string_lossy();
+                let name = row.shown(false);
                 SetBkMode(c.hdc, TRANSPARENT as i32);
-                if let Some(glyph) = ui::line_icon(&name, row.dir, row.icon) {
+                if row.is_heading() {
+                    let old = SelectObject(c.hdc, ui::list_fonts().0 as _);
+                    ui::text(c.hdc, &name, RECT { left: r.left + s(8), right: r.right - s(8), ..r }, p.accent, DT_LEFT);
+                    SelectObject(c.hdc, old);
+                    return;
+                }
+                let icon = type_icon_kept(Path::new(&row.name), row.is_dir());
+                if let Some(glyph) = ui::line_icon(&name, row.is_dir(), icon) {
                     let old = SelectObject(c.hdc, ui::glyph_font() as _);
                     ui::text(c.hdc, glyph, RECT { left: r.left + s(8), right: r.left + s(34), ..r }, p.text, DT_CENTER);
                     SelectObject(c.hdc, old);
-                } else if row.icon >= 0 {
+                } else if icon >= 0 {
                     let images = put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
                     let (mut width, mut height) = (0, 0);
                     if ImageList_GetIconSize(images as _, &mut width, &mut height) != 0 {
                         ImageList_Draw(
                             images as _,
-                            row.icon,
+                            icon,
                             c.hdc,
                             r.left + s(21) - width / 2,
                             (r.top + r.bottom - height) / 2,
@@ -305,38 +305,7 @@ unsafe fn navigate(h: HWND, dir: PathBuf) {
     SetWindowTextW(GetDlgItem(h, ADDRESS as i32), w(&dir.to_string_lossy()).as_ptr());
     put(GetDlgItem(h, LIST as i32), LVM_SETITEMCOUNT, 0, 0);
     status(h, t!("Чтение папки…", "Reading folder…", pt: "Lendo pasta…"));
-    let target = h as usize;
-    let show_hidden = SHOW_HIDDEN.load(Relaxed);
-    std::thread::spawn(move || {
-        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-        let initialized = unsafe { OleInitialize(None).is_ok() };
-        let rows = fs::read_dir(&dir).map(|entries| {
-            let mut rows: Vec<Entry> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let metadata = e.metadata().ok();
-                    if !show_hidden && metadata.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) {
-                        return None;
-                    }
-                    let dir = metadata.is_some_and(|m| m.is_dir());
-                    let name = e.file_name();
-                    let icon = type_icon_kept(Path::new(&name), dir);
-                    Some(Entry { name, dir, icon })
-                })
-                .collect();
-            rows.sort_by_cached_key(|r| (!r.dir, r.name.to_string_lossy().to_lowercase()));
-            rows
-        });
-        if initialized {
-            unsafe { OleUninitialize() };
-        }
-        let p = Box::into_raw(Box::new(rows));
-        unsafe {
-            if PostMessageW(target as HWND, WM_ROWS, generation, p as isize) == 0 {
-                drop(Box::from_raw(p));
-            }
-        }
-    });
+    listing::start(h, generation, dir, false);
 }
 
 pub unsafe fn refresh() {
@@ -349,7 +318,7 @@ pub unsafe fn refresh() {
 }
 
 unsafe fn transfer(h: HWND, to_right: bool, cut: bool) {
-    if here() == Place::Zip || ui::searching() || jobs::busy() || !VIEW.with_borrow(|v| v.ready) {
+    if here() == Place::Zip || ui::searching() || listing::leaving() || jobs::busy() || !VIEW.with_borrow(|v| v.ready) {
         return;
     }
     let parent = GetParent(h);
@@ -368,7 +337,9 @@ unsafe fn transfer(h: HWND, to_right: bool, cut: bool) {
             loop {
                 i = put(list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
                 let Some(row) = v.rows.get(i as usize) else { break };
-                selection.push(right.join(&row.name));
+                if row.is_file_item() {
+                    selection.push(row.path(&right));
+                }
             }
             selection
         });
@@ -434,7 +405,7 @@ unsafe fn open_row(h: HWND) {
     let i = put(GetDlgItem(h, LIST as i32), LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
     let entry = VIEW.with_borrow(|v| {
         let row = v.rows.get(i as usize)?;
-        Some((v.paths[v.active].join(&row.name), row.dir))
+        (!row.is_heading()).then(|| (row.path(&v.paths[v.active]), row.is_dir()))
     });
     if let Some((path, dir)) = entry {
         if dir {
@@ -619,15 +590,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             VIEW.with_borrow(|v| {
                                 if let Some(row) = v.rows.get(item.iItem as usize) {
                                     if item.mask & LVIF_IMAGE != 0 {
-                                        item.iImage = row.icon;
+                                        item.iImage = if row.is_heading() {
+                                            I_IMAGENONE
+                                        } else {
+                                            type_icon_kept(Path::new(&row.name), row.is_dir())
+                                        };
                                     }
                                     if item.mask & LVIF_TEXT != 0 && item.cchTextMax > 0 && !item.pszText.is_null() {
-                                        use std::os::windows::ffi::OsStrExt;
                                         let out =
                                             std::slice::from_raw_parts_mut(item.pszText, item.cchTextMax as usize);
                                         let limit = out.len() - 1;
                                         let mut n = 0;
-                                        for (unit, slot) in row.name.encode_wide().zip(&mut out[..limit]) {
+                                        for (unit, slot) in row.name.encode_utf16().zip(&mut out[..limit]) {
                                             *slot = unit;
                                             n += 1;
                                         }
@@ -641,16 +615,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
             }
             WM_COMMAND => action(h, wp),
-            WM_ROWS => {
-                let rows = *Box::from_raw(lp as *mut std::io::Result<Vec<Entry>>);
+            listing::WM_LISTED => {
+                let got = *Box::from_raw(lp as *mut std::io::Result<Listing>);
                 if VIEW.with_borrow(|v| v.generation != wp) {
                     return 0;
                 }
                 let list = GetDlgItem(h, LIST as i32);
-                match rows {
-                    Ok(rows) => {
+                match got {
+                    // shortcut: this pane cannot act inside an archive yet
+                    Ok(l) if l.place != Place::Folder => status(
+                        h,
+                        t!("Откройте архив в первой панели.", "Open the archive in the first pane.", pt: "Abra o arquivo compactado no primeiro painel.", es: "Abra el archivo comprimido en el primer panel."),
+                    ),
+                    Ok(l) => {
+                        let rows = l.in_order().rows;
                         let count = rows.len();
-                        status(h, &tf!("Элементов: {}", "{} items", pt: "{} itens", count));
+                        let files = rows.iter().filter(|r| !r.is_heading()).count();
+                        status(h, &tf!("Элементов: {}", "{} items", pt: "{} itens", files));
                         VIEW.with_borrow_mut(|v| {
                             v.rows = rows;
                             v.ready = true;

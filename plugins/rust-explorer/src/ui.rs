@@ -423,15 +423,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SetBkMode(dc, TRANSPARENT as i32);
                 let mid = cr.bottom / 3;
                 let of = SelectObject(dc, f_big);
-                text(
-                    dc,
-                    "\u{E8B7}",
-                    rc(0, mid - sc(40), cr.right, mid + sc(10)),
-                    mix(listbg(), pal().dim, 0.5),
-                    DT_CENTER,
-                );
+                let glyph = if crate::listing::leaving() { "" } else { "\u{E8B7}" }; // not empty: not read yet
+                text(dc, glyph, rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
                 SelectObject(dc, f_txt);
-                let msg = if SEARCHING.with_borrow(|s| s.is_some()) {
+                let msg = if crate::listing::leaving() {
+                    &crate::listing::status_text().unwrap_or_default()
+                } else if SEARCHING.with_borrow(|s| s.is_some()) {
                     t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다")
                 } else {
                     t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다")
@@ -1653,8 +1650,10 @@ pub unsafe fn paint_status(h: HWND) {
             (s, b) => format!("{}      {}, {}", items_text(n), selected(s), size_text(b)),
         };
         let toast = clip_toast_text();
-        let left = crate::jobs::status_text().or_else(|| toast.clone()).unwrap_or(left); // a copy, packing, unpacking or clip toast
-        let left_col = if toast.is_some() && crate::jobs::status_text().is_none() { pal().accent } else { pal().dim };
+        // a copy, packing, unpacking, a slow folder or clip toast
+        let work = crate::jobs::status_text().or_else(crate::listing::status_text);
+        let left_col = if toast.is_some() && work.is_none() { pal().accent } else { pal().dim };
+        let left = work.or(toast).unwrap_or(left);
         let by = [
             t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"),
             t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期", es: "Fecha", de: "Datum", tr: "Tarih", tw: "日期", ko: "날짜"),
