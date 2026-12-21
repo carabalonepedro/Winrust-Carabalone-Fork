@@ -261,6 +261,7 @@ pub unsafe fn restyle(h: HWND) {
     // Recycle Bin owns its controls
     else {
         style_browser_list(list, edit);
+        crate::split_pane::restyle();
     }
     for f in [a, b].into_iter().filter(|&f| f != 0) {
         DeleteObject(f as HGDIOBJ);
@@ -286,22 +287,32 @@ pub fn style_browser_list(list: HWND, edit: HWND) {
 }
 
 fn style_list_with_font(list: HWND, body: isize) {
+    style_list_surface(list, body);
+    unsafe {
+        let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        let theme = if winrust_common::style::style().light() { "ItemsView" } else { "DarkMode_ItemsView" };
+        SetWindowTheme(hdr, w(theme).as_ptr(), ptr::null());
+        SetWindowSubclass(hdr, Some(head_sub), 3, 0);
+        SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
+    }
+}
+
+pub(super) fn split_font() -> isize {
+    list_fonts().1
+}
+
+pub(super) fn style_list_surface(list: HWND, body: isize) {
     unsafe {
         SetWindowTheme(
             list,
             w(if winrust_common::style::style().light() { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(),
             ptr::null(),
         );
-        let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-        let theme = if winrust_common::style::style().light() { "ItemsView" } else { "DarkMode_ItemsView" };
-        SetWindowTheme(hdr, w(theme).as_ptr(), ptr::null());
-        SetWindowSubclass(hdr, Some(head_sub), 3, 0);
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] {
             SendMessageW(list, m, 0, c as isize);
         }
         SendMessageW(list, WM_SETFONT, body as usize, 1);
         row_height(list, SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize);
-        SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
     }
 }
 
@@ -324,7 +335,7 @@ thread_local! {
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
 }
 
-fn list_fonts() -> (isize, isize) {
+pub(super) fn list_fonts() -> (isize, isize) {
     if FONTS.get().0 == 0 {
         FONTS.set((font(15, 600, ui_face()), font(14, 400, ui_face())));
     }
@@ -890,7 +901,7 @@ unsafe fn enter_shift(list: HWND) -> (i32, f32) {
     ((way as f32 * (1.0 - k) * sc(12) as f32).round() as i32, k)
 }
 
-fn glyph_font() -> isize {
+pub(super) fn glyph_font() -> isize {
     if GLYPHS.get() == 0 {
         GLYPHS.set(font(17, 400, winrust_common::style::icon_face()));
     }
@@ -903,7 +914,7 @@ fn icon_cell_size(width: i32, height: i32) -> (i32, i32) {
 
 /// The fork's own looks draw folders as plain lines; a file wears the icon of the program that opens it (`icon`), and a
 /// drawing only when no program does. None: the icon.
-fn line_icon(name: &str, dir: bool, icon: i32) -> Option<&'static str> {
+pub(super) fn line_icon(name: &str, dir: bool, icon: i32) -> Option<&'static str> {
     if !winrust_common::style::style().own() {
         return None;
     }

@@ -2082,6 +2082,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         44 => return flip_marker(&desktop_menu_theme()),
         16 => {
             SHOW_HIDDEN.fetch_xor(true, Relaxed);
+            split_pane::refresh();
         } // the reload below lists them
         17 => open_cmd(&dir),
         33 | 34 => return open_admin(h, &dir, id == 34),
@@ -6578,6 +6579,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             }
                             0x48 if ctrl => {
                                 SHOW_HIDDEN.fetch_xor(true, Relaxed);
+                                split_pane::refresh();
                             } // Ctrl+H: hidden files
                             0x74 => {
                                 if showing_drives() {
