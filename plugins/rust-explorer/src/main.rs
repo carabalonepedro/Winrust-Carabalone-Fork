@@ -51,6 +51,7 @@ mod home; // the first page: pinned folders and what was opened last
 mod icons; // icons for code files
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
 mod menu; // the folder's own menu, painted in our colours
+mod ops; // every change to the user's files: paste, drop, delete, rename, create, undo
 mod pane; // the preview pane on the right
 mod pins;
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
@@ -584,24 +585,6 @@ fn properties(path: &Path) {
     unsafe { ShellExecuteExW(&mut sei) };
 }
 
-/// New folder / new empty file with a free name ("New folder", "New folder (2)", ...); returns the name it got.
-fn new_entry(dir: &Path, base: &str, folder: bool) -> Option<String> {
-    if zipx::split_zip(dir).is_some() {
-        return None;
-    }
-    let (stem, ext) = match base.rsplit_once('.') {
-        Some((s, e)) if !folder => (s.to_string(), format!(".{e}")),
-        _ => (base.to_string(), String::new()),
-    };
-    let path = (1..)
-        .map(|n| dir.join(if n == 1 { base.to_string() } else { format!("{stem} ({n}){ext}") }))
-        .find(|p| !p.exists());
-    let p = path?;
-    if folder { fs::create_dir(&p) } else { fs::File::create(&p).map(drop) }.ok()?;
-    undo::record(undo::Action::Create { path: p.clone(), is_dir: folder });
-    p.file_name().map(|n| n.to_string_lossy().into_owned())
-}
-
 /// After the reload that shows it: selects the new entry `name` and opens the name box on it, as Explorer does.
 fn rename_new(name: Option<String>) {
     let Some(name) = name else { return };
@@ -612,76 +595,6 @@ fn rename_new(name: Option<String>) {
             SetFocus(list);
         }
         put(list, LVM_EDITLABELW, i, 0);
-    }
-}
-
-/// Pastes what is on the system clipboard (files copied or cut here or in any other file manager).
-/// Copies and moves to another drive run in our own copier (jobs.rs: parallel on SSDs, unbuffered for big files); moves on the
-/// same drive (a rename), shell items, and folders that need elevation go through the shell.
-fn paste(h: HWND, dir: &PathBuf) {
-    if zipx::split_zip(dir).is_some() {
-        return;
-    } // an archive is read-only here
-    // shortcut: "cut" on a phone pastes as a copy, the originals stay
-    let Some((paths, cut)) = sh::clip_get() else {
-        let _ = sh::paste_items(h, dir);
-        return;
-    };
-    transfer_paths(h, paths, dir, cut);
-    if cut {
-        sh::clip_clear();
-        unsafe { ui::clear_cut(h) };
-    }
-}
-
-/// Transfers via the background copier when possible. True when completion arrives through WM_JOB.
-fn transfer_paths(h: HWND, paths: Vec<PathBuf>, dir: &PathBuf, cut: bool) -> bool {
-    // a name already in `dir` goes to the shell, which asks what to do with it; our copier would only rename (#433)
-    let fast = jobs::can_fast_copy(&paths, dir)
-        && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir)))
-        && !jobs::clashes(&paths, dir)
-        && jobs::writable(dir);
-    if fast && !jobs::busy() {
-        jobs::copy(h as isize, paths, dir.clone(), cut)
-    } else {
-        do_fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
-        false
-    }
-}
-
-/// Runs a Shell file operation and records the actual disk changes in the undo stack (except permanent Erase).
-fn do_fileop(h: HWND, op: sh::Op, from: &[PathBuf], to: &PathBuf) {
-    match op {
-        sh::Op::Erase => {
-            let _ = sh::fileop(h as _, op, from, to);
-        }
-        sh::Op::Delete => {
-            let existed: Vec<bool> = from.iter().map(|p| fs::symlink_metadata(p).is_ok()).collect();
-            let _ = sh::fileop(h as _, op, from, to);
-            let gone = undo::deleted_paths(from, &existed);
-            undo::record(undo::Action::Delete(gone));
-        }
-        sh::Op::Move => {
-            let before = undo::snapshot_dir(to);
-            let _ = sh::fileop(h as _, op, from, to);
-            let pairs = undo::moved_pairs(from, to, &before);
-            undo::record(undo::Action::Move(pairs));
-        }
-        sh::Op::Copy => {
-            let before = undo::snapshot_dir(to);
-            let _ = sh::fileop(h as _, op, from, to);
-            let pairs = undo::copied_pairs(from, to, &before);
-            undo::record(undo::Action::Copy(pairs));
-        }
-    }
-}
-
-/// Renames an item through the Shell and records the change in the undo stack if it succeeded.
-fn do_rename(h: HWND, from: &PathBuf, new: &str) {
-    let to = from.with_file_name(new);
-    let _ = sh::rename(h as _, from, new);
-    if undo::rename_succeeded(from, &to) {
-        undo::record(undo::Action::Rename { from: from.clone(), to });
     }
 }
 
@@ -701,236 +614,6 @@ fn cancel_cut(h: HWND) -> bool {
         ui::toast(h, t!("Вырезание отменено", "Cut cancelled", pt: "Recorte cancelado", es: "Corte cancelado").into());
     }
     true
-}
-
-fn kind_name(kind: undo::Kind) -> &'static str {
-    match kind {
-        undo::Kind::Move => t!("перемещение", "move", pt: "mover", es: "mover"),
-        undo::Kind::Copy => t!("копирование", "copy", pt: "copiar", es: "copiar"),
-        undo::Kind::Rename => t!("переименование", "rename", pt: "renomear", es: "renombrar"),
-        undo::Kind::Delete => t!("удаление", "delete", pt: "excluir", es: "eliminar"),
-        undo::Kind::Create => t!("создание", "create", pt: "criar", es: "crear"),
-    }
-}
-
-/// Restores the most recently recycled entries matching `paths` (case-insensitively on Windows).
-fn restore_from_bin(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut bin = recycle::list();
-    bin.sort_by(|a, b| b.deleted.cmp(&a.deleted));
-    let mut used = vec![false; bin.len()];
-    let mut restored = Vec::new();
-    for p in paths {
-        if let Some(idx) = bin.iter().enumerate().position(|(i, it)| !used[i] && undo::eq_path_ci(&it.orig, p)) {
-            used[idx] = true;
-            if let Ok(to) = recycle::restore(&bin[idx]) {
-                restored.push(to);
-            }
-        }
-    }
-    restored
-}
-
-/// Undoes either a pending Ctrl+X cut or the latest recorded file operation (Ctrl+Z).
-fn undo_last(h: HWND) {
-    if cancel_cut(h) {
-        return;
-    }
-    let Some(action) = undo::pop_undo() else { return };
-    let kind = action.kind();
-    let done = match action {
-        undo::Action::Move(pairs) => {
-            let rev: Vec<(PathBuf, PathBuf)> = pairs
-                .iter()
-                .filter(|(_, dst)| fs::symlink_metadata(dst).is_ok())
-                .map(|(src, dst)| (dst.clone(), src.clone()))
-                .collect();
-            if rev.is_empty() {
-                false
-            } else {
-                let _ = sh::move_exact(h as _, &rev);
-                let moved_back: Vec<(PathBuf, PathBuf)> = pairs
-                    .iter()
-                    .filter(|(src, dst)| fs::symlink_metadata(dst).is_err() && fs::symlink_metadata(src).is_ok())
-                    .cloned()
-                    .collect();
-                if moved_back.is_empty() {
-                    undo::push_undo_keep_redo(undo::Action::Move(pairs));
-                    return;
-                }
-                undo::push_redo(undo::Action::Move(moved_back));
-                true
-            }
-        }
-        undo::Action::Copy(pairs) => {
-            let dsts: Vec<PathBuf> =
-                pairs.iter().map(|(_, dst)| dst.clone()).filter(|p| fs::symlink_metadata(p).is_ok()).collect();
-            if dsts.is_empty() {
-                false
-            } else {
-                let parent = dsts[0].parent().map(Path::to_path_buf).unwrap_or_else(cur_dir);
-                let _ = sh::fileop(h as _, sh::Op::Delete, &dsts, &parent);
-                let removed: Vec<(PathBuf, PathBuf)> =
-                    pairs.iter().filter(|(_, dst)| fs::symlink_metadata(dst).is_err()).cloned().collect();
-                if removed.is_empty() {
-                    undo::push_undo_keep_redo(undo::Action::Copy(pairs));
-                    return;
-                }
-                undo::push_redo(undo::Action::Copy(removed));
-                true
-            }
-        }
-        undo::Action::Rename { from, to } => {
-            let ok = if let Some(old_name) = from.file_name().and_then(|n| n.to_str())
-                && fs::symlink_metadata(&to).is_ok()
-            {
-                let _ = sh::rename(h as _, &to, old_name);
-                undo::rename_succeeded(&to, &from)
-            } else {
-                false
-            };
-            if ok {
-                undo::push_redo(undo::Action::Rename { from, to });
-                true
-            } else if fs::symlink_metadata(&to).is_ok() {
-                undo::push_undo_keep_redo(undo::Action::Rename { from, to });
-                return;
-            } else {
-                false
-            }
-        }
-        undo::Action::Delete(paths) => {
-            let restored = restore_from_bin(&paths);
-            if restored.is_empty() {
-                false
-            } else {
-                undo::push_redo(undo::Action::Delete(restored));
-                true
-            }
-        }
-        undo::Action::Create { path, is_dir } => {
-            if fs::symlink_metadata(&path).is_err() {
-                false
-            } else {
-                let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(cur_dir);
-                let _ = sh::fileop(h as _, sh::Op::Delete, std::slice::from_ref(&path), &parent);
-                if fs::symlink_metadata(&path).is_err() {
-                    undo::push_redo(undo::Action::Create { path, is_dir });
-                    true
-                } else {
-                    undo::push_undo_keep_redo(undo::Action::Create { path, is_dir });
-                    return;
-                }
-            }
-        }
-    };
-    let msg = if done {
-        tf!("Отменено: {}", "Undone: {}", pt: "Desfeito: {}", es: "Deshecho: {}", kind_name(kind))
-    } else {
-        t!("Нечего отменять", "Nothing to undo", pt: "Nada para desfazer", es: "Nada que deshacer").into()
-    };
-    unsafe { ui::toast(h, msg) };
-    reload(h);
-}
-
-/// Re-applies the latest undone file operation (Ctrl+Y / Ctrl+Shift+Z).
-fn redo_last(h: HWND) {
-    let Some(action) = undo::pop_redo() else { return };
-    let kind = action.kind();
-    let done = match action {
-        undo::Action::Move(pairs) => {
-            let todo: Vec<(PathBuf, PathBuf)> =
-                pairs.iter().filter(|(src, _)| fs::symlink_metadata(src).is_ok()).cloned().collect();
-            if todo.is_empty() {
-                false
-            } else {
-                let _ = sh::move_exact(h as _, &todo);
-                let moved: Vec<(PathBuf, PathBuf)> = todo
-                    .into_iter()
-                    .filter(|(src, dst)| fs::symlink_metadata(src).is_err() && fs::symlink_metadata(dst).is_ok())
-                    .collect();
-                if moved.is_empty() {
-                    undo::push_redo(undo::Action::Move(pairs));
-                    return;
-                }
-                undo::push_undo_keep_redo(undo::Action::Move(moved));
-                true
-            }
-        }
-        undo::Action::Copy(pairs) => {
-            let todo: Vec<(PathBuf, PathBuf)> =
-                pairs.iter().filter(|(src, _)| fs::symlink_metadata(src).is_ok()).cloned().collect();
-            if todo.is_empty() {
-                false
-            } else {
-                let _ = sh::copy_exact(h as _, &todo);
-                let copied: Vec<(PathBuf, PathBuf)> =
-                    todo.into_iter().filter(|(_, dst)| fs::symlink_metadata(dst).is_ok()).collect();
-                if copied.is_empty() {
-                    undo::push_redo(undo::Action::Copy(pairs));
-                    return;
-                }
-                undo::push_undo_keep_redo(undo::Action::Copy(copied));
-                true
-            }
-        }
-        undo::Action::Rename { from, to } => {
-            let ok = if let Some(new_name) = to.file_name().and_then(|n| n.to_str())
-                && fs::symlink_metadata(&from).is_ok()
-            {
-                let _ = sh::rename(h as _, &from, new_name);
-                undo::rename_succeeded(&from, &to)
-            } else {
-                false
-            };
-            if ok {
-                undo::push_undo_keep_redo(undo::Action::Rename { from, to });
-                true
-            } else if fs::symlink_metadata(&from).is_ok() {
-                undo::push_redo(undo::Action::Rename { from, to });
-                return;
-            } else {
-                false
-            }
-        }
-        undo::Action::Delete(paths) => {
-            let todo: Vec<PathBuf> = paths.iter().filter(|p| fs::symlink_metadata(p).is_ok()).cloned().collect();
-            if todo.is_empty() {
-                false
-            } else {
-                let parent = todo[0].parent().map(Path::to_path_buf).unwrap_or_else(cur_dir);
-                let _ = sh::fileop(h as _, sh::Op::Delete, &todo, &parent);
-                let gone: Vec<PathBuf> = todo.into_iter().filter(|p| fs::symlink_metadata(p).is_err()).collect();
-                if gone.is_empty() {
-                    undo::push_redo(undo::Action::Delete(paths));
-                    return;
-                }
-                undo::push_undo_keep_redo(undo::Action::Delete(gone));
-                true
-            }
-        }
-        undo::Action::Create { path, is_dir } => {
-            let restored = restore_from_bin(std::slice::from_ref(&path));
-            let ok = if let Some(p) = restored.into_iter().next() {
-                undo::push_undo_keep_redo(undo::Action::Create { path: p, is_dir });
-                true
-            } else if fs::symlink_metadata(&path).is_err()
-                && if is_dir { fs::create_dir(&path) } else { fs::File::create(&path).map(drop) }.is_ok()
-            {
-                undo::push_undo_keep_redo(undo::Action::Create { path, is_dir });
-                true
-            } else {
-                false
-            };
-            ok
-        }
-    };
-    let msg = if done {
-        tf!("Повторено: {}", "Redone: {}", pt: "Refeito: {}", es: "Rehecho: {}", kind_name(kind))
-    } else {
-        t!("Нечего повторять", "Nothing to redo", pt: "Nada para refazer", es: "Nada que rehacer").into()
-    };
-    unsafe { ui::toast(h, msg) };
-    reload(h);
 }
 
 /// UTF-16 length of the part to pre-select when renaming: the whole name for folders and dotfiles,
@@ -1373,12 +1056,10 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
             }
         }
         Ok(sh::MenuChoice::Custom(MENU_PASTE)) => {
-            paste(h, &paths[0]);
-            reload(h);
+            ops::paste(h, &paths[0]);
         }
         Ok(sh::MenuChoice::Custom(MENU_DELETE)) => {
-            do_fileop(h, sh::Op::Delete, paths, &dir.to_path_buf());
-            reload(h);
+            ops::delete(h, paths, false);
         }
         Ok(sh::MenuChoice::Custom(MENU_PROPS)) => sh::props(paths),
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
@@ -1650,12 +1331,12 @@ unsafe fn new_folder(h: HWND) {
     if this_pc(&dir) || in_zip() || ui::searching() {
         return;
     }
-    let made = new_entry(
+    let made = ops::create(
+        h,
         &dir,
         t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"),
         true,
     );
-    reload(h);
     match made {
         Some(name) => {
             select_row(&name);
@@ -1857,7 +1538,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             "Undo {}",
             pt: "Desfazer: {}",
             es: "Deshacer: {}",
-            kind_name(kind)
+            ops::kind_name(kind)
         );
         menu::item(m, 47, "\u{E7A7}", &lbl, false);
     } else {
@@ -1870,7 +1551,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             "Redo {}",
             pt: "Refazer: {}",
             es: "Rehacer: {}",
-            kind_name(kind)
+            ops::kind_name(kind)
         );
         menu::item(m, 48, "\u{E7A6}", &lbl, false);
     }
@@ -2136,29 +1817,30 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         }
         1 | 2 => {
             let made = if id == 1 {
-                new_entry(
+                ops::create(
+                    h,
                     &dir,
                     t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"),
                     true,
                 )
             } else {
-                new_entry(
+                ops::create(
+                    h,
                     &dir,
                     t!("Новый текстовый документ.txt", "New text document.txt", ja: "新しいテキスト ドキュメント.txt", pt: "Novo documento de texto.txt", zh: "新建文本文档.txt", es: "Nuevo documento de texto.txt", de: "Neues Textdokument.txt", fr: "Nouveau document texte.txt", tr: "Yeni metin belgesi.txt", tw: "新增文字文件.txt"),
                     false,
                 )
             };
-            reload(h);
             rename_new(made);
             return;
         }
-        3 => paste(h, &dir),
+        3 => return ops::paste(h, &dir),
         47 => {
-            undo_last(h);
+            ops::undo_last(h);
             return;
         }
         48 => {
-            redo_last(h);
+            ops::redo_last(h);
             return;
         }
         5 => properties(&dir),
@@ -2412,10 +2094,10 @@ fn icon_now(p: &PathBuf, dir: bool) -> i32 {
     }
     if own_icon(p, dir) {
         let cached = OWN_ICONS.with_borrow(|m| m.get(p).copied());
-        if let Some((icon, at)) = cached {
-            if winrust_common::motion::now().saturating_sub(at) < 30_000 {
-                return icon;
-            }
+        if let Some((icon, at)) = cached
+            && winrust_common::motion::now().saturating_sub(at) < 30_000
+        {
+            return icon;
         }
         if let Some(tx) = ICON_TX.get() {
             let _ = tx.send((GEN.load(Relaxed), p.clone()));
@@ -3738,7 +3420,7 @@ mod sh {
         }
     }
 
-    /// Copy / move into `to`, or recycle. Must not be called while ST is borrowed (the shell pumps messages).
+    /// Copy / move into `to`, or recycle. Only for `ops`, which records it for Ctrl+Z. Must not be called while ST is borrowed (the shell pumps messages).
     /// A name that is taken in `to` gets Explorer's own box (replace, skip, decide for each); a copy into the folder it came
     /// from still becomes "name - Copy". Renaming every clash on the quiet doubled folders and left the old file under the
     /// name people open (#433).
@@ -3778,8 +3460,8 @@ mod sh {
         }
     }
 
-    /// Moves each `(src, dst)` pair to its exact destination path and filename via IFileOperation (used by undo/redo).
-    pub fn move_exact(h: *mut c_void, pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+    /// Copies or moves each `(src, dst)` pair to its exact destination path and filename (undo and redo).
+    pub fn exact(h: *mut c_void, copy: bool, pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
         let _hold = super::pane::hold();
         unsafe {
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
@@ -3792,29 +3474,8 @@ mod sh {
                 let _ = std::fs::create_dir_all(parent);
                 names.push(wide(std::path::Path::new(name)));
                 let ptr = PCWSTR(names.last().unwrap().as_ptr());
-                fo.MoveItem(&item(src)?, &item(&parent.to_path_buf())?, ptr, None)?;
-            }
-            let r = fo.PerformOperations();
-            drop(names);
-            r
-        }
-    }
-
-    /// Copies each `(src, dst)` pair to its exact destination path and filename via IFileOperation (used by redo).
-    pub fn copy_exact(h: *mut c_void, pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
-        let _hold = super::pane::hold();
-        unsafe {
-            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            fo.SetOwnerWindow(HWND(h))?;
-            fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
-            let mut names = Vec::with_capacity(pairs.len());
-            for (src, dst) in pairs {
-                let Some(parent) = dst.parent() else { continue };
-                let Some(name) = dst.file_name() else { continue };
-                let _ = std::fs::create_dir_all(parent);
-                names.push(wide(std::path::Path::new(name)));
-                let ptr = PCWSTR(names.last().unwrap().as_ptr());
-                fo.CopyItem(&item(src)?, &item(&parent.to_path_buf())?, ptr, None)?;
+                let (src, dir) = (item(src)?, item(&parent.to_path_buf())?);
+                if copy { fo.CopyItem(&src, &dir, ptr, None)? } else { fo.MoveItem(&src, &dir, ptr, None)? }
             }
             let r = fo.PerformOperations();
             drop(names);
@@ -4760,6 +4421,8 @@ mod sh {
         }
     }
 
+    thread_local! { static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; } // the drag going on started here
+
     /// Starts an OLE drag of `paths` with an Explorer-style translucent drag ghost (blocks until dropped).
     pub fn drag(
         h: *mut c_void,
@@ -4790,8 +4453,10 @@ mod sh {
             } else if let Some((hbmp, ..)) = drag_bmp.filter(|(b, ..)| !b.is_null()) {
                 let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(hbmp));
             }
-            SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
-            Ok(())
+            OURS.set(true);
+            let r = SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+            OURS.set(false);
+            r.map(drop)
         }
     }
 
@@ -4826,14 +4491,19 @@ mod sh {
         helper: Option<IDropTargetHelper>,
     }
 
-    /// Same drive moves, another drive copies, Ctrl forces a copy, like Explorer.
-    fn copies(k: MODIFIERKEYS_FLAGS, from: Option<&PathBuf>, to: &std::path::Path) -> bool {
-        k.0 & 8 != 0 || from.and_then(|p| p.components().next()) != to.components().next() // 8 = MK_CONTROL
+    /// Ctrl is held: a drop copies.
+    fn ctrl(k: MODIFIERKEYS_FLAGS) -> bool {
+        k.0 & 8 != 0 // MK_CONTROL
     }
 
-    /// What a drop onto `to` really has to do: nothing for a folder onto itself, or a move into the folder it is in.
-    pub(super) fn to_do(paths: Vec<PathBuf>, to: &std::path::Path, copy: bool) -> Vec<PathBuf> {
-        paths.into_iter().filter(|p| p != to && (copy || p.parent() != Some(to))).collect()
+    /// What the source is told: a restore is done here, and it must not delete anything.
+    fn effect(d: &super::ops::Drop) -> DROPEFFECT {
+        use super::ops::Drop;
+        match d {
+            Drop::Nothing | Drop::Restore(..) => DROPEFFECT_NONE,
+            Drop::Transfer { copy: true, .. } => DROPEFFECT_COPY,
+            Drop::Trash(_) | Drop::Transfer { .. } => DROPEFFECT_MOVE,
+        }
     }
 
     impl DropT {
@@ -4908,7 +4578,7 @@ mod sh {
                 *e = match to {
                     None => DROPEFFECT_NONE,
                     Some(to) if super::is_bin(&to) => DROPEFFECT_MOVE,
-                    Some(to) if copies(k, self.dragged.borrow().first(), &to) => DROPEFFECT_COPY,
+                    Some(to) if super::ops::copies(self.dragged.borrow().first(), &to, ctrl(k)) => DROPEFFECT_COPY,
                     Some(_) => DROPEFFECT_MOVE,
                 }
             };
@@ -4965,7 +4635,7 @@ mod sh {
             self.unlight();
             if super::desk::dragging() {
                 // desktop icons dropped back on the desktop: a move of the icons, not of the files (the dragger finishes it)
-                super::desk::dropped_here((pt.x, pt.y));
+                super::desk::dropped_here((pt.x, pt.y), ctrl(k));
                 unsafe { *e = DROPEFFECT_NONE };
                 self.notify_drop(&o, pt, DROPEFFECT_NONE);
                 return Ok(());
@@ -4975,41 +4645,10 @@ mod sh {
                 self.notify_drop(&o, pt, DROPEFFECT_NONE);
                 return Ok(());
             };
-            let paths = hdrop_paths(o.ok()?)?;
-            if super::is_bin(&to) {
-                // onto the Recycle Bin icon: into the bin, undoable, like Explorer
-                unsafe { *e = DROPEFFECT_MOVE };
-                self.notify_drop(&o, pt, DROPEFFECT_MOVE);
-                let _ = fileop(self.main as *mut c_void, Op::Delete, &paths, &to);
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0));
-                }
-                return Ok(());
-            }
-            if paths.iter().all(|p| super::recycle::bin_item(p).is_some()) {
-                unsafe { *e = DROPEFFECT_NONE }; // done here: the source must not delete anything
-                self.notify_drop(&o, pt, DROPEFFECT_NONE);
-                let failed = paths.iter().filter(|p| super::recycle::restore_into(p, &to).is_err()).count();
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0));
-                }
-                return if failed == 0 { Ok(()) } else { Err(E_FAIL.into()) };
-            }
-            let copy = copies(k, paths.first(), &to);
-            let paths = to_do(paths, &to, copy);
-            if paths.is_empty() {
-                unsafe { *e = DROPEFFECT_NONE };
-                self.notify_drop(&o, pt, DROPEFFECT_NONE);
-                return Ok(());
-            }
-            let eff = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE };
-            unsafe { *e = eff };
-            self.notify_drop(&o, pt, eff);
-            let _ = fileop(self.main as *mut c_void, if copy { Op::Copy } else { Op::Move }, &paths, &to);
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0));
-            }
-            Ok(())
+            let todo = super::ops::drop_on(hdrop_paths(o.ok()?)?, &to, ctrl(k));
+            unsafe { *e = effect(&todo) };
+            self.notify_drop(&o, pt, effect(&todo));
+            if todo.run(self.main as _, OURS.get()) { Ok(()) } else { Err(E_FAIL.into()) }
         }
     }
 
@@ -5068,7 +4707,11 @@ mod sh {
                 }
                 _ => OVER.set(Some((i, std::time::Instant::now()))),
             }
-            if copies(k, self.first.borrow().as_ref(), &self.target(pt).map(|t| t.1).unwrap_or_default()) {
+            if super::ops::copies(
+                self.first.borrow().as_ref(),
+                &self.target(pt).map(|t| t.1).unwrap_or_default(),
+                ctrl(k),
+            ) {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_MOVE
@@ -5100,39 +4743,15 @@ mod sh {
             OVER.set(None);
             unsafe { *e = DROPEFFECT_NONE };
             let Some((_, to)) = self.target(pt) else { return Ok(()) };
-            let paths = hdrop_paths(o.ok()?)?;
-            // like the list: same drive moves, other drive copies, Ctrl forces copy; a folder never goes into itself
-            let copy = copies(k, paths.first(), &to);
-            let paths: Vec<PathBuf> = to_do(paths, &to, copy).into_iter().filter(|p| !to.starts_with(p)).collect();
-            if paths.is_empty() {
-                return Ok(());
-            }
-            unsafe { *e = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE } };
-            let _ = fileop(self.main as *mut c_void, if copy { Op::Copy } else { Op::Move }, &paths, &to);
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0));
-            }
-            Ok(())
+            let todo = super::ops::drop_on(hdrop_paths(o.ok()?)?, &to, ctrl(k));
+            unsafe { *e = effect(&todo) };
+            if todo.run(self.main as _, OURS.get()) { Ok(()) } else { Err(E_FAIL.into()) }
         }
     }
 
     pub fn register_tab_drop(chrome: *mut c_void, main: isize) -> Result<()> {
         let t: IDropTarget = TabDrop { main, chrome: chrome as isize, first: Default::default() }.into();
         unsafe { RegisterDragDrop(HWND(chrome), &t) }
-    }
-
-    #[cfg(test)]
-    mod drop_tests {
-        use std::path::PathBuf;
-
-        #[test]
-        fn a_drop_that_changes_nothing_is_skipped() {
-            let p = |s: &str| PathBuf::from(s);
-            let to = p(r"C:\a");
-            let list = || vec![p(r"C:\a"), p(r"C:\a\x.txt"), p(r"C:\b\y.txt")];
-            assert_eq!(super::to_do(list(), &to, false), [p(r"C:\b\y.txt")]);
-            assert_eq!(super::to_do(list(), &to, true), [p(r"C:\a\x.txt"), p(r"C:\b\y.txt")]); // Ctrl: a copy next to it
-        }
     }
 }
 
@@ -5151,7 +4770,7 @@ mod desk {
 
     thread_local! {
         static DRAG_FROM: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // our own icon drag: where it started (list coords)
-        static DROP_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // ...and where it was dropped (screen coords)
+        static DROP_AT: Cell<Option<((i32, i32), bool)>> = const { Cell::new(None) }; // ...and where it was dropped (screen coords), with Ctrl held
         static WORKERW: Cell<isize> = const { Cell::new(0) };
     }
 
@@ -5377,11 +4996,11 @@ mod desk {
         DRAG_FROM.get().is_some()
     }
     /// Called by the drop target: the drag ended on the desktop itself at screen point `at`.
-    pub fn dropped_here(at: (i32, i32)) {
-        DROP_AT.set(Some(at));
+    pub fn dropped_here(at: (i32, i32), ctrl: bool) {
+        DROP_AT.set(Some((at, ctrl)));
     }
 
-    /// After the drag: on a folder icon (not one of the dragged) the selection moves into that folder; anywhere else the
+    /// After the drag: on a folder icon (not one of the dragged) the selection goes into that folder; anywhere else the
     /// icons move by the drag distance, snapped to the grid, each to the nearest free cell. true = handled here.
     pub fn drag_end(h: HWND, list: HWND) -> bool {
         let Some(from) = DRAG_FROM.take() else { return false };
@@ -5390,12 +5009,12 @@ mod desk {
         let at = DROP_AT.take().or_else(|| unsafe {
             let mut c = POINT { x: 0, y: 0 };
             GetCursorPos(&mut c);
-            (GetAncestor(WindowFromPoint(c), GA_ROOT) == h).then_some((c.x, c.y))
+            (GetAncestor(WindowFromPoint(c), GA_ROOT) == h).then(|| ((c.x, c.y), GetKeyState(VK_CONTROL as i32) < 0))
         });
-        let Some(at) = at else { return false };
+        let Some((at, ctrl)) = at else { return false };
         let mut pt = POINT { x: at.0, y: at.1 };
         unsafe { ScreenToClient(list, &mut pt) };
-        let (_, dir, paths) = selected();
+        let (.., paths) = selected();
         let mut sel = vec![];
         let mut i = -1isize;
         loop {
@@ -5414,10 +5033,7 @@ mod desk {
                 st.rows.get(tgt as usize).filter(|r| r.dir || r.name == BIN).map(|r| st.dir.join(&r.name))
             });
             if let Some(t) = target.filter(|_| !paths.is_empty()) {
-                let op = if is_bin(&t) { sh::Op::Delete } else { sh::Op::Move }; // onto the Recycle Bin icon: into the bin
-                do_fileop(h, op, &paths, &t);
-                let _ = dir;
-                unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here
+                ops::drop_on(paths, &t, ctrl).run(h, true);
                 return true;
             }
         }
@@ -6148,8 +5764,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 Err(e) => warn(h, &e),
                             },
                             12 if !this_pc(&dir) => {
-                                paste(h, &dir);
-                                reload(h);
+                                ops::paste(h, &dir);
                             }
                             13 if !this_pc(&dir) && !in_zip() => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
@@ -6159,8 +5774,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 }
                             }
                             14 if !paths.is_empty() && !in_zip() => {
-                                do_fileop(h, sh::Op::Delete, &paths, &dir);
-                                reload(h);
+                                ops::delete(h, &paths, false);
                             }
                             _ => {}
                         }
@@ -6505,7 +6119,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             } // Esc stops packing / unpacking
                             0x1B if cancel_cut(h) => return 0,
                             0x2E if !paths.is_empty() && !in_zip() => {
-                                do_fileop(h, if shift { sh::Op::Erase } else { sh::Op::Delete }, &paths, &dir);
+                                ops::delete(h, &paths, shift);
+                                return 0;
                             }
                             // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
                             0x20 if !desk() => {
@@ -6554,13 +6169,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
                                 return 0;
                             }
-                            0x56 if ctrl && !this_pc(&dir) => paste(h, &dir),
+                            0x56 if ctrl && !this_pc(&dir) => {
+                                ops::paste(h, &dir);
+                                return 0;
+                            }
                             0x5A if ctrl && !shift => {
-                                undo_last(h);
+                                ops::undo_last(h);
                                 return 0;
                             } // Ctrl+Z: cancel pending cut or undo last file operation
                             0x59 | 0x5A if ctrl && ((vk == 0x59 && !shift) || (vk == 0x5A && shift)) => {
-                                redo_last(h);
+                                ops::redo_last(h);
                                 return 0;
                             } // Ctrl+Y / Ctrl+Shift+Z: redo last undone file operation
                             // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
@@ -6568,12 +6186,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x42 if ctrl && !shift && !desk() => ui::toggle_rail(h),
                             0x4E if ctrl && !shift && !desk() && !this_pc(&dir) => tab_new(),
                             0x4E if ctrl && !this_pc(&dir) => {
-                                let made = new_entry(
+                                let made = ops::create(
+                                    h,
                                     &dir,
                                     t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"),
                                     true,
                                 );
-                                reload(h);
                                 rename_new(made);
                                 return 0;
                             }
@@ -6654,9 +6272,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                         .map(|r| st.dir.join(&r.name))
                                 });
                                 if let Some(from) = from {
-                                    do_rename(h, &from, &new);
-                                } // the shell reports failures itself
-                                PostMessageW(h, WM_APP, 0, 0); // reload after the edit control is gone
+                                    ops::rename(h, &from, &new);
+                                }
                             }
                         }
                         if desk() {
@@ -6672,7 +6289,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_APP => {
-                reload(h);
+                ops::refresh(h);
                 0
             }
             WM_SELECT => {
@@ -6685,8 +6302,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_JOB => {
                 let err = *Box::from_raw(wp as *mut Option<String>);
-                reload(h);
-                split_pane::refresh();
+                ops::refresh(h);
                 ui::status_dirty(h);
                 if let Some(e) = err {
                     MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING);

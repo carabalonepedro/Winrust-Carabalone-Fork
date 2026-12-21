@@ -160,13 +160,14 @@ pub fn bin_item(data: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     Some((info, Path::new(&orig).file_name()?.to_os_string()))
 }
 
-/// Restores a dropped item into `dir` under its old name (#282).
+/// Restores a dropped item into `dir` under its old name (#282); returns where it is now.
 // shortcut: a rename, so the same drive only; copy then delete if people need other drives
-pub fn restore_into(data: &Path, dir: &Path) -> io::Result<()> {
+pub fn restore_into(data: &Path, dir: &Path) -> io::Result<PathBuf> {
     let Some((info, name)) = bin_item(data) else { return Err(io::ErrorKind::InvalidInput.into()) };
-    fs::rename(data, free_name(&dir.join(name), |p| fs::symlink_metadata(p).is_ok()))?;
+    let to = free_name(&dir.join(name), |p| fs::symlink_metadata(p).is_ok());
+    fs::rename(data, &to)?;
     let _ = fs::remove_file(info);
-    Ok(())
+    Ok(to)
 }
 
 /// Deletes an item for good.

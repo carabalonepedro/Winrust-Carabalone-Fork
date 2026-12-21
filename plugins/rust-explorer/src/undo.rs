@@ -16,6 +16,7 @@ pub enum Kind {
     Rename,
     Delete,
     Create,
+    Restore,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub enum Action {
     Delete(Vec<PathBuf>),
     /// New empty folder or file created from the Explorer.
     Create { path: PathBuf, is_dir: bool },
+    /// Items dragged out of the Recycle Bin: where they are now.
+    Restore(Vec<PathBuf>),
 }
 
 impl Action {
@@ -40,6 +43,7 @@ impl Action {
             Action::Rename { .. } => Kind::Rename,
             Action::Delete(_) => Kind::Delete,
             Action::Create { .. } => Kind::Create,
+            Action::Restore(_) => Kind::Restore,
         }
     }
 
@@ -47,7 +51,7 @@ impl Action {
         match self {
             Action::Move(v) | Action::Copy(v) => v.is_empty(),
             Action::Rename { from, to } => from == to,
-            Action::Delete(v) => v.is_empty(),
+            Action::Delete(v) | Action::Restore(v) => v.is_empty(),
             Action::Create { .. } => false,
         }
     }
@@ -223,7 +227,7 @@ pub fn copied_pairs(from: &[PathBuf], dir: &Path, before: &HashSet<String>) -> V
         }
     }
     // Same-folder copies ("name - Copy") or conflict-renamed copies land in the remaining newly created entries.
-    for (src, dst) in unmatched.into_iter().zip(extras.into_iter()) {
+    for (src, dst) in unmatched.into_iter().zip(extras) {
         pairs.push((src.clone(), dst));
     }
     pairs
@@ -327,7 +331,7 @@ mod tests {
         let before_src = snapshot_dir(&src_dir);
         let copy_dst = src_dir.join("b - Copy.txt");
         fs::write(&copy_dst, b"2").unwrap();
-        let copied = copied_pairs(&[b.clone()], &src_dir, &before_src);
+        let copied = copied_pairs(std::slice::from_ref(&b), &src_dir, &before_src);
         assert_eq!(copied, vec![(b, copy_dst)]);
 
         let _ = fs::remove_dir_all(&root);

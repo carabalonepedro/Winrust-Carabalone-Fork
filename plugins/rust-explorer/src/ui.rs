@@ -628,7 +628,7 @@ pub unsafe fn fit_drive_grid(list: HWND) {
     GetClientRect(list, &mut client);
     let drives = DRIVES.with_borrow(Vec::len);
     let limit = ((client.right - sc(24)) / sc(280)).clamp(1, 6) as usize;
-    let cols = (1..=limit).rev().find(|n| drives % n == 0).unwrap_or(1);
+    let cols = (1..=limit).rev().find(|n| drives.is_multiple_of(*n)).unwrap_or(1);
     let width = ((client.right - sc(24)) / cols as i32).max(sc(160));
     DRIVE_GRID.set((width, cols, drives));
     let spacing = ((sc(176) as isize) << 16) | width as isize;

@@ -374,9 +374,8 @@ unsafe fn transfer(h: HWND, to_right: bool, cut: bool) {
         });
         left
     };
-    if !selection.is_empty() && !transfer_paths(parent, selection, &dest, cut) {
-        reload(parent);
-        refresh();
+    if !selection.is_empty() {
+        ops::transfer(parent, selection, &dest, cut);
     }
 }
 
