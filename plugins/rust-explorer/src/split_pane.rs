@@ -255,7 +255,7 @@ pub unsafe fn toggle(parent: HWND) {
         }
         HWND_PANE.set(h);
         let dir = cur_dir();
-        let initial = if console_dir(&dir) && !in_zip() {
+        let initial = if console_dir(&dir) {
             dir
         } else {
             PathBuf::from(env::var_os("USERPROFILE").unwrap_or_else(|| r"C:\".into()))
@@ -349,7 +349,7 @@ pub unsafe fn refresh() {
 }
 
 unsafe fn transfer(h: HWND, to_right: bool, cut: bool) {
-    if in_zip() || ui::searching() || jobs::busy() || !VIEW.with_borrow(|v| v.ready) {
+    if here() == Place::Zip || ui::searching() || jobs::busy() || !VIEW.with_borrow(|v| v.ready) {
         return;
     }
     let parent = GetParent(h);

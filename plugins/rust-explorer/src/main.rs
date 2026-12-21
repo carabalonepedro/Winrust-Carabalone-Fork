@@ -19,6 +19,8 @@
 //   shortcuts: wallpaper is loaded once (changing it needs a restart), icon labels are always white, no background menu /
 //   drag-to-position / auto-arrange, items from the public desktop can't be renamed.
 #![windows_subsystem = "windows"]
+use place::{BIN, HOME, Place, address_text, bin_label, here, is_bin, is_pc, label, pc_label, up_target};
+use row::{Kind, Row};
 use std::{
     cell::RefCell,
     env, fs,
@@ -54,10 +56,12 @@ mod menu; // the folder's own menu, painted in our colours
 mod ops; // every change to the user's files: paste, drop, delete, rename, create, undo
 mod pane; // the preview pane on the right
 mod pins;
+mod place; // what a pane can show: a folder, This PC, an archive, a phone, ...
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod preview; // the picture next to the pointer over pictures and videos
 mod recents; // the folders opened last
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
+mod row; // one row of a list: what it is, the name it shows, what may be done to it
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod split_pane;
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
@@ -246,11 +250,6 @@ const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
 
-/// The Recycle Bin's shell address: the name of its row on the desktop.
-const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
-fn is_bin(p: &std::path::Path) -> bool {
-    p.file_name().is_some_and(|n| n == BIN)
-}
 /// Whether the bin holds anything: 0 not known yet, 1 empty, 2 full. Asked off the UI thread (a big bin is slow to count).
 static BIN_FULL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static BIN_ASKING: AtomicBool = AtomicBool::new(false);
@@ -271,23 +270,13 @@ fn follow_bin(list: HWND) {
     if now == 0 || BIN_SHOWN.replace(now) == now {
         return;
     }
-    let i = ST.with_borrow_mut(|st| st.rows.iter_mut().position(|r| r.name == BIN).inspect(|&i| st.rows[i].icon = -1));
+    let i = ST
+        .with_borrow_mut(|st| st.rows.iter_mut().position(|r| r.kind == Kind::Bin).inspect(|&i| st.rows[i].icon = -1));
     if let Some(i) = i {
         put(list, LVM_REDRAWITEMS, i, i as isize);
         unsafe { desk_alpha::request_render(list) };
     }
 }
-struct Row {
-    name: String,
-    dir: bool,
-    size: u64,
-    time: u64,
-    icon: i32,
-    thumb: i32,
-    hdr: bool,
-    cloud: bool,
-} // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
-
 /// Back / forward trail of visited folders (one for the whole window, not per tab).
 #[derive(Default)]
 struct Hist {
@@ -326,6 +315,7 @@ struct State {
     tab: HWND,
     edit: HWND,
     dir: PathBuf,
+    place: Place, // what `dir` is; `load` sets both
     rows: Vec<Row>,
     thumbs: bool,
     himl: isize,
@@ -333,8 +323,14 @@ struct State {
     active: usize,
     hist: Hist,
 }
+impl State {
+    /// The drives and the user's folders are on the screen, not files (a search from This PC lists files).
+    fn drives(&self) -> bool {
+        self.place.is_pc() && !ui::searching()
+    }
+}
 thread_local! {
-    static ST: RefCell<State> = const { RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } }) };
+    static ST: RefCell<State> = const { RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), place: Place::Folder, rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } }) };
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -371,19 +367,6 @@ const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" f
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
 
-fn row(name: String, m: Option<&fs::Metadata>) -> Row {
-    Row {
-        name,
-        dir: m.is_some_and(|m| m.is_dir()),
-        size: m.map_or(0, |m| m.len()),
-        time: m.map_or(0, |m| m.last_write_time()),
-        icon: -1,
-        thumb: -2,
-        hdr: false,
-        cloud: m.is_some_and(|m| !m.is_dir() && preview::remote(m)),
-    }
-}
-
 /// Folders first (unless "Folders first" is off in the folder's menu, #162); inside each group by the column (0 name, 1 size, 2 modified), ties by name.
 fn sort_rows(rows: &mut [Row], col: usize, asc: bool) {
     let key = |r: &Row| r.name.rsplit('\\').next().unwrap_or("").to_lowercase();
@@ -391,11 +374,11 @@ fn sort_rows(rows: &mut [Row], col: usize, asc: bool) {
     rows.sort_by(|a, b| {
         let o = match col {
             1 => a.time.cmp(&b.time),
-            2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)),
+            2 => type_text(&a.name, a.is_dir()).cmp(&type_text(&b.name, b.is_dir())),
             3 => a.size.cmp(&b.size),
             _ => key(a).cmp(&key(b)),
         };
-        let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.dir).cmp(&!b.dir) };
+        let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.is_dir()).cmp(&!b.is_dir()) };
         dirs.then(if asc { o } else { o.reverse() }).then_with(|| key(a).cmp(&key(b)))
     });
     // grouped by date: the groups are contiguous (the stable sort keeps the order above inside each one)
@@ -486,7 +469,7 @@ fn bucket(time: u64) -> i32 {
     }
 }
 
-/// A heading row ("Today", ...) before the first row of each date group. Its name starts with '?', which no file can have.
+/// A heading row ("Today", ...) before the first row of each date group.
 fn add_headers(rows: &mut Vec<Row>) {
     if !group_on() {
         return;
@@ -498,16 +481,7 @@ fn add_headers(rows: &mut Vec<Row>) {
         let b = bucket(r.time);
         if b != last {
             last = b;
-            out.push(Row {
-                name: format!("?{}", bucket_name(b as usize)),
-                dir: false,
-                size: 0,
-                time: 0,
-                icon: -1,
-                thumb: -1,
-                hdr: true,
-                cloud: false,
-            });
+            out.push(Row::new(Kind::Heading, bucket_name(b as usize).into()));
         }
         out.push(r);
     }
@@ -588,14 +562,10 @@ fn properties(path: &Path) {
 /// After the reload that shows it: selects the new entry `name` and opens the name box on it, as Explorer does.
 fn rename_new(name: Option<String>) {
     let Some(name) = name else { return };
-    select_row(&name);
-    let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(&name))));
-    if let Some(i) = i {
-        unsafe {
-            SetFocus(list);
-        }
-        put(list, LVM_EDITLABELW, i, 0);
-    }
+    let Some(i) = select_row(&name) else { return };
+    let list = ST.with_borrow(|st| st.list);
+    unsafe { SetFocus(list) };
+    put(list, LVM_EDITLABELW, i, 0);
 }
 
 /// Cancels a pending Ctrl+X cut (clears the clipboard and restores normal icon opacity).
@@ -614,27 +584,6 @@ fn cancel_cut(h: HWND) -> bool {
         ui::toast(h, t!("Вырезание отменено", "Cut cancelled", pt: "Recorte cancelado", es: "Corte cancelado").into());
     }
     true
-}
-
-/// UTF-16 length of the part to pre-select when renaming: the whole name for folders and dotfiles,
-/// or only the stem before the last `.` for files (matching Windows File Explorer).
-fn rename_stem_end(name: &str, is_dir: bool) -> usize {
-    if !is_dir
-        && let Some(dot) = name.rfind('.')
-        && dot > 0
-    {
-        return name[..dot].encode_utf16().count();
-    }
-    name.encode_utf16().count()
-}
-
-#[test]
-fn rename_selects_stem_without_extension_for_files() {
-    assert_eq!(rename_stem_end("relatorio.pdf", false), 9);
-    assert_eq!(rename_stem_end("foto.2026.png", false), 9);
-    assert_eq!(rename_stem_end(".gitignore", false), 10);
-    assert_eq!(rename_stem_end("README", false), 6);
-    assert_eq!(rename_stem_end("v1.0.pasta", true), 10);
 }
 
 const MENU_ZIP: u32 = 0x9001;
@@ -656,11 +605,6 @@ const MENU_COPY: u32 = 0x9024;
 const MENU_PASTE: u32 = 0x9025;
 const MENU_DELETE: u32 = 0x9026;
 const MENU_PROPS: u32 = 0x9027;
-
-/// True while the window shows the inside of a .zip: read-only, its rows are no files on disk.
-fn in_zip() -> bool {
-    zipx::split_zip(&cur_dir()).is_some()
-}
 
 fn warn(h: HWND, text: &str) {
     unsafe { MessageBoxW(h, w(text).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING) };
@@ -786,7 +730,7 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
     match id {
         1 => {
             if let [p] = paths {
-                let is_dir = ST.with_borrow(|st| st.rows.iter().any(|r| r.dir && st.dir.join(&r.name) == *p));
+                let is_dir = ST.with_borrow(|st| st.rows.iter().any(|r| r.is_dir() && r.path(&st.dir) == *p));
                 unsafe { activate(h, p.clone(), is_dir) };
             }
         }
@@ -824,7 +768,7 @@ fn open_cmd(dir: &Path) {
 
 /// A folder on disk a console can start in: not the Recycle Bin, a phone or the inside of an archive.
 fn console_dir(dir: &Path) -> bool {
-    dir.is_absolute() && dir.is_dir() && zipx::split_zip(dir).is_none() && !sh::is_portable(dir)
+    dir.is_absolute() && dir.is_dir() && Place::of(dir) == Place::Folder
 }
 
 /// cmd's arguments to start in `dir`. Inside quotes only `%` still means something to cmd (file names cannot hold `"`):
@@ -977,7 +921,7 @@ fn quick_items<'a>(paths: &[PathBuf], extra: &[(u32, &'a str)], rename: (u32, &'
 
 /// The shell menu for the selection, with our "Compress to ZIP" / "Extract here" on top.
 fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
-    if zipx::split_zip(dir).is_some() {
+    if Place::of(dir) == Place::Zip {
         return zip_menu(h, paths);
     }
     let mut extra = vec![
@@ -1328,7 +1272,7 @@ fn set_icons_hidden(hide: bool) {
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn new_folder(h: HWND) {
     let dir = cur_dir();
-    if this_pc(&dir) || in_zip() || ui::searching() {
+    if !here().takes_files() || ui::searching() {
         return;
     }
     let made = ops::create(
@@ -1358,15 +1302,15 @@ unsafe fn new_folder(h: HWND) {
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn arrow_menu(h: HWND, i: usize) {
     let Some((dir, r)) = ui::arrow(i) else { return };
-    let pc = this_pc(&dir);
+    let pc = is_pc(&dir);
     let mut dirs: Vec<(String, PathBuf)> = if pc {
-        ui::drive_rows().into_iter().map(|d| (ui::drive_text(&d.name, 0), PathBuf::from(&d.name))).collect()
+        ui::drive_rows().into_iter().map(|d| (d.shown(false), d.path(&dir))).collect()
     } else {
         rows_of(&dir)
             .unwrap_or_default()
             .into_iter()
-            .filter(|r| r.dir && !r.hdr)
-            .map(|r| (r.name.clone(), dir.join(&r.name)))
+            .filter(Row::is_dir)
+            .map(|r| (r.shown(false), r.path(&dir)))
             .collect()
     };
     dirs.truncate(60); // a menu longer than the screen helps nobody: the folder itself is one click away
@@ -1471,7 +1415,7 @@ fn cleanup_drive(path: &Path) -> Option<char> {
 
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
-    if this_pc(&cur_dir()) {
+    if here().is_pc() {
         let menu = CreatePopupMenu();
         menu::item(
             menu,
@@ -1498,7 +1442,8 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         return;
     }
     let m = CreatePopupMenu();
-    let cleanup_drive = if !desk() && !in_zip() && !ui::searching() { cleanup_drive(&cur_dir()) } else { None };
+    let cleanup_drive =
+        if !desk() && here() != Place::Zip && !ui::searching() { cleanup_drive(&cur_dir()) } else { None };
     if let Some(drive) = cleanup_drive {
         let label = format!("{} ({drive}:)", winrust_common::disk_cleanup::label());
         menu::item(m, MENU_CLEAN_DISK as usize, "\u{E7B8}", &label, false);
@@ -1947,7 +1892,7 @@ fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
 fn give_to_open_window() -> bool {
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     let (dir, name) = window_target();
-    let dir = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
+    let dir = if is_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
     let text = w(&format!("{}\0{}", dir.display(), name.unwrap_or_default()));
     unsafe {
         let open = FindWindowW(w("RustExplorer").as_ptr(), ptr::null());
@@ -1980,10 +1925,11 @@ fn shell_select(h: isize, p: PathBuf) {
     }
 }
 
-/// Selects and scrolls to the row called `name` in the current folder.
-fn select_row(name: &str) {
-    let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name))));
-    let Some(i) = i else { return };
+/// Selects and scrolls to the row called `name` in the current folder; returns its index.
+fn select_row(name: &str) -> Option<usize> {
+    let (list, i) = ST
+        .with_borrow(|st| (st.list, st.rows.iter().position(|r| !r.is_heading() && r.name.eq_ignore_ascii_case(name))));
+    let i = i?;
     unsafe {
         let mut it: LVITEMW = std::mem::zeroed();
         it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -1992,6 +1938,7 @@ fn select_row(name: &str) {
         put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
         put(list, LVM_ENSUREVISIBLE, i, 0);
     }
+    Some(i)
 }
 
 /// Back / forward along the visited-folder trail.
@@ -2182,59 +2129,6 @@ fn tab_text(tab: HWND, _i: usize, _text: &str, _insert: bool) {
     }
 }
 
-/// The text of a desktop row. Rows from the public desktop carry absolute paths: only the file name is shown, and shortcuts
-/// lose their ".lnk" / ".url" like in Explorer. Other windows show the row as it is.
-fn shown_name(name: &str, desktop: bool) -> String {
-    if !desktop {
-        return name.to_string();
-    }
-    if name == BIN {
-        return t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").to_string();
-    }
-    let file =
-        std::path::Path::new(name).file_name().map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
-    let lower = file.to_lowercase();
-    if lower.ends_with(".lnk") || lower.ends_with(".url") { file[..file.len() - 4].to_string() } else { file }
-}
-
-/// Type-ahead of the virtual list (LVN_ODFINDITEM): the first row at or after `start` whose name begins with `typed`, wrapping
-/// round to the top. Case is ignored; `name_at(i)` is None for the date-group heading rows, which are never a match. A list
-/// with LVS_OWNERDATA asks us because it has no items of its own to search: unanswered, it always lands on the first row.
-fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(usize) -> Option<String>) -> Option<usize> {
-    let typed = typed.to_lowercase();
-    if typed.is_empty() || len == 0 {
-        return None;
-    }
-    (0..len)
-        .map(|k| (start.min(len) + k) % len)
-        .find(|&i| name_at(i).is_some_and(|n| n.to_lowercase().starts_with(&typed)))
-}
-
-fn this_pc(path: &Path) -> bool {
-    path.as_os_str() == THIS_PC || is_home(path)
-}
-
-/// The first page: pinned folders and what was opened last. Not a folder: what guards against This PC guards here too.
-const HOME: &str = "::winrust-home";
-fn is_home(path: &Path) -> bool {
-    path.as_os_str() == HOME
-}
-fn home_label() -> &'static str {
-    t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页", es: "Inicio", de: "Start", fr: "Accueil", tr: "Giriş", tw: "首頁", ko: "홈")
-}
-fn pc_label() -> &'static str {
-    t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC")
-}
-fn address_text(path: &Path) -> String {
-    if is_home(path) {
-        String::new()
-    } else if this_pc(path) {
-        pc_label().into()
-    } else {
-        path.to_string_lossy().into_owned()
-    }
-}
-
 fn window_target() -> (PathBuf, Option<String>) {
     if namespace_target().as_deref().is_some_and(is_this_pc_address) {
         (THIS_PC.into(), None)
@@ -2243,13 +2137,6 @@ fn window_target() -> (PathBuf, Option<String>) {
     } else {
         start_target()
     }
-}
-
-fn up_target(path: &Path) -> Option<PathBuf> {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .or_else(|| path.has_root().then(|| THIS_PC.into()))
 }
 
 /// How long each step of opening RX_DIR takes. By hand.
@@ -2267,7 +2154,7 @@ fn folder_times() {
         let all = Instant::now();
         for r in &rows {
             let t = Instant::now();
-            icon_of(&d.join(&r.name), r.dir);
+            icon_of(&r.path(&d), r.is_dir());
             if t.elapsed().as_millis() >= 5 {
                 println!("  icon {} {:?}", r.name, t.elapsed());
             }
@@ -2275,7 +2162,7 @@ fn folder_times() {
         println!("  icons {:?}", all.elapsed());
         let t = Instant::now();
         for r in &rows {
-            let _ = (type_text(&r.name, r.dir), ui::friendly_date(r.time), size_text(r.size));
+            let _ = (type_text(&r.name, r.is_dir()), ui::friendly_date(r.time), size_text(r.size));
         }
         println!("  texts {:?}", t.elapsed());
     }
@@ -2412,7 +2299,7 @@ fn selection_times() {
             ST.with_borrow_mut(|st| {
                 st.list = list;
                 st.dir = PathBuf::from(r"C:\fixture");
-                st.rows = (0..n).map(|i| row(format!("item-{i}.txt"), None)).collect();
+                st.rows = (0..n).map(|i| Row::entry(false, format!("item-{i}.txt"))).collect();
             });
             put(list, LVM_SETITEMCOUNT, n, 0);
             let mut item = LVITEMW { stateMask: LVIS_SELECTED, state: LVIS_SELECTED, ..Default::default() };
@@ -2567,81 +2454,45 @@ fn this_pc_addresses_and_navigation_stay_in_the_supported_drive_view() {
 }
 
 fn showing_drives() -> bool {
-    !ui::searching() && this_pc(&cur_dir())
+    ST.with_borrow(State::drives)
 }
 
 fn drive_at(i: isize) -> Option<PathBuf> {
     ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).map(|r| PathBuf::from(&r.name)))
 }
 
-fn label(dir: &Path) -> String {
-    if is_home(dir) {
-        return home_label().into();
-    }
-    if this_pc(dir) {
-        return pc_label().into();
-    }
-    dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
-}
-
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
-    if is_home(dir) {
-        return Some(vec![]);
-    }
-    if this_pc(dir) {
-        return Some(ui::drive_rows());
-    }
-    if sh::is_portable(dir) {
-        let mut rows: Vec<Row> = sh::portable_rows(dir)?
-            .into_iter()
-            .map(|(name, folder)| Row {
-                name,
-                dir: folder,
-                size: 0,
-                time: 0,
-                icon: -1,
-                thumb: -2,
-                hdr: false,
-                cloud: false,
-            })
-            .collect();
-        sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-        return Some(rows);
-    }
-    if !desk()
-        && let Some((arc, inner)) = zipx::split_zip(dir)
-    {
-        // inside a .zip: its entries are the rows
-        let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner)
-            .ok()?
-            .into_iter()
-            .map(|i| Row {
-                name: i.name,
-                dir: i.dir,
-                size: i.size,
-                time: zipx::dos_to_filetime(i.time),
-                icon: -1,
-                thumb: -2,
-                hdr: false,
-                cloud: false,
-            })
-            .collect();
-        sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-        add_headers(&mut rows);
-        return Some(rows);
+    match Place::of(dir) {
+        Place::Home => return Some(vec![]),
+        Place::ThisPc => return Some(ui::drive_rows()),
+        Place::Phone => {
+            let mut rows: Vec<Row> =
+                sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row::entry(folder, name)).collect();
+            sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+            return Some(rows);
+        }
+        Place::Zip => {
+            let (arc, inner) = zipx::split_zip(dir)?;
+            let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner)
+                .ok()?
+                .into_iter()
+                .map(|i| Row { size: i.size, time: zipx::dos_to_filetime(i.time), ..Row::entry(i.dir, i.name) })
+                .collect();
+            sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+            add_headers(&mut rows);
+            return Some(rows);
+        }
+        Place::Bin => return None, // has a window of its own
+        Place::Folder => {}
     }
     let mut dirs = vec![dir.clone()];
     if desk() {
         dirs.extend(sh::desktop_dirs().into_iter().skip(1));
     }
     // the desktop shows the Recycle Bin like Explorer's (#219): a row named by its shell address, opened by Explorer
-    let mut rows = if desk() {
-        vec![Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, cloud: false }]
-    } else {
-        vec![]
-    };
+    let mut rows = if desk() { vec![Row::new(Kind::Bin, BIN.into())] } else { vec![] };
     for (n, d) in dirs.iter().enumerate() {
         let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
         for e in rd.flatten() {
@@ -2654,7 +2505,7 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
             } else {
                 e.path().to_string_lossy().into_owned()
             };
-            rows.push(row(name, m.as_ref()));
+            rows.push(Row::of(name, m.as_ref()));
         }
     }
     sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -2699,8 +2550,7 @@ thread_local!(static SEEN_CHANGE: std::cell::Cell<Option<std::time::SystemTime>>
 // shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
 unsafe fn refresh_if_changed(h: HWND) {
     let (list, dir, paths) = selected();
-    if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\")
-    {
+    if ui::searching() || here() != Place::Folder || dir.to_string_lossy().starts_with(r"\\") {
         return;
     }
     let root: PathBuf = dir.components().take(2).collect();
@@ -2722,7 +2572,7 @@ unsafe fn refresh_if_changed(h: HWND) {
         st.rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| !r.hdr && paths.contains(&st.dir.join(&r.name)))
+            .filter(|(_, r)| r.is_file_item() && paths.contains(&r.path(&st.dir)))
             .map(|(i, _)| i)
             .collect()
     });
@@ -2737,6 +2587,7 @@ fn load(h: HWND, dir: PathBuf) {
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
     let Some(rows) = rows_of(&dir) else { return };
     SEEN_CHANGE.set(seen);
+    let place = Place::of(&dir);
     if !desk() {
         unsafe { SetWindowTextW(h, w(&label(&dir)).as_ptr()) };
     }
@@ -2747,6 +2598,7 @@ fn load(h: HWND, dir: PathBuf) {
             *t = dir.clone();
         }
         st.dir = dir.clone();
+        st.place = place;
         st.rows = rows;
         if !NAV.load(Relaxed) {
             st.hist.visit(dir.clone());
@@ -2757,12 +2609,12 @@ fn load(h: HWND, dir: PathBuf) {
     shellwin::navigated(&dir);
     ui::set_search(None); // a folder again: the pill shows its path
     if !desk() {
-        list_view(list, this_pc(&dir));
+        list_view(list, place.is_pc());
         ui::place_edit(tab);
     }
     tab_text(tab, active, &label(&dir), false);
     if !desk() {
-        home::show(is_home(&dir));
+        home::show(place == Place::Home);
         if !same {
             ui::entered(list, way);
         }
@@ -2781,11 +2633,11 @@ fn load(h: HWND, dir: PathBuf) {
             put(list, LVM_SETITEMCOUNT, n, 0);
         }
     }
-    if !this_pc(&dir) {
+    if !place.is_pc() {
         folder_sizes(
             h,
             dir,
-            ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()),
+            ST.with_borrow(|st| st.rows.iter().filter(|r| r.is_dir()).map(|r| r.name.clone()).collect()),
         );
     }
     if !desk() {
@@ -2836,13 +2688,13 @@ fn search(h: HWND, q: &str) {
                 continue;
             }
             let m = fs::metadata(line).ok();
-            rows.push(row(line.to_string(), m.as_ref()));
+            rows.push(Row::of(line.to_string(), m.as_ref()));
         }
     }
     if !indexed {
         // no rust-search installed: look through the current folder and below instead
         let (local, cut, flipped) = local_search(
-            &if this_pc(&cur_dir()) { env::var_os("USERPROFILE").unwrap_or_default().into() } else { cur_dir() },
+            &if here().is_pc() { env::var_os("USERPROFILE").unwrap_or_default().into() } else { cur_dir() },
             q,
         );
         if flipped {
@@ -2916,7 +2768,7 @@ fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
             } // no junction loops
             let name = e.file_name().to_string_lossy().to_lowercase();
             let hit =
-                |v: &mut Vec<Row>| v.push(row(e.path().to_string_lossy().into_owned(), e.metadata().ok().as_ref()));
+                |v: &mut Vec<Row>| v.push(Row::of(e.path().to_string_lossy().into_owned(), e.metadata().ok().as_ref()));
             if name.contains(&q) {
                 hit(&mut out);
             } else if alt != q && other.len() < LOCAL_MAX && name.contains(&alt) {
@@ -3005,17 +2857,13 @@ fn reload(h: HWND) {
 /// (list, current dir, full paths of the selected rows)
 fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
     ST.with_borrow(|st| {
-        // Drive roots are destinations, not ordinary rows you can cut, rename or delete.
-        if this_pc(&st.dir) && !ui::searching() {
-            return (st.list, st.dir.clone(), Vec::new());
-        }
         let (mut sel, mut i) = (vec![], -1isize);
         loop {
             i = put(st.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
             let Some(r) = usize::try_from(i).ok().and_then(|i| st.rows.get(i)) else { break };
-            if !r.hdr && r.name != BIN {
-                sel.push(st.dir.join(&r.name));
-            } // the bin is no file: not deleted, copied or dragged
+            if r.is_file_item() {
+                sel.push(r.path(&st.dir));
+            }
         }
         (st.list, st.dir.clone(), sel)
     })
@@ -3089,7 +2937,7 @@ fn tab_close_at(h: HWND, i: usize) {
 }
 
 fn toggle_view(h: HWND) {
-    if this_pc(&cur_dir()) && !ui::searching() {
+    if showing_drives() {
         return;
     }
     let (list, on) = ST.with_borrow_mut(|st| {
@@ -4517,7 +4365,7 @@ mod sh {
                 unsafe { ScreenToClient(nav as _, &mut p) };
                 let hit = super::ui::nav_at(p.y);
                 super::ui::nav_hot(hit.as_ref().map_or(-1, |h| h.0 as i32));
-                return hit.map(|h| h.1).filter(|p| !super::this_pc(p));
+                return hit.map(|h| h.1).filter(|p| !super::is_pc(p));
             }
             let list = super::ST.with_borrow(|st| st.list);
             unsafe { ScreenToClient(list, &mut p) };
@@ -4525,22 +4373,16 @@ mod sh {
             ht.pt = p;
             let i = super::put(list, super::LVM_HITTEST, 0, &mut ht as *mut _ as isize);
             let row = super::ST.with_borrow(|st| {
-                usize::try_from(i)
-                    .ok()
-                    .and_then(|i| st.rows.get(i))
-                    .filter(|r| (r.dir || r.name == super::BIN) && !r.hdr)
-                    .map(|r| st.dir.join(&r.name))
+                usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| r.takes_drop()).map(|r| r.path(&st.dir))
             });
             // a folder that is being dragged is no target for itself
             let row = row.filter(|t| !self.dragged.borrow().contains(t));
             self.light(if row.is_some() { i } else { -1 });
-            if super::in_zip() {
+            let here = super::here();
+            if here == super::Place::Zip {
                 return None;
             } // nothing can be dropped into an archive
-            row.or_else(|| {
-                let dir = super::cur_dir();
-                (!super::this_pc(&dir)).then_some(dir)
-            })
+            row.or_else(|| here.takes_files().then(super::cur_dir))
         }
 
         fn light(&self, i: isize) {
@@ -4967,7 +4809,7 @@ mod desk {
                 let dir = st.dir.clone();
                 let r = st.rows.get_mut(usize::try_from(first).ok()?)?;
                 if r.icon < 0 {
-                    r.icon = icon_now(&dir.join(&r.name), r.dir);
+                    r.icon = icon_now(&r.path(&dir), r.is_dir());
                 }
                 Some(r.icon)
             })
@@ -5029,9 +4871,8 @@ mod desk {
         ht.pt = pt;
         let tgt = put(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
         if tgt >= 0 && !sel.contains(&(tgt as usize)) {
-            let target = ST.with_borrow(|st| {
-                st.rows.get(tgt as usize).filter(|r| r.dir || r.name == BIN).map(|r| st.dir.join(&r.name))
-            });
+            let target =
+                ST.with_borrow(|st| st.rows.get(tgt as usize).filter(|r| r.takes_drop()).map(|r| r.path(&st.dir)));
             if let Some(t) = target.filter(|_| !paths.is_empty()) {
                 ops::drop_on(paths, &t, ctrl).run(h, true);
                 return true;
@@ -5186,7 +5027,7 @@ mod desk {
         };
         if row < 0 {
             bg_menu(h, Some(at));
-        } else if ST.with_borrow(|st| st.rows.get(row as usize).is_some_and(|r| r.name == BIN)) {
+        } else if ST.with_borrow(|st| st.rows.get(row as usize).is_some_and(|r| r.kind == Kind::Bin)) {
             let _ = sh::show(h, &[BIN.into()], &[], Some(at));
         } else {
             if put(list, LVM_GETITEMSTATE, row as usize, LVIS_SELECTED as isize) == 0 {
@@ -5666,8 +5507,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         usize::try_from(i)
                             .ok()
                             .and_then(|i| st.rows.get(i))
-                            .filter(|r| r.dir && !r.hdr)
-                            .map(|r| st.dir.join(&r.name))
+                            .filter(|r| r.is_dir())
+                            .map(|r| r.path(&st.dir))
                     });
                     if let Some(d) = dir {
                         tab_open(d);
@@ -5756,24 +5597,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         match wp {
                             10 | 11 if !paths.is_empty() => match real_paths(&paths) {
                                 Ok(p) => {
-                                    let cut = wp == 10 && !in_zip();
+                                    let cut = wp == 10 && here() != Place::Zip;
                                     if sh::clip_set(h, &p, cut).is_ok() {
                                         ui::notify_clip(h, &p, cut);
                                     }
                                 }
                                 Err(e) => warn(h, &e),
                             },
-                            12 if !this_pc(&dir) => {
+                            12 if !here().is_pc() => {
                                 ops::paste(h, &dir);
                             }
-                            13 if !this_pc(&dir) && !in_zip() => {
+                            13 if here() != Place::Zip => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                                 if i >= 0 {
                                     SetFocus(list);
                                     put(list, LVM_EDITLABELW, i as usize, 0);
                                 }
                             }
-                            14 if !paths.is_empty() && !in_zip() => {
+                            14 if !paths.is_empty() && here() != Place::Zip => {
                                 ops::delete(h, &paths, false);
                             }
                             _ => {}
@@ -5840,57 +5681,31 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             desk_alpha::request_render(list);
                         }
                     }
-                    // typing a letter jumps to the next row that starts with it (#81): a virtual list asks us to search
-                    LVN_ODFINDITEMW if nm.hwndFrom == list => {
-                        let f = &*(lp as *const NMLVFINDITEMW);
-                        if f.lvfi.flags & (LVFI_STRING | LVFI_PARTIAL) == 0 || f.lvfi.psz.is_null() {
-                            return -1;
-                        }
-                        let mut n = 0;
-                        while *f.lvfi.psz.add(n) != 0 {
-                            n += 1;
-                        }
-                        let q = String::from_utf16_lossy(std::slice::from_raw_parts(f.lvfi.psz, n)).to_lowercase();
-                        return ST.with_borrow(|st| {
-                            let len = st.rows.len();
-                            let start = usize::try_from(f.iStart).unwrap_or(0);
-                            let drives = this_pc(&st.dir) && !ui::searching();
-                            (0..len)
-                                .map(|k| (start + k) % len)
-                                .find(|&i| {
-                                    let row = &st.rows[i];
-                                    !row.hdr
-                                        && (row.name.to_lowercase().starts_with(&q)
-                                            || (drives && ui::drive_text(&row.name, 0).to_lowercase().starts_with(&q)))
-                                })
-                                .map_or(-1, |i| i as isize)
-                        });
-                    }
                     LVN_GETDISPINFOW => {
                         let it = &mut (*(lp as *mut NMLVDISPINFOW)).item;
                         // a request that arrives while ST is borrowed is skipped; the list repaints later
                         ST.with(|c| {
                             let Ok(mut st) = c.try_borrow_mut() else { return };
                             let State { dir, rows, thumbs, himl, .. } = &mut *st;
-                            let drives = this_pc(dir) && !ui::searching();
                             let Some(i) = usize::try_from(it.iItem).ok() else { return };
                             let Some(r) = rows.get_mut(i) else { return };
                             if it.mask & LVIF_TEXT != 0 && it.cchTextMax > 0 {
-                                let s = if drives {
+                                let s = if it.iSubItem == 0 {
+                                    r.shown(desk())
+                                } else if r.kind == Kind::Drive {
                                     ui::drive_text(&r.name, it.iSubItem)
-                                } else if r.hdr {
-                                    if it.iSubItem == 0 { r.name[1..].to_string() } else { String::new() }
+                                } else if r.is_heading() {
+                                    String::new()
                                 } else {
                                     match it.iSubItem {
-                                        0 => shown_name(&r.name, desk()),
                                         1 => date_text(r.time),
                                         2 if r.cloud => format!(
                                             "{} ({})",
-                                            type_text(&r.name, r.dir),
+                                            type_text(&r.name, r.is_dir()),
                                             t!("в облаке", "online only", pt: "só na nuvem", es: "solo en línea")
                                         ),
-                                        2 => type_text(&r.name, r.dir),
-                                        _ if r.dir && r.size == 0 => String::new(),
+                                        2 => type_text(&r.name, r.is_dir()),
+                                        _ if r.is_dir() && r.size == 0 => String::new(),
                                         _ => size_text(r.size),
                                     }
                                 };
@@ -5898,33 +5713,30 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 ptr::copy_nonoverlapping(u.as_ptr(), it.pszText, u.len());
                                 *it.pszText.add(u.len()) = 0;
                             }
-                            if r.hdr {
+                            if r.is_heading() {
                                 if it.mask & LVIF_IMAGE != 0 {
                                     it.iImage = I_IMAGENONE;
                                 }
                                 return;
                             }
-                            if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
+                            if it.mask & LVIF_IMAGE != 0 && *thumbs && r.kind != Kind::Drive {
                                 if r.thumb == -2 {
                                     r.thumb = -1;
-                                    if let Some(t) = icons::of(&r.name, r.dir, r.size)
+                                    if let Some(t) = icons::of(&r.name, r.is_dir(), r.size)
                                         .filter(|_| !winrust_common::style::style().own())
                                     {
                                         let b = icons::bitmap(t, THUMB, THUMB / 6);
                                         r.thumb = ImageList_Add(*himl as _, b, ptr::null_mut());
                                         windows_sys::Win32::Graphics::Gdi::DeleteObject(b);
                                     } else if let Some(tx) = TX.get() {
-                                        let _ = tx.send((
-                                            GEN.load(std::sync::atomic::Ordering::Relaxed),
-                                            i,
-                                            dir.join(&r.name),
-                                        ));
+                                        let _ =
+                                            tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, r.path(dir)));
                                     }
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                             } else if it.mask & LVIF_IMAGE != 0 {
                                 if r.icon < 0 {
-                                    r.icon = icon_now(&dir.join(&r.name), r.dir);
+                                    r.icon = icon_now(&r.path(dir), r.is_dir());
                                 }
                                 it.iImage = if desk() { desktop_icon(r.icon) } else { r.icon };
                             }
@@ -5933,7 +5745,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     LVN_ODFINDITEMW if nm.hwndFrom == list => {
                         // typing a name in the list selects the matching row (#130); -1 = no match, the selection stays
                         let f = &*(lp as *const NMLVFINDITEMW);
-                        if f.lvfi.flags & LVFI_STRING == 0 || f.lvfi.psz.is_null() {
+                        if f.lvfi.flags & (LVFI_STRING | LVFI_PARTIAL) == 0 || f.lvfi.psz.is_null() {
                             return -1;
                         }
                         let mut n = 0;
@@ -5942,13 +5754,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         }
                         let typed = String::from_utf16_lossy(std::slice::from_raw_parts(f.lvfi.psz, n));
                         let start = usize::try_from(f.iStart).unwrap_or(0);
-                        let hit = ST.with(|c| {
-                            c.try_borrow().ok().and_then(|st| {
-                                find_row(st.rows.len(), start, &typed, |i| {
-                                    st.rows.get(i).filter(|r| !r.hdr).map(|r| shown_name(&r.name, desk()))
-                                })
-                            })
-                        });
+                        let hit =
+                            ST.with(|c| c.try_borrow().ok().and_then(|st| row::find(&st.rows, start, &typed, desk())));
                         return hit.map_or(-1, |i| i as LRESULT);
                     }
                     LVN_ITEMACTIVATE => {
@@ -5962,8 +5769,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             usize::try_from(i)
                                 .ok()
                                 .and_then(|i| st.rows.get(i))
-                                .filter(|r| !r.hdr)
-                                .map(|r| (st.dir.join(&r.name), r.dir))
+                                .filter(|r| !r.is_heading())
+                                .map(|r| (r.path(&st.dir), r.is_dir()))
                         });
                         if let Some((p, is_dir)) = hit {
                             activate(h, p, is_dir);
@@ -6042,7 +5849,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         SORT_COL.store(c, Relaxed);
                         SORT_ASC.store(asc, Relaxed);
                         let n = ST.with_borrow_mut(|st| {
-                            st.rows.retain(|r| !r.hdr);
+                            st.rows.retain(|r| !r.is_heading());
                             sort_rows(&mut st.rows, c, asc);
                             add_headers(&mut st.rows);
                             st.rows.iter_mut().for_each(|r| r.thumb = -2); // rows moved: thumbnails are asked for again
@@ -6079,7 +5886,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                         let dir = st.dir.clone();
                                         let r = st.rows.get_mut(usize::try_from(i).ok()?)?;
                                         if r.icon < 0 {
-                                            r.icon = icon_now(&dir.join(&r.name), r.dir);
+                                            r.icon = icon_now(&r.path(&dir), r.is_dir());
                                         }
                                         Some(r.icon)
                                     })
@@ -6118,7 +5925,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 return 0;
                             } // Esc stops packing / unpacking
                             0x1B if cancel_cut(h) => return 0,
-                            0x2E if !paths.is_empty() && !in_zip() => {
+                            0x2E if !paths.is_empty() && here() != Place::Zip => {
                                 ops::delete(h, &paths, shift);
                                 return 0;
                             }
@@ -6128,7 +5935,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                     activate(h, p.clone(), false);
                                 }
                             }
-                            0x71 if !this_pc(&dir) && !in_zip() => {
+                            0x71 if here() != Place::Zip => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                                 if i >= 0 {
                                     put(list, LVM_EDITLABELW, i as usize, 0);
@@ -6152,7 +5959,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 // from a zip: real files in the temp folder, and only a copy (nothing can be cut out of an archive)
                                 match real_paths(&paths) {
                                     Ok(p) => {
-                                        let cut = vk == 0x58 && !in_zip();
+                                        let cut = vk == 0x58 && here() != Place::Zip;
                                         if sh::clip_set(h, &p, cut).is_ok() {
                                             ui::notify_clip(h, &p, cut);
                                         }
@@ -6169,7 +5976,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
                                 return 0;
                             }
-                            0x56 if ctrl && !this_pc(&dir) => {
+                            0x56 if ctrl && !here().is_pc() => {
                                 ops::paste(h, &dir);
                                 return 0;
                             }
@@ -6184,8 +5991,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
                             // folder with its name box open, as in Explorer
                             0x42 if ctrl && !shift && !desk() => ui::toggle_rail(h),
-                            0x4E if ctrl && !shift && !desk() && !this_pc(&dir) => tab_new(),
-                            0x4E if ctrl && !this_pc(&dir) => {
+                            0x4E if ctrl && !shift && !desk() && !here().is_pc() => tab_new(),
+                            0x4E if ctrl && !here().is_pc() => {
                                 let made = ops::create(
                                     h,
                                     &dir,
@@ -6219,41 +6026,21 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         reload(h);
                     }
                     LVN_BEGINLABELEDITW => {
-                        if showing_drives() {
-                            return 1;
-                        }
-                        let hdr = ST.with_borrow(|st| {
+                        let end = ST.with_borrow(|st| {
                             usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem)
                                 .ok()
                                 .and_then(|i| st.rows.get(i))
-                                .is_some_and(|r| r.hdr)
+                                .filter(|r| r.is_file_item())
+                                .map(|r| r.stem_end(desk()))
                         });
-                        if hdr
-                            || ST.with_borrow(|st| {
-                                usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem)
-                                    .ok()
-                                    .and_then(|i| st.rows.get(i))
-                                    .is_some_and(|r| r.name == BIN)
-                            })
-                        {
-                            return 1;
-                        } // a heading or the Recycle Bin cannot be renamed
-                        let target = ST.with_borrow(|st| {
-                            usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem)
-                                .ok()
-                                .and_then(|i| st.rows.get(i))
-                                .map(|r| (r.name.clone(), r.dir))
-                        });
+                        let Some(end) = end else { return 1 }; // a drive, a heading or the Recycle Bin
                         let e = SendMessageW(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) as HWND;
                         if e != 0 as HWND {
                             LABEL_OLD.store(
                                 SetWindowLongPtrW(e, GWLP_WNDPROC, label_proc as *const () as isize),
                                 std::sync::atomic::Ordering::Relaxed,
                             );
-                            if let Some((name, is_dir)) = target {
-                                let end = rename_stem_end(&name, is_dir);
-                                PostMessageW(e, EM_SETSEL, 0, end as isize);
-                            }
+                            PostMessageW(e, EM_SETSEL, 0, end as isize);
                         }
                         if desk() {
                             desk_alpha::request_render(list);
@@ -6263,17 +6050,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let it = &(*(lp as *const NMLVDISPINFOW)).item;
                         if !it.pszText.is_null() {
                             let new = wstr(it.pszText);
-                            // reject separators so a rename can never move the item
-                            if !new.is_empty() && !new.contains(['\\', '/', ':']) {
-                                let from = ST.with_borrow(|st| {
-                                    usize::try_from(it.iItem)
-                                        .ok()
-                                        .and_then(|i| st.rows.get(i))
-                                        .map(|r| st.dir.join(&r.name))
-                                });
-                                if let Some(from) = from {
-                                    ops::rename(h, &from, &new);
-                                }
+                            let to = ST.with_borrow(|st| {
+                                let r = usize::try_from(it.iItem).ok().and_then(|i| st.rows.get(i))?;
+                                Some((r.path(&st.dir), r.renamed(&new, desk())?))
+                            });
+                            if let Some((from, name)) = to {
+                                ops::rename(h, &from, &name);
                             }
                         }
                         if desk() {
@@ -6349,7 +6131,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let (list, row) = ST.with_borrow_mut(|st| {
                         (
                             st.list,
-                            st.rows.iter_mut().position(|r| r.dir && r.name == name).inspect(|&i| st.rows[i].size = n),
+                            st.rows
+                                .iter_mut()
+                                .position(|r| r.is_dir() && r.name == name)
+                                .inspect(|&i| st.rows[i].size = n),
                         )
                     });
                     if let Some(i) = row {
@@ -6392,7 +6177,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         .rows
                         .iter_mut()
                         .enumerate()
-                        .find(|(_, r)| r.icon >= 0 && !r.hdr && r.icon != icon && dir.join(&r.name) == path)
+                        .find(|(_, r)| r.icon >= 0 && !r.is_heading() && r.icon != icon && r.path(dir) == path)
                         .map(|(i, r)| {
                             r.icon = icon;
                             i
@@ -6427,7 +6212,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     } else {
                         let p = PathBuf::from(text);
                         // the first page's field also takes a file's name
-                        if is_home(&cur_dir()) && !text.is_empty() && !p.has_root() && !text.contains(['\\', '/']) {
+                        if here() == Place::Home && !text.is_empty() && !p.has_root() && !text.contains(['\\', '/']) {
                             search(h, text);
                             SetFocus(list);
                             return 0;
@@ -6437,7 +6222,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         if s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !p.is_dir() {
                             net_connect(h, &p);
                         }
-                        if p.is_dir() || zipx::split_zip(&p).is_some() {
+                        if p.is_dir() || Place::of(&p) == Place::Zip {
                             load(h, p);
                         } // also a path inside a .zip
                     }
@@ -6858,22 +6643,6 @@ mod tests {
     }
 
     #[test]
-    fn typing_a_name_finds_the_row_not_the_first_one() {
-        let rows = [None, Some("Apps"), Some("Documentos"), Some("docs.txt"), None, Some("Música"), Some("zip")];
-        let at = |i: usize| rows[i].map(str::to_string);
-        let find = |start, typed| super::find_row(rows.len(), start, typed, at);
-        assert_eq!(find(0, "z"), Some(6)); // used to land on row 0
-        assert_eq!(find(0, "DOC"), Some(2)); // case is ignored
-        assert_eq!(find(3, "doc"), Some(3)); // the search starts at the given row ...
-        assert_eq!(find(4, "doc"), Some(2)); // ... and wraps round to the top
-        assert_eq!(find(0, "mú"), Some(5)); // accents are plain characters
-        assert_eq!(find(0, "x"), None); // no match: the selection stays
-        assert_eq!(find(0, ""), None);
-        assert_eq!(find(99, "a"), Some(1)); // a stale start row is clamped
-        assert_eq!(super::find_row(0, 0, "a", |_| None), None);
-    }
-
-    #[test]
     fn window_place_parses_and_rejects_junk() {
         let (max, r) = super::parse_place("max 10 20 1010 680").unwrap();
         assert!(max);
@@ -6903,7 +6672,7 @@ mod tests {
             rows_of(dir)
                 .unwrap()
                 .into_iter()
-                .map(|r| format!("{}{}", r.name, if r.dir { "/" } else { "" }))
+                .map(|r| format!("{}{}", r.name, if r.is_dir() { "/" } else { "" }))
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&z), ["inner/", "top.txt"]); // folders first
@@ -6952,7 +6721,7 @@ mod tests {
     use super::*;
 
     fn r(name: &str, dir: bool, size: u64, time: u64) -> Row {
-        Row { name: name.into(), dir, size, time, icon: -1, thumb: -2, hdr: false, cloud: false }
+        Row { size, time, ..Row::entry(dir, name.into()) }
     }
     fn names(v: &[Row]) -> Vec<&str> {
         v.iter().map(|r| r.name.as_str()).collect()
@@ -6986,15 +6755,6 @@ mod tests {
         let _ = fs::remove_dir(&d);
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), ds);
         assert!(!console_dir(Path::new(r"Portable devices\Phone")) && !console_dir(&d.join(super::BIN)));
-    }
-
-    #[test]
-    fn desktop_rows_show_file_names_without_shortcut_extensions() {
-        assert_eq!(shown_name(r"C:\Users\Public\Desktop\Steam.lnk", true), "Steam");
-        assert_eq!(shown_name("Notes.txt", true), "Notes.txt");
-        assert_eq!(shown_name(super::BIN, true), "Корзина");
-        assert_eq!(shown_name(r"C:\x\Game.URL", true), "Game");
-        assert_eq!(shown_name(r"C:\x\Steam.lnk", false), r"C:\x\Steam.lnk");
     }
 
     #[test]

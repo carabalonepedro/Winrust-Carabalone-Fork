@@ -9,7 +9,7 @@
 use crate::{
     ST, WALL, desk,
     desk_icons::{self, PX_PARGB, argb, draw_rounded_rect},
-    put, shown_name, ui, w,
+    put, ui, w,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -603,10 +603,10 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
         let crate::State { dir, rows, .. } = &mut *st;
         rows.iter_mut()
             .map(|r| {
-                if r.icon < 0 && !r.hdr {
-                    r.icon = crate::icon_now(&dir.join(&r.name), r.dir);
+                if r.icon < 0 && !r.is_heading() {
+                    r.icon = crate::icon_now(&r.path(dir), r.is_dir());
                 }
-                (shown_name(&r.name, true), r.icon)
+                (r.shown(true), r.icon)
             })
             .collect()
     });

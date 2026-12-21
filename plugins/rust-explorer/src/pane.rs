@@ -205,14 +205,11 @@ pub unsafe fn tick(h: HWND) {
 
 fn selection() -> Sel {
     super::ST.with_borrow(|st| {
-        if super::this_pc(&st.dir) && !super::ui::searching() {
-            return Sel::None;
-        }
         let (mut i, mut count, mut first) = (-1isize, 0usize, None);
         loop {
             i = super::put(st.list, super::LVM_GETNEXTITEM, i as usize, super::LVNI_SELECTED as isize);
             let Some(row) = usize::try_from(i).ok().and_then(|i| st.rows.get(i)) else { break };
-            if !row.hdr && row.name != super::BIN {
+            if row.is_file_item() {
                 count += 1;
                 if count == 1 {
                     first = Some(row);
@@ -221,7 +218,7 @@ fn selection() -> Sel {
         }
         match (count, first) {
             (0, _) => Sel::None,
-            (1, Some(r)) => Sel::One { path: st.dir.join(&r.name), dir: r.dir, size: r.size, time: r.time },
+            (1, Some(r)) => Sel::One { path: r.path(&st.dir), dir: r.is_dir(), size: r.size, time: r.time },
             (n, _) => Sel::Many(n),
         }
     })

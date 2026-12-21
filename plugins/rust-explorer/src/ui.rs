@@ -116,7 +116,7 @@ fn crumb_at(x: i32, y: i32) -> Option<usize> {
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
-    if this_pc(dir) {
+    if is_pc(dir) {
         return vec![(pc_label().into(), dir.to_path_buf())];
     }
     let mut acc = PathBuf::new();
@@ -396,8 +396,7 @@ fn items_text(k: usize) -> String {
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
-    let (drives, thumbs) =
-        ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
+    let (drives, thumbs) = ST.with(|c| c.try_borrow().map_or((false, true), |s| (s.drives(), s.thumbs)));
     if thumbs && !drives {
         return CDRF_DODEFAULT as isize;
     }
@@ -453,29 +452,27 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let mut st = c.try_borrow_mut().ok()?;
                 let State { dir, rows, .. } = &mut *st;
                 let r = rows.get_mut(i)?;
-                if r.icon < 0 && !r.hdr {
-                    r.icon = icon_now(&dir.join(&r.name), r.dir);
+                let path = r.path(dir);
+                if r.icon < 0 && !r.is_heading() {
+                    r.icon = icon_now(&path, r.is_dir());
                 }
-                let key = if Path::new(&r.name).is_absolute() {
-                    r.name.to_ascii_lowercase()
-                } else {
-                    dir.join(&r.name).to_string_lossy().to_ascii_lowercase()
-                };
-                Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr, key))
+                let key = path.to_string_lossy().to_ascii_lowercase();
+                Some((r.name.clone(), r.shown(false), r.kind, r.time, r.size, r.icon, key))
             });
-            let Some((name, is_dir, time, size, icon, hdr, full_key)) = row else { return CDRF_DODEFAULT as isize };
+            let Some((name, shown, kind, time, size, icon, full_key)) = row else { return CDRF_DODEFAULT as isize };
+            let is_dir = kind == Kind::Folder;
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             let row_r = rc(0, r.top, cr.right, r.bottom);
             let b = CreateSolidBrush(listbg());
             FillRect(dc, &row_r, b);
             DeleteObject(b);
-            if hdr {
+            if kind == Kind::Heading {
                 // a date heading: only its name, in the accent colour, never highlighted
                 let x0 = r.left;
                 SetBkMode(dc, TRANSPARENT as i32);
                 let of = SelectObject(dc, list_fonts().0 as HFONT);
-                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
+                text(dc, &shown, rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
                 fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
                 SelectObject(dc, of);
                 return CDRF_SKIPDEFAULT as isize;
@@ -526,7 +523,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             // full icon cell anyway; otherwise line icons are clipped to an 8 px sliver.
             (iw, ih) = icon_cell_size(iw, ih);
             let left = x[0] + sc(PAD + 12);
-            if let Some(g) = line_icon(&name, is_dir, icon).filter(|_| !drives) {
+            if let Some(g) = line_icon(&name, is_dir, icon) {
                 let of = SelectObject(dc, glyph_font() as HFONT);
                 SetBkMode(dc, TRANSPARENT as i32);
                 faded(
@@ -538,7 +535,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                     eff_fade,
                 );
                 SelectObject(dc, of);
-            } else if let Some(t) = crate::icons::of(&name, is_dir, size).filter(|_| !drives) {
+            } else if let Some(t) = crate::icons::of(&name, is_dir, size) {
                 crate::icons::draw(dc, left, (r.top + r.bottom - ih) / 2, iw, t);
             } else if icon >= 0 {
                 let flags = ILD_TRANSPARENT | if is_cut { ILD_BLEND50 } else { 0 };
@@ -549,14 +546,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
-            let shown = if drives {
-                drive_text(&name, 0)
-            } else if hit_of_search {
-                p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned())
-            } else {
-                name.clone()
-            };
-            let git = if drives || hit_of_search { None } else { crate::git::mark(&name) };
+            let git = if hit_of_search { None } else { crate::git::mark(&name) };
             faded(
                 dc,
                 &shown,
@@ -570,31 +560,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             }
             SelectObject(dc, f_det as HFONT);
             let dim = if sel && !is_cut { pal().text } else { pal().dim };
-            let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
-            let cap = if drives { drive_capacity(&name) } else { None };
-            let details_bottom = if cap.is_some() { r.bottom - sc(6) } else { r.bottom };
-            faded(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), details_bottom), dim, DT_LEFT, eff_fade);
-            if let Some((free, total)) = cap {
-                let left = x[1] + sc(10);
-                let right = x[2] - sc(12);
-                if right > left && total > 0 {
-                    let used = 1.0 - (free.min(total) as f64 / total as f64);
-                    let bar = rc(left, r.bottom - sc(7), right, r.bottom - sc(3));
-                    fill(dc, bar, winrust_common::style::tok().track, sc(3));
-                    let end = left + ((right - left) as f64 * used) as i32;
-                    if end > left {
-                        fill(
-                            dc,
-                            rc(left, bar.top, end, bar.bottom),
-                            if used > 0.9 { winrust_common::style::bad() } else { pal().accent },
-                            sc(3),
-                        );
-                    }
-                }
-            }
-            let kind = if drives {
-                drive_text(&name, 2)
-            } else if hit_of_search {
+            faded(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT, eff_fade);
+            let kind = if hit_of_search {
                 p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned())
             } else {
                 type_text(&name, is_dir)
@@ -607,9 +574,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 DT_LEFT | DT_PATH_ELLIPSIS,
                 eff_fade,
             );
-            if drives || !is_dir {
-                let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
-                faded(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(PAD + 12), r.bottom), dim, DT_RIGHT, eff_fade);
+            if !is_dir {
+                let right = x[3] + cw[3] - sc(PAD + 12);
+                faded(dc, &size_text(size), rc(x[3], r.top, right, r.bottom), dim, DT_RIGHT, eff_fade);
             }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
@@ -1113,7 +1080,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     it.pszText = buf.as_mut_ptr();
                     it.cchTextMax = 128;
                     SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
-                    let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir))) && !searching();
+                    let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| s.drives()));
                     let sorted = !drives && SORT_COL.load(Relaxed) == i;
                     let arrow = if !sorted {
                         ""
@@ -1190,8 +1157,8 @@ fn layout(cw: i32, n: usize) -> Layout {
     let plus = rc(px, ty0, px + sc(32), ty1);
     let (y0, y1, bs, step) = (sc(60), sc(108), sc(36), sc(38));
     let (b0, b1) = (sc(66), sc(102));
-    let (home, drives) =
-        ST.with(|s| s.try_borrow().map_or((false, false), |s| (is_home(&s.dir) && !searching(), this_pc(&s.dir))));
+    let (home, drives) = ST
+        .with(|s| s.try_borrow().map_or((false, false), |s| (s.place == Place::Home && !searching(), s.place.is_pc())));
     let m = sc(PAD).min(cw / 20);
     let (left, right) = (m, cw - m);
     let none = rc(0, 0, 0, 0);
@@ -1667,15 +1634,15 @@ pub unsafe fn paint_status(h: HWND) {
             loop {
                 i = SendMessageW(s.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
                 let Some(r) = usize::try_from(i).ok().and_then(|i| s.rows.get(i)) else { break };
-                if r.hdr {
+                if r.is_heading() {
                     continue;
                 }
                 n += 1;
-                if !r.dir {
+                if !r.is_dir() {
                     bytes += r.size;
                 }
             }
-            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, this_pc(&s.dir) && !searching())
+            (s.rows.iter().filter(|r| !r.is_heading()).count(), n, bytes, s.drives())
         })
     });
     if let Some((n, sel, bytes, drives)) = snap {
@@ -2226,22 +2193,13 @@ pub fn drive_rows() -> Vec<Row> {
                 } else {
                     -1
                 };
-                Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon, thumb: -1, hdr: false, cloud: false }
+                Row { icon, ..Row::new(Kind::Drive, d.root.clone()) }
             })
             .collect::<Vec<_>>()
     });
     KNOWN_FOLDERS.with(|cell| {
         for folder in cell.get_or_init(pins::known_folders) {
-            rows.push(Row {
-                name: folder.path.to_string_lossy().into_owned(),
-                dir: true,
-                size: 0,
-                time: 0,
-                icon: -1,
-                thumb: -1,
-                hdr: false,
-                cloud: false,
-            });
+            rows.push(Row::new(Kind::Drive, folder.path.to_string_lossy().into_owned()));
         }
     });
     rows
@@ -2296,7 +2254,7 @@ pub fn nav_init(h: HWND) {
         let title = p.file_name().map_or("OneDrive".into(), |n| n.to_string_lossy().into_owned()); // "OneDrive", "OneDrive - Company"
         v.push(NavItem { title, path: p, glyph: "\u{E753}", cap: None });
     }
-    v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
+    v.push(NavItem { title: bin_label().into(), path: PathBuf::from(BIN), glyph: "\u{E74D}", cap: None });
     let recent = recent_rows(&v);
     v.extend(recent);
     v.push(head(t!("Устройства", "Devices", pt: "Dispositivos", es: "Dispositivos")));
@@ -2373,7 +2331,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     }
     crate::pane::place(cw - pw, top, pw, h);
     crate::split_pane::place(cw - sw, top, sw, h);
-    if ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir))) && !searching() {
+    if ST.with(|s| s.try_borrow().is_ok_and(|s| s.drives())) {
         fit_drive_grid(list);
     }
     fit_columns(list);

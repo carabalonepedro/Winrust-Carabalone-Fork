@@ -311,7 +311,7 @@ unsafe fn paint(h: HWND) {
     let mv = |r: RECT| RECT { left: r.left + dx, right: r.right + dx, ..r };
     let (bg, txt, dim) = (pal().bg, pal().text, pal().dim);
     let intro = mv(p.intro);
-    faded(dc, home_label(), RECT { bottom: intro.top + sc(34), ..intro }, txt, DT_LEFT, k);
+    faded(dc, crate::place::home_label(), RECT { bottom: intro.top + sc(34), ..intro }, txt, DT_LEFT, k);
     SelectObject(dc, f_note);
     faded(
         dc,

@@ -123,7 +123,7 @@ unsafe fn ask(list: HWND) {
     let path = super::ST.with(|c| {
         c.try_borrow()
             .ok()
-            .and_then(|st| st.rows.get(row as usize).filter(|r| !r.hdr && !r.dir).map(|r| st.dir.join(&r.name)))
+            .and_then(|st| st.rows.get(row as usize).filter(|r| r.kind == super::Kind::File).map(|r| r.path(&st.dir)))
     });
     hide();
     let Some(path) = path.filter(|p| is_media(p)) else { return };

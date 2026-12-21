@@ -88,7 +88,7 @@ pub fn transfer(h: HWND, paths: Vec<PathBuf>, dir: &Path, cut: bool) {
 
 /// Pastes what is on the system clipboard (files copied or cut here or in any other file manager).
 pub fn paste(h: HWND, dir: &PathBuf) {
-    if zipx::split_zip(dir).is_some() {
+    if Place::of(dir) == Place::Zip {
         return;
     } // an archive is read-only here
     // shortcut: "cut" on a phone pastes as a copy, the originals stay
@@ -205,7 +205,7 @@ fn create_at(path: &Path, folder: bool) -> bool {
 
 /// New folder / new empty file with a free name ("New folder", "New folder (2)", ...), listed; returns the name it got.
 pub fn create(h: HWND, dir: &Path, base: &str, folder: bool) -> Option<String> {
-    let made = (zipx::split_zip(dir).is_none())
+    let made = (Place::of(dir) != Place::Zip)
         .then(|| jobs::free_name(dir, base, folder))
         .filter(|path| create_at(path, folder));
     if let Some(path) = &made {

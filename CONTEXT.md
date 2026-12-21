@@ -18,3 +18,11 @@ Tirar um item da Lixeira de volta para uma pasta, com o nome que ele tinha.
 **Painel**:
 Uma lista de arquivos com suas abas, histórico e seleção. A janela tem um ou dois.
 _Evitar_: painel para a prévia (é "prévia") ou para a barra lateral (é "trilho")
+
+**Lugar**:
+O que um painel pode mostrar: o Início, Este Computador, uma pasta, um ZIP aberto, um telefone ou a Lixeira. O caminho é só o endereço; quem diz o que ele é, e se aceita arquivos, é `place.rs`.
+_Evitar_: comparar o endereço com um texto fixo
+
+**Linha**:
+Um item da lista: arquivo, pasta, unidade, título de data ou a Lixeira da área de trabalho. O nome guardado pode ser um caminho inteiro; o nome mostrado e o que se pode fazer com a linha são perguntados a `row.rs`.
+_Evitar_: item (é o do menu e o do trilho)
