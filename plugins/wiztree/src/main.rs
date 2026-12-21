@@ -15,6 +15,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
+        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON},
         Input::KeyboardAndMouse::*,
         Shell::{IsUserAnAdmin, ShellExecuteW},
         WindowsAndMessaging::*,
@@ -311,7 +312,7 @@ fn up(hwnd: HWND) {
 }
 
 /// The writing at a screen's scale.
-unsafe fn fonts(dpi: i32) {
+unsafe fn fonts(hwnd: HWND, dpi: i32) {
     let face = wide(winrust_common::style::sans_face());
     let f = |weight| unsafe { CreateFontW(-(14 * dpi / 96), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
         as isize;
@@ -322,6 +323,7 @@ unsafe fn fonts(dpi: i32) {
         old
     });
     unsafe {
+        cleanup_view::restyle(hwnd);
         DeleteObject(old.0 as _);
         DeleteObject(old.1 as _);
     }
@@ -331,6 +333,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe {
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the bar's menu
+            fonts(hwnd, APP.with_borrow(|a| a.dpi));
             title_bar(hwnd);
             InvalidateRect(hwnd, null(), 0);
             return 0;
@@ -352,7 +355,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_CREATE => {
-                fonts(winrust_common::window_dpi(hwnd) as i32);
+                fonts(hwnd, winrust_common::window_dpi(hwnd) as i32);
                 cleanup_view::create(hwnd);
                 0
             }
@@ -370,17 +373,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_MEASUREITEM => {
+                cleanup_view::measure(&mut *(lp as *mut MEASUREITEMSTRUCT));
+                1
+            }
+            WM_DRAWITEM => cleanup_view::draw(&*(lp as *const DRAWITEMSTRUCT)) as isize,
             WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
                 let dc = wp as HDC;
                 let pal = winrust_common::style::pal();
-                SetTextColor(dc, pal.text);
+                SetTextColor(dc, if msg == WM_CTLCOLORSTATIC { pal.dim } else { pal.text });
                 SetBkColor(dc, pal.bg);
                 SetDCBrushColor(dc, pal.bg);
                 GetStockObject(DC_BRUSH) as isize
             }
             0x02E0 => {
                 // WM_DPICHANGED: moved to a monitor with another scale; the font is made again at it
-                fonts(winrust_common::dpi_changed(hwnd, wp, lp) as i32);
+                fonts(hwnd, winrust_common::dpi_changed(hwnd, wp, lp) as i32);
                 cleanup_view::layout(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -602,7 +610,7 @@ fn main() {
             0,
             class.as_ptr(),
             wide("WinRust Disk").as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1280,
