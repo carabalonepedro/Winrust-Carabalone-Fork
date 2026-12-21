@@ -19,6 +19,7 @@
 //   shortcuts: wallpaper is loaded once (changing it needs a restart), icon labels are always white, no background menu /
 //   drag-to-position / auto-arrange, items from the public desktop can't be renamed.
 #![windows_subsystem = "windows"]
+use commands::{Command, Target};
 use listing::{Listing, Then};
 use place::{BIN, HOME, Place, address_text, bin_label, here, is_bin, is_pc, label, pc_label, up_target};
 use row::{Kind, Row};
@@ -47,6 +48,7 @@ use windows_sys::Win32::{
 };
 use winrust_common::{THIS_PC, is_this_pc_address, t, tf};
 
+mod commands; // what the toolbar, the keys and the menus can ask for: when it applies and what it does
 mod desk_alpha;
 mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps
 mod git; // the branch, what changed and the everyday actions of a repository
@@ -343,7 +345,6 @@ thread_local! {
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
 static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false); // Ctrl+H
-const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up (sent from the message loop for Alt+key)
 const WM_DESKCHANGED: u32 = WM_APP + 9; // something appeared or vanished on the desktop
 /// The desktop follows its folders without F5 (#286).
 fn watch_desktop(hw: isize) {
@@ -555,7 +556,12 @@ fn is_pic(p: &std::path::Path) -> bool {
     })
 }
 
-fn properties(path: &Path) {
+/// One Properties window for all of `paths`.
+fn properties(paths: &[PathBuf]) {
+    let path = match paths {
+        [one] if one.parent().is_none() => one, // a drive: there is no folder to pick it from
+        _ => return sh::props(paths),
+    };
     let (f, v) = (w(&path.to_string_lossy()), w("properties"));
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -564,13 +570,6 @@ fn properties(path: &Path) {
     sei.lpFile = f.as_ptr();
     sei.nShow = SW_SHOW;
     unsafe { ShellExecuteExW(&mut sei) };
-}
-
-/// Selects the new entry `name` and opens the name box on it, as Explorer does.
-fn rename_new(name: Option<String>) {
-    if let Some(name) = name {
-        when_listed(Then::Rename(name));
-    }
 }
 
 /// Now, or as soon as the read under way is on the screen.
@@ -608,22 +607,10 @@ fn cancel_cut(h: HWND) -> bool {
 const MENU_ZIP: u32 = 0x9001;
 const MENU_EXTRACT: u32 = 0x9002;
 const MENU_PIN: u32 = 0x9003;
-const MENU_RENAME: u32 = 0x9004;
-const MENU_CMD: u32 = 0x9005;
-const MENU_TERM: u32 = 0x9006;
-const MENU_CODE: u32 = 0x9007;
-const MENU_CMD_ADMIN: u32 = 0x9008;
-const MENU_PS_ADMIN: u32 = 0x9009;
-const MENU_WSL: u32 = 0x900A;
 const MENU_CLEAN_DISK: u32 = 0x900B;
 const MENU_OPEN: u32 = 0x9020;
 const MENU_OPEN_WITH: u32 = 0x9021;
 const MENU_RUNAS: u32 = 0x9022;
-const MENU_CUT: u32 = 0x9023;
-const MENU_COPY: u32 = 0x9024;
-const MENU_PASTE: u32 = 0x9025;
-const MENU_DELETE: u32 = 0x9026;
-const MENU_PROPS: u32 = 0x9027;
 
 fn warn(h: HWND, text: &str) {
     unsafe { MessageBoxW(h, w(text).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING) };
@@ -727,10 +714,7 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
                 1usize,
                 t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"),
             ),
-            (
-                2,
-                t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copia", de: "Kopieren", fr: "Copie", tr: "Kopyala", tw: "複製"),
-            ),
+            (Command::Copy.id(), Command::Copy.look().1),
             (
                 3,
                 t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處"),
@@ -753,14 +737,9 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
                 unsafe { activate(h, p.clone(), is_dir) };
             }
         }
-        2 => match materialize(&arc, &names) {
-            Ok(v) => {
-                if sh::clip_set(h, &v, false).is_ok() {
-                    unsafe { ui::notify_clip(h, &v, false) };
-                }
-            }
-            Err(e) => warn(h, &e),
-        },
+        id if id == Command::Copy.id() as i32 => {
+            commands::act(h, Command::Copy, &Target { dir: cur_dir(), paths: paths.to_vec() });
+        }
         3 => {
             // next to the archive, in a new folder named after it; no progress yet (shortcut: fire and forget)
             let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
@@ -835,13 +814,6 @@ fn open_admin(h: HWND, dir: &Path, ps: bool) {
     unsafe { ShellExecuteExW(&mut sei) }; // "No" in the prompt: nothing opens, nothing to report
 }
 
-fn cmd_admin_label() -> &'static str {
-    t!("Открыть cmd от имени администратора", "Open cmd as administrator", ja: "管理者としてコマンド プロンプトを開く", pt: "Abrir cmd como administrador", zh: "以管理员身份打开命令提示符", es: "Abrir cmd como administrador", de: "cmd als Administrator öffnen", fr: "Ouvrir l’invite de commandes en tant qu’administrateur", tr: "cmd'yi yönetici olarak aç", tw: "以系統管理員身分開啟命令提示字元")
-}
-fn ps_admin_label() -> &'static str {
-    t!("Открыть PowerShell от имени администратора", "Open PowerShell as administrator", ja: "管理者として PowerShell を開く", pt: "Abrir PowerShell como administrador", zh: "以管理员身份打开 PowerShell", es: "Abrir PowerShell como administrador", de: "PowerShell als Administrator öffnen", fr: "Ouvrir PowerShell en tant qu’administrateur", tr: "PowerShell'i yönetici olarak aç", tw: "以系統管理員身分開啟 PowerShell")
-}
-
 fn wt() -> Option<PathBuf> {
     Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WindowsApps\wt.exe"))
         .filter(|p| p.symlink_metadata().is_ok()) // an app alias: is_file() is false for it
@@ -852,17 +824,6 @@ fn code() -> Option<PathBuf> {
     [("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"), ("ProgramFiles", r"Microsoft VS Code\Code.exe")]
         .into_iter()
         .find_map(|(v, sub)| Some(PathBuf::from(env::var_os(v)?).join(sub)).filter(|p| p.is_file()))
-}
-
-fn term_label() -> &'static str {
-    t!("Открыть в Терминале", "Open in Terminal", ja: "ターミナルで開く", pt: "Abrir no Terminal", zh: "在终端中打开", es: "Abrir en Terminal", de: "In Terminal öffnen", fr: "Ouvrir dans le terminal", tr: "Terminal'de aç", tw: "在終端機中開啟")
-}
-fn code_label() -> &'static str {
-    t!("Открыть в VS Code", "Open in VS Code", ja: "VS Code で開く", pt: "Abrir no VS Code", zh: "在 VS Code 中打开", es: "Abrir en VS Code", de: "In VS Code öffnen", fr: "Ouvrir dans VS Code", tr: "VS Code'da aç", tw: "在 VS Code 中開啟")
-}
-
-fn wsl_label() -> &'static str {
-    t!("Открыть в Linux (WSL)", "Open in Linux (WSL)", pt: "Abrir no Linux (WSL)", es: "Abrir en Linux (WSL)")
 }
 
 fn open_wsl(dir: &Path) {
@@ -924,59 +885,39 @@ fn quick_items<'a>(paths: &[PathBuf], extra: &[(u32, &'a str)], rename: (u32, &'
         v.extend_from_slice(extra);
         v.push((0, ""));
     }
-    v.push((MENU_CUT, t!("Вырезать", "Cut", pt: "Recortar", es: "Cortar")));
-    v.push((MENU_COPY, t!("Копировать", "Copy", pt: "Copiar", es: "Copiar")));
+    v.push(Command::Cut.entry());
+    v.push(Command::Copy.entry());
     if one && !files && sh::can_paste() {
-        v.push((MENU_PASTE, t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上")));
+        v.push(Command::Paste.entry());
     }
     v.push((0, ""));
     if one && !jobs::busy() {
         v.push(rename);
     }
-    v.push((MENU_DELETE, t!("Удалить", "Delete", pt: "Excluir", es: "Eliminar")));
-    v.push((MENU_PROPS, t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容")));
+    v.push(Command::Delete.entry());
+    v.push(Command::Properties.entry());
     v
 }
 
 /// The shell menu for the selection, with our "Compress to ZIP" / "Extract here" on top.
 fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
-    if Place::of(dir) == Place::Zip {
+    if Place::of(dir) == Place::Zip && !ui::searching() {
         return zip_menu(h, paths);
-    }
-    let mut extra = vec![
-        (
-            MENU_CMD,
-            t!("Открыть командную строку здесь", "Open cmd here", ja: "ここでコマンド プロンプトを開く", pt: "Abrir cmd aqui", zh: "在此处打开命令提示符", es: "Abrir cmd aquí", de: "Eingabeaufforderung hier öffnen", fr: "Ouvrir l’invite de commandes ici", tr: "cmd'yi burada aç", tw: "在此處開啟命令提示字元"),
-        ),
-        (
-            MENU_ZIP,
-            t!("Сжать в ZIP", "Compress to ZIP", ja: "ZIP に圧縮", pt: "Compactar em ZIP", zh: "压缩为 ZIP", es: "Comprimir en ZIP", de: "In ZIP-Datei komprimieren", fr: "Compresser en ZIP", tr: "ZIP olarak sıkıştır", tw: "壓縮為 ZIP"),
-        ),
-    ];
-    if code().is_some() && paths.len() == 1 {
-        extra.insert(1, (MENU_CODE, code_label()));
-    }
-    if wt().is_some() {
-        extra.insert(1, (MENU_TERM, term_label()));
     }
     let here = match paths {
         [p] if p.is_dir() => p.as_path(),
         _ => dir,
     };
-    if console_dir(here) && winrust_common::wsl::available() {
-        extra.insert(1, (MENU_WSL, wsl_label()));
+    let mut extra: Vec<(u32, &str)> = commands::consoles(here).into_iter().map(Command::entry).collect();
+    if code().is_some() && paths.len() == 1 {
+        extra.push(Command::Code.entry());
     }
-    if console_dir(here) {
-        extra.splice(1..1, [(MENU_CMD_ADMIN, cmd_admin_label()), (MENU_PS_ADMIN, ps_admin_label())]);
-    }
+    extra.push((MENU_ZIP, t!("Сжать в ZIP", "Compress to ZIP", ja: "ZIP に圧縮", pt: "Compactar em ZIP", zh: "压缩为 ZIP", es: "Comprimir en ZIP", de: "In ZIP-Datei komprimieren", fr: "Compresser en ZIP", tr: "ZIP olarak sıkıştır", tw: "壓縮為 ZIP")));
     if paths.iter().all(|p| p.is_file() && jobs::is_archive(p)) {
         extra.insert(0, (MENU_EXTRACT, t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處")));
     }
     // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
-    let rename = (
-        MENU_RENAME,
-        t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"),
-    );
+    let rename = Command::Rename.entry();
     if !desk() && !ui::searching() {
         extra.extend(git::file_items(paths));
     }
@@ -1011,40 +952,12 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
         }
         Ok(sh::MenuChoice::Custom(MENU_OPEN_WITH)) => sh::open_with(h, &paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_RUNAS)) => run_as_admin(h, &paths[0]),
-        Ok(sh::MenuChoice::Custom(id @ (MENU_CUT | MENU_COPY))) => {
-            if let Err(e) = sh::clip_set(h, paths, id == MENU_CUT) {
-                warn(h, &e.message());
-            } else {
-                unsafe { ui::notify_clip(h, paths, id == MENU_CUT) };
-            }
-        }
-        Ok(sh::MenuChoice::Custom(MENU_PASTE)) => {
-            ops::paste(h, &paths[0]);
-        }
-        Ok(sh::MenuChoice::Custom(MENU_DELETE)) => {
-            ops::delete(h, paths, false);
-        }
-        Ok(sh::MenuChoice::Custom(MENU_PROPS)) => sh::props(paths),
-        Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
-        Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(here),
-        Ok(sh::MenuChoice::Custom(MENU_WSL)) => open_wsl(here),
-        Ok(sh::MenuChoice::Custom(MENU_CMD_ADMIN)) => open_admin(h, here, false),
-        Ok(sh::MenuChoice::Custom(MENU_PS_ADMIN)) => open_admin(h, here, true),
         Ok(sh::MenuChoice::Custom(id @ git::MENU_DIFF..=git::MENU_UNSTAGE)) => git::file_picked(h, id, paths),
-        Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(&paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => {
             if let Some(action) = pin {
                 edit_pin(h, &paths[0], action);
             }
         }
-        Ok(sh::MenuChoice::Custom(MENU_RENAME)) => unsafe {
-            let (list, ..) = selected();
-            let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-            if i >= 0 {
-                SetFocus(list);
-                put(list, LVM_EDITLABELW, i as usize, 0);
-            }
-        },
         Ok(sh::MenuChoice::Custom(MENU_ZIP)) => {
             let base = if paths.len() == 1 {
                 paths[0].file_stem().unwrap_or_default().to_string_lossy().into_owned()
@@ -1055,9 +968,13 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
             jobs::zip(h as isize, paths.to_vec(), dest);
         }
         Ok(sh::MenuChoice::Custom(MENU_EXTRACT)) => _ = jobs::extract(h as isize, paths.to_vec(), dir.to_path_buf()),
-        Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {} // keep the desktop selection when no command ran
-        Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {} // keep the desktop selection when no command ran
-        _ => reload(h),
+        Ok(sh::MenuChoice::Custom(id)) => {
+            if let Some(c) = Command::from_id(id as usize) {
+                commands::act(h, c, &Target { dir: here.to_path_buf(), paths: paths.to_vec() });
+            }
+        }
+        Ok(sh::MenuChoice::Dismissed) | Err(_) => {} // nothing ran: the selection stays
+        Ok(sh::MenuChoice::Shell) => reload(h),
     }
 }
 
@@ -1286,29 +1203,6 @@ fn set_icons_hidden(hide: bool) {
     }
 }
 
-/// Right click on empty space: the folder's own menu.
-/// Makes a folder here and lets its name be typed.
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn new_folder(h: HWND) {
-    let dir = cur_dir();
-    if !here().takes_files() || ui::searching() || listing::leaving() {
-        return;
-    }
-    let made = ops::create(
-        h,
-        &dir,
-        t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"),
-        true,
-    );
-    match made {
-        Some(name) => rename_new(Some(name)),
-        None => warn(
-            h,
-            t!("Не удалось создать папку", "Could not create the folder", pt: "Não foi possível criar a pasta", es: "No se pudo crear la carpeta", de: "Der Ordner konnte nicht erstellt werden", fr: "Impossible de créer le dossier"),
-        ),
-    }
-}
-
 /// The folders in the path part `i`, to step aside without going back. After the house: the drives.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn arrow_menu(h: HWND, i: usize) {
@@ -1424,31 +1318,18 @@ fn cleanup_drive(path: &Path) -> Option<char> {
     Some(drive)
 }
 
+/// Right click on empty space: the folder's own menu.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
+    let target = Target { dir: cur_dir(), paths: vec![] }; // the folder, whatever is selected in it
+    let at_now = commands::Context::now(false);
+    let add = |m: HMENU, c: Command, checked: bool| commands::item(m, c, c.allowed(&at_now), checked);
     if here().is_pc() {
         let menu = CreatePopupMenu();
-        menu::item(
-            menu,
-            1,
-            "\u{E72C}",
-            t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"),
-            false,
-        );
-        menu::item(
-            menu,
-            54,
-            "\u{E8A9}",
-            t!("Две панели", "Dual pane", pt: "Dois painéis", es: "Dos paneles"),
-            split_pane::is_open(),
-        );
-        match menu::track_at(h, menu, at) {
-            1 => {
-                ui::nav_refresh();
-                reload(h);
-            }
-            54 => split_pane::toggle(h),
-            _ => {}
+        add(menu, Command::Refresh, false);
+        add(menu, Command::DualPane, split_pane::is_open());
+        if let Some(c) = Command::from_id(menu::track_at(h, menu, at) as usize) {
+            commands::act(h, c, &target);
         }
         return;
     }
@@ -1460,30 +1341,13 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(m, MENU_CLEAN_DISK as usize, "\u{E7B8}", &label, false);
         menu::sep(m);
     }
-    menu::item(
-        m,
-        1,
-        "\u{E8F4}",
-        t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"),
-        false,
-    );
-    menu::item(
-        m,
-        2,
-        "\u{E8A5}",
-        t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件", es: "Nuevo archivo de texto", de: "Neue Textdatei", fr: "Nouveau fichier texte", tr: "Yeni metin dosyası", tw: "新增文字檔"),
-        false,
-    );
-    let paste_lbl = t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上");
-    if sh::can_paste() {
-        menu::item(m, 3, "\u{E77F}", paste_lbl, false);
-    } else {
-        menu::item_off(m, 3, "\u{E77F}", paste_lbl);
-    }
+    add(m, Command::NewFolder, false);
+    add(m, Command::NewText, false);
+    commands::item(m, Command::Paste, sh::can_paste() && Command::Paste.allowed(&at_now), false);
     if ui::has_cut() && sh::clip_get().is_some_and(|(_, cut)| cut) {
         menu::item(
             m,
-            47,
+            Command::Undo.id(),
             "\u{E7A7}",
             t!("Отменить вырезание", "Cancel cut", pt: "Cancelar recorte", es: "Cancelar corte"),
             false,
@@ -1496,10 +1360,10 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             es: "Deshacer: {}",
             ops::kind_name(kind)
         );
-        menu::item(m, 47, "\u{E7A7}", &lbl, false);
+        menu::item(m, Command::Undo.id(), "\u{E7A7}", &lbl, false);
     } else {
         let undo_lbl = t!("Отменить", "Undo", ja: "元に戻す", pt: "Desfazer", zh: "撤消", es: "Deshacer", de: "Rückgängig", fr: "Annuler", tr: "Geri al", tw: "復原");
-        menu::item_off(m, 47, "\u{E7A7}", undo_lbl);
+        menu::item_off(m, Command::Undo.id(), "\u{E7A7}", undo_lbl);
     }
     if let Some(kind) = undo::peek_redo() {
         let lbl = tf!(
@@ -1509,37 +1373,16 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             es: "Rehacer: {}",
             ops::kind_name(kind)
         );
-        menu::item(m, 48, "\u{E7A6}", &lbl, false);
+        menu::item(m, Command::Redo.id(), "\u{E7A6}", &lbl, false);
     }
-    if console_dir(&cur_dir()) {
-        menu::item(
-            m,
-            17,
-            "\u{E756}",
-            t!("Открыть командную строку здесь", "Open cmd here", ja: "ここでコマンド プロンプトを開く", pt: "Abrir cmd aqui", zh: "在此处打开命令提示符", es: "Abrir cmd aquí", de: "Eingabeaufforderung hier öffnen", fr: "Ouvrir l’invite de commandes ici", tr: "cmd'yi burada aç", tw: "在此處開啟命令提示字元"),
-            false,
-        );
-        menu::item(m, 33, "\u{E7EF}", cmd_admin_label(), false);
-        menu::item(m, 34, "\u{E7EF}", ps_admin_label(), false);
-        if wt().is_some() {
-            menu::item(m, 18, "\u{E756}", term_label(), false);
-        }
-        if winrust_common::wsl::available() {
-            menu::item(m, 37, "\u{E756}", wsl_label(), false);
-        }
-        if code().is_some() {
-            menu::item(m, 19, "\u{E943}", code_label(), false);
-        }
+    let consoles = commands::consoles(&target.dir);
+    let editor = (!consoles.is_empty() && code().is_some()).then_some(Command::Code);
+    for c in consoles.into_iter().chain(editor) {
+        add(m, c, false);
     }
     menu::sep(m);
     if !desk() {
-        menu::item(
-            m,
-            54,
-            "\u{E8A9}",
-            t!("Две панели", "Dual pane", pt: "Dois painéis", es: "Dos paneles"),
-            split_pane::is_open(),
-        );
+        add(m, Command::DualPane, split_pane::is_open());
         let sort = CreatePopupMenu();
         sort_items(sort);
         menu::submenu(
@@ -1555,13 +1398,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             t!("Предпросмотр при наведении", "Preview on hover", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "游標懸停預覽"),
             !preview::off_marker().exists(),
         );
-        menu::item(
-            m,
-            45,
-            "\u{E8FF}",
-            t!("Панель просмотра (Alt+P)", "Preview pane (Alt+P)", pt: "Painel de visualização (Alt+P)", es: "Panel de vista previa (Alt+P)"),
-            pane::on(),
-        );
+        add(m, Command::PreviewPane, pane::on());
         menu::item(
             m,
             46,
@@ -1570,13 +1407,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             icons::on(),
         );
         // the same switch as Ctrl+H, here because nobody finds the shortcut (#264)
-        menu::item(
-            m,
-            16,
-            "\u{E7B3}",
-            t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"),
-            SHOW_HIDDEN.load(Relaxed),
-        );
+        add(m, Command::Hidden, SHOW_HIDDEN.load(Relaxed));
         menu::item(
             m,
             13,
@@ -1668,13 +1499,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         );
     }
     menu::sep(m);
-    menu::item(
-        m,
-        4,
-        "\u{E72C}",
-        t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"),
-        false,
-    );
+    add(m, Command::Refresh, false);
     // in its own folder: Program Files\wiztree\wiztree.exe may be the real WizTree (#410)
     let disk =
         env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"winrust-disk\wiztree.exe")).filter(|p| p.is_file());
@@ -1687,22 +1512,16 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             false,
         );
     }
-    menu::item(
-        m,
-        5,
-        "\u{E946}",
-        t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"),
-        false,
-    );
+    add(m, Command::Properties, false);
     let branches = if desk() { None } else { git::submenu() }.map(|(sub, list)| {
         menu::sep(m);
         menu::submenu(m, "\u{E943}", "Git", sub);
         list
     });
     let id = menu::track_at(h, m, at);
-    if id == 54 {
-        split_pane::toggle(h);
-        return;
+    // before Git: a branch's id is any number from 100 on
+    if let Some(c) = Command::from_id(id as usize) {
+        return commands::act(h, c, &target);
     }
     if id == MENU_CLEAN_DISK as i32 {
         if let Some(drive) = cleanup_drive {
@@ -1713,16 +1532,9 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     if branches.is_some_and(|b| git::picked(h, id, &b)) {
         return;
     }
-    let dir = cur_dir();
     match id {
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
         44 => return flip_marker(&desktop_menu_theme()),
-        16 => {
-            SHOW_HIDDEN.fetch_xor(true, Relaxed);
-            split_pane::refresh();
-        } // the reload below lists them
-        17 => open_cmd(&dir),
-        33 | 34 => return open_admin(h, &dir, id == 34),
         35 => return winrust_common::settings::open("ms-settings:display"),
         36 => return winrust_common::settings::open("ms-settings:personalization"),
         20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
@@ -1730,11 +1542,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         13 => flip_marker(&group_marker()),
         14 => flip_marker(&mixed_marker()),
         15 => flip_marker(&preview::off_marker()),
-        45 => return pane::toggle(h),
         46 => icons::toggle(),
-        18 => open_term(&dir),
-        37 => open_wsl(&dir),
-        19 => open_code(&dir),
         32 => flip_marker(&single_marker()),
         40..=43 => {
             // keep saved icon positions, mapped to the new grid
@@ -1766,40 +1574,11 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         }
         6 => {
             // wiztree takes the drive letter and asks for admin rights itself
-            let drive: String = dir.to_string_lossy().chars().take(2).collect();
+            let drive: String = target.dir.to_string_lossy().chars().take(2).collect();
             if let Some(exe) = disk {
                 let _ = std::process::Command::new(exe).arg(drive).spawn();
             }
         }
-        1 | 2 => {
-            let made = if id == 1 {
-                ops::create(
-                    h,
-                    &dir,
-                    t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"),
-                    true,
-                )
-            } else {
-                ops::create(
-                    h,
-                    &dir,
-                    t!("Новый текстовый документ.txt", "New text document.txt", ja: "新しいテキスト ドキュメント.txt", pt: "Novo documento de texto.txt", zh: "新建文本文档.txt", es: "Nuevo documento de texto.txt", de: "Neues Textdokument.txt", fr: "Nouveau document texte.txt", tr: "Yeni metin belgesi.txt", tw: "新增文字文件.txt"),
-                    false,
-                )
-            };
-            rename_new(made);
-            return;
-        }
-        3 => return ops::paste(h, &dir),
-        47 => {
-            ops::undo_last(h);
-            return;
-        }
-        48 => {
-            ops::redo_last(h);
-            return;
-        }
-        5 => properties(&dir),
         _ => {}
     }
     if id != 0 {
@@ -2622,21 +2401,12 @@ fn give_up(h: HWND) {
     tab_text(tab, 0, "", false);
 }
 
-/// What the list does not answer while another folder is on its way: opening, dragging and changing files. Going
-/// elsewhere, searching and the views still work.
-unsafe fn refuses(nm: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
+/// What the list does not answer while another folder is on its way: opening, dragging and
+/// renaming. Keys and buttons are commands, which know it themselves.
+fn refuses(nm: &NMHDR) -> Option<LRESULT> {
     match nm.code {
         LVN_ITEMACTIVATE | LVN_BEGINDRAG => Some(0),
         NM_RCLICK | LVN_BEGINLABELEDITW => Some(1),
-        LVN_KEYDOWN => {
-            let vk = unsafe { (*(lp as *const NMLVKEYDOWN)).wVKey };
-            let (ctrl, shift) = unsafe { (GetKeyState(VK_CONTROL as i32) < 0, GetKeyState(VK_SHIFT as i32) < 0) };
-            // Del, F2, Space, Menu; Ctrl+A C V X Y Z; Ctrl+Shift+N
-            let acts = matches!(vk, 0x2E | 0x71 | 0x20 | 0x5D)
-                || ctrl && matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5A)
-                || ctrl && shift && vk == 0x4E;
-            acts.then_some(0)
-        }
         _ => None,
     }
 }
@@ -5679,66 +5449,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
+            commands::WM_RUN => {
+                if let Some(c) = Command::from_id(wp) {
+                    commands::run(h, c);
+                }
+                0
+            }
             ui::WM_UI => {
                 match wp {
-                    10..=14 | 23 if listing::leaving() => {}
-                    22 => arrow_menu(h, lp as usize),
-                    24 => new_folder(h),
-                    25 => sort_menu(h),
-                    26 => winrust_common::settings::open("ms-settings:"), // the gear at the foot of the rail
-                    1 => {
+                    ui::TAB_SHOW => {
                         let n = ST.with_borrow(|st| st.tabs.len());
                         if (lp as usize) < n {
                             tab_select(h, lp as usize);
                         }
                     }
-                    2 => tab_close_at(h, lp as usize),
-                    3 => tab_new(),
-                    4 => nav(h, true),
-                    5 => nav(h, false),
-                    6 => {
-                        if let Some(p) = up_target(&heading()) {
-                            load(h, p)
-                        }
-                    }
-                    7 => {
-                        ui::nav_refresh();
-                        reload(h)
-                    }
-                    8 => toggle_view(h),
-                    9 => search_focus(),
-                    10..=14 => {
-                        let (list, dir, paths) = selected();
-                        match wp {
-                            10 | 11 if !paths.is_empty() => match real_paths(&paths) {
-                                Ok(p) => {
-                                    let cut = wp == 10 && here() != Place::Zip;
-                                    if sh::clip_set(h, &p, cut).is_ok() {
-                                        ui::notify_clip(h, &p, cut);
-                                    }
-                                }
-                                Err(e) => warn(h, &e),
-                            },
-                            12 if !here().is_pc() => {
-                                ops::paste(h, &dir);
-                            }
-                            13 if here() != Place::Zip => {
-                                let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                                if i >= 0 {
-                                    SetFocus(list);
-                                    put(list, LVM_EDITLABELW, i as usize, 0);
-                                }
-                            }
-                            14 if !paths.is_empty() && here() != Place::Zip => {
-                                ops::delete(h, &paths, false);
-                            }
-                            _ => {}
-                        }
-                    }
-                    20 if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::MAPDRIVE) => {
+                    ui::TAB_CLOSE => tab_close_at(h, lp as usize),
+                    ui::PART_MENU => arrow_menu(h, lp as usize),
+                    ui::RAIL_GO if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::MAPDRIVE) => {
                         map_drive_dialog(h)
                     }
-                    20 => {
+                    ui::RAIL_GO => {
                         if let Some(p) = ui::nav_path(lp as usize) {
                             if is_bin(&p) {
                                 activate(h, p, true);
@@ -5747,8 +5477,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             }
                         }
                     } // a folder in the left pane
-                    23 => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
-                    21 => {
+                    ui::PART_GO => {
                         if let Some(p) = ui::crumb_path(lp as usize) {
                             load(h, p);
                         }
@@ -5788,7 +5517,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let list = ST.with_borrow(|st| st.list);
                 if nm.hwndFrom == list
                     && listing::leaving()
-                    && let Some(answer) = refuses(nm, lp)
+                    && let Some(answer) = refuses(nm)
                 {
                     return answer;
                 }
@@ -5905,7 +5634,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             && (*(lp as *const NMITEMACTIVATE)).iItem < 0
                             && (nm.code == NM_CLICK) == single_click() =>
                     {
-                        PostMessageW(h, WM_NAV, 4, 0);
+                        commands::post(h, Command::Up);
                     }
                     NM_RCLICK if nm.hwndFrom == list && !desk() => {
                         if showing_drives() {
@@ -5919,13 +5648,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                     t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"),
                                     false,
                                 );
-                                menu::item(
-                                    menu,
-                                    2,
-                                    "\u{E946}",
-                                    t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"),
-                                    false,
-                                );
+                                commands::item(menu, Command::Properties, true, false);
                                 let cleanup = cleanup_drive(&drive);
                                 if cleanup.is_some() {
                                     menu::item(
@@ -5938,7 +5661,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 }
                                 match menu::track(h, menu) {
                                     1 => load(h, drive),
-                                    2 => properties(&drive),
+                                    id if id == Command::Properties.id() as i32 => properties(&[drive]),
                                     id if id == MENU_CLEAN_DISK as i32 => {
                                         if let Some(letter) = cleanup {
                                             winrust_common::disk_cleanup::open(h, letter);
@@ -6029,126 +5752,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                     LVN_KEYDOWN => {
                         let vk = (*(lp as *const NMLVKEYDOWN)).wVKey as u32;
-                        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-                        let shift = GetKeyState(0x10) < 0; // VK_SHIFT
-                        if desk() && matches!(vk, 0x08 | 0x46 | 0x4D | 0x54 | 0x57 | 0x09 | 0x4C | 0x73) {
-                            return 0;
-                        } // browsing keys make no sense on the desktop
-                        let (list, dir, paths) = selected();
-                        match vk {
-                            0x08 => {
-                                if let Some(p) = up_target(&heading()) {
-                                    load(h, p)
-                                }
-                            }
-                            0x1B if jobs::busy() => {
-                                jobs::cancel();
-                                return 0;
-                            } // Esc stops packing / unpacking
-                            0x1B if listing::leaving() => {
-                                stay(h);
-                                return 0;
-                            } // Esc stays in the folder shown
-                            0x1B if cancel_cut(h) => return 0,
-                            0x2E if !paths.is_empty() && here() != Place::Zip => {
-                                ops::delete(h, &paths, shift);
-                                return 0;
-                            }
-                            // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
-                            0x20 if !desk() => {
-                                if let Some(p) = paths.first().filter(|p| p.is_file()) {
-                                    activate(h, p.clone(), false);
-                                }
-                            }
-                            0x71 if here() != Place::Zip => {
-                                let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                                if i >= 0 {
-                                    put(list, LVM_EDITLABELW, i as usize, 0);
-                                }
-                                return 0; // a reload would close the box
-                            }
-                            0x46 if ctrl => {
-                                search_focus();
-                                return 0;
-                            } // Ctrl+F: address bar in search mode
-                            0x73 | 0x4C if vk == 0x73 || ctrl => {
-                                // F4 / Ctrl+L: address bar
-                                let edit = ST.with_borrow(|st| st.edit);
-                                ShowWindow(edit, SW_SHOW);
-                                SetFocus(edit);
-                                put(edit, EM_SETSEL, 0, -1);
-                                return 0;
-                            }
-                            0x5D if !desk() && !paths.is_empty() => item_menu(h, &dir, &paths, None),
-                            0x43 | 0x58 if ctrl && !paths.is_empty() => {
-                                // from a zip: real files in the temp folder, and only a copy (nothing can be cut out of an archive)
-                                match real_paths(&paths) {
-                                    Ok(p) => {
-                                        let cut = vk == 0x58 && here() != Place::Zip;
-                                        if sh::clip_set(h, &p, cut).is_ok() {
-                                            ui::notify_clip(h, &p, cut);
-                                        }
-                                    }
-                                    Err(e) => warn(h, &e),
-                                }
-                                return 0;
-                            }
-                            0x41 if ctrl => {
-                                // Ctrl+A: select all (state mask LVIS_SELECTED, item -1 = every row)
-                                let mut it: LVITEMW = std::mem::zeroed();
-                                it.stateMask = LVIS_SELECTED;
-                                it.state = LVIS_SELECTED;
-                                put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
-                                return 0;
-                            }
-                            0x56 if ctrl && !here().is_pc() => {
-                                ops::paste(h, &dir);
-                                return 0;
-                            }
-                            0x5A if ctrl && !shift => {
-                                ops::undo_last(h);
-                                return 0;
-                            } // Ctrl+Z: cancel pending cut or undo last file operation
-                            0x59 | 0x5A if ctrl && ((vk == 0x59 && !shift) || (vk == 0x5A && shift)) => {
-                                ops::redo_last(h);
-                                return 0;
-                            } // Ctrl+Y / Ctrl+Shift+Z: redo last undone file operation
-                            // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
-                            // folder with its name box open, as in Explorer
-                            0x42 if ctrl && !shift && !desk() => ui::toggle_rail(h),
-                            0x4E if ctrl && !shift && !desk() && !here().is_pc() => tab_new(),
-                            0x4E if ctrl && !here().is_pc() => {
-                                let made = ops::create(
-                                    h,
-                                    &dir,
-                                    t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"),
-                                    true,
-                                );
-                                rename_new(made);
-                                return 0;
-                            }
-                            0x48 if ctrl => {
-                                SHOW_HIDDEN.fetch_xor(true, Relaxed);
-                                split_pane::refresh();
-                            } // Ctrl+H: hidden files
-                            0x74 => {
-                                if showing_drives() {
-                                    ui::nav_refresh();
-                                }
-                            } // F5: reload below
-                            0x4D if ctrl => {
-                                toggle_view(h);
-                                return 0;
-                            } // Ctrl+M: details <-> thumbnails
-                            0x54 if ctrl => tab_new(),
-                            0x09 if ctrl => {
-                                let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
-                                tab_select(h, next);
-                                return 0;
-                            }
-                            _ => return 0,
+                        let down = |vk: u16| GetKeyState(vk as i32) < 0;
+                        if let Some(c) = commands::key(vk, down(VK_CONTROL), down(VK_SHIFT), desk()) {
+                            commands::run(h, c);
                         }
-                        reload(h);
+                        return 0;
                     }
                     LVN_BEGINLABELEDITW => {
                         let end = ST.with_borrow(|st| {
@@ -6213,30 +5821,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 ui::status_dirty(h);
                 if let Some(e) = err {
                     MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING);
-                }
-                0
-            }
-            WM_NAV => {
-                match wp {
-                    1 => nav(h, true),
-                    2 => nav(h, false),
-                    3 if listing::leaving() => {}
-                    3 if showing_drives() => {
-                        let list = ST.with_borrow(|s| s.list);
-                        if let Some(drive) = drive_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)) {
-                            properties(&drive);
-                        }
-                    }
-                    3 => {
-                        let (_, dir, sel) = selected();
-                        properties(&sel.first().cloned().unwrap_or(dir));
-                    }
-                    5 => pane::toggle(h),
-                    _ => {
-                        if let Some(p) = up_target(&heading()) {
-                            load(h, p)
-                        }
-                    }
                 }
                 0
             }
@@ -6644,51 +6228,11 @@ fn main() {
             if !desk() && split_pane::key(&msg) {
                 continue;
             }
-            if msg.message == WM_KEYDOWN
-                && !browser.is_null()
-                && GetAncestor(msg.hwnd, GA_ROOT) == browser
-                && IsWindowEnabled(browser) != 0
-            {
-                if msg.wParam == VK_F3 as usize && msg.lParam & (1 << 30) == 0 {
-                    split_pane::toggle(browser);
-                    continue;
-                }
-                if msg.wParam == VK_F6 as usize && split_pane::focus() {
-                    continue;
-                }
-            }
-            // Before translating or dispatching to the focused child: the list, address/search
-            // edit and navigation all share this shortcut, but owned dialogs have their own root.
-            if msg.message == WM_KEYDOWN
-                && msg.wParam == b'W' as usize
-                && !browser.is_null()
-                && GetAncestor(msg.hwnd, GA_ROOT) == browser
-                && IsWindowEnabled(browser) != 0
-                && GetKeyState(VK_CONTROL as i32) < 0
-                && [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|vk| GetKeyState(vk as i32) >= 0)
-            {
-                if msg.lParam & (1 << 30) == 0 {
-                    tab_close(browser);
-                } // only the first key-down, never auto-repeat
+            if commands::pressed(browser, &msg) {
                 continue;
             }
             if desk() && desk::context_key(&msg) {
                 continue;
-            }
-            // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
-            if msg.message == WM_SYSKEYDOWN && !desk() {
-                let act = match msg.wParam {
-                    0x25 => 1,
-                    0x27 => 2,
-                    0x0D => 3,
-                    0x26 => 4,
-                    0x50 if msg.lParam & (1 << 30) == 0 => 5,
-                    _ => 0,
-                }; // 0x50: Alt+P, once per press
-                if act != 0 {
-                    PostMessageW(GetAncestor(msg.hwnd, GA_ROOT), WM_NAV, act, 0);
-                    continue;
-                }
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

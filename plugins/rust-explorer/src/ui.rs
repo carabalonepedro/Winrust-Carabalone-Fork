@@ -44,7 +44,13 @@ pub const CAP_H: i32 = 44; // the tabs' strip: it moves the window
 pub const CHROME_H: i32 = 120;
 pub const STATUS_H: i32 = 36;
 pub const PAD: i32 = 32; // between the rail, the content and the window's edge
-pub const WM_UI: u32 = WM_APP + 4; // chrome -> window: wp = action (see Hit), lp = tab index
+/// Chrome and rail -> window: wp = what was clicked (below), lp = its index. The buttons send commands instead.
+pub const WM_UI: u32 = WM_APP + 4;
+pub const TAB_SHOW: usize = 1;
+pub const TAB_CLOSE: usize = 2;
+pub const RAIL_GO: usize = 3; // a row of the rail
+pub const PART_GO: usize = 4; // a part of the path
+pub const PART_MENU: usize = 5; // its arrow: the folders in it
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 
 // what the pointer is over / what a click does
@@ -61,7 +67,6 @@ const MORE: i32 = 8; // the folder menu
 const NEW: i32 = 9; // new folder
 const ARROW: i32 = 500; // + index: the small arrow after a path part, the folders in it
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
-const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
 const CLOSE: i32 = 200; // + index
 const CRUMB: i32 = 400; // + index: a part of the path in the address pill
@@ -1197,6 +1202,25 @@ fn layout(cw: i32, n: usize) -> Layout {
     Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), pill, search, acts, disk: none, home }
 }
 
+/// What a button of the toolbar asks for; None: a tab.
+fn command(k: i32) -> Option<Command> {
+    Some(match k {
+        BACK => Command::Back,
+        FWD => Command::Forward,
+        UP => Command::Up,
+        SORT => Command::SortMenu,
+        SEARCH => Command::Search,
+        VIEW | GRID => Command::ToggleView,
+        PLUS => Command::NewTab,
+        MORE => Command::FolderMenu,
+        NEW => Command::NewFolder,
+        CMD..TAB => {
+            *[Command::Cut, Command::Copy, Command::Paste, Command::Rename, Command::Delete].get((k - CMD) as usize)?
+        }
+        _ => return None,
+    })
+}
+
 fn inside(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -1449,21 +1473,22 @@ unsafe fn paint_chrome(hwnd: HWND) {
             text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
         }
     }
+    let at = crate::commands::Context::now(true);
     for &(k, r) in &l.acts {
+        let enabled = command(k).is_none_or(|c| c.fits(&at));
         let (g, on) = match k {
-            NEW => ("\u{E8F4}", false),
             SORT => ("\u{E8CB}", false),
             VIEW => ("\u{E8FD}", !thumbs),
             GRID => ("\u{F0E2}", thumbs),
             MORE => ("\u{E712}", false),
-            k => (CMD_GLYPHS[(k - CMD) as usize], false),
+            _ => (command(k).map_or("", |c| c.look().0), false),
         };
         if on {
             fill(dc, r, pal().active, rad);
-        } else {
+        } else if enabled {
             glow(dc, k, r, pal().bg, pal().hover, rad, hot == k);
         }
-        text(dc, g, r, pal().text, DT_CENTER);
+        text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
     }
 
     // the path; while it is being edited, an accent outline
@@ -1778,10 +1803,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let k = hit(&l, x, y);
             if k == NONE {
                 if let Some(i) = arrow_at(x, y) {
-                    PostMessageW(GetParent(h), WM_UI, 22, i as isize); // the folders in a path part
+                    PostMessageW(GetParent(h), WM_UI, PART_MENU, i as isize);
                 } else if let Some(i) = crumb_at(x, y) {
                     PRESS.set((CRUMB + i as i32, now()));
-                    PostMessageW(GetParent(h), WM_UI, 21, i as isize); // a path part: go there
+                    PostMessageW(GetParent(h), WM_UI, PART_GO, i as isize);
                 } else if inside(&l.pill, x, y) {
                     // the rest of the pill: type a path
                     let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
@@ -1793,26 +1818,18 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
-            let (act, idx) = match k {
-                VIEW | GRID => {
-                    if ST.with(|c| c.try_borrow().is_ok_and(|s| s.thumbs)) == (k == GRID) {
-                        return 0;
-                    } // the one shown already
-                    (8, 0)
-                }
-                NEW => (24, 0),
-                SORT => (25, 0),
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0),
-                BACK => (4, 0),
-                FWD => (5, 0),
-                UP => (6, 0),
-                SEARCH => (9, 0),
-                MORE => (23, 0),
-                PLUS => (3, 0),
-                k if k >= CLOSE => (2, (k - CLOSE) as isize),
-                k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
-            };
-            PostMessageW(GetParent(h), WM_UI, act, idx);
+            if matches!(k, VIEW | GRID) && ST.with(|c| c.try_borrow().is_ok_and(|s| s.thumbs)) == (k == GRID) {
+                return 0; // the one shown already
+            }
+            if let Some(c) = command(k) {
+                crate::commands::post(GetParent(h), c);
+            } else if k >= CLOSE {
+                PostMessageW(GetParent(h), WM_UI, TAB_CLOSE, (k - CLOSE) as isize);
+            } else {
+                // a middle click on a tab closes it
+                let act = if m == WM_MBUTTONDOWN { TAB_CLOSE } else { TAB_SHOW };
+                PostMessageW(GetParent(h), WM_UI, act, (k - TAB) as isize);
+            }
         }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
             // edit got / lost focus: shown only while typing (the path parts otherwise), outline colour
@@ -2686,12 +2703,12 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 if k == RAIL {
                     toggle_rail(GetParent(h));
                 } else {
-                    PostMessageW(GetParent(h), WM_UI, 26, 0);
+                    crate::commands::post(GetParent(h), Command::Settings);
                 }
             } else if let Some(i) = nav_hit(y) {
                 PRESS.set((5000 + i as i32, now()));
                 InvalidateRect(h, ptr::null(), 0);
-                PostMessageW(GetParent(h), WM_UI, 20, i as isize);
+                PostMessageW(GetParent(h), WM_UI, RAIL_GO, i as isize);
             }
         }
         _ => return DefWindowProcW(h, m, wp, lp),

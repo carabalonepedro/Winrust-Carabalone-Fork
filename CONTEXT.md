@@ -30,3 +30,7 @@ _Evitar_: item (é o do menu e o do trilho)
 **Leitura**:
 Buscar as linhas de um lugar, fora da thread da janela (`listing.rs`). Até ela chegar, a lista anterior continua na tela sem aceitar ações. Só a última pedida vale.
 _Evitar_: carregamento
+
+**Comando**:
+O que se pode pedir a um painel: copiar, criar uma pasta, voltar, atualizar. Botão, tecla e menu só dizem qual é; quando ele vale, o que faz e como se chama na tela ficam em `commands.rs`.
+_Evitar_: ação (é o que o Ctrl+Z desfaz), atalho (é só a tecla)
