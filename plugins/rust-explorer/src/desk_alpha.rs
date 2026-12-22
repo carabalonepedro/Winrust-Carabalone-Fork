@@ -7,7 +7,8 @@
 //! - Per-item cached Gaussian-shadowed labels (SPI_GETICONTITLELOGFONT) keep hover/marquee < 1 ms (144Hz+).
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{
-    ST, WALL, desk,
+    ST,
+    desk::{self, WALL, desktop_scale},
     desk_icons::{self, PX_PARGB, argb, draw_rounded_rect},
     put, ui, w,
 };
@@ -332,7 +333,7 @@ unsafe fn desktop_icon_font() -> (String, i32) {
 
 unsafe fn label_font_px() -> f32 {
     let (_, base_h) = desktop_icon_font();
-    let gentle = 1.0 + (crate::desktop_scale() as f32 - 100.0) * 0.004;
+    let gentle = 1.0 + (desktop_scale() as f32 - 100.0) * 0.004;
     (base_h as f32 * gentle * 0.88).clamp(10.5, 22.0)
 }
 
@@ -610,7 +611,7 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
             })
             .collect()
     });
-    let (scale, font_px) = (crate::desktop_scale() as i32, label_font_px());
+    let (scale, font_px) = (desktop_scale() as i32, label_font_px());
     let icon_px = ui::sc((32 * scale + 50) / 100).max(1);
     let sp = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
     let (cell_w, cell_h) =

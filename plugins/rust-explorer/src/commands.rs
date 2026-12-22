@@ -464,7 +464,7 @@ pub fn act(h: HWND, c: Command, target: &Target) {
         Rail => unsafe { ui::toggle_rail(h) },
         ItemMenu => item_menu(h, dir, paths, None),
         FolderMenu => unsafe { bg_menu(h, None) },
-        SortMenu => unsafe { sort_menu(h) },
+        SortMenu => unsafe { window::sort_menu(h) },
         Settings => winrust_common::settings::open("ms-settings:"),
     }
 }

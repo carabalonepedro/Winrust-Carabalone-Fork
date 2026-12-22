@@ -88,7 +88,7 @@ unsafe fn relayout(h: HWND) {
 
 unsafe fn second_list(h: HWND, dir: PathBuf) {
     home::create(h);
-    let list = new_list(h);
+    let list = list::create(h, LVS_REPORT | LVS_OWNERDATA);
     let (tab, edit) = {
         let _at = panes::enter(FIRST);
         ST.with_borrow(|st| (st.tab, st.edit))
@@ -97,7 +97,7 @@ unsafe fn second_list(h: HWND, dir: PathBuf) {
         (st.list, st.tab, st.edit) = (list, tab, edit);
         st.tabs = vec![dir.clone()];
     });
-    browser_list(list, edit);
+    window::browser_list(list, edit);
     let _ = sh::register_drop(list as _, h as isize);
     load(h, dir);
 }
