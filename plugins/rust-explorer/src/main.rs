@@ -39,8 +39,8 @@ use windows_sys::Win32::{
         Controls::*,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_F3, VK_F6,
-            VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN,
+            VK_MENU, VK_RWIN, VK_SHIFT,
         },
         Shell::*,
         WindowsAndMessaging::*,
@@ -59,6 +59,7 @@ mod listing; // reading a folder off the window's thread, and which read is stil
 mod menu; // the folder's own menu, painted in our colours
 mod ops; // every change to the user's files: paste, drop, delete, rename, create, undo
 mod pane; // the preview pane on the right
+mod panes; // which of the two lists the code means, and what is kept once for each
 mod pins;
 mod place; // what a pane can show: a folder, This PC, an archive, a phone, ...
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
@@ -67,7 +68,7 @@ mod recents; // the folders opened last
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod row; // one row of a list: what it is, the name it shows, what may be done to it
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
-mod split_pane;
+mod strip; // the second list coming and going, and the strip above each while both show
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod undo; // in-process undo/redo stack for file operations (Ctrl+Z / Ctrl+Y)
 mod zipx; // our own ZIP engine (deflate, inflate, container)
@@ -247,8 +248,8 @@ fn desk_bottom() -> i32 {
 }
 const THUMB: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
-static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale thumbnails are dropped
-static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+static GEN: panes::Newest = panes::Newest::new(); // renewed on every new listing; stale thumbnails are dropped
+static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(usize, usize, PathBuf)>> = std::sync::OnceLock::new();
 const WM_ICON: u32 = WM_APP + 12; // icon worker -> UI: wp = Box<(generation, path, icon index)>
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -339,8 +340,21 @@ impl State {
         self.place.is_pc() && !ui::searching()
     }
 }
-thread_local! {
-    static ST: RefCell<State> = const { RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), place: Place::Folder, rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } }) };
+panes::per_pane! {
+    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), place: Place::Folder, rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
+    /// The folder's time when it was last read.
+    static SEEN_CHANGE: std::cell::Cell<Option<std::time::SystemTime>> = std::cell::Cell::new(None);
+}
+/// The lists of the open panes.
+fn lists() -> Vec<HWND> {
+    [panes::FIRST, panes::SECOND]
+        .into_iter()
+        .map(|pane| {
+            let _at = panes::enter(pane);
+            ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |st| st.list))
+        })
+        .filter(|l| !l.is_null())
+        .collect()
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -438,10 +452,11 @@ fn mixed_marker() -> PathBuf {
 fn group_marker() -> PathBuf {
     PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\group-by-date")
 }
-static THUMBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // thumbnail view: no headings
+/// Each pane in thumbnail view: no headings. The threads that read its folder ask too.
+static THUMBS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 // tests list folders as they are: the "Group by date" of whoever runs them would add headings and reorder the rows
 fn group_on() -> bool {
-    !cfg!(test) && !desk() && !THUMBS.load(Relaxed) && group_marker().exists()
+    !cfg!(test) && !desk() && !THUMBS[panes::now()].load(Relaxed) && group_marker().exists()
 }
 
 /// Takes "now" and the time zone offset once, so bucket() is plain arithmetic while a folder is sorted and painted.
@@ -974,7 +989,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
             }
         }
         Ok(sh::MenuChoice::Dismissed) | Err(_) => {} // nothing ran: the selection stays
-        Ok(sh::MenuChoice::Shell) => reload(h),
+        Ok(sh::MenuChoice::Shell) => ops::refresh(h),
     }
 }
 
@@ -1253,7 +1268,7 @@ unsafe fn sort_menu(h: HWND) {
         14 => flip_marker(&mixed_marker()),
         _ => return,
     }
-    reload(h);
+    ops::refresh(h); // both panes have the same order
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -1327,7 +1342,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     if here().is_pc() {
         let menu = CreatePopupMenu();
         add(menu, Command::Refresh, false);
-        add(menu, Command::DualPane, split_pane::is_open());
+        add(menu, Command::DualPane, panes::is_open());
         if let Some(c) = Command::from_id(menu::track_at(h, menu, at) as usize) {
             commands::act(h, c, &target);
         }
@@ -1382,7 +1397,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     }
     menu::sep(m);
     if !desk() {
-        add(m, Command::DualPane, split_pane::is_open());
+        add(m, Command::DualPane, panes::is_open());
         let sort = CreatePopupMenu();
         sort_items(sort);
         menu::submenu(
@@ -1582,7 +1597,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         _ => {}
     }
     if id != 0 {
-        reload(h);
+        ops::refresh(h); // the order, the headings and the icons are the same in both panes
     }
 }
 
@@ -1800,7 +1815,7 @@ fn own_icon(p: &Path, dir: bool) -> bool {
         .is_some_and(|e| ["exe", "lnk", "ico", "url", "scr"].iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
-static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, PathBuf)>> = std::sync::OnceLock::new();
+static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(usize, PathBuf)>> = std::sync::OnceLock::new();
 
 thread_local! {
     static OWN_ICONS: RefCell<std::collections::HashMap<PathBuf, (i32, u64)>> = RefCell::default();
@@ -1809,8 +1824,8 @@ thread_local! {
 
 /// Reads the icons files carry themselves away from the window: a shortcut takes some 10-100 ms (its target is looked up,
 /// the antivirus looks too), and a folder of them froze the list while it was drawn.
-fn start_icons(main: isize) -> std::sync::mpsc::Sender<(u32, PathBuf)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(u32, PathBuf)>();
+fn start_icons(main: isize) -> std::sync::mpsc::Sender<(usize, PathBuf)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, PathBuf)>();
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
     for _ in 0..3 {
         let rx = rx.clone();
@@ -1820,7 +1835,7 @@ fn start_icons(main: isize) -> std::sync::mpsc::Sender<(u32, PathBuf)> {
                 // Release the receiver before asking Shell to resolve a potentially slow shortcut.
                 let job = rx.lock().unwrap().recv();
                 let Ok((era, path)) = job else { break };
-                if era != GEN.load(Relaxed) {
+                if GEN.pane(era).is_none() {
                     continue;
                 }
                 let icon = icon_of(&path, false);
@@ -1847,7 +1862,7 @@ fn icon_now(p: &PathBuf, dir: bool) -> i32 {
             return icon;
         }
         if let Some(tx) = ICON_TX.get() {
-            let _ = tx.send((GEN.load(Relaxed), p.clone()));
+            let _ = tx.send((GEN.get(), p.clone()));
         } else {
             return icon_of(p, dir);
         }
@@ -2289,8 +2304,6 @@ fn changed_at(dir: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
 
-thread_local!(static SEEN_CHANGE: std::cell::Cell<Option<std::time::SystemTime>> = const { std::cell::Cell::new(None) });
-
 /// A local folder's write time moves when something in it appears, vanishes or is renamed; polled, so no handle is held
 /// that would block renaming a parent or ejecting a drive.
 // shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
@@ -2342,9 +2355,8 @@ fn go(h: HWND, dir: PathBuf, trail: bool, login: bool) {
 
 /// WM_LISTED: a folder was read.
 fn listed(h: HWND, id: usize, got: std::io::Result<Listing>) {
-    if !listing::wanted(id) {
-        return;
-    }
+    let Some(pane) = listing::wanted(id) else { return };
+    let _at = panes::enter(pane);
     if !listing::leaving() && hands_on() {
         return listing::hold(h, id, got);
     }
@@ -2378,8 +2390,30 @@ fn refused(h: HWND, dir: &Path, e: &std::io::Error) {
 /// Gives up going elsewhere: the tab, the trail and the address are again those of the folder shown.
 fn stay(h: HWND) {
     give_up(h);
-    let edit = ST.with_borrow(|st| st.edit);
-    unsafe { SetWindowTextW(edit, w(&address_text(&cur_dir())).as_ptr()) };
+    show_address();
+}
+
+/// The address box says where the focused pane is.
+fn show_address() {
+    if panes::focused() {
+        let edit = ST.with_borrow(|st| st.edit);
+        unsafe { SetWindowTextW(edit, w(&address_text(&cur_dir())).as_ptr()) };
+    }
+}
+
+/// The keyboard went to the other pane: the title, the tabs, the address and the status line speak of this one now.
+fn fronted(h: HWND) {
+    let (dir, tab) = ST.with_borrow(|st| (st.dir.clone(), st.tab));
+    unsafe { SetWindowTextW(h, w(&label(&dir)).as_ptr()) };
+    show_address();
+    ui::other_tabs();
+    ui::place_edit(tab);
+    tab_text(tab, 0, "", false);
+    if !dir.as_os_str().is_empty() {
+        shellwin::fronted(&dir); // else `show` says it once the first folder is read
+    }
+    ui::nav_dirty();
+    unsafe { ui::status_dirty(h) };
 }
 
 /// `stay` that leaves the address box alone.
@@ -2415,14 +2449,14 @@ fn refuses(nm: &NMHDR) -> Option<LRESULT> {
 fn show(h: HWND, dir: PathBuf, l: Listing, trail: bool) {
     let Listing { place, rows, changed, .. } = l.in_order();
     SEEN_CHANGE.set(changed);
-    if !desk() {
+    if !desk() && panes::focused() {
         unsafe { SetWindowTextW(h, w(&label(&dir)).as_ptr()) };
     }
     let first = cur_dir().as_os_str().is_empty(); // the window has just opened
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281) and the selection
     let kept = (same && !desk()).then(marked);
     let way = ST.with_borrow(|st| if st.dir != dir && st.dir.starts_with(&dir) { -1 } else { 1 });
-    let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
+    let (list, tab, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) {
             *t = dir.clone();
         }
@@ -2432,17 +2466,23 @@ fn show(h: HWND, dir: PathBuf, l: Listing, trail: bool) {
         if !trail {
             st.hist.visit(dir.clone());
         }
-        (st.list, st.tab, st.edit, st.active, st.rows.len())
+        (st.list, st.tab, st.active, st.rows.len())
     });
-    unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
-    shellwin::navigated(&dir);
-    if first && !desk() {
+    show_address();
+    if panes::focused() {
+        shellwin::navigated(&dir); // to other programs the window is where its focused pane is
+    } else {
+        shellwin::locate(&dir);
+    }
+    if first && !desk() && panes::now() == panes::FIRST {
         shellwin::register(h as isize);
     }
     ui::set_search(None); // a folder again: the pill shows its path
     if !desk() {
         list_view(list, place.is_pc());
-        ui::place_edit(tab);
+        if panes::focused() {
+            ui::place_edit(tab);
+        }
     }
     tab_text(tab, active, &label(&dir), false);
     if !desk() {
@@ -2459,9 +2499,7 @@ fn show(h: HWND, dir: PathBuf, l: Listing, trail: bool) {
     };
     let before = width();
     if let Some(kept) = kept {
-        let mut none: LVITEMW = unsafe { std::mem::zeroed() };
-        none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-        put(list, LVM_SETITEMSTATE, usize::MAX, &none as *const _ as isize); // rows moved: selection would hit others
+        unmark(list);
         put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL
         mark(list, kept);
     } else {
@@ -2477,11 +2515,7 @@ fn show(h: HWND, dir: PathBuf, l: Listing, trail: bool) {
         unsafe { ui::fit_columns(list) };
     }
     if !place.is_pc() {
-        folder_sizes(
-            h,
-            dir,
-            ST.with_borrow(|st| st.rows.iter().filter(|r| r.is_dir()).map(|r| r.name.clone()).collect()),
-        );
+        folder_sizes(h);
     }
     if !desk() {
         if !same {
@@ -2490,6 +2524,7 @@ fn show(h: HWND, dir: PathBuf, l: Listing, trail: bool) {
         git::ask(h, &cur_dir());
     }
     ui::nav_dirty(); // the pane highlights where we are
+    unsafe { strip::dirty() };
 }
 
 /// (paths of the selected rows, path of the focused one)
@@ -2503,6 +2538,13 @@ fn marked() -> Marks {
         row.map(|r| r.path(&st.dir))
     });
     (paths.into_iter().collect(), focus)
+}
+
+/// The list keeps the selection by position: when the rows move it would be of other files.
+fn unmark(list: HWND) {
+    let mut none: LVITEMW = unsafe { std::mem::zeroed() };
+    none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    put(list, LVM_SETITEMSTATE, usize::MAX, &none as *const _ as isize);
 }
 
 fn mark(list: HWND, (paths, focus): Marks) {
@@ -2667,7 +2709,7 @@ fn reset_thumbs() {
         ASKED.set(now);
         TYPE_ICONS.with_borrow_mut(|m| m.clear());
     }
-    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GEN.renew();
     // a row drawn before this line asked in the old era: it has to ask again
     let himl = ST.with_borrow_mut(|st| {
         st.rows.iter_mut().for_each(|r| r.icon = -1);
@@ -2693,20 +2735,24 @@ fn tree_size(p: &std::path::Path, stale: &dyn Fn() -> bool) -> u64 {
     n
 }
 
-/// Fills the Size column of the folders in `dir` in the background, one folder at a time; a new listing stops it.
+/// Fills the Size column of the folders that have none yet in the background, one folder at a time; a new listing stops it.
 /// shortcut: walks with read_dir (no MFT, no cache); a drive root or spinning HDD is skipped so navigating folders
 /// does not saturate mechanical disks with recursive seeks.
-fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
+fn folder_sizes(h: HWND) {
+    let (dir, names) = ST.with_borrow(|st| {
+        let new = st.rows.iter().filter(|r| r.is_dir() && r.size == 0);
+        (st.dir.clone(), new.map(|r| r.name.clone()).collect::<Vec<_>>())
+    });
     if desk() || dir.parent().is_none() || names.is_empty() || jobs::seek_penalty(&dir) {
         return;
     }
-    static DIRSIZE_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf, Vec<String>)>> =
+    static DIRSIZE_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(usize, usize, PathBuf, Vec<String>)>> =
         std::sync::OnceLock::new();
     let tx = DIRSIZE_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf, Vec<String>)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, PathBuf, Vec<String>)>();
         std::thread::spawn(move || {
             for (era, hw, dir, names) in rx {
-                let stale = || GEN.load(Relaxed) != era;
+                let stale = || GEN.pane(era).is_none();
                 if stale() {
                     continue;
                 }
@@ -2726,7 +2772,7 @@ fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
         });
         tx
     });
-    let _ = tx.send((GEN.load(Relaxed), h as usize, dir, names));
+    let _ = tx.send((GEN.get(), h as usize, dir, names));
 }
 
 /// Reads the folder shown again; on the way to another one, that one: it may have changed after its files were read.
@@ -2734,6 +2780,38 @@ fn reload(h: HWND) {
     if !listing::again() {
         load(h, cur_dir());
     }
+}
+
+/// Puts the rows on the screen in the order just picked, which both panes share.
+fn sort_again(h: HWND) {
+    if showing_drives() {
+        return;
+    }
+    let kept = marked();
+    let (list, n) = ST.with_borrow_mut(|st| {
+        st.rows.retain(|r| !r.is_heading());
+        sort_rows(&mut st.rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+        add_headers(&mut st.rows);
+        st.rows.iter_mut().for_each(|r| r.thumb = -2); // rows moved: thumbnails are asked for again
+        (st.list, st.rows.len())
+    });
+    unmark(list);
+    mark(list, kept);
+    reset_thumbs();
+    put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
+    if !ui::searching() {
+        folder_sizes(h); // the new era stopped the count
+    }
+    unsafe { InvalidateRect(put(list, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 0) }; // its arrow
+}
+
+/// Whether `selected` has files, without putting their paths together.
+fn any_selected() -> bool {
+    ST.with_borrow(|st| {
+        let next = |i: usize| usize::try_from(put(st.list, LVM_GETNEXTITEM, i, LVNI_SELECTED as isize)).ok();
+        let mut picked = std::iter::successors(next(usize::MAX), |&i| next(i)).map_while(|i| st.rows.get(i));
+        picked.any(|r| r.is_file_item())
+    })
 }
 
 /// (list, current dir, full paths of the selected rows)
@@ -2794,7 +2872,9 @@ fn tab_select(h: HWND, i: usize) {
 
 fn tab_close(h: HWND) {
     let (count, active) = ST.with_borrow(|st| (st.tabs.len(), st.active));
-    if count == 1 {
+    if count == 1 && panes::now() == panes::SECOND {
+        unsafe { strip::toggle(h) }; // its last tab closes the second pane, not the window
+    } else if count == 1 {
         unsafe { SendMessageW(h, WM_CLOSE, 0, 0) };
     } else {
         tab_close_at(h, active);
@@ -2830,7 +2910,7 @@ fn toggle_view(h: HWND) {
         st.thumbs = !st.thumbs;
         (st.list, st.thumbs)
     });
-    THUMBS.store(on, Relaxed);
+    THUMBS[panes::now()].store(on, Relaxed);
     ui::row_height(list, !on);
     put(list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
     reload(h);
@@ -3218,8 +3298,8 @@ mod sh {
     }
 
     /// Background thumbnail loader: GetImage for each (era, row, path) asked for, result posted to the main window.
-    pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(u32, usize, PathBuf)> {
-        let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf)>();
+    pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(usize, usize, PathBuf)> {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, PathBuf)>();
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
         for _ in 0..2 {
             let rx = rx.clone();
@@ -3231,7 +3311,7 @@ mod sh {
                         Err(_) => break,
                     };
                     let Ok((era, row, path)) = request else { break };
-                    if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    if super::GEN.pane(era).is_none() {
                         continue;
                     }
                     let Ok(f) =
@@ -3247,7 +3327,7 @@ mod sh {
                     if padded.is_null() {
                         continue;
                     }
-                    if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    if super::GEN.pane(era).is_none() {
                         windows_sys::Win32::Graphics::Gdi::DeleteObject(padded as _);
                         continue;
                     }
@@ -4253,6 +4333,7 @@ mod sh {
                 super::ui::nav_hot(hit.as_ref().map_or(-1, |h| h.0 as i32));
                 return hit.map(|h| h.1).filter(|p| !super::is_pc(p));
             }
+            let _at = super::panes::enter_of(self.own as _);
             let list = super::ST.with_borrow(|st| st.list);
             unsafe { ScreenToClient(list, &mut p) };
             let mut ht: super::LVHITTESTINFO = unsafe { std::mem::zeroed() };
@@ -4276,6 +4357,7 @@ mod sh {
             if old == i {
                 return;
             }
+            let _at = super::panes::enter_of(self.own as _);
             let list = super::ST.with_borrow(|st| st.list);
             for (row, state) in [(old, 0), (i, super::LVIS_DROPHILITED)] {
                 if row < 0 {
@@ -4403,6 +4485,7 @@ mod sh {
     impl TabDrop {
         /// The tab under the drag and its folder, when something can be dropped there (not into an open archive).
         fn target(&self, pt: &POINTL) -> Option<(usize, PathBuf)> {
+            let _top = super::panes::leave(); // the tabs are the focused pane's, wherever the drag started
             let mut p = windows_sys::Win32::Foundation::POINT { x: pt.x, y: pt.y };
             let i = unsafe {
                 windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.chrome as _, &mut p);
@@ -4417,6 +4500,7 @@ mod sh {
                 OVER.set(None);
                 return DROPEFFECT_NONE;
             };
+            let _top = super::panes::leave();
             let active = super::ST.with(|c| c.try_borrow().map_or(i, |s| s.active));
             match OVER.get() {
                 Some((j, since)) if j == i => {
@@ -4426,7 +4510,7 @@ mod sh {
                             let _ = PostMessageW(
                                 Some(HWND(self.main as *mut c_void)),
                                 super::ui::WM_UI,
-                                WPARAM(1),
+                                WPARAM(super::ui::TAB_SHOW),
                                 LPARAM(i as isize),
                             );
                         }
@@ -5056,7 +5140,85 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+/// The list of the pane the code is in; on the desktop the one with the icons.
+unsafe fn new_list(h: HWND) -> HWND {
+    unsafe {
+        let inst = GetModuleHandleW(ptr::null());
+        let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
+        let list = CreateWindowExW(
+            0,
+            w("SysListView32").as_ptr(),
+            ptr::null(),
+            WS_CHILD
+                | WS_CLIPSIBLINGS
+                | WS_VISIBLE
+                | view
+                | if desk() { 0 } else { LVS_OWNERDATA }
+                | LVS_EDITLABELS
+                | LVS_SHOWSELALWAYS
+                | LVS_SHAREIMAGELISTS,
+            0,
+            0,
+            0,
+            0,
+            h,
+            0 as _,
+            inst,
+            ptr::null(),
+        );
+        put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
+        ensure_small_icon_list(list);
+        panes::adopt(list);
+        list
+    }
+}
+
+/// What a list needs in a folder window: thumbnails, the columns, our look and the preview under the pointer.
+unsafe fn browser_list(list: HWND, edit: HWND) {
+    unsafe {
+        let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
+        put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
+        put(list, LVM_SETICONSPACING, 0, ((grid_row_height(list) as isize) << 16) | (THUMB as isize + 24));
+        ST.with_borrow_mut(|st| st.himl = himl as isize);
+        // the same columns, in the same order, as Explorer's details view
+        col(
+            list,
+            0,
+            t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"),
+            ui::sc(360),
+            false,
+        );
+        col(
+            list,
+            1,
+            t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Modificado", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"),
+            ui::sc(160),
+            false,
+        );
+        col(
+            list,
+            2,
+            t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"),
+            ui::sc(140),
+            false,
+        );
+        col(
+            list,
+            3,
+            t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"),
+            ui::sc(128),
+            true,
+        );
+        ui::style_browser_list(list, edit);
+        if single_click() {
+            put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize);
+        }
+        preview::attach(list);
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _top = panes::leave();
     unsafe {
         if !desk() && m != WM_NULL && m == pins::changed_msg() {
             if wp != h as usize {
@@ -5151,7 +5313,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
-                let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
                 if !desk() {
                     // Warm up heavy first-use caches/DLLs (icons.bin, WSL check, shell icon list, OLE/COM) off the UI thread
                     // so the first folder navigation and first right-click feel as fast as subsequent ones.
@@ -5164,29 +5325,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         windows::Win32::System::Ole::OleUninitialize();
                     });
                 }
-                let list = CreateWindowExW(
-                    0,
-                    w("SysListView32").as_ptr(),
-                    ptr::null(),
-                    WS_CHILD
-                        | WS_CLIPSIBLINGS
-                        | WS_VISIBLE
-                        | view
-                        | if desk() { 0 } else { LVS_OWNERDATA }
-                        | LVS_EDITLABELS
-                        | LVS_SHOWSELALWAYS
-                        | LVS_SHAREIMAGELISTS,
-                    0,
-                    0,
-                    0,
-                    0,
-                    h,
-                    0 as _,
-                    inst,
-                    ptr::null(),
-                );
-                put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-                ensure_small_icon_list(list);
+                let list = new_list(h);
                 let _ = ICON_TX.set(start_icons(h as isize));
                 if desk() {
                     SetWindowTheme(list, w("Explorer").as_ptr(), ptr::null()); // modern translucent selection instead of classic solid blue
@@ -5219,50 +5358,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
                 } else {
                     SetTimer(h, 11, 1500, None); // refresh_if_changed
-                    let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
-                    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-                    put(list, LVM_SETICONSPACING, 0, ((grid_row_height(list) as isize) << 16) | (THUMB as isize + 24));
                     let _ = TX.set(sh::start_thumbs(h as isize));
-                    ST.with_borrow_mut(|st| st.himl = himl as isize);
-                    // the same columns, in the same order, as Explorer's details view
-                    col(
-                        list,
-                        0,
-                        t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"),
-                        ui::sc(360),
-                        false,
-                    );
-                    col(
-                        list,
-                        1,
-                        t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Modificado", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"),
-                        ui::sc(160),
-                        false,
-                    );
-                    col(
-                        list,
-                        2,
-                        t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"),
-                        ui::sc(140),
-                        false,
-                    );
-                    col(
-                        list,
-                        3,
-                        t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"),
-                        ui::sc(128),
-                        true,
-                    );
-                    ui::style_browser_list(list, edit);
-                    if single_click() {
-                        put(
-                            list,
-                            LVM_SETEXTENDEDLISTVIEWSTYLE,
-                            LVS_EX_ONECLICKACTIVATE as usize,
-                            LVS_EX_ONECLICKACTIVATE as isize,
-                        );
-                    }
-                    preview::attach(list);
+                    browser_list(list, edit);
                     pane::init(h);
                 }
                 ST.with_borrow_mut(|st| {
@@ -5327,15 +5424,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if dpi == 0 || dpi == old {
                     return 0;
                 }
-                let list = ST.with_borrow(|st| st.list);
                 ui::set_dpi(dpi as u32);
                 if desk() {
+                    let list = ST.with_borrow(|st| st.list);
                     // The desktop spans the virtual screen, independently of the suggested window rectangle.
                     apply_icon_size(list);
                     place_desk_list(list);
                     InvalidateRect(list, ptr::null(), 1);
                 } else {
-                    let widths = [0, 1, 2, 3].map(|i| put(list, LVM_GETCOLUMNWIDTH, i, 0));
+                    let widths: Vec<_> = lists()
+                        .into_iter()
+                        .map(|list| (list, [0, 1, 2, 3].map(|i| put(list, LVM_GETCOLUMNWIDTH, i, 0))))
+                        .collect();
                     ui::restyle(h);
                     let r = &*(lp as *const RECT);
                     SetWindowPos(
@@ -5351,8 +5451,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     GetClientRect(h, &mut client);
                     ui::layout_children(client.right, client.bottom);
                     // Layout normally fills the Name column; across a DPI change, scale the user's actual widths instead.
-                    for (i, width) in widths.into_iter().enumerate() {
-                        put(list, LVM_SETCOLUMNWIDTH, i, (width * dpi + old / 2) / old);
+                    for (list, widths) in widths {
+                        for (i, width) in widths.into_iter().enumerate() {
+                            put(list, LVM_SETCOLUMNWIDTH, i, (width * dpi + old / 2) / old);
+                        }
                     }
                 }
                 0
@@ -5379,9 +5481,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             // the list reports its button downs here: middle click on a folder row opens it in a new tab
             WM_PARENTNOTIFY if !desk() && (wp & 0xFFFF) as u32 == WM_MBUTTONDOWN => {
-                let list = ST.with_borrow(|st| st.list);
                 let mut pt: POINT = std::mem::zeroed();
                 GetCursorPos(&mut pt);
+                let _at = panes::enter_of(WindowFromPoint(pt));
+                let list = ST.with_borrow(|st| st.list);
                 if WindowFromPoint(pt) == list {
                     ScreenToClient(list, &mut pt);
                     let mut ht: LVHITTESTINFO = std::mem::zeroed();
@@ -5457,6 +5560,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             ui::WM_UI => {
                 match wp {
+                    ui::PANE_FRONT => fronted(h),
                     ui::TAB_SHOW => {
                         let n = ST.with_borrow(|st| st.tabs.len());
                         if (lp as usize) < n {
@@ -5514,6 +5618,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_DRAWITEM | WM_MEASUREITEM => sh::menu_msg(m, wp, lp).unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_NOTIFY => {
                 let nm = &*(lp as *const NMHDR);
+                let _at = panes::enter_of(nm.hwndFrom);
                 let list = ST.with_borrow(|st| st.list);
                 if nm.hwndFrom == list
                     && listing::leaving()
@@ -5579,8 +5684,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                         r.thumb = ImageList_Add(*himl as _, b, ptr::null_mut());
                                         windows_sys::Win32::Graphics::Gdi::DeleteObject(b);
                                     } else if let Some(tx) = TX.get() {
-                                        let _ =
-                                            tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, r.path(dir)));
+                                        let _ = tx.send((GEN.get(), i, r.path(dir)));
                                     }
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
@@ -5692,15 +5796,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let asc = if SORT_COL.load(Relaxed) == c { !SORT_ASC.load(Relaxed) } else { true };
                         SORT_COL.store(c, Relaxed);
                         SORT_ASC.store(asc, Relaxed);
-                        let n = ST.with_borrow_mut(|st| {
-                            st.rows.retain(|r| !r.is_heading());
-                            sort_rows(&mut st.rows, c, asc);
-                            add_headers(&mut st.rows);
-                            st.rows.iter_mut().for_each(|r| r.thumb = -2); // rows moved: thumbnails are asked for again
-                            st.rows.len()
-                        });
-                        reset_thumbs();
-                        put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
+                        for _at in panes::each() {
+                            sort_again(h);
+                        }
                     }
                     LVN_BEGINDRAG => {
                         let (_, _, paths) = selected();
@@ -5746,7 +5844,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             let handled = desk() && desk::drag_end(h, list);
                             drag_log(&format!("moved on the desktop: {handled}"));
                             if !handled {
-                                reload(h);
+                                ops::refresh(h);
                             }
                         }
                     }
@@ -5825,7 +5923,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             git::WM_GIT => {
-                if git::answered(h, wp) {
+                if let Some(pane) = git::answered(h, wp) {
+                    let _at = panes::enter(pane);
                     InvalidateRect(ST.with_borrow(|st| st.list), ptr::null(), 0);
                 }
                 0
@@ -5836,8 +5935,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_DIRSIZE => {
-                let (era, name, n) = *Box::from_raw(wp as *mut (u32, String, u64));
-                if era == GEN.load(Relaxed) {
+                let (era, name, n) = *Box::from_raw(wp as *mut (usize, String, u64));
+                if let Some(pane) = GEN.pane(era) {
+                    let _at = panes::enter(pane);
                     let (list, row) = ST.with_borrow_mut(|st| {
                         (
                             st.list,
@@ -5854,9 +5954,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_THUMB => {
-                let (era, row, bmp) = *Box::from_raw(wp as *mut (u32, usize, isize));
-                let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
-                if era == GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                let (era, row, bmp) = *Box::from_raw(wp as *mut (usize, usize, isize));
+                if let Some(pane) = GEN.pane(era) {
+                    let _at = panes::enter(pane);
+                    let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
                     let idx = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
                     let ok = idx >= 0 && ST.with_borrow_mut(|st| st.rows.get_mut(row).map(|r| r.thumb = idx).is_some());
                     if ok {
@@ -5867,8 +5968,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_ICON => {
-                let (era, path, icon) = *Box::from_raw(wp as *mut (u32, PathBuf, i32));
-                if era != GEN.load(Relaxed) {
+                let (era, path, icon) = *Box::from_raw(wp as *mut (usize, PathBuf, i32));
+                if GEN.pane(era).is_none() {
                     return 0;
                 }
                 // A refresh that confirms the displayed index needs no row scan or repaint.
@@ -5881,24 +5982,27 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if unchanged {
                     return 0;
                 }
-                let (list, hit) = ST.with_borrow_mut(|st| {
-                    let dir = &st.dir;
-                    let hit = st
-                        .rows
-                        .iter_mut()
-                        .enumerate()
-                        .find(|(_, r)| r.icon >= 0 && !r.is_heading() && r.icon != icon && r.path(dir) == path)
-                        .map(|(i, r)| {
-                            r.icon = icon;
-                            i
-                        });
-                    (st.list, hit)
-                });
-                if let Some(i) = hit {
-                    if desk() {
-                        desk_alpha::invalidate_wallpaper(list);
-                    } else {
-                        put(list, LVM_REDRAWITEMS, i, i as isize);
+                // both panes may show the file, and only the first answer about it gets this far
+                for _at in panes::each() {
+                    let (list, hit) = ST.with_borrow_mut(|st| {
+                        let dir = &st.dir;
+                        let hit = st
+                            .rows
+                            .iter_mut()
+                            .enumerate()
+                            .find(|(_, r)| r.icon >= 0 && !r.is_heading() && r.icon != icon && r.path(dir) == path)
+                            .map(|(i, r)| {
+                                r.icon = icon;
+                                i
+                            });
+                        (st.list, hit)
+                    });
+                    if let Some(i) = hit {
+                        if desk() {
+                            desk_alpha::invalidate_wallpaper(list);
+                        } else {
+                            put(list, LVM_REDRAWITEMS, i, i as isize);
+                        }
                     }
                 }
                 0
@@ -5945,12 +6049,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 listed(h, wp, *Box::from_raw(lp as *mut std::io::Result<Listing>));
                 0
             }
-            WM_TIMER if wp == listing::SLOW => {
+            WM_TIMER if let Some(pane) = listing::timer(listing::SLOW, wp) => {
+                let _at = panes::enter(pane);
                 listing::slow(h);
                 0
             }
-            WM_TIMER if wp == listing::HELD => {
-                KillTimer(h, listing::HELD);
+            WM_TIMER if let Some(pane) = listing::timer(listing::HELD, wp) => {
+                let _at = panes::enter(pane);
+                KillTimer(h, wp);
                 if let Some((id, got)) = listing::held() {
                     listed(h, id, got);
                 }
@@ -5960,8 +6066,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 KillTimer(h, 9);
                 jobs::clear_seek_cache();
                 ui::nav_refresh();
-                if showing_drives() {
-                    reload(h);
+                for _at in panes::each() {
+                    if showing_drives() {
+                        reload(h);
+                    }
                 }
                 0
             }
@@ -5977,11 +6085,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 ui::selection_status_tick(h);
                 0
             }
-            WM_TIMER if !desk() && wp == 11 && listing::leaving() => 0,
             WM_TIMER if !desk() && wp == 11 => {
-                refresh_if_changed(h);
-                git::tick(h);
-                if recents::tick(&cur_dir()) {
+                for _at in panes::each() {
+                    if !listing::leaving() {
+                        refresh_if_changed(h);
+                        git::tick(h);
+                    }
+                }
+                if !listing::leaving() && recents::tick(&cur_dir()) {
                     ui::nav_refresh_recents();
                 }
                 0
@@ -6225,9 +6336,6 @@ fn main() {
         };
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
-            if !desk() && split_pane::key(&msg) {
-                continue;
-            }
             if commands::pressed(browser, &msg) {
                 continue;
             }

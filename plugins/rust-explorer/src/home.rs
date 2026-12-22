@@ -1,6 +1,7 @@
 //! The window's first page: the pinned folders as four plates and the files opened last, as Windows remembers them.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::{
+    panes::per_pane,
     ui::{faded, fill, font, pal, sc, text, ui_face},
     *,
 };
@@ -28,14 +29,14 @@ struct Recent {
     path: PathBuf,
 }
 
-thread_local! {
-    static WND: Cell<isize> = const { Cell::new(0) };
-    static CARDS: RefCell<Vec<Card>> = const { RefCell::new(Vec::new()) };
-    static LAST: RefCell<Vec<Recent>> = const { RefCell::new(Vec::new()) };
-    static HOT: Cell<i32> = const { Cell::new(-1) };
-    static FADE: RefCell<Vec<(i32, f32, u64)>> = const { RefCell::new(Vec::new()) };
-    static SCROLL: Cell<i32> = const { Cell::new(0) };
-    static SHOWN: Cell<u64> = const { Cell::new(0) };
+per_pane! {
+    static WND: Cell<isize> = Cell::new(0);
+    static CARDS: RefCell<Vec<Card>> = RefCell::new(Vec::new());
+    static LAST: RefCell<Vec<Recent>> = RefCell::new(Vec::new());
+    static HOT: Cell<i32> = Cell::new(-1);
+    static FADE: RefCell<Vec<(i32, f32, u64)>> = RefCell::new(Vec::new());
+    static SCROLL: Cell<i32> = Cell::new(0);
+    static SHOWN: Cell<u64> = Cell::new(0);
 }
 
 pub fn window() -> HWND {
@@ -57,6 +58,7 @@ pub unsafe fn create(h: HWND) {
         GetModuleHandleW(ptr::null()),
         ptr::null(),
     ) as isize);
+    panes::adopt(window());
 }
 
 pub fn show(on: bool) {
@@ -73,6 +75,9 @@ pub fn show(on: bool) {
         if on {
             refresh();
             SHOWN.set(motion::now());
+            if panes::now() == panes::SECOND && !panes::both_shown() {
+                return; // no room for this pane now: the layout brings the page when there is
+            }
             SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             InvalidateRect(h, ptr::null(), 0);
         } else if IsWindowVisible(h) != 0 {
@@ -445,6 +450,7 @@ unsafe fn paint(h: HWND) {
 }
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _at = panes::enter_of(h);
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let now_hot = || hit(&places(client(h).right), x, y);
     match m {
@@ -477,6 +483,8 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             SCROLL.set((SCROLL.get() + by).clamp(0, most));
             InvalidateRect(h, ptr::null(), 0);
         }
+        // the list under the page takes the keyboard, and with it the pane becomes the focused one
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => _ = SetFocus(ST.with_borrow(|st| st.list)),
         WM_LBUTTONUP => {
             let k = now_hot();
             let root = GetParent(h);

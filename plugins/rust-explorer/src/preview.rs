@@ -204,6 +204,7 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    let _at = super::panes::enter_of(h);
     match m {
         WM_MOUSEMOVE => {
             if ROW.get() >= 0 && row_at(h) != ROW.get() {

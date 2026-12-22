@@ -51,6 +51,7 @@ pub const TAB_CLOSE: usize = 2;
 pub const RAIL_GO: usize = 3; // a row of the rail
 pub const PART_GO: usize = 4; // a part of the path
 pub const PART_MENU: usize = 5; // its arrow: the folders in it
+pub const PANE_FRONT: usize = 6; // the keyboard went to the other pane
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 
 // what the pointer is over / what a click does
@@ -76,7 +77,9 @@ thread_local! {
     static OPEN_ARROW: Cell<i32> = const { Cell::new(-1) }; // the one whose list is open
     static TAB_AT: Cell<(f32, f32, u64)> = const { Cell::new((-1.0, -1.0, 0)) }; // the active tab's mark: from, to (tab numbers), since
     static CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each path part was painted
-    static SEARCHING: RefCell<Option<String>> = const { RefCell::new(None) }; // the list shows hits for this query
+}
+panes::per_pane! {
+    static SEARCHING: RefCell<Option<String>> = RefCell::new(None); // the list shows hits for this query
 }
 
 /// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
@@ -265,8 +268,9 @@ pub unsafe fn restyle(h: HWND) {
     }
     // Recycle Bin owns its controls
     else {
-        style_browser_list(list, edit);
-        crate::split_pane::restyle();
+        for list in lists() {
+            style_browser_list(list, edit);
+        }
     }
     for f in [a, b].into_iter().filter(|&f| f != 0) {
         DeleteObject(f as HGDIOBJ);
@@ -302,11 +306,7 @@ fn style_list_with_font(list: HWND, body: isize) {
     }
 }
 
-pub(super) fn split_font() -> isize {
-    list_fonts().1
-}
-
-pub(super) fn style_list_surface(list: HWND, body: isize) {
+fn style_list_surface(list: HWND, body: isize) {
     unsafe {
         SetWindowTheme(
             list,
@@ -335,12 +335,14 @@ pub fn row_height(list: HWND, on: bool) {
     }
 }
 
+panes::per_pane! {
+    static ROWHOT: Cell<isize> = Cell::new(-1); // list row under the pointer
+}
 thread_local! {
-    static ROWHOT: Cell<isize> = const { Cell::new(-1) }; // list row under the pointer
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
 }
 
-pub(super) fn list_fonts() -> (isize, isize) {
+fn list_fonts() -> (isize, isize) {
     if FONTS.get().0 == 0 {
         FONTS.set((font(15, 600, ui_face()), font(14, 400, ui_face())));
     }
@@ -587,8 +589,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     }
 }
 
-thread_local! {
-    static DRIVE_GRID: Cell<(i32, usize, usize)> = const { Cell::new((320, 1, 0)) };
+panes::per_pane! {
+    static DRIVE_GRID: Cell<(i32, usize, usize)> = Cell::new((320, 1, 0));
 }
 
 // Finish the last drive row before starting folders, without inserting selectable spacers.
@@ -704,9 +706,11 @@ unsafe fn drive_card_draw(list: HWND, dc: HDC, i: usize) -> isize {
     CDRF_SKIPDEFAULT as isize
 }
 
+panes::per_pane! {
+    static FADES: RefCell<Vec<(isize, f32, u64)>> = RefCell::new(Vec::new()); // rows the pointer is on or just left
+    static ENTERED: Cell<(i32, u64)> = Cell::new((0, 0)); // 1: deeper (from the right), -1: back (from the left); since
+}
 thread_local! {
-    static FADES: RefCell<Vec<(isize, f32, u64)>> = const { RefCell::new(Vec::new()) }; // rows the pointer is on or just left
-    static ENTERED: Cell<(i32, u64)> = const { Cell::new((0, 0)) }; // 1: deeper (from the right), -1: back (from the left); since
     static GLYPHS: Cell<isize> = const { Cell::new(0) };
     static CLIP_CUT: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     static CLIP_FLASH: RefCell<(std::collections::HashSet<String>, u64)> = RefCell::new((std::collections::HashSet::new(), 0));
@@ -775,8 +779,7 @@ pub unsafe fn notify_clip(h: HWND, paths: &[PathBuf], cut: bool) {
     let t0 = now();
     CLIP_FLASH.replace((set, t0));
     CLIP_TOAST.replace((msg, t0));
-    let list = ST.with_borrow(|st| st.list);
-    if !list.is_null() {
+    for list in lists() {
         motion::frame(list, 5);
         SetTimer(list, 7, 2500, None);
         InvalidateRect(list, ptr::null(), 0);
@@ -802,8 +805,7 @@ pub unsafe fn toast(h: HWND, msg: String) {
 /// Clears cut visual state after a paste completes or when a cut is cancelled.
 pub unsafe fn clear_cut(h: HWND) {
     CLIP_CUT.with_borrow_mut(|c| c.clear());
-    let list = ST.with_borrow(|st| st.list);
-    if !list.is_null() {
+    for list in lists() {
         InvalidateRect(list, ptr::null(), 0);
     }
     InvalidateRect(h, ptr::null(), 0);
@@ -870,7 +872,7 @@ unsafe fn enter_shift(list: HWND) -> (i32, f32) {
     ((way as f32 * (1.0 - k) * sc(12) as f32).round() as i32, k)
 }
 
-pub(super) fn glyph_font() -> isize {
+fn glyph_font() -> isize {
     if GLYPHS.get() == 0 {
         GLYPHS.set(font(17, 400, winrust_common::style::icon_face()));
     }
@@ -883,7 +885,7 @@ fn icon_cell_size(width: i32, height: i32) -> (i32, i32) {
 
 /// The fork's own looks draw folders as plain lines; a file wears the icon of the program that opens it (`icon`), and a
 /// drawing only when no program does. None: the icon.
-pub(super) fn line_icon(name: &str, dir: bool, icon: i32) -> Option<&'static str> {
+fn line_icon(name: &str, dir: bool, icon: i32) -> Option<&'static str> {
     if !winrust_common::style::style().own() {
         return None;
     }
@@ -917,14 +919,19 @@ pub(crate) fn settled(w: i32) -> i32 {
     w - LAID.get().1
 }
 
+/// What a list too narrow for all four does without: the kind first, then the size, then the date. The column, the width
+/// of the list from which it shows and its own.
+const COLUMN_ROOM: [(usize, i32, i32); 3] = [(2, 640, 140), (3, 490, 128), (1, 360, 160)];
+
 /// Name column takes what the other three leave, so the list never needs a horizontal scrollbar.
 pub unsafe fn fit_columns(list: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
-    // a narrow window does without the kind of file
-    let (narrow, kind) = (settled(cr.right) < sc(640), SendMessageW(list, LVM_GETCOLUMNWIDTH, 2, 0) as i32);
-    if narrow != (kind == 0) {
-        SendMessageW(list, LVM_SETCOLUMNWIDTH, 2, if narrow { 0 } else { sc(140) } as isize);
+    for (k, room, wide) in COLUMN_ROOM {
+        let (narrow, now) = (settled(cr.right) < sc(room), SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0));
+        if narrow != (now == 0) {
+            SendMessageW(list, LVM_SETCOLUMNWIDTH, k, if narrow { 0 } else { sc(wide) } as isize);
+        }
     }
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
     SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(sc(200)) as isize);
@@ -985,6 +992,7 @@ unsafe extern "system" fn head_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    let _at = panes::enter_of(h);
     if m == WM_MOUSEMOVE {
         // hover row for list_draw
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
@@ -1040,6 +1048,12 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         return e;
     } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
         InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
+        if m == WM_SETFOCUS
+            && let Some(pane) = panes::of(h)
+        {
+            crate::strip::front(GetParent(h), pane);
+            crate::strip::dirty();
+        }
     }
     if m == WM_NOTIFY {
         let nm = &*(lp as *const NMCUSTOMDRAW);
@@ -1074,7 +1088,10 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     let b = CreateSolidBrush(listbg());
                     FillRect(dc, &r, b);
                     DeleteObject(b);
-                    let (l, rt) = (if i == 0 { sc(PAD) } else { 0 }, if i == 3 { sc(PAD) } else { 0 });
+                    let mut bar = RECT::default();
+                    GetClientRect(hdr, &mut bar);
+                    // the line stops where the rows' do, whichever column is the last one shown
+                    let (l, rt) = (if i == 0 { sc(PAD) } else { 0 }, if r.right >= bar.right { sc(PAD) } else { 0 });
                     fill(dc, rc(r.left + l, r.bottom - 1, r.right - rt, r.bottom), pal().line, 0);
                     let mut buf = [0u16; 128];
                     let mut it: HDITEMW = std::mem::zeroed();
@@ -1255,6 +1272,11 @@ fn hit(l: &Layout, x: i32, y: i32) -> i32 {
         }
     }
     NONE
+}
+
+/// The tabs are another pane's: their mark is there at once, without sliding from where the last ones had it.
+pub fn other_tabs() {
+    TAB_AT.set((-1.0, -1.0, 0));
 }
 
 /// Puts the address box inside the pill.
@@ -1649,6 +1671,9 @@ pub unsafe fn paint_status(h: HWND) {
     DeleteObject(bg);
     winrust_common::style::backdrop(dc, strip, sc(100) as f32 / 100.0);
     fill(dc, rc(strip.left, strip.top, cr.right, strip.top + 1), pal().line, 0); // hairline above the status line
+    if MIDDLE.get() > 0 {
+        fill(dc, rc(MIDDLE.get(), sc(CHROME_H), MIDDLE.get() + 1, strip.top), pal().line, 0);
+    }
     let snap = ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             // selected count and the total size of the selected files
@@ -1731,6 +1756,7 @@ pub unsafe fn status_dirty(h: HWND) {
     GetClientRect(h, &mut cr);
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
     InvalidateRect(h, &strip, 0);
+    crate::strip::dirty(); // its buttons follow the selection
     crate::pane::dirty(h); // what it shows follows the selection too
 }
 
@@ -1759,6 +1785,7 @@ pub fn is_selection_status_timer(id: usize) -> bool {
 // ---------- chrome window ----------
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _top = panes::leave();
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let layout_now = || {
         let mut r: RECT = std::mem::zeroed();
@@ -1887,6 +1914,7 @@ fn nav_h(it: &NavItem) -> i32 {
 }
 
 thread_local! {
+    static MIDDLE: Cell<i32> = const { Cell::new(0) }; // the line between the two panes; 0: one pane
     static LAID: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the rail's width as laid out last, and how much it still has to grow
     static NARROW_OPEN: Cell<bool> = const { Cell::new(false) }; // opened by hand in a window too narrow to keep it open
     static NAV: RefCell<Vec<NavItem>> = const { RefCell::new(Vec::new()) };
@@ -1960,13 +1988,14 @@ pub unsafe fn toggle_rail(h: HWND) {
 unsafe fn rail_step(h: HWND) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(h, &mut r);
-    let list = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.list));
-    let quiet = !list.is_null() && GetWindowLongPtrW(list, GWL_STYLE) as u32 & WS_VISIBLE != 0;
-    if quiet {
+    // a list without WS_VISIBLE is hidden, and WM_SETREDRAW would show it
+    let seen: Vec<HWND> =
+        lists().into_iter().filter(|&l| GetWindowLongPtrW(l, GWL_STYLE) as u32 & WS_VISIBLE != 0).collect();
+    for &list in &seen {
         SendMessageW(list, WM_SETREDRAW, 0, 0);
     }
     layout_children(r.right, r.bottom);
-    if quiet {
+    for list in seen {
         SendMessageW(list, WM_SETREDRAW, 1, 0);
     }
     RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -2321,36 +2350,52 @@ pub fn nav_dirty() {
     }
 }
 
-/// The rail on the left over the whole height, the chrome beside it on top, the list takes the rest.
+/// The rail on the left over the whole height, the chrome beside it on top, the lists take the rest.
 pub unsafe fn layout_children(cw: i32, ch: i32) {
-    let (chrome, list) = ST.with(|c| c.try_borrow().map_or((ptr::null_mut(), ptr::null_mut()), |s| (s.tab, s.list)));
+    let chrome = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.tab));
     let nav = NAVWND.get() as HWND;
     let (top, status) = (sc(CHROME_H), sc(STATUS_H));
     let nw = nav_width(cw);
     LAID.set((nw, WIDTH.get().1 as i32 - nw));
     let h = (ch - top - status).max(0);
-    let sw = crate::split_pane::width(cw - nw);
-    let pw = if sw == 0 { crate::pane::width(cw - nw) } else { 0 };
-    let mut d = BeginDeferWindowPos(4);
-    for (w, x, y, cx, cy) in [
-        (chrome, nw, 0, cw - nw, top),
-        (nav, 0, 0, nw, ch),
-        (list, nw, top, cw - nw - pw - sw, h),
-        (crate::home::window(), nw, top, cw - nw - sw, ch - top),
-    ] {
+    let sw = crate::strip::second_width(cw - nw);
+    let both = sw > 0;
+    panes::set_both_shown(both);
+    let pw = if both { 0 } else { crate::pane::width(cw - nw) };
+    let (strip, line) = (crate::strip::height(), i32::from(both)); // 1 px of the window between the two
+    MIDDLE.set(if both { cw - sw - line } else { 0 });
+    // each pane: where, how wide its list is and its first page, which covers more when it is alone
+    let spots = [(panes::FIRST, nw, cw - nw - pw - sw - line, cw - nw - sw - line), (panes::SECOND, cw - sw, sw, sw)];
+    let mut d = BeginDeferWindowPos(6);
+    let mut place = |w: HWND, x: i32, y: i32, cx: i32, cy: i32| {
         if !w.is_null() && !d.is_null() {
             d = DeferWindowPos(d, w, ptr::null_mut(), x, y, cx.max(0), cy.max(0), SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    };
+    place(chrome, nw, 0, cw - nw, top);
+    place(nav, 0, 0, nw, ch);
+    for (pane, x, width, page) in spots {
+        let _at = panes::enter(pane);
+        let list = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.list));
+        place(list, x, top + strip, width, h - strip);
+        place(crate::home::window(), x, top + strip, page, if both { h - strip } else { ch - top });
     }
     if !d.is_null() {
         EndDeferWindowPos(d);
     }
     crate::pane::place(cw - pw, top, pw, h);
-    crate::split_pane::place(cw - sw, top, sw, h);
-    if ST.with(|s| s.try_borrow().is_ok_and(|s| s.drives())) {
-        fit_drive_grid(list);
+    for (pane, x, width, _) in spots {
+        let _at = panes::enter(pane);
+        crate::strip::place(x, top, width);
+        let (list, drives) = ST.with(|s| s.try_borrow().map_or((ptr::null_mut(), false), |s| (s.list, s.drives())));
+        if list.is_null() {
+            continue;
+        }
+        if drives {
+            fit_drive_grid(list);
+        }
+        fit_columns(list);
     }
-    fit_columns(list);
     if rail_at() != WIDTH.get().1 {
         motion::frame(nav, 6);
     } // still opening or closing
@@ -2647,6 +2692,7 @@ unsafe fn tip(h: HWND, k: i32, moved: bool) {
 }
 
 pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _top = panes::leave();
     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
     match m {
         WM_NCHITTEST => return winrust_common::frame::child_hit(h, lp, sc(CAP_H), |_, y| rail_hit(y) < 0),

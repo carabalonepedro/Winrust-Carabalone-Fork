@@ -31,6 +31,12 @@ struct Reg {
     desktop_pidl: bool,
 } // live: the window whose folder changes (not a stand-in)
 thread_local! { static REG: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) }; }
+super::panes::per_pane! {
+    /// The pane's folder as the shell knows it: finding it again could wait for a server that is gone.
+    static PLACE: RefCell<Option<Located>> = RefCell::new(None);
+}
+/// A folder, and its place in both spellings (`desktop_pidl` false, true).
+type Located = (PathBuf, [Option<VARIANT>; 2]);
 static DIR: Mutex<String> = Mutex::new(String::new());
 
 fn nope<T>() -> Result<T> {
@@ -143,14 +149,27 @@ pub fn register_resident(dirs: &[PathBuf]) {
     }
 }
 
-/// The window now shows `dir`: the shell matches later requests against it.
+/// The pane was just read into `dir`.
+pub fn locate(dir: &Path) {
+    PLACE.set(Some((dir.to_path_buf(), [false, true].map(|desktop| pidl_variant(dir, desktop)))));
+}
+
+/// The window now shows `dir`, just read: the shell matches later requests against it.
 pub fn navigated(dir: &Path) {
+    locate(dir);
+    fronted(dir);
+}
+
+/// The window now speaks of the pane that shows `dir`, read some time ago.
+pub fn fronted(dir: &Path) {
     *DIR.lock().unwrap() = dir.to_string_lossy().into_owned();
+    let place = PLACE.with_borrow(|p| p.as_ref().filter(|p| p.0 == dir).map(|p| p.1.clone()));
+    let Some(place) = place else { return };
     REG.with_borrow(|rs| {
         for r in rs.iter().filter(|r| r.live) {
-            if let Some(location) = pidl_variant(dir, r.desktop_pidl) {
+            if let Some(location) = &place[usize::from(r.desktop_pidl)] {
                 unsafe {
-                    let _ = r.sw.OnNavigate(r.cookie, &location);
+                    let _ = r.sw.OnNavigate(r.cookie, location);
                 }
             }
         }

@@ -1,13 +1,24 @@
 //! Reading a folder, for both panes, off the window's thread: a sleeping disk or a server that does not answer must not
 //! freeze the window. The list on the screen stays until the new rows land; which read is still wanted is decided here.
 use super::*;
+use panes::per_pane;
 use std::{cell::Cell, io, time::SystemTime};
 
 /// Reader -> the window that asked: wp = which read, lp = Box<io::Result<Listing>>.
 pub const WM_LISTED: u32 = WM_APP + 13;
-/// Timers of the main window: the read is taking long enough to say so; a refresh waits for a free moment.
+/// Timers of the main window: the read is taking long enough to say so; a refresh waits for a free moment. The second
+/// pane has its own two after these.
 pub const SLOW: usize = 14;
 pub const HELD: usize = 15;
+
+fn own(timer: usize) -> usize {
+    timer + 2 * panes::now()
+}
+
+/// The pane whose `timer` this is.
+pub fn timer(timer: usize, id: usize) -> Option<usize> {
+    [panes::FIRST, panes::SECOND].into_iter().find(|pane| id == timer + 2 * pane)
+}
 
 pub struct Listing {
     pub place: Place,
@@ -112,10 +123,11 @@ fn files_of(dir: &Path) -> io::Result<Vec<Row>> {
 pub fn start(h: HWND, id: usize, dir: PathBuf, login: bool) {
     let to = h as usize;
     std::thread::spawn(move || {
+        let _at = wanted(id).map(panes::enter); // thumbnails or details: each pane has its own
         let mut got = read(&dir);
         let s = dir.to_string_lossy();
         // nobody is asked for the password of a folder already given up
-        let ask = got.is_err() && login && wanted(id) && s.starts_with(r"\\") && !s.starts_with(r"\\?\");
+        let ask = got.is_err() && login && wanted(id).is_some() && s.starts_with(r"\\") && !s.starts_with(r"\\?\");
         if ask && net_connect(to as HWND, &dir) {
             got = read(&dir);
         }
@@ -151,20 +163,19 @@ pub struct Read {
 /// At most one read is wanted: a newer one for another folder replaces it, one for the same folder follows it.
 #[derive(Default)]
 struct Reads {
-    last: usize,
     now: Option<Read>,
 }
 
 impl Reads {
     /// The read to start, if any.
-    fn ask(&mut self, dir: &Path, trail: bool) -> Option<usize> {
+    fn ask(&mut self, dir: &Path, trail: bool, new_id: impl FnOnce() -> usize) -> Option<usize> {
         if let Some(r) = self.now.as_mut().filter(|r| r.dir == dir) {
             r.again = true;
             return None;
         }
-        self.last += 1;
-        self.now = Some(Read { id: self.last, dir: dir.into(), trail, again: false, then: Then::Nothing });
-        Some(self.last)
+        let id = new_id();
+        self.now = Some(Read { id, dir: dir.into(), trail, again: false, then: Then::Nothing });
+        Some(id)
     }
 
     /// The read that landed; None when nobody waits for it any more.
@@ -173,22 +184,21 @@ impl Reads {
     }
 }
 
-/// The read of the main window that is wanted, for the reader threads; 0: none.
-static WANTED: AtomicUsize = AtomicUsize::new(0);
+/// The read each pane waits for; the reader threads look at it too.
+static WANTED: panes::Newest = panes::Newest::new();
 
 type Held = (usize, io::Result<Listing>);
-thread_local! {
-    static READS: RefCell<Reads> = const { RefCell::new(Reads { last: 0, now: None }) };
-    static WAITING: RefCell<Option<Held>> = const { RefCell::new(None) };
-    static IS_SLOW: Cell<bool> = const { Cell::new(false) };
+per_pane! {
+    static READS: RefCell<Reads> = RefCell::new(Reads { now: None });
+    static WAITING: RefCell<Option<Held>> = RefCell::new(None);
+    static IS_SLOW: Cell<bool> = Cell::new(false);
 }
 
 pub fn ask(h: HWND, dir: PathBuf, trail: bool, login: bool) {
-    if let Some(id) = READS.with_borrow_mut(|r| r.ask(&dir, trail)) {
-        WANTED.store(id, Relaxed);
+    if let Some(id) = READS.with_borrow_mut(|r| r.ask(&dir, trail, || WANTED.renew())) {
         IS_SLOW.set(false);
         if !desk() {
-            unsafe { SetTimer(h, SLOW, 150, None) };
+            unsafe { SetTimer(h, own(SLOW), 150, None) };
         }
         start(h, id, dir, login);
     }
@@ -196,7 +206,7 @@ pub fn ask(h: HWND, dir: PathBuf, trail: bool, login: bool) {
 
 pub fn landed(h: HWND, id: usize) -> Option<Read> {
     let read = READS.with_borrow_mut(|r| r.landed(id))?;
-    WANTED.store(0, Relaxed);
+    WANTED.clear();
     quiet(h);
     Some(read)
 }
@@ -204,7 +214,7 @@ pub fn landed(h: HWND, id: usize) -> Option<Read> {
 /// Whatever is being read is not wanted any more.
 pub fn forget(h: HWND) {
     READS.with_borrow_mut(|r| r.now = None);
-    WANTED.store(0, Relaxed);
+    WANTED.clear();
     quiet(h);
 }
 
@@ -229,8 +239,9 @@ pub fn again() -> bool {
     READS.with_borrow_mut(|r| r.now.as_mut().map(|r| r.again = true).is_some())
 }
 
-pub fn wanted(id: usize) -> bool {
-    WANTED.load(Relaxed) == id
+/// The pane that waits for this read.
+pub fn wanted(id: usize) -> Option<usize> {
+    WANTED.pane(id)
 }
 
 pub fn pending() -> bool {
@@ -246,7 +257,7 @@ pub fn leaving() -> bool {
 pub fn hold(h: HWND, id: usize, got: io::Result<Listing>) {
     quiet(h);
     WAITING.set(Some((id, got)));
-    unsafe { SetTimer(h, HELD, 100, None) };
+    unsafe { SetTimer(h, own(HELD), 100, None) };
 }
 
 pub fn held() -> Option<Held> {
@@ -254,7 +265,7 @@ pub fn held() -> Option<Held> {
 }
 
 fn quiet(h: HWND) {
-    unsafe { KillTimer(h, SLOW) };
+    unsafe { KillTimer(h, own(SLOW)) };
     if IS_SLOW.replace(false) {
         unsafe { ui::status_dirty(h) };
     }
@@ -262,7 +273,7 @@ fn quiet(h: HWND) {
 
 /// The SLOW timer.
 pub fn slow(h: HWND) {
-    unsafe { KillTimer(h, SLOW) };
+    unsafe { KillTimer(h, own(SLOW)) };
     if pending() {
         IS_SLOW.set(true);
         unsafe { ui::status_dirty(h) };
@@ -287,8 +298,8 @@ mod tests {
     #[test]
     fn only_the_last_folder_asked_for_lands() {
         let mut r = Reads::default();
-        let slow = r.ask(Path::new(r"\\dead\share"), false).unwrap();
-        let next = r.ask(Path::new(r"C:\"), true).unwrap();
+        let slow = r.ask(Path::new(r"\\dead\share"), false, || WANTED.renew()).unwrap();
+        let next = r.ask(Path::new(r"C:\"), true, || WANTED.renew()).unwrap();
         assert_eq!(r.landed(slow), None);
         let read = r.landed(next).unwrap();
         assert!(read.dir == Path::new(r"C:\") && read.trail && !read.again);
@@ -298,8 +309,8 @@ mod tests {
     #[test]
     fn a_change_during_a_read_asks_for_one_more_not_for_many() {
         let mut r = Reads::default();
-        let id = r.ask(Path::new(r"C:\"), false).unwrap();
-        assert!((0..5).all(|_| r.ask(Path::new(r"C:\"), false).is_none()));
+        let id = r.ask(Path::new(r"C:\"), false, || WANTED.renew()).unwrap();
+        assert!((0..5).all(|_| r.ask(Path::new(r"C:\"), false, || WANTED.renew()).is_none()));
         r.now.as_mut().unwrap().then = Then::Rename("New folder".into());
         let read = r.landed(id).unwrap();
         assert!(read.again);
@@ -323,6 +334,13 @@ mod tests {
         l.order.1 = !l.order.1;
         assert_eq!(names(&l.in_order()), ["folder", "a.txt", "b.txt"]);
         assert!(read(&d).is_err(), "a folder that is gone says so");
+    }
+
+    #[test]
+    fn each_pane_has_its_own_timers() {
+        let _at = panes::enter(panes::SECOND);
+        assert_eq!((timer(SLOW, own(SLOW)), timer(HELD, own(HELD))), (Some(panes::SECOND), Some(panes::SECOND)));
+        assert_eq!((timer(SLOW, SLOW), timer(SLOW, HELD), timer(HELD, own(SLOW))), (Some(panes::FIRST), None, None));
     }
 
     /// The reader posts to a window of the test, on no screen.

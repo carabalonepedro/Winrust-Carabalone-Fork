@@ -18,6 +18,7 @@ macro_rules! commands {
 commands! {
     // files
     Cut, Copy, Paste, Rename, Delete, Erase, NewFolder, NewText, Properties, QuickLook, SelectAll, Undo, Redo,
+    CopyAcross, MoveAcross,
     // the folder in other programs
     Console, ConsoleAdmin, PowerShellAdmin, Terminal, Wsl, Code,
     // going around
@@ -40,6 +41,28 @@ pub struct Context {
     pub desktop: bool,
     /// Something is selected: files, or a drive in This PC.
     pub selected: bool,
+    /// The other pane is on the screen and takes files from this one.
+    pub across: bool,
+}
+
+/// The folder of the other pane, if files of this one can be sent there.
+fn across() -> Option<PathBuf> {
+    if !panes::both_shown() {
+        return None;
+    }
+    // asked while painting, which can come in the middle of a change to the other pane
+    let busy = |pane| {
+        let _at = panes::enter(pane);
+        ST.with(|c| c.try_borrow().is_err())
+    };
+    if busy(panes::now()) || busy(panes::other()) {
+        return None;
+    }
+    let from = (!ui::searching()).then(cur_dir);
+    let _at = panes::enter(panes::other());
+    let to = cur_dir();
+    let takes = here().takes_files() && !ui::searching() && !listing::leaving();
+    (takes && !to.as_os_str().is_empty() && from.as_ref() != Some(&to)).then_some(to)
 }
 
 /// What a command acts on: the files, or the folder itself when there are none.
@@ -61,7 +84,14 @@ impl Target {
 
 impl Context {
     pub fn now(selected: bool) -> Context {
-        Context { place: here(), searching: ui::searching(), leaving: listing::leaving(), desktop: desk(), selected }
+        Context {
+            place: here(),
+            searching: ui::searching(),
+            leaving: listing::leaving(),
+            desktop: desk(),
+            selected,
+            across: across().is_some(),
+        }
     }
 
     /// The rows are drives and the user's folders.
@@ -90,20 +120,23 @@ impl Command {
             Paste | NewFolder | NewText => at.place.takes_files() && !at.searching,
             Cut | Copy | QuickLook | ItemMenu => !at.drives(),
             Rename | Delete | Erase => !at.drives() && !at.archived(),
+            CopyAcross => at.across && !at.drives(),
+            MoveAcross => at.across && !at.drives() && !at.archived(),
             ToggleView => !at.drives(),
             _ => true,
         }
     }
 
     pub fn allowed(self, at: &Context) -> bool {
-        let on_files = matches!(self, Cut | Copy | Rename | Delete | Erase | QuickLook | ItemMenu);
+        let on_files = matches!(self, Cut | Copy | Rename | Delete | Erase | QuickLook | ItemMenu)
+            || matches!(self, CopyAcross | MoveAcross);
         let acts_here = on_files
             || matches!(self, Paste | NewFolder | NewText | Properties | SelectAll | Undo | Redo | FolderMenu)
             || matches!(self, Console | ConsoleAdmin | PowerShellAdmin | Terminal | Wsl | Code);
         // the desktop has no tabs, address, toolbar or panes, and its menu key is handled by its own window
         let browses = matches!(self, Back | Forward | Up | NewTab | NextTab | CloseTab | Search | Address)
             || matches!(self, ToggleView | PreviewPane | DualPane | OtherPane | Rail)
-            || matches!(self, QuickLook | ItemMenu);
+            || matches!(self, QuickLook | ItemMenu | CopyAcross | MoveAcross);
         let named = match self {
             // the page itself has no sheet, nor has a file inside an archive
             Properties if at.drives() => at.selected,
@@ -179,6 +212,15 @@ impl Command {
                 "\u{E8FF}",
                 t!("Панель просмотра (Alt+P)", "Preview pane (Alt+P)", pt: "Painel de visualização (Alt+P)", es: "Panel de vista previa (Alt+P)"),
             ),
+            // the arrow points to the other pane
+            CopyAcross if panes::now() == panes::FIRST => {
+                ("\u{E8C8}", t!("Копировать →", "Copy →", pt: "Copiar →", es: "Copiar →"))
+            }
+            CopyAcross => ("\u{E8C8}", t!("← Копировать", "← Copy", pt: "← Copiar", es: "← Copiar")),
+            MoveAcross if panes::now() == panes::FIRST => {
+                ("\u{E8DE}", t!("Переместить →", "Move →", pt: "Mover →", es: "Mover →"))
+            }
+            MoveAcross => ("\u{E8DE}", t!("← Переместить", "← Move", pt: "← Mover", es: "← Mover")),
             DualPane => ("\u{E8A9}", t!("Две панели", "Dual pane", pt: "Dois painéis", es: "Dos paneles")),
             _ => ("", ""),
         }
@@ -316,6 +358,13 @@ pub fn act(h: HWND, c: Command, target: &Target) {
                 Err(e) => warn(h, &e),
             }
         }
+        CopyAcross | MoveAcross => {
+            let Some(to) = across() else { return };
+            match real_paths(paths) {
+                Ok(p) => ops::send(h, p, &to, c == MoveAcross),
+                Err(e) => warn(h, &e),
+            }
+        }
         Paste => ops::paste(h, dir),
         Rename => {
             let list = ST.with_borrow(|st| st.list);
@@ -407,12 +456,11 @@ pub fn act(h: HWND, c: Command, target: &Target) {
         ToggleView => toggle_view(h),
         Hidden => {
             SHOW_HIDDEN.fetch_xor(true, Relaxed);
-            unsafe { split_pane::refresh() };
-            reload(h);
+            ops::refresh(h);
         }
         PreviewPane => unsafe { pane::toggle(h) },
-        DualPane => unsafe { split_pane::toggle(h) },
-        OtherPane => _ = unsafe { split_pane::focus() },
+        DualPane => unsafe { strip::toggle(h) },
+        OtherPane => unsafe { strip::cross() },
         Rail => unsafe { ui::toggle_rail(h) },
         ItemMenu => item_menu(h, dir, paths, None),
         FolderMenu => unsafe { bg_menu(h, None) },
@@ -425,8 +473,14 @@ pub fn act(h: HWND, c: Command, target: &Target) {
 mod tests {
     use super::*;
 
-    const FOLDER: Context =
-        Context { place: Place::Folder, searching: false, leaving: false, desktop: false, selected: true };
+    const FOLDER: Context = Context {
+        place: Place::Folder,
+        searching: false,
+        leaving: false,
+        desktop: false,
+        selected: true,
+        across: true,
+    };
 
     fn refused(at: Context) -> Vec<Command> {
         ALL.iter().copied().filter(|c| !c.allowed(&at)).collect()
@@ -436,7 +490,7 @@ mod tests {
     fn a_folder_takes_every_command_and_an_empty_selection_none_on_files() {
         assert_eq!(refused(FOLDER), []);
         let none = Context { selected: false, ..FOLDER };
-        assert_eq!(refused(none), [Cut, Copy, Rename, Delete, Erase, QuickLook, ItemMenu]);
+        assert_eq!(refused(none), [Cut, Copy, Rename, Delete, Erase, QuickLook, CopyAcross, MoveAcross, ItemMenu]);
     }
 
     #[test]
@@ -452,10 +506,18 @@ mod tests {
     #[test]
     fn an_archive_is_only_read_but_hits_found_from_it_are_files() {
         let zip = Context { place: Place::Zip, ..FOLDER };
-        assert_eq!(refused(zip), [Paste, Rename, Delete, Erase, NewFolder, NewText, Properties]);
+        assert_eq!(refused(zip), [Paste, Rename, Delete, Erase, NewFolder, NewText, Properties, MoveAcross]);
         assert!(Properties.allowed(&Context { selected: false, ..zip })); // the archive's own
         assert!(Delete.allowed(&Context { searching: true, ..zip }));
         assert!(Delete.allowed(&Context { searching: true, place: Place::ThisPc, ..FOLDER }));
+    }
+
+    #[test]
+    fn files_go_across_only_when_the_other_pane_takes_them() {
+        assert_eq!(refused(Context { across: false, ..FOLDER }), [CopyAcross, MoveAcross]);
+        let hits = Context { searching: true, place: Place::ThisPc, ..FOLDER };
+        assert!(CopyAcross.allowed(&hits) && MoveAcross.allowed(&hits));
+        assert!(!CopyAcross.allowed(&Context { place: Place::ThisPc, ..FOLDER }));
     }
 
     #[test]
@@ -483,7 +545,7 @@ mod tests {
         for c in [Cut, Copy, Paste, Rename, Delete, NewFolder, SelectAll, Undo, Hidden, Refresh, Cancel, FolderMenu] {
             assert!(c.allowed(&desk), "{c:?}");
         }
-        for c in [Up, NewTab, NextTab, Search, Address, ToggleView, Rail, QuickLook, DualPane] {
+        for c in [Up, NewTab, NextTab, Search, Address, ToggleView, Rail, QuickLook, DualPane, CopyAcross] {
             assert!(!c.allowed(&desk), "{c:?}");
         }
     }

@@ -16,7 +16,7 @@ _Evitar_: drop
 Tirar um item da Lixeira de volta para uma pasta, com o nome que ele tinha.
 
 **Painel**:
-Uma lista de arquivos com suas abas, histórico e seleção. A janela tem um ou dois.
+Uma lista de arquivos com suas abas, histórico e seleção. A janela tem um ou dois, e os dois fazem as mesmas coisas. A barra de ferramentas, as abas e o endereço falam do **painel em foco**, o último em que o teclado ou o mouse entrou.
 _Evitar_: painel para a prévia (é "prévia") ou para a barra lateral (é "trilho")
 
 **Lugar**:

@@ -52,10 +52,13 @@ fn there(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
 
-/// Shows the change in both panes.
+/// Shows the change in both panes. Reading the folder ends a search, so the pane at the other side keeps its hits.
 pub fn refresh(h: HWND) {
-    reload(h);
-    unsafe { split_pane::refresh() };
+    for _at in panes::each() {
+        if panes::focused() || !ui::searching() {
+            reload(h);
+        }
+    }
 }
 
 // ---------- copy and move ----------
@@ -124,6 +127,19 @@ pub fn copies(from: Option<&PathBuf>, to: &Path, ctrl: bool) -> bool {
     ctrl || !from.is_some_and(|p| jobs::same_volume(p, to))
 }
 
+/// Not a folder into itself or below, nor a move into the folder it is in.
+fn movable(paths: Vec<PathBuf>, to: &Path, copy: bool) -> Vec<PathBuf> {
+    paths.into_iter().filter(|p| !to.starts_with(p) && (copy || p.parent() != Some(to))).collect()
+}
+
+/// The selection of one pane into `to`, the folder of the other.
+pub fn send(h: HWND, paths: Vec<PathBuf>, to: &Path, cut: bool) {
+    let paths = movable(paths, to, !cut);
+    if !paths.is_empty() {
+        transfer(h, paths, to, cut);
+    }
+}
+
 /// The one rule for files dropped on `to`, wherever that is: the list, the side pane, a tab, a desktop icon.
 pub fn drop_on(paths: Vec<PathBuf>, to: &Path, ctrl: bool) -> Drop {
     let from_bin = !paths.is_empty() && paths.iter().all(|p| recycle::bin_item(p).is_some());
@@ -134,9 +150,7 @@ pub fn drop_on(paths: Vec<PathBuf>, to: &Path, ctrl: bool) -> Drop {
         return Drop::Restore(paths, to.to_path_buf());
     }
     let copy = copies(paths.first(), to, ctrl);
-    // not a folder into itself or below, nor a move into the folder it is in
-    let paths: Vec<PathBuf> =
-        paths.into_iter().filter(|p| !to.starts_with(p) && (copy || p.parent() != Some(to))).collect();
+    let paths = movable(paths, to, copy);
     if paths.is_empty() { Drop::Nothing } else { Drop::Transfer { paths, to: to.to_path_buf(), copy } }
 }
 

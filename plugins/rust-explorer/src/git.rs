@@ -5,7 +5,7 @@
 //! programs or visit other computers, in more ways than anybody can list. Until then all this does is see that there is a
 //! `.git`. In the ones that are on `look` still switches off what it knows of (core.fsmonitor, filters) or gives up, as
 //! things get downloaded into them too. What the user picks in a menu runs as it would in a terminal.
-use super::{menu, ui};
+use super::{menu, panes, ui};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -91,15 +91,19 @@ struct Info {
 }
 
 struct Answer {
+    pane: usize,
     dir: PathBuf,
     info: Option<Info>,
     took: Duration,
 }
 
+type Question = (usize, usize, PathBuf); // window, pane, folder
 thread_local! {
-    static INFO: RefCell<Option<Info>> = const { RefCell::new(None) };
-    static ASK: RefCell<Option<mpsc::Sender<(usize, PathBuf)>>> = const { RefCell::new(None) };
-    static NEXT: Cell<Option<Instant>> = const { Cell::new(None) }; // None: an answer is on its way
+    static ASK: RefCell<Option<mpsc::Sender<Question>>> = const { RefCell::new(None) };
+}
+panes::per_pane! {
+    static INFO: RefCell<Option<Info>> = RefCell::new(None);
+    static NEXT: Cell<Option<Instant>> = Cell::new(None); // None: an answer is on its way
 }
 
 // ---------- finding git and the repository ----------
@@ -677,31 +681,37 @@ fn send(h: HWND, dir: &Path) {
     NEXT.set(None);
     ASK.with_borrow_mut(|a| {
         let tx = a.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::channel::<(usize, PathBuf)>();
+            let (tx, rx) = mpsc::channel::<Question>();
             std::thread::spawn(move || {
-                while let Ok(mut q) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        q = newer;
+                while let Ok(q) = rx.recv() {
+                    // only the last question of each pane still matters
+                    let mut last: [Option<Question>; 2] = [None, None];
+                    for q in std::iter::once(q).chain(rx.try_iter()) {
+                        let pane = q.1;
+                        last[pane] = Some(q);
                     }
-                    let t0 = Instant::now();
-                    let info = seen(&q.1);
-                    let a = Box::into_raw(Box::new(Answer { dir: q.1, info, took: t0.elapsed() }));
-                    if unsafe { PostMessageW(q.0 as HWND, WM_GIT, a as usize, 0) } == 0 {
-                        drop(unsafe { Box::from_raw(a) });
+                    for (h, pane, dir) in last.into_iter().flatten() {
+                        let t0 = Instant::now();
+                        let info = seen(&dir);
+                        let a = Box::into_raw(Box::new(Answer { pane, dir, info, took: t0.elapsed() }));
+                        if unsafe { PostMessageW(h as HWND, WM_GIT, a as usize, 0) } == 0 {
+                            drop(unsafe { Box::from_raw(a) });
+                        }
                     }
                 }
             });
             tx
         });
-        let _ = tx.send((h as usize, dir.to_path_buf()));
+        let _ = tx.send((h as usize, panes::now(), dir.to_path_buf()));
     });
 }
 
-/// WM_GIT. True: the list has to be painted again.
-pub unsafe fn answered(h: HWND, wp: usize) -> bool {
+/// WM_GIT. The pane whose list has to be painted again, if any.
+pub unsafe fn answered(h: HWND, wp: usize) -> Option<usize> {
     let a = unsafe { *Box::from_raw(wp as *mut Answer) };
+    let _at = panes::enter(a.pane);
     if a.dir != super::cur_dir() {
-        return false;
+        return None;
     } // the answer for this one is still coming
     NEXT.set(Some(Instant::now() + (a.took * 20).max(Duration::from_secs(4)))); // a slow repository is asked less often
     let changed = INFO.with_borrow_mut(|i| {
@@ -712,7 +722,7 @@ pub unsafe fn answered(h: HWND, wp: usize) -> bool {
     if changed {
         unsafe { ui::status_dirty(h) };
     }
-    changed
+    changed.then_some(a.pane)
 }
 
 /// Every second or so: a file saved or a commit made elsewhere shows up here too, while the window is the one in use.
