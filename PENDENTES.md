@@ -77,6 +77,24 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Falta ver no notebook:** as duas teclas acima, e se neste Windows o Iniciar ganha o foco como `StartMenuExperienceHost`.
 - **Falta ver:** o conserto do shell não foi testado numa sessão real. Procurar "explorer came back" em `%LOCALAPPDATA%\rs-shell\log.txt`.
 
+### Explorador reorganizado (21/12/2026, branch `explorer-arquitetura`)
+- **Feito, em `plugins/rust-explorer/src`:**
+  - **Operações de arquivo** (`ops.rs`): colar, soltar, excluir, renomear e criar passam pelo mesmo lugar. Arrastar segue a mesma regra de colar e entra no Ctrl+Z.
+  - **Lugares e linhas** (`place.rs`, `row.rs`): cada tipo de lugar e de linha tem nome próprio no código. Renomear um atalho não perde mais o `.lnk`.
+  - **Leitura das pastas** (`listing.rs`): sai da thread da janela. A lista anterior fica na tela até a nova chegar.
+  - **Comandos** (`commands.rs`): teclado, barra e menus usam a mesma lista de comandos.
+  - **Segundo painel** (`panes.rs`, `strip.rs`): faz tudo o que o primeiro faz, com abas, histórico e busca próprios, e botões Copiar e Mover para o outro.
+  - **Área de trabalho e janela de pastas** (`desk.rs`, `window.rs`): são duas janelas separadas; o que têm em comum fica em `list.rs`. Um `.zip` na área de trabalho abre no programa associado, em vez de trocar os ícones pelo conteúdo dele.
+- **Testado em área invisível:** testes automáticos e fotos de antes e depois.
+- **Falta ver na tela, na janela de pastas:** arrastar entre painéis e pastas, Enter, F2, Del, Ctrl+Z, Ctrl+W e trocar o tema com o segundo painel fechado.
+- **Falta ver na tela, depois de instalar:** na área de trabalho, arrastar ícones (inclusive para uma pasta), renomear, abrir um `.zip`, trocar o papel de parede e a escala.
+- **Limites que continuam:**
+  - A busca, o menu da seta do caminho e copiar de dentro de um ZIP ainda rodam na thread da janela e podem prendê-la.
+  - O Excluir do menu do Windows não entra no Ctrl+Z.
+  - Copiar um resultado da busca fecha a busca.
+  - Um caminho digitado com `/` abre, mas o Windows recusa mover arquivos a partir dele.
+  - O tamanho das pastas dos dois painéis usa uma fila só.
+
 ### Correções da revisão de segurança (fork.3 e fork.4)
 - **Feito:** a barra só aceita mudanças vindas da janela Configurações instalada ao lado dela, com uma chave por execução, e zerar ou apagar exige a confirmação também na barra (`order` e `is_ours` em `plugins/topbar/src/settings.rs`). As Configurações também conferem que a janela é a da barra instalada antes de falar com ela (`window` em `plugins/rust-settings/src/barra.rs`). A descrição de um programa não é mais lida além do fim da ficha dele, na barra e no gerenciador de tarefas (`units_in` em `common/src/proc.rs`).
 - **Limite:** um programa já rodando na conta do usuário que consiga entrar no processo das Configurações ainda alcança essas opções.

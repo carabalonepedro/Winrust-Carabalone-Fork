@@ -19,6 +19,9 @@ e os créditos originais continuam aqui. Este fork não é do autor original nem
 | Prévia no explorador | Imagem perto do ponteiro | Também um painel à direita (Alt+P) com imagem, vídeo, PDF, Office e texto, pelos visualizadores do Windows |
 | Git no explorador | Nada | Ramo, estado de cada arquivo e ações no menu, no Windows e no WSL. Desligado até você ligar na pasta |
 | Ícones de código | Os do Windows | Os do Material Icon Theme (licença MIT): linguagens, ferramentas e Git |
+| Dois painéis no explorador | Nada | Lado a lado, cada um com abas, histórico e busca próprios, e botões para copiar ou mover ao outro |
+| Desfazer no explorador | Nada | Ctrl+Z e Ctrl+Y para colar, arrastar, excluir para a Lixeira, renomear e criar |
+| Pastas lentas no explorador | A janela esperava a leitura | A leitura roda em segundo plano, e a lista anterior fica até a nova chegar |
 | Pastas recentes | Nada | Seção na barra lateral |
 | Marca "veio da internet" | Perdida ao extrair ZIP/7z | Repassada aos arquivos extraídos |
 | WSL | Distros no painel lateral | Também: "Abrir no Linux (WSL)", terminal na própria distro, VS Code no lado Linux, `wsl` no Executar |
@@ -138,3 +141,4 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Captura e tecla Windows enviadas por programas:** as teclas que o Logi Options+ e o teclado virtual enviam também abrem a captura e o Iniciar do WinRust.
 - **Início com o Windows:** a barra sobe antes de tudo, sem janela de comando e sem a barra do Windows aparecer antes.
 - **Cor do Windows:** a cor de destaque do Windows segue o tema do WinRust (dá para desligar).
+- **Explorador:** renomear um atalho não perde mais o `.lnk`, e abrir um `.zip` na área de trabalho não troca mais os ícones pelo conteúdo dele.
