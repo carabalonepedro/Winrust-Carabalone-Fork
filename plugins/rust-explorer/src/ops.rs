@@ -243,7 +243,9 @@ enum Step {
 }
 
 fn trash_step(disk: &impl Disk, paths: Vec<PathBuf>, action: fn(Vec<PathBuf>) -> Action) -> Step {
-    if !paths.iter().any(|p| there(p)) {
+    // one missing path and the shell refuses them all
+    let paths: Vec<PathBuf> = paths.into_iter().filter(|p| there(p)).collect();
+    if paths.is_empty() {
         return Step::Gone;
     }
     let gone = trash_on(disk, &paths);
@@ -434,7 +436,11 @@ mod tests {
             }
         }
         fn trash(&self, paths: &[PathBuf]) {
-            for p in paths.iter().filter(|p| !self.refuses && there(p)) {
+            // like the shell: one missing path and nothing goes
+            if self.refuses || !paths.iter().all(|p| there(p)) {
+                return;
+            }
+            for p in paths {
                 let mut bin = self.bin.borrow_mut();
                 let kept = self.root.join("bin").join(bin.len().to_string());
                 fs::rename(p, &kept).unwrap();
@@ -510,6 +516,20 @@ mod tests {
         assert_eq!(take_back(&t, moved.clone()), Step::Refused(moved.clone()));
         fs::remove_file(t.root.join(r"b\x.txt")).unwrap();
         assert_eq!(take_back(&t, moved), Step::Gone);
+    }
+
+    #[test]
+    fn one_vanished_file_does_not_hold_the_others() {
+        let t = Temp::new("partly");
+        let (stays, gone) = (t.file(r"a\stays.txt"), t.root.join(r"a\gone.txt"));
+        let both = vec![gone, stays.clone()];
+        let a = done(take_back(&t, Action::Restore(both.clone())));
+        assert_eq!(a, Action::Restore(vec![stays.clone()]));
+        assert!(!there(&stays));
+
+        t.file(r"a\stays.txt");
+        assert_eq!(done(do_again(&t, Action::Delete(both))), Action::Delete(vec![stays.clone()]));
+        assert!(!there(&stays));
     }
 
     #[test]

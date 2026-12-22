@@ -582,6 +582,10 @@ pub fn show(h: HWND, dir: PathBuf, l: Listing, trail: bool) {
     let kept = same.then(marked);
     let way = ST.with_borrow(|st| if st.dir != dir && st.dir.starts_with(&dir) { -1 } else { 1 });
     let tab = ST.with_borrow(|st| st.tab);
+    if !same {
+        // an open name box means a row of the old folder
+        put(ST.with_borrow(|st| st.list), LVM_CANCELEDITLABEL, 0, 0);
+    }
     let (list, n) = take_in(dir.clone(), place, rows, trail);
     show_address();
     if panes::focused() {

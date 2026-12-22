@@ -77,7 +77,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Falta ver no notebook:** as duas teclas acima, e se neste Windows o Iniciar ganha o foco como `StartMenuExperienceHost`.
 - **Falta ver:** o conserto do shell não foi testado numa sessão real. Procurar "explorer came back" em `%LOCALAPPDATA%\rs-shell\log.txt`.
 
-### Explorador reorganizado (21/12/2026, branch `explorer-arquitetura`)
+### Explorador reorganizado (21/12/2026)
 - **Feito, em `plugins/rust-explorer/src`:**
   - **Operações de arquivo** (`ops.rs`): colar, soltar, excluir, renomear e criar passam pelo mesmo lugar. Arrastar segue a mesma regra de colar e entra no Ctrl+Z.
   - **Lugares e linhas** (`place.rs`, `row.rs`): cada tipo de lugar e de linha tem nome próprio no código. Renomear um atalho não perde mais o `.lnk`.
