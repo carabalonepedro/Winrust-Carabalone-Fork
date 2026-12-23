@@ -171,6 +171,11 @@ fn hold(path: &Path) -> Result<File, String> {
     fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|e| e.to_string())
 }
 
+/// Without the `\\?\` prefix the path still names the same file: Windows drops dots and spaces at the end of a name.
+fn plain(p: &str) -> bool {
+    !p.split('\\').any(|n| n.ends_with(['.', ' '])) && std::path::absolute(p).is_ok_and(|a| a.as_os_str() == p)
+}
+
 /// Where the file really is. With the file held nobody can rename the folders of that path or put a link in their place; the
 /// path it was opened by may go through a link that can be turned elsewhere.
 fn real_path(f: &File) -> Result<PathBuf, String> {
@@ -190,7 +195,7 @@ fn real_path(f: &File) -> Result<PathBuf, String> {
     let path = std::ffi::OsString::from_wide(&buf[..n]).into_string().map_err(|_| "path")?;
     // a drive of this PC, not a share
     match path.strip_prefix(r"\\?\") {
-        Some(p) if p.as_bytes().get(1) == Some(&b':') => Ok(p.into()),
+        Some(p) if p.as_bytes().get(1) == Some(&b':') => plain(p).then(|| p.into()).ok_or_else(|| tf!("Не удаётся запустить обновление из этой папки: {}", "The update cannot be run from this folder: {}", pt: "Não é possível executar a atualização a partir desta pasta: {}", es: "No se puede ejecutar la actualización desde esta carpeta: {}", path)),
         _ => Err(
             tf!("Обновление скачано не на локальный диск: {}", "The update was not downloaded to a local drive: {}", pt: "A atualização não foi baixada para um disco deste PC: {}", es: "La actualización no se descargó en un disco local: {}", path),
         ),
@@ -536,6 +541,17 @@ mod tests {
         assert_eq!(real, real_path(&held).unwrap());
         assert_eq!(real.parent().unwrap().file_name(), dir.file_name());
         fs::remove_dir(&link).unwrap();
+        // a folder `x.` is opened as `x` without the `\\?\` prefix: another file would run
+        let dotted = PathBuf::from(format!(r"\\?\{}.", dir.display()));
+        fs::create_dir(&dotted).unwrap();
+        fs::write(dotted.join("a.exe"), b"other").unwrap();
+        let got = real_path(&hold(&dotted.join("a.exe")).unwrap());
+        fs::remove_dir_all(&dotted).unwrap();
+        assert!(got.is_err());
+        for p in [r"C:\x.\a.exe", r"C:\x \a.exe", r"C:\x...\a.exe", r"C:\x\a.exe.", r"C:\x\..\a.exe"] {
+            assert!(!plain(p), "{p}");
+        }
+        assert!(plain(r"C:\Users\a.b\x y\a.exe"));
         drop(held);
         fs::remove_dir_all(&dir).unwrap();
     }

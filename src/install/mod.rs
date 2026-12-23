@@ -122,40 +122,14 @@ pub(crate) fn reg_str(key: &str, name: &str) -> Option<String> {
 
 include!(concat!(env!("OUT_DIR"), "/payload.rs")); // PAYLOAD: the exes listed in payload.txt, embedded by build.rs
 
-/// Update without rebuilding the launcher: in the cargo layout an exe in the project's `payload\` wins over the embedded copy.
-/// Nowhere else: a downloaded installer lies in a folder where any program of the user may put a `payload\`.
-pub(crate) fn disk_payload() -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
-    payload_of(exe.parent()?).filter(|p| p.is_dir())
-}
-
-fn payload_of(dir: &Path) -> Option<PathBuf> {
-    dir.ends_with(r"target\release").then(|| dir.join(r"..\..\payload"))
-}
-
-#[test]
-fn only_the_build_folder_brings_its_own_programs() {
-    assert!(payload_of(Path::new(r"C:\src\target\release")).is_some());
-    for d in [r"C:\Users\u\AppData\Local\WinRust\updates", r"C:\Program Files\WinRust", r"C:\Users\u\Downloads"] {
-        assert_eq!(payload_of(Path::new(d)), None);
-    }
-}
-
 /// Unpacks the `need`ed bundled plugins, runs `f` on them, deletes them. The folder is under Program Files (admin-only writable),
 /// not %TEMP%: a user-level process must not be able to swap an exe that is about to be installed as a SYSTEM task.
 pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
     let d = program_files().join(format!("plugin-launcher-tmp-{}", std::process::id()));
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-    let disk = disk_payload();
     let unpack = |n: &&str| -> Result<(), String> {
         let bytes = PAYLOAD.iter().find(|(m, _)| m == n).ok_or(tf!("нет {n} в сборке", "{n} is missing from the build", ja: "{n} がビルドに含まれていません", pt: "{n} não está na compilação", zh: "构建中缺少 {n}", es: "falta {n} en la compilación", de: "{n} fehlt im Build", fr: "{n} est absent de la compilation", tr: "Derlemede {n} eksik", tw: "組建中缺少 {n}"))?.1;
-        match disk.as_ref().map(|p| p.join(n)).filter(|p| p.is_file()) {
-            Some(src) => {
-                log(&tf!("{n}: из {}", "{n}: from {}", ja: "{n}: {} から", pt: "{n}: de {}", zh: "{n}：来自 {}", es: "{n}: desde {}", de: "{n}: aus {}", fr: "{n} : depuis {}", tr: "{n}: buradan {}", tw: "{n}：來自 {}", src.display()));
-                fs::copy(src, d.join(n)).map(|_| ())
-            }
-            None => fs::write(d.join(n), bytes),
-        }
+        fs::write(d.join(n), bytes)
         .map_err(|e| tf!("распаковка {n}: {e}", "unpacking {n}: {e}", ja: "{n} を展開中: {e}", pt: "descompactando {n}: {e}", zh: "正在解压 {n}：{e}", es: "desempaquetando {n}: {e}", de: "{n} wird entpackt: {e}", fr: "décompression de {n} : {e}", tr: "çıkarılıyor {n}: {e}", tw: "正在解壓縮 {n}：{e}"))
     };
     let r = need.iter().try_for_each(unpack).and_then(|_| f(&d));
