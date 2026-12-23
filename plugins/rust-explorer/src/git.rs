@@ -1171,6 +1171,7 @@ mod tests {
     #[test]
     fn a_downloaded_repository_is_not_ours() {
         let root = env::temp_dir().join(format!("rx-git-ours-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root); // left by a run that died under the same number
         let dot = root.join(".git");
         fs::create_dir_all(&dot).unwrap();
         fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();

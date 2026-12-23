@@ -1292,6 +1292,8 @@ mod tests {
     #[test]
     fn desktop_icons_render_in_a_custom_size_list() {
         unsafe {
+            // as in the program: without it another test that leaves COM last unloads the shell's DLLs under this one
+            super::sh::init();
             let _ = super::InitCommonControlsEx(&super::INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<super::INITCOMMONCONTROLSEX>() as u32,
                 dwICC: super::ICC_LISTVIEW_CLASSES,

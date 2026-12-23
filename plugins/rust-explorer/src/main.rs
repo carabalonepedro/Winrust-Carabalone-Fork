@@ -1448,7 +1448,7 @@ fn drive_grid_geometry() {
             0,
             w("SysListView32").as_ptr(),
             ptr::null(),
-            WS_CHILD | LVS_ICON | LVS_OWNERDATA,
+            WS_CHILD | LVS_ICON | LVS_OWNERDATA | LVS_SHAREIMAGELISTS, // shared: the test frees the images itself, once
             0,
             0,
             1000,
@@ -3216,7 +3216,7 @@ mod sh {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(made());
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir); // another program may still be reading the new shortcut
     }
 
     /// How long the menu takes to be put together, and whose part it is. RX_MENU: the file or folder. By hand.
@@ -3970,6 +3970,7 @@ mod folder_change_tests {
     #[test]
     fn a_new_file_moves_the_folders_time() {
         let d = std::env::temp_dir().join(format!("winrust-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); // left by a run that died under the same number
         std::fs::create_dir_all(&d).unwrap();
         let before = super::changed_at(&d);
         std::thread::sleep(std::time::Duration::from_millis(50));
