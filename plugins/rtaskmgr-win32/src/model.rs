@@ -765,6 +765,7 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
                 use crate::boost::State;
                 let st = crate::boost::state(id, d.is_admin);
                 let text = match &st {
+                    State::On if id == crate::boost::Id::Daily => crate::boost::daily_text(),
                     State::On => t!("Включено", "On", ja: "オン", pt: "Ligado", zh: "开", es: "Activado", de: "Ein", fr: "Activé", tr: "Açık", tw: "開啟").to_string(),
                     State::Off => t!("Выключено", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉").to_string(),
                     State::Busy => t!("Выполняется…", "Running…", ja: "実行中…", pt: "Executando…", zh: "正在运行…", es: "En ejecución…", de: "Wird ausgeführt …", fr: "En cours d’exécution…", tr: "Çalışıyor…", tw: "執行中…").to_string(),

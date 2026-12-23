@@ -6431,6 +6431,7 @@ fn main() {
     }
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
+            winrust_common::eco::restore_left_behind(); // a killed bar left programs in efficiency mode
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
             set_work_area(RECT {
@@ -6598,7 +6599,7 @@ fn main() {
         load_pins();
         fly::init(GetModuleHandleW(null()));
         // (what only the panels and the widgets need starts once the bar is on screen, below)
-        thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
+        thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs: the Game profile, or every day
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());
         let class = wide("topbar");
@@ -6796,6 +6797,7 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        winrust_common::eco::stop(); // closed by the user: nothing stays in efficiency mode
     }
 }
 

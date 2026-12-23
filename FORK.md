@@ -142,3 +142,4 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Início com o Windows:** a barra sobe antes de tudo, sem janela de comando e sem a barra do Windows aparecer antes.
 - **Cor do Windows:** a cor de destaque do Windows segue o tema do WinRust (dá para desligar).
 - **Explorador:** renomear um atalho não perde mais o `.lnk`, e abrir um `.zip` na área de trabalho não troca mais os ícones pelo conteúdo dele.
+- **Modo eficiência no dia a dia:** opção na página Aceleração do Gerenciador, desligada por padrão. Um programa em segundo plano que ocupa mais de meio núcleo por um minuto cede a vez ao que está em uso (`common/src/eco.rs`).

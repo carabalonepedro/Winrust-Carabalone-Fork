@@ -3,9 +3,11 @@
 
 pub struct Usage {
     pub pid: u32,
+    pub parent: u32, // who started it; that number may belong to another process by now
     pub exe: String,
     pub mem: u64,  // its own memory (private working set), bytes
     pub time: u64, // processor time so far, 100 ns
+    pub born: u64, // creation time (FILETIME): with the pid, one process and no other
 }
 
 /// Windows itself rather than a program: the kernel and what it keeps.
@@ -45,7 +47,14 @@ pub fn processes() -> Vec<Usage> {
             } else {
                 String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
             };
-            out.push(Usage { pid: long(80) as u32, exe, mem: long(8), time: long(40) + long(48) });
+            out.push(Usage {
+                pid: long(80) as u32,
+                parent: long(88) as u32,
+                exe,
+                mem: long(8),
+                time: long(40) + long(48),
+                born: long(32),
+            });
             let next = p.cast::<u32>().read_unaligned() as usize;
             if next == 0 || at + next + 256 > buf.len() * 8 {
                 break;
@@ -64,5 +73,7 @@ mod tests {
         let me = all.iter().find(|p| p.pid == std::process::id()).expect("this process is listed");
         assert!(me.mem > 100_000 && me.mem < 1 << 34, "{}", me.mem);
         assert!(all.iter().any(|p| super::is_kernel(&p.exe)));
+        let parent = all.iter().find(|p| p.pid == me.parent).expect("cargo, which runs this test");
+        assert!(parent.born > 0 && parent.born <= me.born);
     }
 }

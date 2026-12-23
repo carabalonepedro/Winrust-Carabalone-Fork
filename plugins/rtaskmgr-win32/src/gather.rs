@@ -59,6 +59,7 @@ impl Gatherer {
         std::thread::spawn(move || {
             let mut w = Worker::new();
             while let Ok(hwnd) = asked.recv() {
+                crate::boost::read_daily();
                 if send.send(w.read()).is_err() {
                     return;
                 }

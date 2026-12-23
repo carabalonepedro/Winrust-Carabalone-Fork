@@ -4,6 +4,13 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Modo eficiência no dia a dia (issue nº 4)
+- **Feito:** opção na página Aceleração, desligada por padrão. A regra fica em `common/src/eco.rs` e a barra a executa. O que está freado fica em `%LOCALAPPDATA%\WinRust\eco-held.txt`, para uma barra reiniciada devolver. Se esse arquivo não puder ser gravado, a linha da opção avisa.
+- **Decidido:** o que roda dentro do programa da frente (um conversor no terminal em uso) também fica de fora.
+- **Falta ver na tela:** ligar a opção, ver um programa pesado entrar e sair do modo e o texto da linha no Gerenciador.
+- **Limite conhecido:** se a prioridade "Baixa" for escolhida à mão num programa já freado, ele continua em eficiência até fechar. O Windows não distingue isso de quem escolheu o modo eficiência.
+- **Falta medir:** o ganho real no programa em uso e o gasto da barra na versão instalada, também no notebook.
+
 ### Visual novo (Zinco claro, Brasa escuro)
 - **Feito:** o desenho aprovado está nos programas: barra e painéis, explorador, Configurações, gerenciador de tarefas, mapa do disco, fotos, ferramentas, busca e instalador. Cada programa tem o seu logo (`tools/icons/make.py` gera todos).
   - **Movimento:** uma tabela só de tempos e curvas para todos, no ritmo do monitor (`common/src/motion.rs`).

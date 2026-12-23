@@ -2,7 +2,17 @@
 //! (апдейтеры, исключения Defender, NTFS, блокировка рекламы в hosts, фоновая работа, VBS). Всё обратимо; долгие действия идут в фоновом потоке,
 //! результат забирает такт окна (`take_done`).
 use crate::sys;
-use std::{fs, os::windows::process::CommandExt, path::PathBuf, process::Command, ptr::null_mut, sync::Mutex};
+use std::{
+    fs,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::Command,
+    ptr::null_mut,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+};
 use winapi::shared::minwindef::HKEY;
 use winapi::um::{
     winnt::{KEY_READ, REG_DWORD, REG_SZ},
@@ -15,6 +25,7 @@ pub enum Id {
     Work,
     MemNow,
     MemAuto,
+    Daily,
     Shell,
     Updaters,
     Defender,
@@ -25,11 +36,12 @@ pub enum Id {
     Vbs,
 }
 
-pub const ALL: [Id; 12] = [
+pub const ALL: [Id; 13] = [
     Id::Game,
     Id::Work,
     Id::MemNow,
     Id::MemAuto,
+    Id::Daily,
     Id::Shell,
     Id::Updaters,
     Id::Defender,
@@ -47,6 +59,7 @@ impl Id {
             Id::Work => "work",
             Id::MemNow => "memnow",
             Id::MemAuto => "memauto",
+            Id::Daily => "daily",
             Id::Shell => "shell",
             Id::Updaters => "updaters",
             Id::Defender => "defender",
@@ -73,6 +86,9 @@ impl Id {
             }
             Id::MemAuto => {
                 t!("Очищать кэш памяти при нехватке", "Clear memory cache when it runs short", ja: "メモリ不足時にメモリ キャッシュをクリア", pt: "Limpar o cache de memória quando ele ficar escasso", zh: "内存不足时清理内存缓存", es: "Vaciar la caché de memoria cuando falte", de: "Arbeitsspeicher-Cache leeren, wenn der Speicher knapp wird", fr: "Vider le cache mémoire lorsque la mémoire disponible devient insuffisante", tr: "Bellek azalınca önbelleği temizle", tw: "記憶體不足時自動清除快取")
+            }
+            Id::Daily => {
+                t!("Режим эффективности на каждый день", "Everyday efficiency mode", ja: "普段の効率モード", pt: "Modo eficiência no dia a dia", zh: "日常效率模式", es: "Modo de eficiencia diario", de: "Effizienzmodus im Alltag", fr: "Mode efficacité au quotidien", tr: "Günlük verimlilik modu", tw: "日常效率模式")
             }
             Id::Shell => {
                 t!("Не запускать лишние процессы оболочки", "Block unneeded shell processes", ja: "不要なシェル プロセスをブロック", pt: "Bloquear processos de shell desnecessários", zh: "阻止不需要的外壳进程", es: "Bloquear procesos del shell innecesarios", de: "Unnötige Shell-Prozesse blockieren", fr: "Bloquer les processus shell inutiles", tr: "Gereksiz kabuk işlemlerini engelle", tw: "封鎖不需要的殼層處理程序")
@@ -113,6 +129,9 @@ impl Id {
             }
             Id::MemAuto => {
                 t!("Панель topbar каждые 10 с проверяет память и сбрасывает кэш, если свободно меньше 5% (не меньше 512 МБ), а кэш больше 1 ГБ; не чаще раза в минуту.", "The topbar checks memory every 10 s and drops the cache when less than 5% (at least 512 MB) is free and the cache holds over 1 GB; at most once a minute.", ja: "topbar は 10 秒ごとにメモリを確認し、空きが 5% (最低 512 MB) 未満でキャッシュが 1 GB を超えているときにキャッシュを破棄します。最大で 1 分に 1 回です。", pt: "A topbar verifica a memória a cada 10 s e descarta o cache quando há menos de 5% livre (no mínimo 512 MB) e o cache passa de 1 GB; no máximo uma vez por minuto.", zh: "topbar 每 10 秒检查一次内存，当可用内存低于 5%（至少 512 MB）且缓存超过 1 GB 时清理缓存；每分钟最多一次。", es: "La topbar revisa la memoria cada 10 s y vacía la caché cuando queda libre menos del 5% (al menos 512 MB) y la caché ocupa más de 1 GB; como mucho una vez por minuto.", de: "topbar prüft alle 10 s den Speicher und leert den Cache, wenn weniger als 5 % (mindestens 512 MB) frei sind und der Cache über 1 GB groß ist; höchstens einmal pro Minute.", fr: "La topbar vérifie la mémoire toutes les 10 s et vide le cache lorsqu’il reste moins de 5 % de mémoire libre (au moins 512 Mo) et que le cache dépasse 1 Go ; au maximum une fois par minute.", tr: "topbar belleği 10 saniyede bir kontrol eder; boş alan %5'in (en az 512 MB) altındaysa ve önbellek 1 GB'ı aşıyorsa en fazla dakikada bir temizler.", tw: "topbar 每 10 秒檢查一次記憶體，當可用記憶體低於 5%（至少 512 MB）且快取超過 1 GB 時自動清除快取；每分鐘最多執行一次。")
+            }
+            Id::Daily => {
+                t!("Фоновая программа, которая минуту подряд занимает больше половины ядра, уступает той, с которой вы работаете, и возвращается к обычной скорости, когда вы её открываете. Компиляторы, WSL, браузеры, звонки и музыка не трогаются. Ничего не закрывается.", "A background program that uses over half a core for a minute gives way to the one you are using, and gets its normal speed back when you open it. Compilers, WSL, browsers, calls and music are left alone. Nothing is closed.", ja: "1 分間続けてコアの半分以上を使うバックグラウンドのプログラムは、使用中のプログラムに処理を譲り、開くと通常の速度に戻ります。コンパイラ、WSL、ブラウザー、通話、音楽は対象外です。何も終了しません。", pt: "Um programa em segundo plano que usa mais de meio núcleo por um minuto cede a vez ao que você está usando e volta à velocidade normal quando você o abre. Compiladores, WSL, navegadores, chamadas e música ficam de fora. Nada é fechado.", zh: "后台程序连续一分钟占用超过半个核心时，会让位于你正在使用的程序，打开它后恢复正常速度。编译器、WSL、浏览器、通话和音乐不受影响。不会关闭任何程序。", es: "Un programa en segundo plano que usa más de medio núcleo durante un minuto cede el paso al que estás usando y recupera su velocidad normal cuando lo abres. No se tocan compiladores, WSL, navegadores, llamadas ni música. No se cierra nada.", de: "Ein Hintergrundprogramm, das eine Minute lang mehr als einen halben Kern nutzt, lässt dem gerade benutzten den Vortritt und läuft wieder normal, sobald Sie es öffnen. Compiler, WSL, Browser, Anrufe und Musik bleiben unberührt. Nichts wird geschlossen.", fr: "Un programme en arrière-plan qui utilise plus d’un demi-cœur pendant une minute cède la place à celui que vous utilisez et retrouve sa vitesse normale quand vous l’ouvrez. Les compilateurs, WSL, les navigateurs, les appels et la musique ne sont pas concernés. Rien n’est fermé.", tr: "Bir dakika boyunca yarım çekirdekten fazla kullanan arka plan programı, kullandığınız programa öncelik verir ve onu açtığınızda normal hızına döner. Derleyicilere, WSL'ye, tarayıcılara, aramalara ve müziğe dokunulmaz. Hiçbir şey kapatılmaz.", tw: "背景程式連續一分鐘使用超過半個核心時，會讓位給您正在使用的程式，開啟後恢復正常速度。編譯器、WSL、瀏覽器、通話與音樂不受影響。不會關閉任何程式。")
             }
             Id::Shell => {
                 t!("Меню «Пуск» Windows, виджеты и Связь с телефоном не запускаются (их заменяет topbar). Уведомления и ввод текста не трогаются.", "The Windows Start menu, widgets and Phone Link do not start (topbar replaces them). Notifications and text input are not touched.", ja: "Windows のスタート メニュー、ウィジェット、スマートフォン連携は起動しません (topbar が代わりを務めます)。通知とテキスト入力には影響しません。", pt: "O menu Iniciar do Windows, os widgets e o Phone Link não iniciam (a topbar os substitui). Notificações e entrada de texto não são afetadas.", zh: "Windows 开始菜单、小组件和手机连接不会启动（由 topbar 取代）。通知和文本输入不受影响。", es: "No se inician el menú Inicio de Windows, los widgets ni Vínculo móvil (la topbar los reemplaza). No se tocan las notificaciones ni la entrada de texto.", de: "Das Windows-Startmenü, Widgets und Phone Link starten nicht (topbar ersetzt sie). Benachrichtigungen und Texteingabe bleiben unberührt.", fr: "Le menu Démarrer de Windows, les widgets et Phone Link ne démarrent pas (la topbar les remplace). Les notifications et la saisie de texte ne sont pas affectées.", tr: "Windows Başlat menüsü, widget'lar ve Telefon Bağlantısı açılmaz (yerlerini topbar alır). Bildirimlere ve metin girişine dokunulmaz.", tw: "Windows 開始功能表、小工具與手機連結將不會啟動（由 topbar 取代）。通知與文字輸入不受影響。")
@@ -159,6 +178,31 @@ pub enum State {
     Unavailable(String), // почему нельзя
 }
 
+/// The everyday mode, read off the window's thread (`gather.rs`): on, the Game profile in charge, programs held.
+static DAILY: AtomicBool = AtomicBool::new(false);
+static GAME: AtomicBool = AtomicBool::new(false);
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static STUCK: AtomicBool = AtomicBool::new(false); // the list cannot be written: nothing is held
+
+pub fn read_daily() {
+    DAILY.store(winrust_common::eco::daily_on(), Relaxed);
+    GAME.store(winrust_common::eco::game_on(), Relaxed);
+    HELD.store(winrust_common::eco::held_count(), Relaxed);
+    STUCK.store(!winrust_common::eco::can_save(), Relaxed);
+}
+
+/// What the everyday mode is doing, for its row while it is on.
+pub fn daily_text() -> String {
+    if GAME.load(Relaxed) {
+        return t!("Включено: сейчас действует профиль «Игра»", "On: the Game profile is in charge now", ja: "オン: 現在は「ゲーム」プロファイルが有効です", pt: "Ligado: agora vale o perfil Jogo", zh: "开：当前由「游戏」配置接管", es: "Activado: ahora manda el perfil Juego", de: "Ein: zurzeit gilt das Profil „Spiel“", fr: "Activé : le profil Jeu s’applique actuellement", tr: "Açık: şu anda Oyun profili geçerli", tw: "開啟：目前由「遊戲」設定檔接管").into();
+    }
+    if STUCK.load(Relaxed) {
+        return t!("Включено, но не действует: не удаётся записать eco-held.txt", "On, but not working: cannot write eco-held.txt", ja: "オンですが動作していません: eco-held.txt に書き込めません", pt: "Ligado, mas sem agir: não dá para gravar eco-held.txt", zh: "已开启但未生效：无法写入 eco-held.txt", es: "Activado, pero sin actuar: no se puede escribir eco-held.txt", de: "Ein, aber wirkungslos: eco-held.txt ist nicht beschreibbar", fr: "Activé, mais sans effet : impossible d’écrire eco-held.txt", tr: "Açık ama çalışmıyor: eco-held.txt yazılamıyor", tw: "已開啟但未生效：無法寫入 eco-held.txt").into();
+    }
+    let n = HELD.load(Relaxed);
+    tf!("Включено, программ в режиме: {n}", "On, programs held: {n}", ja: "オン、対象のプログラム: {n}", pt: "Ligado, em eficiência agora: {n}", zh: "开，受限程序：{n}", es: "Activado, en eficiencia: {n}", de: "Ein, gedrosselte Programme: {n}", fr: "Activé, programmes concernés : {n}", tr: "Açık, verimlilikteki program: {n}", tw: "開啟，受限程式：{n}")
+}
+
 static BUSY: Mutex<Vec<Id>> = Mutex::new(vec![]);
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
 
@@ -202,8 +246,9 @@ pub fn state(id: Id, is_admin: bool) -> State {
             Some(l) => State::Info(tf!("свободно {}, кэш {}", "free {}, cache {}", ja: "空き {}、キャッシュ {}", pt: "livre {}, cache {}", zh: "可用 {}，缓存 {}", es: "libre {}, caché {}", de: "frei {}, Cache {}", fr: "libre {}, cache {}", tr: "boş {}, önbellek {}", tw: "可用 {}，快取 {}", crate::ui::fmt_mem(l.free), crate::ui::fmt_mem(l.standby))),
             None => State::Unavailable(t!("нет права SeProfileSingleProcess", "no SeProfileSingleProcess right", ja: "SeProfileSingleProcess 権限がありません", pt: "sem o direito SeProfileSingleProcess", zh: "缺少 SeProfileSingleProcess 权限", es: "falta el privilegio SeProfileSingleProcess", de: "Recht SeProfileSingleProcess fehlt", fr: "droit SeProfileSingleProcess manquant", tr: "SeProfileSingleProcess yetkisi yok", tw: "缺少 SeProfileSingleProcess 權限").into()),
         },
-        Id::MemAuto if !topbar_installed() => State::Unavailable(t!("нужна панель topbar", "needs the topbar", ja: "topbar が必要です", pt: "requer a topbar", zh: "需要 topbar", es: "necesita la topbar", de: "erfordert topbar", fr: "nécessite la topbar", tr: "topbar gerekiyor", tw: "需要 topbar").into()),
+        Id::MemAuto | Id::Daily if !topbar_installed() => State::Unavailable(t!("нужна панель topbar", "needs the topbar", ja: "topbar が必要です", pt: "requer a topbar", zh: "需要 topbar", es: "necesita la topbar", de: "erfordert topbar", fr: "nécessite la topbar", tr: "topbar gerekiyor", tw: "需要 topbar").into()),
         Id::MemAuto => on(winrust_common::mem::auto_on()),
+        Id::Daily => on(DAILY.load(Relaxed)),
         Id::Shell if !topbar_installed() => State::Unavailable(t!("нужна панель topbar (без неё не будет меню «Пуск»)", "needs the topbar (no Start menu without it)", ja: "topbar が必要です (なければスタート メニューがありません)", pt: "requer a topbar (sem ela não há menu Iniciar)", zh: "需要 topbar（没有它就没有开始菜单）", es: "necesita la topbar (sin ella no hay menú Inicio)", de: "erfordert topbar (ohne sie gibt es kein Startmenü)", fr: "nécessite la topbar (sans elle, le menu Démarrer est indisponible)", tr: "topbar gerekiyor (onsuz Başlat menüsü yok)", tw: "需要 topbar（否則將沒有開始功能表）").into()),
         Id::Shell => on(shell_blocked()),
         _ => match (id.debloat_group(), debloat_exe()) {
@@ -231,6 +276,7 @@ pub fn start(id: Id, on: bool, donors: Vec<u32>) -> Result<(), String> {
     BUSY.lock().unwrap().push(id);
     std::thread::spawn(move || {
         let r = run(id, on, &donors);
+        read_daily();
         BUSY.lock().unwrap().retain(|&x| x != id);
         let head = id.title();
         DONE.lock().unwrap().push(match r {
@@ -256,13 +302,22 @@ fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
                 tf!("освобождено {}", "{} freed", ja: "{} 解放", pt: "{} liberados", zh: "已释放 {}", es: "{} liberados", de: "{} freigegeben", fr: "{} libérés", tr: "{} boşaltıldı", tw: "已釋放 {}", crate::ui::fmt_mem(freed)),
             )
         }
-        Id::MemAuto => {
-            let f = winrust_common::mem::auto_file().ok_or("ProgramData?")?;
+        Id::MemAuto | Id::Daily => {
+            let f = if id == Id::Daily { winrust_common::eco::daily_file() } else { winrust_common::mem::auto_file() };
+            let f = f.ok_or("ProgramData?")?;
             if on {
                 fs::create_dir_all(f.parent().unwrap()).and_then(|_| fs::write(&f, "1")).map_err(|e| e.to_string())?;
                 Ok(t!("включено (работает, пока запущена панель)", "on (works while the bar runs)", ja: "オン (バーの実行中に動作)", pt: "ligado (funciona enquanto a barra estiver em execução)", zh: "开（仅在 topbar 运行时有效）", es: "activado (funciona mientras la barra esté en marcha)", de: "an (wirkt, solange die Leiste läuft)", fr: "activé (fonctionne tant que la barre est active)", tr: "açık (çubuk çalışırken etkili)", tw: "開啟（於 topbar 執行期間生效）").into())
             } else {
-                let _ = fs::remove_file(&f);
+                if let Err(e) = fs::remove_file(&f)
+                    && f.exists()
+                {
+                    return Err(e.to_string());
+                }
+                // the bar gives the programs their speed back at its next look; without a bar nobody would
+                if id == Id::Daily && winrust_common::proc::pids("topbar.exe").is_empty() {
+                    winrust_common::eco::restore_left_behind();
+                }
                 Ok(t!("выключено", "off", ja: "オフ", pt: "desligado", zh: "关", es: "desactivado", de: "aus", fr: "désactivé", tr: "kapalı", tw: "關閉").into())
             }
         }
@@ -293,6 +348,7 @@ pub fn undo_all() -> Vec<String> {
             Id::Game => active_profile().is_some(),
             Id::Work | Id::MemNow => false, // один файл профиля на оба; очистка — разовое действие
             Id::MemAuto => winrust_common::mem::auto_on(),
+            Id::Daily => winrust_common::eco::daily_on(),
             Id::Shell => SHELL_EXES.iter().any(|e| debugger(e).is_some_and(|d| ours(&d))),
             _ => id.debloat_group().is_some_and(debloat_applied),
         };
