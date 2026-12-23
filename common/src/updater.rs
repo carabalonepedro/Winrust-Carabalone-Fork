@@ -3,7 +3,7 @@
 //! SHA-256 digest with the installed `C:\Program Files\WinRust\WinRust.exe`, and when the user asks,
 //! downloads the new installer, verifies its SHA-256 before executing, and launches it with `update all`
 //! (via UAC) so every installed component—including optional ones—is updated together.
-use crate::t;
+use crate::{t, tf};
 use std::{
     fs::{self, File},
     io::Read,
@@ -169,6 +169,32 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 fn hold(path: &Path) -> Result<File, String> {
     const FILE_SHARE_READ: u32 = 1;
     fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|e| e.to_string())
+}
+
+/// Where the file really is. With the file held nobody can rename the folders of that path or put a link in their place; the
+/// path it was opened by may go through a link that can be turned elsewhere.
+fn real_path(f: &File) -> Result<PathBuf, String> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
+            f.as_raw_handle(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            0, // with the drive letter
+        )
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let path = std::ffi::OsString::from_wide(&buf[..n]).into_string().map_err(|_| "path")?;
+    // a drive of this PC, not a share
+    match path.strip_prefix(r"\\?\") {
+        Some(p) if p.as_bytes().get(1) == Some(&b':') => Ok(p.into()),
+        _ => Err(
+            tf!("Обновление скачано не на локальный диск: {}", "The update was not downloaded to a local drive: {}", pt: "A atualização não foi baixada para um disco deste PC: {}", es: "La actualización no se descargó en un disco local: {}", path),
+        ),
+    }
 }
 
 fn sha256_of(f: &mut File) -> Result<String, String> {
@@ -425,8 +451,10 @@ pub fn download_and_run(
         return Err(t!("Контрольная сумма SHA-256 не совпала; файл удалён", "SHA-256 mismatch; downloaded file removed", pt: "SHA-256 não confere; arquivo baixado foi removido").into());
     }
 
+    let real = real_path(&held)?;
+
     on_installing();
-    launch_elevated_and_wait(&dest, args)?;
+    launch_elevated_and_wait(&real, args)?;
     drop(held);
     Ok(dest)
 }
@@ -496,6 +524,18 @@ mod tests {
         assert!(fs::rename(&dir, dir.with_extension("moved")).is_err());
         assert!(Command::new(&exe).arg("cmd.exe").creation_flags(CREATE_NO_WINDOW).output().unwrap().status.success());
         assert_eq!(sha256_file(&exe).unwrap(), sum);
+        // opened through a link: the path that is run does not go through it
+        let link = dir.with_extension("link");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &dir])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        assert!(made.unwrap().status.success());
+        let real = real_path(&hold(&link.join("a.exe")).unwrap()).unwrap();
+        assert_eq!(real, real_path(&held).unwrap());
+        assert_eq!(real.parent().unwrap().file_name(), dir.file_name());
+        fs::remove_dir(&link).unwrap();
         drop(held);
         fs::remove_dir_all(&dir).unwrap();
     }

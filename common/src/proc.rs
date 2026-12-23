@@ -247,7 +247,7 @@ pub fn start_shell_explorer() -> std::io::Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
     crate::settings::end_app_runtime(); // every hand-back goes through here
     if elevated() {
-        Command::new("runas.exe")
+        Command::new(system_exe("runas"))
             .args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"])
             .creation_flags(0x0800_0000)
             .status()
@@ -257,8 +257,31 @@ pub fn start_shell_explorer() -> std::io::Result<()> {
     }
 }
 
+/// A program of Windows by its full path. A bare name is looked up next to our own exe first, and an installer runs from a
+/// folder where anybody may have put a file of that name.
+pub fn system_exe(name: &str) -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+    } as usize;
+    let dir = match n {
+        1..260 => std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])),
+        _ => r"C:\Windows\System32".into(),
+    };
+    let sub = if name == "powershell" { r"WindowsPowerShell\v1.0" } else { "" };
+    dir.join(sub).join(if name.ends_with(".exe") { name.to_string() } else { format!("{name}.exe") })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_programs_are_named_by_their_full_path() {
+        for n in ["reg", "sc.exe", "schtasks", "taskkill", "powershell", "runas", "shutdown.exe"] {
+            let p = super::system_exe(n);
+            assert!(p.is_absolute() && p.is_file(), "{}", p.display());
+        }
+    }
+
     #[test]
     fn a_version_text_never_reaches_past_its_buffer() {
         let b = [1u8, 0, 2, 0, 3, 0, 9];

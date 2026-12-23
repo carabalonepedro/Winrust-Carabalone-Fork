@@ -10,15 +10,18 @@ use std::{
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
+    ptr::null_mut,
 };
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-        IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT},
+        DACL_SECURITY_INFORMATION, GetAce, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FileDispositionInfo, READ_CONTROL,
         SetFileInformationByHandle,
     },
@@ -151,6 +154,89 @@ pub fn admins_own(p: &Path) -> bool {
     open(p).is_some_and(|f| of_admins(&f))
 }
 
+/// `p` as a folder that only administrators and Windows can get into: made so in one step, so that there is no moment when
+/// somebody else could put a thing in it. One that is there already must be like that. false: it is not, use nothing in it.
+pub fn admin_dir(p: &Path) -> bool {
+    make_dir(p, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+    only_admins(p) // also a new one: not every file system keeps the rights
+}
+
+/// Administrators or Windows made it, it is no link, and nobody else has any right to it.
+pub fn only_admins(p: &Path) -> bool {
+    open(p).is_some_and(|f| of_admins(&f) && rights_of(&f, |dacl| unsafe { only_admins_in(dacl) }))
+}
+
+fn make_dir(p: &Path, sddl: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    with_sddl(sddl, |sd| unsafe {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        CreateDirectoryW(path.as_ptr(), &sa) != 0
+    })
+}
+
+fn with_sddl(sddl: &str, f: impl FnOnce(PSECURITY_DESCRIPTOR) -> bool) -> bool {
+    let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let mut sd = null_mut();
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, &mut sd, null_mut()) == 0 {
+            return false;
+        }
+        let ok = f(sd);
+        LocalFree(sd);
+        ok
+    }
+}
+
+fn rights_of(f: &File, check: impl FnOnce(*const ACL) -> bool) -> bool {
+    let (mut dacl, mut sd) = (null_mut(), null_mut());
+    unsafe {
+        let rc = GetSecurityInfo(
+            f.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        );
+        let ok = rc == 0 && check(dacl);
+        LocalFree(sd);
+        ok
+    }
+}
+
+/// Every entry that allows something names the administrators or SYSTEM. No list at all allows everybody everything.
+unsafe fn only_admins_in(dacl: *const ACL) -> bool {
+    const ALLOW: u8 = 0;
+    const DENY: u8 = 1;
+    unsafe {
+        if dacl.is_null() {
+            return false;
+        }
+        (0..(*dacl).AceCount as u32).all(|i| {
+            let mut ace = null_mut();
+            if GetAce(dacl, i, &mut ace) == 0 {
+                return false;
+            }
+            match (*ace.cast::<ACE_HEADER>()).AceType {
+                DENY => true,
+                ALLOW => is_admins((&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast()),
+                _ => false,
+            }
+        })
+    }
+}
+
+unsafe fn is_admins(sid: PSID) -> bool {
+    [WinBuiltinAdministratorsSid, WinLocalSystemSid].iter().any(|s| unsafe { IsWellKnownSid(sid, *s) } != 0)
+}
+
 fn is_link(f: &File) -> bool {
     f.metadata().map_or(true, |m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
@@ -164,7 +250,6 @@ fn open(p: &Path) -> Option<File> {
 }
 
 fn of_admins(f: &File) -> bool {
-    use std::ptr::null_mut;
     let (mut owner, mut sd) = (null_mut(), null_mut());
     unsafe {
         let rc = GetSecurityInfo(
@@ -177,9 +262,7 @@ fn of_admins(f: &File) -> bool {
             null_mut(),
             &mut sd,
         );
-        let ok = rc == 0
-            && !owner.is_null()
-            && [WinBuiltinAdministratorsSid, WinLocalSystemSid].iter().any(|s| IsWellKnownSid(owner, *s) != 0);
+        let ok = rc == 0 && !owner.is_null() && is_admins(owner);
         LocalFree(sd);
         ok
     }
@@ -216,6 +299,31 @@ mod tests {
         let mine = open(&f).unwrap();
         drop(kept);
         drop(mine);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_folder_open_to_others_is_not_the_administrators_alone() {
+        use windows_sys::Win32::Security::GetSecurityDescriptorDacl;
+        let ok = |sddl: &str| {
+            with_sddl(sddl, |sd| unsafe {
+                let (mut has, mut dacl, mut def) = (0, null_mut(), 0);
+                assert!(GetSecurityDescriptorDacl(sd, &mut has, &mut dacl, &mut def) != 0);
+                only_admins_in(dacl)
+            })
+        };
+        assert!(ok("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"));
+        assert!(ok("D:P(D;;FA;;;WD)(A;OICI;FA;;;BA)"));
+        assert!(!ok("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)")); // what a folder in a drive's root inherits
+        assert!(!ok("D:(A;OICIIO;FA;;;CO)(A;OICI;FA;;;BA)"));
+        assert!(!ok("D:NO_ACCESS_CONTROL"));
+        assert!(!only_admins(&std::env::temp_dir()));
+        let d = temp("admins");
+        let new = d.join("new");
+        // only an elevated run may make a folder of the Administrators
+        assert_eq!(admin_dir(&new), new.is_dir());
+        assert!(!new.is_dir() || (only_admins(&new) && admin_dir(&new)));
+        assert!(!admin_dir(&d) && d.is_dir());
         fs::remove_dir_all(d).unwrap();
     }
 

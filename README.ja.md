@@ -212,7 +212,7 @@ plugin-launcher list
 plugin-launcher install <plugin>... --yes (1 つ以上の名前、または既定のコンポーネントすべてを表す `all`。--yes なしでは警告を表示するだけ)
 
 **セーフ モード** は WinRust Settings、WinRust Disk、Photo Viewer だけをインストールします。Windows Search、タスク マネージャー、エクスプローラーはそのままで、導入済みのコンポーネントも残ります。
-plugin-launcher update <plugin>|all        (exe の隣の payload\ から再インストール)
+plugin-launcher update <plugin>|all        (このインストーラーから再インストール)
 plugin-launcher uninstall <plugin>...
 plugin-launcher rollback --yes           (すべて削除)
 plugin-launcher try [分]                 (一時フォルダーからバーを 15 分間試用し、その後すべて元どおり)

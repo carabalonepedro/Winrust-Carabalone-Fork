@@ -212,7 +212,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
 plugin-launcher list
 plugin-launcher install <plugin>... --yes (플러그인 이름 하나 이상 또는 기본 구성 요소 전체를 뜻하는 `all`; --yes가 없으면 경고만 표시)
-plugin-launcher update <plugin>|all        (exe 옆의 payload\에서 재설치)
+plugin-launcher update <plugin>|all        (이 설치 프로그램에서 재설치)
 plugin-launcher uninstall <plugin>...
 plugin-launcher rollback --yes           (모두 제거)
 plugin-launcher try [minutes]            (임시 폴더에서 15분간 작업 표시줄 체험 후 원래 상태로 복귀)

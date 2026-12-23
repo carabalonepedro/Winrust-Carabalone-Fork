@@ -379,25 +379,11 @@ fn mpath(drive: char) -> PathBuf {
     cli.unwrap_or(exe).with_file_name(format!("quarantine-{}.tsv", drive.to_ascii_uppercase()))
 }
 
-/// Closes the quarantine folder to everyone but administrators and SYSTEM (inherited from a drive root, users could edit it).
-/// A folder somebody else made is refused: its owner could open it again and swap the files that `--restore` brings back.
-/// The quarantine folder is not there, or administrators made it. Another's could hold files put in the place of ours.
+/// The quarantine folder is not there, or only administrators and SYSTEM get into it. In another one somebody could have
+/// swapped the files that `--restore` brings back.
 fn trusted(root: &Path) -> bool {
     fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        || winrust_common::machine::admins_own(root)
-}
-
-fn lock(root: &Path) -> bool {
-    use std::os::windows::process::CommandExt;
-    fs::create_dir_all(root).is_ok()
-        && root.is_dir()
-        && winrust_common::machine::admins_own(root)
-        && std::process::Command::new("icacls")
-            .arg(root)
-            .args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .is_ok_and(|out| out.status.success())
+        || winrust_common::machine::only_admins(root)
 }
 
 fn quarantine(p: &Path, stamp: u64, n: usize) -> bool {
@@ -505,7 +491,7 @@ fn purge_locked(drive: char, all: bool) {
     if !trusted(&qroot(drive)) {
         return eprintln!(
             "{}",
-            t!("Папка карантина создана не администратором; ничего не тронуто", "The quarantine folder was not made by an administrator; nothing was touched", pt: "A pasta da quarentena não foi criada por um administrador; nada foi alterado", es: "La carpeta de cuarentena no la creó un administrador; no se tocó nada")
+            t!("Папка карантина открыта не только администраторам; ничего не тронуто", "The quarantine folder is open to others than administrators; nothing was touched", pt: "A pasta da quarentena não é só de administradores; nada foi alterado", es: "La carpeta de cuarentena no es solo de administradores; no se tocó nada")
         );
     }
     let (m, rows) = manifest(drive);
@@ -538,7 +524,7 @@ pub fn restore(drive: char) -> Result<(usize, usize), &'static str> {
     let _lock = CleanupLock::acquire()?;
     if !trusted(&qroot(drive)) {
         return Err(
-            t!("Папка карантина создана не администратором; ничего не тронуто", "The quarantine folder was not made by an administrator; nothing was touched", pt: "A pasta da quarentena não foi criada por um administrador; nada foi alterado", es: "La carpeta de cuarentena no la creó un administrador; no se tocó nada"),
+            t!("Папка карантина открыта не только администраторам; ничего не тронуто", "The quarantine folder is open to others than administrators; nothing was touched", pt: "A pasta da quarentena não é só de administradores; nada foi alterado", es: "La carpeta de cuarentena no es solo de administradores; no se tocó nada"),
         );
     }
     let (m, rows) = manifest(drive);
@@ -766,7 +752,7 @@ pub fn apply_selection(items: &[Item], sel: &[bool], drive: char) -> Result<(u64
     }
     let (stamp, mut seq, mut freed, mut held) = (now(), 0, 0u64, 0u64);
     let needs_quarantine = items.iter().zip(sel).any(|(i, &s)| s && i.how == How::Quarantine);
-    let quarantine_ready = needs_quarantine && lock(&qroot(drive));
+    let quarantine_ready = needs_quarantine && winrust_common::machine::admin_dir(&qroot(drive));
     for (i, _) in items.iter().zip(sel).filter(|(_, s)| **s) {
         for p in &i.paths {
             if !path_on_drive(p, drive) {

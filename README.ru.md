@@ -227,7 +227,7 @@ plugin-launcher list
 plugin-launcher install <плагин>... --yes (одно или несколько имён, либо `all` для компонентов по умолчанию; без --yes только покажет предупреждения)
 
 **Безопасный режим** ставит только Настройки WinRust, WinRust Disk и просмотр фото: поиск Windows, диспетчер задач и Проводник не трогаются, уже установленные компоненты остаются.
-plugin-launcher update <плагин>|all        (переустановить из payload\ рядом с exe)
+plugin-launcher update <плагин>|all        (переустановить из этого установщика)
 plugin-launcher uninstall <плагин>...
 plugin-launcher rollback --yes           (удалить всё)
 plugin-launcher try [минут]              (панель на 15 мин из временной папки, потом всё как было)

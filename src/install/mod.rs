@@ -15,7 +15,15 @@ pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)
     let owned: Vec<String> =
         if prog == "reg" { i18n::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
-    let start = || Command::new(prog).args(&owned).creation_flags(0x0800_0000).output();
+    let exe = if Path::new(prog).is_absolute() { PathBuf::from(prog) } else { i18n::proc::system_exe(prog) };
+    let start = || {
+        let mut c = Command::new(&exe);
+        if prog == "powershell" {
+            // only Windows' own modules: the user's folder of them comes first otherwise, and this runs as administrator
+            c.env("PSModulePath", exe.with_file_name("Modules"));
+        }
+        c.args(&owned).creation_flags(0x0800_0000).output()
+    };
     let mut r = start();
     // an exe unpacked a moment ago may still be in the antivirus's hands
     for _ in 0..50 {
@@ -114,16 +122,23 @@ pub(crate) fn reg_str(key: &str, name: &str) -> Option<String> {
 
 include!(concat!(env!("OUT_DIR"), "/payload.rs")); // PAYLOAD: the exes listed in payload.txt, embedded by build.rs
 
-/// Update without rebuilding the launcher: an exe in `payload\` next to this one (or two levels up, the cargo
-/// target\release layout) wins over the embedded copy. Trust level = the launcher exe's own folder. Two levels up only from
-/// target\release: from C:\Program Files\WinRust it would be C:\payload, which any user may create.
+/// Update without rebuilding the launcher: in the cargo layout an exe in the project's `payload\` wins over the embedded copy.
+/// Nowhere else: a downloaded installer lies in a folder where any program of the user may put a `payload\`.
 pub(crate) fn disk_payload() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
-    let d = exe.parent()?;
-    [Some(d.join("payload")), d.ends_with(r"target\release").then(|| d.join(r"..\..\payload"))]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_dir())
+    payload_of(exe.parent()?).filter(|p| p.is_dir())
+}
+
+fn payload_of(dir: &Path) -> Option<PathBuf> {
+    dir.ends_with(r"target\release").then(|| dir.join(r"..\..\payload"))
+}
+
+#[test]
+fn only_the_build_folder_brings_its_own_programs() {
+    assert!(payload_of(Path::new(r"C:\src\target\release")).is_some());
+    for d in [r"C:\Users\u\AppData\Local\WinRust\updates", r"C:\Program Files\WinRust", r"C:\Users\u\Downloads"] {
+        assert_eq!(payload_of(Path::new(d)), None);
+    }
 }
 
 /// Unpacks the `need`ed bundled plugins, runs `f` on them, deletes them. The folder is under Program Files (admin-only writable),

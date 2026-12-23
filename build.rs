@@ -5,6 +5,9 @@ fn main() {
     println!("cargo:rerun-if-changed=app.ico");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=payload.txt");
+    // It runs as administrator from the folder it was downloaded to: Windows' libraries come from System32 only, never from
+    // a file of the same name that lies next to it.
+    println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
     embed_resource::compile("app.rc", embed_resource::NONE).manifest_required().unwrap();
 
     // payload.txt -> `const PAYLOAD: [(&str, &[u8]); N]` with every listed exe from payload\ embedded.

@@ -66,7 +66,13 @@ pub fn program(target: &str) -> bool {
         return true;
     }
     // `runas` starts executables only, and its token is a restricted one
-    if exe && Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
+    if exe
+        && Command::new(crate::proc::system_exe("runas"))
+            .args(["/trustlevel:0x20000", target])
+            .creation_flags(NO_WINDOW)
+            .spawn()
+            .is_ok()
+    {
         return true;
     }
     !admin && shell_execute(target)
@@ -93,7 +99,11 @@ pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
             cmdline.push_str(&quoted_arg(arg));
         }
         return as_session_user(&cmdline, false)
-            || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
+            || Command::new(crate::proc::system_exe("runas"))
+                .args(["/trustlevel:0x20000", &cmdline])
+                .creation_flags(NO_WINDOW)
+                .spawn()
+                .is_ok();
     }
     Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
