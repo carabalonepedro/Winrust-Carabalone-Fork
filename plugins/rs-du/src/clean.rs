@@ -381,6 +381,12 @@ fn mpath(drive: char) -> PathBuf {
 
 /// Closes the quarantine folder to everyone but administrators and SYSTEM (inherited from a drive root, users could edit it).
 /// A folder somebody else made is refused: its owner could open it again and swap the files that `--restore` brings back.
+/// The quarantine folder is not there, or administrators made it. Another's could hold files put in the place of ours.
+fn trusted(root: &Path) -> bool {
+    fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        || winrust_common::machine::admins_own(root)
+}
+
 fn lock(root: &Path) -> bool {
     use std::os::windows::process::CommandExt;
     fs::create_dir_all(root).is_ok()
@@ -496,6 +502,12 @@ pub fn purge(drive: char, all: bool) {
 }
 
 fn purge_locked(drive: char, all: bool) {
+    if !trusted(&qroot(drive)) {
+        return eprintln!(
+            "{}",
+            t!("Папка карантина создана не администратором; ничего не тронуто", "The quarantine folder was not made by an administrator; nothing was touched", pt: "A pasta da quarentena não foi criada por um administrador; nada foi alterado", es: "La carpeta de cuarentena no la creó un administrador; no se tocó nada")
+        );
+    }
     let (m, rows) = manifest(drive);
     let (mut keep, mut freed) = (vec![], 0);
     for r in rows {
@@ -524,6 +536,11 @@ fn purge_locked(drive: char, all: bool) {
 /// Puts quarantined items back where they were.
 pub fn restore(drive: char) -> Result<(usize, usize), &'static str> {
     let _lock = CleanupLock::acquire()?;
+    if !trusted(&qroot(drive)) {
+        return Err(
+            t!("Папка карантина создана не администратором; ничего не тронуто", "The quarantine folder was not made by an administrator; nothing was touched", pt: "A pasta da quarentena não foi criada por um administrador; nada foi alterado", es: "La carpeta de cuarentena no la creó un administrador; no se tocó nada"),
+        );
+    }
     let (m, rows) = manifest(drive);
     let mut keep = vec![];
     let mut restored = 0;

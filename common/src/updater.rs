@@ -7,7 +7,7 @@ use crate::t;
 use std::{
     fs::{self, File},
     io::Read,
-    os::windows::process::CommandExt,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -162,7 +162,16 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    sha256_of(&mut File::open(path).map_err(|e| e.to_string())?)
+}
+
+/// Opens `path` so that nobody can change, replace or delete it while the file is held.
+fn hold(path: &Path) -> Result<File, String> {
+    const FILE_SHARE_READ: u32 = 1;
+    fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|e| e.to_string())
+}
+
+fn sha256_of(f: &mut File) -> Result<String, String> {
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -403,21 +412,22 @@ pub fn download_and_run(
         return Err(t!("Не удалось скачать обновление", "Could not download the update", pt: "Não foi possível baixar a atualização").into());
     }
     on_download(Some(1.0));
-    let got = sha256_file(&part).inspect_err(|_| {
-        let _ = fs::remove_file(&part);
-    })?;
-    if !got.eq_ignore_ascii_case(&release.sha256) {
-        let _ = fs::remove_file(&part);
-        return Err(t!("Контрольная сумма SHA-256 не совпала; файл удалён", "SHA-256 mismatch; downloaded file removed", pt: "SHA-256 não confere; arquivo baixado foi removido").into());
-    }
     let _ = fs::remove_file(&dest);
     fs::rename(&part, &dest).map_err(|e| {
         let _ = fs::remove_file(&part);
         e.to_string()
     })?;
+    // held from the check until the installer ends: what was checked is what runs as administrator
+    let mut held = hold(&dest)?;
+    if !sha256_of(&mut held)?.eq_ignore_ascii_case(&release.sha256) {
+        drop(held);
+        let _ = fs::remove_file(&dest);
+        return Err(t!("Контрольная сумма SHA-256 не совпала; файл удалён", "SHA-256 mismatch; downloaded file removed", pt: "SHA-256 não confere; arquivo baixado foi removido").into());
+    }
 
     on_installing();
     launch_elevated_and_wait(&dest, args)?;
+    drop(held);
     Ok(dest)
 }
 
@@ -471,6 +481,23 @@ mod tests {
             sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn a_held_file_can_be_run_but_not_swapped() {
+        let dir = std::env::temp_dir().join(format!("winrust-hold-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (exe, other) = (dir.join("a.exe"), dir.join("b.exe"));
+        fs::copy(PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\where.exe"), &exe).unwrap();
+        fs::write(&other, b"other").unwrap();
+        let mut held = hold(&exe).unwrap();
+        let sum = sha256_of(&mut held).unwrap();
+        assert!(fs::write(&exe, b"x").is_err() && fs::remove_file(&exe).is_err() && fs::rename(&other, &exe).is_err());
+        assert!(fs::rename(&dir, dir.with_extension("moved")).is_err());
+        assert!(Command::new(&exe).arg("cmd.exe").creation_flags(CREATE_NO_WINDOW).output().unwrap().status.success());
+        assert_eq!(sha256_file(&exe).unwrap(), sum);
+        drop(held);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
