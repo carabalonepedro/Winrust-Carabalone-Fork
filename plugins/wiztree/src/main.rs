@@ -639,7 +639,7 @@ fn main() {
                     SendMessageW(hwnd, m.message, m.wParam, m.lParam);
                     continue;
                 }
-                if m.wParam as u16 == VK_TAB && IsDialogMessageW(hwnd, &mut m) != 0 {
+                if m.wParam as u16 == VK_TAB && IsDialogMessageW(hwnd, &m) != 0 {
                     continue;
                 }
             }

@@ -52,24 +52,6 @@ fn parse(text: &str) -> Vec<Entry> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn saved_folders_keep_their_own_windows_and_bad_rows_are_ignored() {
-        use super::{find, parse};
-        let entries = parse(
-            "0,0,300,400,0\tC:\\Rust\\rust-explorer.exe\tD:\\Projects\n0,0,300,400,0\tC:\\Rust\\rust-explorer.exe\tE:\\Media\ninvalid\n0,0,10,10,0\tapp.exe",
-        );
-        assert_eq!(entries.len(), 2);
-        let windows = [
-            (entries[0].exe.clone(), entries[1].folder.clone(), 1 as _),
-            (entries[0].exe.clone(), entries[0].folder.clone(), 2 as _),
-        ];
-        assert_eq!(find(&entries[0], &windows), Some(2 as _));
-        assert_eq!(find(&entries[1], &windows), Some(1 as _));
-    }
-}
-
 fn is_file_manager(exe: &str) -> bool {
     exe.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("rust-explorer.exe"))
 }
@@ -262,4 +244,22 @@ pub fn menu(x: i32) {
             if write { save(n) } else { open(n) }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn saved_folders_keep_their_own_windows_and_bad_rows_are_ignored() {
+        use super::{find, parse};
+        let entries = parse(
+            "0,0,300,400,0\tC:\\Rust\\rust-explorer.exe\tD:\\Projects\n0,0,300,400,0\tC:\\Rust\\rust-explorer.exe\tE:\\Media\ninvalid\n0,0,10,10,0\tapp.exe",
+        );
+        assert_eq!(entries.len(), 2);
+        let windows = [
+            (entries[0].exe.clone(), entries[1].folder.clone(), 1 as _),
+            (entries[0].exe.clone(), entries[0].folder.clone(), 2 as _),
+        ];
+        assert_eq!(find(&entries[0], &windows), Some(2 as _));
+        assert_eq!(find(&entries[1], &windows), Some(1 as _));
+    }
 }
