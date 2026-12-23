@@ -57,6 +57,7 @@ impl Gatherer {
         let (ask, asked) = channel::<isize>();
         let (send, done) = channel();
         std::thread::spawn(move || {
+            crate::boost::take_over();
             let mut w = Worker::new();
             while let Ok(hwnd) = asked.recv() {
                 crate::boost::read_daily();

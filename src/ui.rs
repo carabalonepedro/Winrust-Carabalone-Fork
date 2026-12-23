@@ -1326,7 +1326,7 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
         ));
     }
     let note = if warned {
-        t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " There are warnings (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告があります (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Há avisos (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 有警告（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Hay advertencias (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Es gibt Warnungen (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Il y a des avertissements (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar var (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 發生警告（請參閱 %ProgramData%\\plugin-launcher\\install.log）。")
+        t!(" Есть предупреждения (см. %ProgramFiles%\\winrust-data\\install.log).", " There are warnings (see %ProgramFiles%\\winrust-data\\install.log).", ja: " 警告があります (%ProgramFiles%\\winrust-data\\install.log を参照)。", pt: " Há avisos (veja %ProgramFiles%\\winrust-data\\install.log).", zh: " 有警告（见 %ProgramFiles%\\winrust-data\\install.log）。", es: " Hay advertencias (consulta %ProgramFiles%\\winrust-data\\install.log).", de: " Es gibt Warnungen (siehe %ProgramFiles%\\winrust-data\\install.log).", fr: " Il y a des avertissements (voir %ProgramFiles%\\winrust-data\\install.log).", tr: " Uyarılar var (bkz. %ProgramFiles%\\winrust-data\\install.log).", tw: " 發生警告（請參閱 %ProgramFiles%\\winrust-data\\install.log）。")
     } else {
         ""
     };
@@ -1495,7 +1495,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             }
             // what the big ones change gets its own warning
             for &i in add.iter().filter(|&&i| PLUGINS[i].name == RUST_EXPLORER || !PLUGINS[i].bulk) {
-                text.push_str(&format!("\n\n{}: {}", label(PLUGINS[i].name), PLUGINS[i].warn.get()));
+                text.push_str(&format!("\n\n{}: {}", label(PLUGINS[i].name), PLUGINS[i].warn()));
             }
             if !add.is_empty() {
                 text.push_str(t!("\n\nБез точки восстановления компоненты, меняющие Windows, не ставятся: включите защиту системы.", "\n\nComponents that change Windows are not installed without a restore point: turn on System Protection first.", pt: "\n\nComponentes que alteram o Windows não são instalados sem um ponto de restauração: ative antes a Proteção do Sistema."));

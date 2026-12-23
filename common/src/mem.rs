@@ -2,7 +2,7 @@
 //! empty, Windows has to repurpose standby pages one by one, which shows as stutter. Needs administrator rights.
 //! Not done on purpose: emptying working sets. Trimmed pages land on the standby list, which already counts as available
 //! memory, and the trimmed program faults them back in: slower, not faster.
-use std::{ffi::c_void, path::PathBuf, thread, time::Duration};
+use std::{ffi::c_void, thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LUID},
     Security::{
@@ -113,16 +113,12 @@ pub fn should_purge(l: Lists, total: u64) -> bool {
     l.free < (512 << 20).max(total / 20) && l.standby > 1 << 30
 }
 
-/// The switch file of the auto purge (rtaskmgr's Speed page writes it, topbar's thread acts on it).
-pub fn auto_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(r"WinRust\autopurge.txt"))
-}
-
+/// The switch of the auto purge (rtaskmgr's Speed page sets it, topbar's thread acts on it).
 pub fn auto_on() -> bool {
-    auto_file().is_some_and(|f| f.is_file())
+    crate::machine::auto_purge_on()
 }
 
-/// Endless loop for a resident elevated program (topbar): every 10 s, while the switch file exists, purges when `should_purge`,
+/// Endless loop for a resident elevated program (topbar): every 10 s, while it is switched on, purges when `should_purge`,
 /// at most once a minute.
 pub fn auto_loop() {
     let total = total_ram();

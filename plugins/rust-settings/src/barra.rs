@@ -135,17 +135,77 @@ struct UpdateState {
     busy: Option<String>,
     progress: Option<f32>,
     found: Option<Release>,
+    latest: bool, // GitHub was asked and has nothing newer
     changelog: Option<(String, String)>,
     note: String,
 }
 
-static UPDATE: Mutex<UpdateState> =
-    Mutex::new(UpdateState { busy: None, progress: None, found: None, changelog: None, note: String::new() });
+static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
+    busy: None,
+    progress: None,
+    found: None,
+    latest: false,
+    changelog: None,
+    note: String::new(),
+});
 
 fn with_update(f: impl FnOnce(&mut UpdateState)) {
     if let Ok(mut s) = UPDATE.lock() {
         f(&mut s);
     }
+}
+
+/// What GitHub said about a newer version.
+pub enum News {
+    Unknown,
+    Latest,
+    Newer(String),
+}
+
+pub fn news() -> News {
+    let mut out = News::Unknown;
+    with_update(|s| match &s.found {
+        Some(r) => out = News::Newer(r.tag.clone()),
+        None if s.latest => out = News::Latest,
+        None => {}
+    });
+    out
+}
+
+pub fn busy() -> bool {
+    let mut busy = false;
+    with_update(|s| busy = s.busy.is_some());
+    busy
+}
+
+/// Takes the progress row for a job of the Modules page; false: a check, a download or another job is running.
+pub fn begin(what: &str) -> bool {
+    let mut free = false;
+    with_update(|s| {
+        free = s.busy.is_none();
+        if free {
+            (s.busy, s.progress) = (Some(what.into()), None);
+        }
+    });
+    free
+}
+
+pub fn step(what: &str, progress: Option<f32>) {
+    with_update(|s| (s.busy, s.progress) = (Some(what.into()), progress));
+}
+
+/// `rel` was run: it is the latest only when it is also the installer in Program Files now (its window may have been closed
+/// without installing anything).
+pub fn settle(rel: &Release) -> bool {
+    let is_in = updater::installed_sha256().is_some_and(|h| h.eq_ignore_ascii_case(&rel.sha256));
+    if is_in {
+        with_update(|s| (s.found, s.latest) = (None, true));
+    }
+    is_in
+}
+
+pub fn end() {
+    with_update(|s| (s.busy, s.progress) = (None, None));
 }
 
 pub fn check_update(done: impl FnOnce() + Send + 'static) {
@@ -167,6 +227,7 @@ pub fn check_update(done: impl FnOnce() + Send + 'static) {
             Ok(CheckResult::UpToDate { tag, notes }) => with_update(|s| {
                 s.busy = None;
                 s.found = None;
+                s.latest = true;
                 s.changelog = (!notes.is_empty()).then(|| (tag.clone(), notes));
                 s.note = tf!("Установлена последняя версия ({})", "Up to date ({})", pt: "Atualizado ({})", es: "Actualizado ({})", tag);
             }),
@@ -175,6 +236,7 @@ pub fn check_update(done: impl FnOnce() + Send + 'static) {
                 s.note = tf!("Доступна версия {}", "Update available: {}", pt: "Nova versão disponível: {}", es: "Nueva versión disponible: {}", rel.tag);
                 s.changelog = (!rel.notes.is_empty()).then(|| (rel.tag.clone(), rel.notes.clone()));
                 s.found = Some(rel);
+                s.latest = false;
             }),
             Err(e) => with_update(|s| {
                 s.busy = None;
@@ -197,6 +259,7 @@ pub fn install_update(done: impl Fn() + Send + Sync + 'static) {
         }
     });
     let Some(rel) = target else { return };
+    crate::modules::remember(); // the update also closes this window
     std::thread::spawn(move || {
         let tag_inst = rel.tag.clone();
         let res = updater::download_and_install(
@@ -215,11 +278,16 @@ pub fn install_update(done: impl Fn() + Send + Sync + 'static) {
                 done();
             },
         );
+        let installed = res.is_ok() && settle(&rel);
         match res {
+            Ok(_) if !installed => with_update(|s| {
+                s.busy = None;
+                s.progress = None;
+                s.note = t!("Ничего не установлено", "Nothing was installed", pt: "Nada foi instalado", es: "No se instaló nada").into();
+            }),
             Ok(_) => with_update(|s| {
                 s.busy = None;
                 s.progress = None;
-                s.found = None;
                 s.note = tf!("Обновление завершено ({})!", "Update complete ({})!", pt: "Atualização concluída ({})!", es: "¡Actualización completada ({})!", rel.tag);
             }),
             Err(e) => with_update(|s| {

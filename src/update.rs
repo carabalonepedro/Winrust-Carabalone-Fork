@@ -23,6 +23,9 @@ pub(crate) fn registration_sync() {
         WARN.lock().unwrap().push(t!("официальная задача WinRust-update не удалена", "the official WinRust-update task could not be removed", pt: "a tarefa oficial WinRust-update não pôde ser removida").into());
     }
     leftovers();
+    for p in PLUGINS.iter().filter(|p| !(p.installed)()) {
+        soft("version", modules::set_version(p.name, None));
+    }
     if PLUGINS.iter().any(|p| (p.installed)()) {
         soft(
             t!("установщик не зарегистрирован", "the installer was not registered", pt: "o instalador não foi registrado"),

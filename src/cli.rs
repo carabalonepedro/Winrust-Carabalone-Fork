@@ -32,7 +32,7 @@ fn install_preview(args: Result<Vec<&str>, ()>) -> i32 {
 
     let document = preview::json(indices.into_iter().map(|i| {
         let plugin = &PLUGINS[i];
-        let warning = if plugin.actions.is_some() { plugin.warn.get() } else { plugin.desc.get() };
+        let warning = if plugin.actions.is_some() { plugin.warn() } else { plugin.desc.get() };
         (plugin.name, warning)
     }));
     let mut stdout = std::io::stdout().lock();
@@ -49,7 +49,7 @@ fn install_preview(args: Result<Vec<&str>, ()>) -> i32 {
 //
 //   plugin-launcher list
 //   plugin-launcher install <plugin>... --yes   (several names, or `all` for the defaults; without --yes it only prints warnings)
-//   plugin-launcher uninstall <plugin>
+//   plugin-launcher uninstall <plugin>...
 //   plugin-launcher rollback --yes
 //   plugin-launcher try [minutes]           (the bar for a while from a temporary folder, then everything as it was)
 // Exit code 0 = done, 1 = failed, 2 = bad arguments or --yes missing. Run it from an elevated terminal: the manifest
@@ -113,7 +113,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             &tf!("Язык: {}", "Language: {}", ja: "言語: {}", pt: "Idioma: {}", zh: "语言：{}", es: "Idioma: {}", de: "Sprache: {}", fr: "Langue : {}", tr: "Dil: {}", tw: "語言：{}", ko: "언어: {}", l.name()),
         );
     }
-    let usage = t!("использование: plugin-launcher list | install <плагин>...|all --yes | update <плагин>|all | uninstall <плагин> | rollback --yes | try [минут] [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", "usage: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin> | rollback --yes | try [minutes] [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", ja: "使い方: plugin-launcher list | install <プラグイン>...|all --yes | update <プラグイン>|all | uninstall <プラグイン> | rollback --yes [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", pt: "uso: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin> | rollback --yes [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", zh: "用法：plugin-launcher list | install <插件>...|all --yes | update <插件>|all | uninstall <插件> | rollback --yes [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", es: "uso: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin> | rollback --yes | try [minutos] [--lang en|ru|ja|pt|zh|cs|es]", de: "Verwendung: plugin-launcher list | install <Plugin>...|all --yes | update <Plugin>|all | uninstall <Plugin> | rollback --yes | try [Minuten] [--lang en|ru|ja|pt|zh|de]", tw: "用法：plugin-launcher list | install <外掛程式>...|all --yes | update <外掛程式>|all | uninstall <外掛程式> | rollback --yes | try [分鐘] [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]");
+    let usage = t!("использование: plugin-launcher list | install <плагин>...|all --yes | update <плагин>|all | uninstall <плагин>... | rollback --yes | try [минут] [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", "usage: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin>... | rollback --yes | try [minutes] [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", ja: "使い方: plugin-launcher list | install <プラグイン>...|all --yes | update <プラグイン>|all | uninstall <プラグイン>... | rollback --yes [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", pt: "uso: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin>... | rollback --yes [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", zh: "用法：plugin-launcher list | install <插件>...|all --yes | update <插件>|all | uninstall <插件>... | rollback --yes [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]", es: "uso: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin>... | rollback --yes | try [minutos] [--lang en|ru|ja|pt|zh|cs|es]", de: "Verwendung: plugin-launcher list | install <Plugin>...|all --yes | update <Plugin>|all | uninstall <Plugin>... | rollback --yes | try [Minuten] [--lang en|ru|ja|pt|zh|de]", tw: "用法：plugin-launcher list | install <外掛程式>...|all --yes | update <外掛程式>|all | uninstall <外掛程式>... | rollback --yes | try [分鐘] [--lang en|ru|ja|pt|zh|cs|es|de|fr|tr|zh-TW|ko]");
     let result = match words.as_slice() {
         ["list"] => {
             for p in PLUGINS {
@@ -143,7 +143,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             };
             if !yes {
                 for &i in &idx {
-                    say(&format!("{}: {}", PLUGINS[i].name, PLUGINS[i].warn.get()));
+                    say(&format!("{}: {}", PLUGINS[i].name, PLUGINS[i].warn()));
                 }
                 return {
                     say(
@@ -155,7 +155,8 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             // one that fails or is already there does not stop the rest
             let mut failed = false;
             for i in idx {
-                if (PLUGINS[i].installed)() {
+                // without its program it is a damaged or a very old install: that one is put right
+                if (PLUGINS[i].installed)() && modules::LIST[i].installed() {
                     say(
                         &tf!("{} уже установлен", "{} is already installed", ja: "{} はインストール済みです", pt: "{} já está instalado", zh: "{} 已经安装", es: "{} ya está instalado", de: "{} ist bereits installiert", fr: "{} est déjà installé", tr: "{} zaten inik aslanım", tw: "{} 已經安裝", PLUGINS[i].name),
                     );
@@ -224,25 +225,42 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             }
             Some(i) => install_plugin(i),
         },
-        ["uninstall", n] => match plugin_index(n) {
-            None => {
-                return {
-                    say(
-                        &tf!("неизвестный плагин: {n}", "unknown plugin: {n}", ja: "不明なプラグイン: {n}", pt: "plugin desconhecido: {n}", zh: "未知插件：{n}", es: "plugin desconocido: {n}", de: "unbekanntes Plugin: {n}", fr: "composant inconnu : {n}", tr: "bilinmeyen plugin(sanırım): {n}", tw: "未知的外掛程式：{n}"),
-                    );
-                    2
-                };
+        ["uninstall", names @ ..] if !names.is_empty() => {
+            let mut idx = Vec::new();
+            for n in names {
+                match plugin_index(n) {
+                    Some(i) => idx.push(i),
+                    None => {
+                        return {
+                            say(&unknown_plugin(n));
+                            2
+                        };
+                    }
+                }
             }
-            Some(i) if !(PLUGINS[i].installed)() => {
-                return {
+            // backwards, and no further after a failure: topbar must stay while rust-explorer still needs it
+            idx.sort_unstable();
+            idx.dedup();
+            for i in idx.into_iter().rev() {
+                let n = PLUGINS[i].name;
+                if !(PLUGINS[i].installed)() {
                     say(
                         &tf!("{n} не установлен", "{n} is not installed", ja: "{n} はインストールされていません", pt: "{n} não está instalado", zh: "{n} 未安装", es: "{n} no está instalado", de: "{n} ist nicht installiert", fr: "{n} n’est pas installé", tr: "{n} inik değil", tw: "{n} 尚未安裝"),
                     );
-                    0
-                };
+                    continue;
+                }
+                match uninstall_plugin(i) {
+                    Ok(m) => say(&m),
+                    Err(e) => {
+                        say(
+                            &tf!("ошибка: {0}: {1}", "error: {0}: {1}", ja: "エラー: {0}: {1}", pt: "erro: {0}: {1}", zh: "错误：{0}：{1}", de: "Fehler: {0}: {1}", fr: "erreur : {0} : {1}", tr: "hata: {0}: {1}", tw: "錯誤：{0}：{1}", n, e),
+                        );
+                        return 1;
+                    }
+                }
             }
-            Some(i) => uninstall_plugin(i),
-        },
+            return 0;
+        }
         ["try", rest @ ..] if rest.len() <= 1 => match minutes(rest.first().copied()) {
             Some(m) => trial(m),
             None => {

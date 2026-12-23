@@ -583,9 +583,72 @@ fn reg_set(key: &str, value: &str, data: u32) -> bool {
 }
 
 fn undo_path(g: Group) -> PathBuf {
-    PathBuf::from(env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()))
-        .join("winrust-debloat")
-        .join(g.file())
+    winrust_common::machine::undo_file(g.file())
+}
+
+fn old_name(g: Group) -> String {
+    format!(r"winrust-debloat\{}", g.file())
+}
+
+/// An undo list of an older version, from %ProgramData%. Any user could put files there, so one with a line that no version of
+/// this program writes is refused as a whole.
+fn take_over(g: Group) -> Result<(), String> {
+    winrust_common::machine::take(&old_name(g), |old| {
+        let from = winrust_common::machine::old_file(&old_name(g));
+        let lines: Vec<_> = old.lines().map(parse_undo_line).collect();
+        if !old.is_empty() && !old.ends_with('\n') || !lines.iter().all(|e| e.as_ref().is_some_and(written_by_us)) {
+            return Err(
+                tf!("Файл отмены {} не принят: в нём есть чужие строки", "Undo file {} was refused: it has lines that are not ours", pt: "O arquivo de desfazer {} foi recusado: tem linhas que não são do WinRust", from.display()),
+            );
+        }
+        let to = undo_path(g);
+        // what is there already is older: undo plays the last line first
+        let text = match fs::read_to_string(&to) {
+            Ok(t) => t + old,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => old.to_string(),
+            Err(e) => return Err(format!("{}: {e}", to.display())),
+        };
+        let new = to.with_extension("new");
+        fs::create_dir_all(to.parent().unwrap())
+            .and_then(|_| {
+                let mut f = File::create(&new)?;
+                f.write_all(text.as_bytes())?;
+                f.sync_all()
+            })
+            .and_then(|_| fs::rename(&new, &to))
+            .map_err(|e| format!("{}: {e}", to.display()))
+    })
+}
+
+/// What some version of this program changes, the two groups that this fork only takes back included. An old value that is
+/// the one we set is not ours either: such an item is skipped, never written down.
+fn written_by_us(e: &UndoEntry<'_>) -> bool {
+    const VBS: [(&str, &str, u32); 2] = [
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", 0),
+    ];
+    const OLD_TASKS: [&str; 2] = [r"\onedrive standalone update task", r"\onedrive reporting task"]; // until v0.8
+    match e {
+        UndoEntry::Service { name, mode } => {
+            *mode != "disabled" && services().iter().chain(&upd_services()).any(|s| s.0 == *name)
+        }
+        UndoEntry::Registry { key, value, previous } => [regs(), ntfs_regs(), bg_regs(), edge_regs()]
+            .iter()
+            .flatten()
+            .map(|r| (r.0, r.1, r.2))
+            .chain(VBS)
+            .any(|r| (r.0, r.1) == (*key, *value) && previous.parse() != Ok(r.2)),
+        UndoEntry::EnableTask(name) => {
+            is_updater_task(name) || OLD_TASKS.iter().any(|p| name.to_lowercase().starts_with(p))
+        }
+        UndoEntry::DeleteTask(name) => *name == WINGET_TASK,
+        // these only take something of ours away
+        UndoEntry::DefenderExclusion { .. } | UndoEntry::HostsBlock => true,
+    }
+}
+
+fn is_updater_task(name: &str) -> bool {
+    UPD_TASKS.iter().any(|p| name.to_lowercase().starts_with(&p.to_lowercase()))
 }
 
 fn hosts_path() -> PathBuf {
@@ -605,10 +668,7 @@ fn parse_task_names(csv: &str) -> Vec<String> {
 
 fn updater_tasks() -> Vec<String> {
     let (_, out) = run("schtasks.exe", &["/query", "/fo", "csv", "/nh"]);
-    parse_task_names(&out)
-        .into_iter()
-        .filter(|n| UPD_TASKS.iter().any(|p| n.to_lowercase().starts_with(&p.to_lowercase())))
-        .collect()
+    parse_task_names(&out).into_iter().filter(|n| is_updater_task(n)).collect()
 }
 
 /// The task's own Enabled flag (inside <Settings>; triggers carry their own flags).
@@ -864,6 +924,7 @@ fn apply_dns(log: &mut Log) -> Result<u32, String> {
 }
 
 fn apply(g: Group) -> Result<(), String> {
+    take_over(g)?;
     let path = undo_path(g);
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir).map_err(|e| tf!("не удалось создать {}: {e} (запустите от администратора)", "cannot create {}: {e} (run as admin)", ja: "{} を作成できません: {e} (管理者として実行してください)", pt: "não foi possível criar {}: {e} (execute como administrador)", zh: "无法创建 {}：{e}（请以管理员身份运行）", es: "no se puede crear {}: {e} (ejecuta como administrador)", de: "{} kann nicht erstellt werden: {e} (als Administrator ausführen)", fr: "impossible de créer {} : {e} (exécutez en tant qu’administrateur)", tr: "{} oluşturulamadı: {e} (yönetici olarak aç)", dir.display()))?;
@@ -1068,6 +1129,7 @@ fn undo_journal(
 }
 
 fn undo(g: Group) -> Result<(), String> {
+    take_over(g)?;
     let path = undo_path(g);
     undo_journal(&path, fs::read_to_string(&path), restore_entry)
 }
@@ -1098,7 +1160,7 @@ fn main() {
         std::process::exit(2);
     }
     let r = if has("--status") {
-        let on = undo_path(group).is_file();
+        let on = undo_path(group).is_file() || winrust_common::machine::old_is_admins(&old_name(group));
         println!(
             "{}",
             if on {
@@ -1134,6 +1196,38 @@ mod tests {
         for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
             let error = Err(kind.into());
             assert!(undo_journal(path, error, |_| panic!("unexpected restore")).is_err());
+        }
+    }
+
+    #[test]
+    fn an_old_list_may_hold_only_what_we_change() {
+        let ours = |l: &str| written_by_us(&parse_undo_line(l).unwrap());
+        for l in [
+            "svc|DiagTrack|auto",
+            "svc|dbupdate|demand",
+            r"reg|HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection|AllowTelemetry|-",
+            r"reg|HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard|EnableVirtualizationBasedSecurity|1",
+            r"task|\ZoomUpdateTaskUser-S-1",
+            r"task|\OneDrive Standalone Update Task-S-1",
+            r"newtask|\WinRust\Update apps",
+            r"mpx|path|C:\x",
+            "hosts|block",
+        ] {
+            assert!(ours(l), "{l}");
+        }
+        for l in [
+            "svc|WinDefend|disabled",
+            "svc|DiagTrack|disabled",
+            r"reg|HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity|Enabled|0",
+            r"reg|HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System|EnableLUA|0",
+            r"reg|HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection|Other|0",
+            r"task|\Evil",
+            r"newtask|\Microsoft\Windows\Windows Defender\Scan",
+        ] {
+            assert!(!ours(l), "{l}");
+        }
+        for (key, value, ..) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(edge_regs()) {
+            assert!(ours(&format!("reg|{key}|{value}|-")), "{key} {value}");
         }
     }
 

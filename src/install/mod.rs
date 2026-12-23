@@ -76,12 +76,26 @@ pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), Stri
 }
 
 pub(crate) fn log(s: &str) {
-    let d = program_data().join("plugin-launcher");
-    let _ = fs::create_dir_all(&d);
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(d.join("install.log")) {
+    let path = winrust_common::machine::install_log();
+    let _ = path.parent().map(fs::create_dir_all);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let _ = writeln!(f, "[{t}] {s}"); // shortcut: unix seconds, no date formatting; upgrade if the log gets read by humans a lot
     }
+}
+
+/// A line about something that went wrong; the Modules page of rust-settings shows these.
+fn log_bad(s: &str) {
+    log(&format!("{}{s}", modules::LOG_BAD));
+}
+
+/// Only one installer changes modules at a time: two would undo each other's work.
+fn alone() -> Result<modules::Alone, String> {
+    modules::Alone::take().ok_or_else(|| {
+        let e = t!("другой установщик WinRust уже работает; дождитесь его", "another WinRust installer is at work; wait for it to finish", pt: "outro instalador do WinRust já está trabalhando; espere ele terminar", es: "otro instalador de WinRust ya está trabajando; espera a que termine");
+        log_bad(e);
+        e.to_string()
+    })
 }
 
 /// Copies over an exe that was just killed (see `copy_over`).
@@ -159,15 +173,16 @@ pub(crate) fn checkpoint() -> Result<(), String> {
 
 // Shared by the window and the command line, so both do exactly the same thing.
 pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
+    let _alone = alone()?;
     let p = &PLUGINS[i];
     let (inst, uninst) = p.actions.ok_or(t!("установка недоступна", "installation is not available", ja: "インストールは利用できません", pt: "a instalação não está disponível", zh: "安装不可用", es: "la instalación no está disponible", de: "Installation nicht verfügbar", fr: "l’installation n’est pas disponible", tr: "yükleme maalesef mevcut değil", tw: "安裝功能無法使用"))?;
-    init().inspect_err(|e| log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", p.name)))?; // before anything is written: no user, no install
+    init().inspect_err(|e| log_bad(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", p.name)))?; // before anything is written: no user, no install
     let was = (p.installed)(); // already installed = an update: a failure must not remove the working copy
     WARN.lock().unwrap().clear();
     if let Err(e) = checkpoint() {
         if needs_restore_point(p.name, was) {
             let why = tf!("точка восстановления не создана, ничего не изменено. Включите защиту системы (sysdm.cpl) и повторите: {e}", "no restore point, so nothing was changed. Turn on System Protection (sysdm.cpl) and try again: {e}", pt: "sem ponto de restauração, então nada foi alterado. Ative a Proteção do Sistema (sysdm.cpl) e tente de novo: {e}");
-            log(&format!("{}: {why}", p.name));
+            log_bad(&format!("{}: {why}", p.name));
             return Err(why);
         }
         soft(
@@ -176,7 +191,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
         );
     }
     if let Err(e) = inst() {
-        log(
+        log_bad(
             &tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", p.name),
         );
         if was {
@@ -186,25 +201,26 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
             Ok(()) => t!("автоматический откат завершён", "automatic rollback completed", ja: "自動ロールバックが完了しました", pt: "reversão automática concluída", zh: "自动回滚已完成", es: "reversión automática completada", de: "automatisches Zurücksetzen abgeschlossen", fr: "la restauration automatique est terminée", tr: "otomatik geri yüklersin diye halletik", tw: "自動復原已完成").to_string(),
             Err(u) => tf!("ошибка автоматического отката: {u}", "automatic rollback failed: {u}", ja: "自動ロールバックに失敗しました: {u}", pt: "a reversão automática falhou: {u}", zh: "自动回滚失败：{u}", es: "falló la reversión automática: {u}", de: "automatisches Zurücksetzen fehlgeschlagen: {u}", fr: "échec de la restauration automatique : {u}", tr: "otomatik yüklersin diye yapacaktık hata aldık: {u}", tw: "自動復原失敗：{u}"),
         };
-        log(&format!("{}: {rollback}", p.name));
+        log_bad(&format!("{}: {rollback}", p.name));
         return Err(format!("{e} ({rollback})"));
     }
+    soft("version", modules::set_version(p.name, Some(i18n::updater::fork_version())));
     registration_sync();
     let w = WARN.lock().unwrap().clone();
     log(&format!(
-        "{}: {} {}",
+        "{}: {}",
         p.name,
         if was {
             t!("обновлён", "updated", ja: "更新済み", pt: "atualizado", zh: "已更新", es: "actualizado", de: "aktualisiert", fr: "mis à jour", tr: "güncellendi", tw: "已更新")
         } else {
             t!("установлен", "installed", ja: "インストール済み", pt: "instalado", zh: "已安装", es: "instalado", de: "installiert", fr: "installé", tr: "yüklendi", tw: "已安裝")
         },
-        w.join(" | ")
     ));
+    w.iter().for_each(|w| log_bad(&format!("{}: {w}", p.name)));
     let note = if w.is_empty() {
         String::new()
     } else {
-        tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", w.len())
+        tf!(" Предупреждений: {} (см. %ProgramFiles%\\winrust-data\\install.log).", " Warnings: {} (see %ProgramFiles%\\winrust-data\\install.log).", ja: " 警告: {} 件 (%ProgramFiles%\\winrust-data\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramFiles%\\winrust-data\\install.log).", zh: " 警告：{}（见 %ProgramFiles%\\winrust-data\\install.log）。", es: " Advertencias: {} (consulta %ProgramFiles%\\winrust-data\\install.log).", de: " Warnungen: {} (siehe %ProgramFiles%\\winrust-data\\install.log).", fr: " Avertissements : {} (voir %ProgramFiles%\\winrust-data\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramFiles%\\winrust-data\\install.log).", tw: " 警告：{}（請參閱 %ProgramFiles%\\winrust-data\\install.log）。", w.len())
     };
     Ok(format!(
         "{} {}.{note}",
@@ -218,23 +234,24 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
 }
 
 pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
+    let _alone = alone()?;
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用", es: "la desinstalación no está disponible", de: "Deinstallation nicht verfügbar", fr: "la désinstallation n’est pas disponible", tr: "gerikaldırma'n mümkün değil", tw: "解除安裝功能無法使用"))?;
     WARN.lock().unwrap().clear();
     init_soft();
-    uninst().inspect_err(|e| log(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", es: "{}: ERROR al desinstalar {e}", de: "{}: FEHLER bei der Deinstallation {e}", fr: "{} : ERREUR de désinstallation {e}", tr: "{}: kaldırma HATASI {e}", tw: "{}：解除安裝錯誤 {e}", p.name)))?;
+    uninst().inspect_err(|e| log_bad(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", es: "{}: ERROR al desinstalar {e}", de: "{}: FEHLER bei der Deinstallation {e}", fr: "{} : ERREUR de désinstallation {e}", tr: "{}: kaldırma HATASI {e}", tw: "{}：解除安裝錯誤 {e}", p.name)))?;
     registration_sync();
     let w = WARN.lock().unwrap().clone();
     log(&format!(
-        "{}: {} {}",
+        "{}: {}",
         p.name,
         t!("удалён", "removed", ja: "削除済み", pt: "removido", zh: "已移除", es: "quitado", de: "entfernt", fr: "supprimé", tr: "kaldırıldı", tw: "已移除"),
-        w.join(" | ")
     ));
+    w.iter().for_each(|w| log_bad(&format!("{}: {w}", p.name)));
     let note = if w.is_empty() {
         String::new()
     } else {
-        tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", w.len())
+        tf!(" Предупреждений: {} (см. %ProgramFiles%\\winrust-data\\install.log).", " Warnings: {} (see %ProgramFiles%\\winrust-data\\install.log).", ja: " 警告: {} 件 (%ProgramFiles%\\winrust-data\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramFiles%\\winrust-data\\install.log).", zh: " 警告：{}（见 %ProgramFiles%\\winrust-data\\install.log）。", es: " Advertencias: {} (consulta %ProgramFiles%\\winrust-data\\install.log).", de: " Warnungen: {} (siehe %ProgramFiles%\\winrust-data\\install.log).", fr: " Avertissements : {} (voir %ProgramFiles%\\winrust-data\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramFiles%\\winrust-data\\install.log).", tw: " 警告：{}（請參閱 %ProgramFiles%\\winrust-data\\install.log）。", w.len())
     };
     Ok(
         tf!("{} удалён.{note}", "{} removed.{note}", ja: "{} を削除しました。{note}", pt: "{} removido.{note}", zh: "{} 已移除。{note}", es: "{} quitado.{note}", de: "{} entfernt.{note}", fr: "{} supprimé.{note}", tr: "{} kaldırıldı.{note}", tw: "{} 已移除。{note}", p.name),
@@ -242,6 +259,7 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
 }
 
 pub(crate) fn rollback() -> Result<String, String> {
+    let _alone = alone()?;
     WARN.lock().unwrap().clear();
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
@@ -256,8 +274,8 @@ pub(crate) fn rollback() -> Result<String, String> {
     let note = if warnings.is_empty() {
         ""
     } else {
-        log(&format!("rollback: {warnings}"));
-        t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " See warnings in %ProgramData%\\plugin-launcher\\install.log.", ja: " 警告は %ProgramData%\\plugin-launcher\\install.log を参照してください。", pt: " Veja os avisos em %ProgramData%\\plugin-launcher\\install.log.", zh: " 警告请见 %ProgramData%\\plugin-launcher\\install.log。", es: " Consulta las advertencias en %ProgramData%\\plugin-launcher\\install.log.", de: " Warnungen siehe %ProgramData%\\plugin-launcher\\install.log.", fr: " Voir les avertissements dans %ProgramData%\\plugin-launcher\\install.log.", tr: " %ProgramData%\\plugin-launcher\\install.log dosyasındaki uyarıları inceleyin.", tw: " 請參閱 %ProgramData%\\plugin-launcher\\install.log 中的警告。")
+        log_bad(&format!("rollback: {warnings}"));
+        t!(" Есть предупреждения (см. %ProgramFiles%\\winrust-data\\install.log).", " See warnings in %ProgramFiles%\\winrust-data\\install.log.", ja: " 警告は %ProgramFiles%\\winrust-data\\install.log を参照してください。", pt: " Veja os avisos em %ProgramFiles%\\winrust-data\\install.log.", zh: " 警告请见 %ProgramFiles%\\winrust-data\\install.log。", es: " Consulta las advertencias en %ProgramFiles%\\winrust-data\\install.log.", de: " Warnungen siehe %ProgramFiles%\\winrust-data\\install.log.", fr: " Voir les avertissements dans %ProgramFiles%\\winrust-data\\install.log.", tr: " %ProgramFiles%\\winrust-data\\install.log dosyasındaki uyarıları inceleyin.", tw: " 請參閱 %ProgramFiles%\\winrust-data\\install.log 中的警告。")
     };
     if errs.is_empty() {
         Ok(

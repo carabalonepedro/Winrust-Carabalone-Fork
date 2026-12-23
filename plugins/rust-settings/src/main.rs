@@ -3,7 +3,7 @@
 // Pages: Display (resolution, refresh rate, scale, orientation, HDR, night light, arrangement of several displays by dragging), Sound (output/input
 // device, volume, mute, volume per app), Power & storage (battery, power plan, drives, disk cleanup), Network (adapters, Wi-Fi on every adapter:
 // radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; mobile hotspot; VPN; proxy), Bluetooth (radio,
-// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About.
+// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, WinRust modules (modules.rs), About.
 // `page` is a name or an ms-settings: address; anything unknown opens the first page. Esc closes, Up/Down change the page.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
 // Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
@@ -22,6 +22,7 @@ mod display;
 mod ext;
 mod hotspot;
 mod menu;
+mod modules;
 mod net;
 mod notify;
 mod power;
@@ -84,6 +85,8 @@ enum Row {
     Menu(menu::Entry),
     /// An app's notifications: its switch turns them on or off.
     Notify(notify::Entry),
+    /// A module of the installer: its switch installs or uninstalls it.
+    Module(modules::Entry),
     /// An optional Windows update (id, title, picked): its switch picks it for "Install selected".
     Optional(String, String, bool),
     /// A row of the bar's own settings, see barra.rs.
@@ -105,6 +108,7 @@ fn label_of(r: &Row) -> Option<&str> {
         | Row::Info(label, _) => label,
         Row::Menu(e) => &e.name,
         Row::Notify(e) => &e.name,
+        Row::Module(e) => e.label,
         Row::Bar(b) => &b.label,
         Row::App(a, ..) => &a.name,
         _ => return None,
@@ -183,6 +187,8 @@ enum Cmd {
     WinRustCheck,
     WinRustUpdate,
     WinRustChangelog,
+    ModulesUpdate,
+    ModulesLog,
     Wallpaper,
     Goto(usize, String), // a search result: the page and the row's name
 }
@@ -282,7 +288,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 13] = [
+const PAGE_KEYS: [&[&str]; 14] = [
     &["display"],
     &["sound"],
     &["power", "battery", "storage"],
@@ -295,6 +301,7 @@ const PAGE_KEYS: [&[&str]; 13] = [
     &["about"],
     &["notification"],
     &["taskbar"],
+    &["modules"],
     &[],
 ];
 
@@ -604,10 +611,11 @@ const PERSONAL_PAGE: usize = 7;
 const ABOUT_PAGE: usize = 9;
 const NOTIFY_PAGE: usize = 10;
 const BAR_PAGE: usize = 11;
-const SEARCH_PAGE: usize = 12; // what the search field found, not in the rail
+const MODULES_PAGE: usize = 12;
+const SEARCH_PAGE: usize = 13; // what the search field found, not in the rail
 /// The rail, top to bottom.
-const NAV: [usize; 12] =
-    [0, 1, 2, NET_PAGE, BT_PAGE, APPS_PAGE, WU_PAGE, PERSONAL_PAGE, BAR_PAGE, NOTIFY_PAGE, MENU_PAGE, 9];
+const NAV: [usize; 13] =
+    [0, 1, 2, NET_PAGE, BT_PAGE, APPS_PAGE, WU_PAGE, PERSONAL_PAGE, BAR_PAGE, NOTIFY_PAGE, MENU_PAGE, MODULES_PAGE, 9];
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -1055,6 +1063,7 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
         MENU_PAGE => Some(menu_rows()),
         ABOUT_PAGE => Some(about_rows()),
         NOTIFY_PAGE => Some(notify_rows()),
+        MODULES_PAGE => Some(modules::rows()),
         PERSONAL_PAGE => Some(personal_rows()),
         BAR_PAGE => Some(barra::rows()),
         _ => None,
@@ -1113,6 +1122,7 @@ fn pages() -> Vec<Page> {
         },
         Page { title: t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", fr: "Notifications", tr: "Bildirimler", tw: "通知").into(), rows: notify_rows() },
         Page { title: t!("Панель", "Taskbar", ja: "バー", pt: "Barra", zh: "任务栏", es: "Barra", de: "Leiste", fr: "Barre", tr: "Çubuk", tw: "工作列", ko: "표시줄").into(), rows: vec![] },
+        Page { title: t!("Модули WinRust", "WinRust modules", ja: "WinRust モジュール", pt: "Módulos do WinRust", zh: "WinRust 模块", es: "Módulos de WinRust", de: "WinRust-Module", fr: "Modules WinRust", tr: "WinRust modülleri", tw: "WinRust 模組", ko: "WinRust 모듈").into(), rows: modules::rows() },
         Page { title: t!("Найдено", "Results", ja: "結果", pt: "Resultados", zh: "结果", es: "Resultados", de: "Ergebnisse", fr: "Résultats", tr: "Sonuçlar", tw: "結果").into(), rows: vec![] },
     ]
 }
@@ -1189,9 +1199,9 @@ fn theme() -> Theme {
 use winrust_common::motion;
 
 /// The line icon of each page, in the order of `pages()`.
-const ICONS: [&str; 13] = [
+const ICONS: [&str; 14] = [
     "\u{E7F4}", "\u{E767}", "\u{E83F}", "\u{E701}", "\u{E702}", "\u{E71D}", "\u{E896}", "\u{E70F}", "\u{E700}",
-    "\u{E946}", "\u{EA8F}", "\u{E90E}", "\u{E721}",
+    "\u{E946}", "\u{EA8F}", "\u{E90E}", "\u{E74C}", "\u{E721}",
 ];
 
 /// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges;
@@ -1583,6 +1593,10 @@ unsafe fn paint(hwnd: HWND) {
                         text(mem, section, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
                         switch(inner, r, Some(e.on), id);
                     }
+                    Row::Module(e) => {
+                        name(e.label, &e.hint, RECT { right: inner.right - p(60), ..inner }, t.fg);
+                        switch(inner, r, Some(e.on), id);
+                    }
                     Row::App(pr, more, open) => {
                         let d = p(32);
                         let y = (r.top + r.bottom - d) / 2;
@@ -1891,6 +1905,7 @@ unsafe fn paint(hwnd: HWND) {
 enum Act {
     Menu(String, bool),
     Notify(String, bool),
+    Module(&'static str, bool),
     Page(usize),
     Flip(&'static str, &'static str, u32),
     Do(Op),
@@ -1944,6 +1959,7 @@ fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
             Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
             Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
             Row::Notify(e) => Some(Act::Notify(e.id.clone(), !e.on)),
+            Row::Module(e) => Some(Act::Module(e.name, !e.on)),
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
@@ -2235,6 +2251,8 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     }
                     Cmd::WinRustCheck => barra::check_update(ping),
                     Cmd::WinRustUpdate => barra::install_update(ping),
+                    Cmd::ModulesUpdate => modules::update_all(),
+                    Cmd::ModulesLog => modules::show_unseen(),
                     Cmd::WinRustChangelog => barra::show_changelog(hwnd),
                     Cmd::AppsSort => {
                         let by = APPS_BY.load(std::sync::atomic::Ordering::Relaxed);
@@ -2982,6 +3000,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         notify::set(&id, on);
                         refresh_page(hwnd);
                     }
+                    Some(Act::Module(name, on)) => {
+                        modules::toggle(name, on);
+                        refresh_page(hwnd);
+                    }
                     Some(Act::Menu(clsid, on)) => {
                         menu::set(&clsid, on);
                         refresh_page(hwnd);
@@ -3222,7 +3244,7 @@ mod tests {
             (9, 0, 0, 0)
         );
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
-        assert_eq!(page_for("notifications"), 10);
+        assert_eq!((page_for("notifications"), page_for("modules")), (NOTIFY_PAGE, MODULES_PAGE));
         assert_eq!(
             (page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")),
             (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE)

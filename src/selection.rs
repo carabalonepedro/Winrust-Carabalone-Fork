@@ -49,14 +49,7 @@ pub(crate) fn plan(
     (remove, install)
 }
 
-/// A switch that drags another along: rust-explorer needs topbar (on pulls topbar on, topbar off pulls rust-explorer off).
-pub(crate) fn linked(name: &str, on: bool) -> Option<(&'static str, bool)> {
-    match (name, on) {
-        (RUST_EXPLORER, true) => Some(("topbar", true)),
-        ("topbar", false) => Some((RUST_EXPLORER, false)),
-        _ => None,
-    }
-}
+pub(crate) use winrust_common::modules::linked;
 
 /// Safe Mode adds independent tools on a fresh install and only updates those tools on an existing one.
 pub(crate) fn safe_plan<'a>(components: impl IntoIterator<Item = (usize, &'a str, bool)>) -> (Vec<usize>, bool) {

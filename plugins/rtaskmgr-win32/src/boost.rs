@@ -3,7 +3,6 @@
 //! результат забирает такт окна (`take_done`).
 use crate::sys;
 use std::{
-    fs,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
@@ -18,6 +17,7 @@ use winapi::um::{
     winnt::{KEY_READ, REG_DWORD, REG_SZ},
     winreg::*,
 };
+use winrust_common::machine;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Id {
@@ -182,22 +182,17 @@ pub enum State {
 static DAILY: AtomicBool = AtomicBool::new(false);
 static GAME: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicUsize = AtomicUsize::new(0);
-static STUCK: AtomicBool = AtomicBool::new(false); // the list cannot be written: nothing is held
 
 pub fn read_daily() {
     DAILY.store(winrust_common::eco::daily_on(), Relaxed);
     GAME.store(winrust_common::eco::game_on(), Relaxed);
     HELD.store(winrust_common::eco::held_count(), Relaxed);
-    STUCK.store(!winrust_common::eco::can_save(), Relaxed);
 }
 
 /// What the everyday mode is doing, for its row while it is on.
 pub fn daily_text() -> String {
     if GAME.load(Relaxed) {
         return t!("Включено: сейчас действует профиль «Игра»", "On: the Game profile is in charge now", ja: "オン: 現在は「ゲーム」プロファイルが有効です", pt: "Ligado: agora vale o perfil Jogo", zh: "开：当前由「游戏」配置接管", es: "Activado: ahora manda el perfil Juego", de: "Ein: zurzeit gilt das Profil „Spiel“", fr: "Activé : le profil Jeu s’applique actuellement", tr: "Açık: şu anda Oyun profili geçerli", tw: "開啟：目前由「遊戲」設定檔接管").into();
-    }
-    if STUCK.load(Relaxed) {
-        return t!("Включено, но не действует: не удаётся записать eco-held.txt", "On, but not working: cannot write eco-held.txt", ja: "オンですが動作していません: eco-held.txt に書き込めません", pt: "Ligado, mas sem agir: não dá para gravar eco-held.txt", zh: "已开启但未生效：无法写入 eco-held.txt", es: "Activado, pero sin actuar: no se puede escribir eco-held.txt", de: "Ein, aber wirkungslos: eco-held.txt ist nicht beschreibbar", fr: "Activé, mais sans effet : impossible d’écrire eco-held.txt", tr: "Açık ama çalışmıyor: eco-held.txt yazılamıyor", tw: "已開啟但未生效：無法寫入 eco-held.txt").into();
     }
     let n = HELD.load(Relaxed);
     tf!("Включено, программ в режиме: {n}", "On, programs held: {n}", ja: "オン、対象のプログラム: {n}", pt: "Ligado, em eficiência agora: {n}", zh: "开，受限程序：{n}", es: "Activado, en eficiencia: {n}", de: "Ein, gedrosselte Programme: {n}", fr: "Activé, programmes concernés : {n}", tr: "Açık, verimlilikteki program: {n}", tw: "開啟，受限程式：{n}")
@@ -214,10 +209,6 @@ fn program_files() -> PathBuf {
     PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
 }
 
-fn program_data() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
-}
-
 fn topbar_installed() -> bool {
     program_files().join(r"topbar\topbar.exe").is_file()
 }
@@ -229,7 +220,8 @@ fn debloat_exe() -> Option<PathBuf> {
 }
 
 fn debloat_applied(group: &str) -> bool {
-    program_data().join("winrust-debloat").join(format!("undo-{group}.txt")).is_file()
+    let name = format!("undo-{group}.txt");
+    machine::undo_file(&name).is_file() || machine::old_is_admins(&format!(r"winrust-debloat\{name}"))
 }
 
 pub fn state(id: Id, is_admin: bool) -> State {
@@ -303,17 +295,10 @@ fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
             )
         }
         Id::MemAuto | Id::Daily => {
-            let f = if id == Id::Daily { winrust_common::eco::daily_file() } else { winrust_common::mem::auto_file() };
-            let f = f.ok_or("ProgramData?")?;
+            machine::set(if id == Id::Daily { machine::DAILY } else { machine::AUTO_PURGE }, on)?;
             if on {
-                fs::create_dir_all(f.parent().unwrap()).and_then(|_| fs::write(&f, "1")).map_err(|e| e.to_string())?;
                 Ok(t!("включено (работает, пока запущена панель)", "on (works while the bar runs)", ja: "オン (バーの実行中に動作)", pt: "ligado (funciona enquanto a barra estiver em execução)", zh: "开（仅在 topbar 运行时有效）", es: "activado (funciona mientras la barra esté en marcha)", de: "an (wirkt, solange die Leiste läuft)", fr: "activé (fonctionne tant que la barre est active)", tr: "açık (çubuk çalışırken etkili)", tw: "開啟（於 topbar 執行期間生效）").into())
             } else {
-                if let Err(e) = fs::remove_file(&f)
-                    && f.exists()
-                {
-                    return Err(e.to_string());
-                }
                 // the bar gives the programs their speed back at its next look; without a bar nobody would
                 if id == Id::Daily && winrust_common::proc::pids("topbar.exe").is_empty() {
                     winrust_common::eco::restore_left_behind();
@@ -346,7 +331,7 @@ pub fn undo_all() -> Vec<String> {
     for id in ALL {
         let applied = match id {
             Id::Game => active_profile().is_some(),
-            Id::Work | Id::MemNow => false, // один файл профиля на оба; очистка — разовое действие
+            Id::Work | Id::MemNow => false, // одна запись о профиле на оба; очистка — разовое действие
             Id::MemAuto => winrust_common::mem::auto_on(),
             Id::Daily => winrust_common::eco::daily_on(),
             Id::Shell => SHELL_EXES.iter().any(|e| debugger(e).is_some_and(|d| ours(&d))),
@@ -399,11 +384,7 @@ const WORK_PROCS: &[ProcSpec] = &[
     ("gamebarftserver.exe", None),
 ];
 
-fn profile_file() -> PathBuf {
-    program_data().join(r"WinRust\profile.txt")
-}
-
-/// Файл профиля: первая строка game/work, дальше `svc|<имя>` (остановлено нами) и `run|<команда>` (закрыто нами).
+/// Запись о профиле (`machine::profile`): первая строка game/work, дальше `svc|<имя>` (остановлено нами) и `run|<команда>` (закрыто нами).
 pub fn parse_profile(text: &str) -> Option<(Id, Vec<String>, Vec<String>)> {
     let mut lines = text.lines();
     let id = match lines.next()?.trim() {
@@ -422,8 +403,24 @@ pub fn parse_profile(text: &str) -> Option<(Id, Vec<String>, Vec<String>)> {
     Some((id, svcs, runs))
 }
 
+/// То, что прежние версии хранили в %ProgramData%. Не в потоке окна.
+pub fn take_over() -> Vec<String> {
+    let profile = machine::take(r"WinRust\profile.txt", |t| match old_profile(t) {
+        Some(t) if machine::profile().is_none() => machine::set_profile(Some(&t)),
+        _ => Ok(()),
+    });
+    [machine::take_auto_purge(), profile].into_iter().filter_map(Result::err).collect()
+}
+
+/// Из старого файла берутся только наши службы. Команды `run|` не берутся: в той папке их мог подложить другой пользователь.
+fn old_profile(text: &str) -> Option<String> {
+    let (id, svcs, _) = parse_profile(text)?;
+    let ours = |s: &String| GAME_SVCS.iter().chain(WORK_SVCS).any(|o| o.eq_ignore_ascii_case(s));
+    Some(svcs.iter().filter(|s| ours(s)).fold(format!("{}\n", id.key()), |t, s| t + "svc|" + s + "\n"))
+}
+
 fn active_profile() -> Option<Id> {
-    fs::read_to_string(profile_file()).ok().and_then(|t| parse_profile(&t)).map(|p| p.0)
+    machine::profile().and_then(|t| parse_profile(&t)).map(|p| p.0)
 }
 
 /// Все процессы: (PID, имя в нижнем регистре, путь к exe).
@@ -475,16 +472,14 @@ fn profile_on(id: Id, donors: &[u32]) -> Result<String, String> {
     for r in &runs {
         text += &format!("run|{r}\n");
     }
-    let f = profile_file();
-    fs::create_dir_all(f.parent().unwrap()).and_then(|_| fs::write(&f, text)).map_err(|e| e.to_string())?;
+    machine::set_profile(Some(&text))?;
     Ok(
         tf!("остановлено служб: {stopped}, закрыто процессов: {closed}", "{stopped} services stopped, {closed} processes closed", ja: "{stopped} 個のサービスを停止、{closed} 個のプロセスを終了しました", pt: "{stopped} serviços parados, {closed} processos fechados", zh: "已停止 {stopped} 个服务，关闭 {closed} 个进程", es: "{stopped} servicios detenidos, {closed} procesos cerrados", de: "{stopped} Dienste beendet, {closed} Prozesse geschlossen", fr: "{stopped} services arrêtés, {closed} processus fermés", tr: "{stopped} hizmet durduruldu, {closed} işlem kapatıldı", tw: "已停止 {stopped} 項服務，關閉 {closed} 個處理程序"),
     )
 }
 
 fn profile_off(donors: &[u32]) -> Result<String, String> {
-    let f = profile_file();
-    let Some((_, svcs, runs)) = fs::read_to_string(&f).ok().and_then(|t| parse_profile(&t)) else {
+    let Some((_, svcs, runs)) = machine::profile().and_then(|t| parse_profile(&t)) else {
         return Ok(t!("профиль не был включён", "no profile was on", ja: "オンのプロファイルはありませんでした", pt: "nenhum perfil estava ligado", zh: "当时没有启用任何配置", es: "no había ningún perfil activo", de: "kein Profil war aktiv", fr: "aucun profil n’était activé", tr: "açık profil yoktu", tw: "目前未啟用任何設定檔").into());
     };
     let started = svcs.iter().filter(|s| sys::service_ctl(s, true).is_ok()).count();
@@ -497,7 +492,7 @@ fn profile_off(donors: &[u32]) -> Result<String, String> {
             launched += winrust_common::launch::program(exe) as usize;
         }
     }
-    fs::remove_file(&f).map_err(|e| e.to_string())?;
+    machine::set_profile(None)?;
     Ok(
         tf!("запущено служб: {started}, программ: {launched}", "{started} services and {launched} programs started again", ja: "{started} 個のサービスと {launched} 個のプログラムを再び起動しました", pt: "{started} serviços e {launched} programas iniciados de novo", zh: "已重新启动 {started} 个服务和 {launched} 个程序", es: "{started} servicios y {launched} programas iniciados de nuevo", de: "{started} Dienste und {launched} Programme wieder gestartet", fr: "{started} services et {launched} programmes redémarrés", tr: "{started} hizmet ve {launched} program yeniden başlatıldı", tw: "已重新啟動 {started} 項服務與 {launched} 個程式"),
     )
@@ -613,6 +608,13 @@ mod tests {
         assert_eq!(runs, ["\"C:\\Users\\a\\OneDrive.exe\" /background"]);
         assert_eq!(parse_profile("junk\n"), None);
         assert_eq!(parse_profile(""), None);
+    }
+
+    #[test]
+    fn an_old_profile_brings_only_our_services() {
+        let t = "game\nsvc|wuauserv\nsvc|Evil\nrun|\"C:\\Users\\Public\\steam.exe\"\nsvc|bits\n";
+        assert_eq!(old_profile(t).unwrap(), "game\nsvc|wuauserv\nsvc|bits\n");
+        assert_eq!(old_profile("junk\n"), None);
     }
 
     #[test]

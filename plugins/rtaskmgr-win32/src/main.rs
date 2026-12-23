@@ -106,7 +106,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // установщик при удалении: вернуть всё, что включили на странице «Ускорение» (код выхода 1 = что-то не вернулось)
     if args.first().is_some_and(|a| a == "--undo-speed") {
-        let errs = boost::undo_all();
+        let mut errs = boost::take_over();
+        errs.extend(boost::undo_all());
         for e in &errs {
             eprintln!("{e}");
         }

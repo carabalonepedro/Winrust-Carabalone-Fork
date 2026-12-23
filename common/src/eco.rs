@@ -7,7 +7,6 @@
 //! `Care::step` decides and calls nothing; the rest measures and carries out. topbar runs `auto_loop` on a thread.
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -174,43 +173,18 @@ const KEEP_DAILY: &[&str] = &[
     "winrust-mcp",
 ];
 
-fn data_file(name: &str) -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join(name))
-}
+/// What is held right now, so that a bar that was killed can still give it back. In the user's registry: a bar that reshell
+/// restarted is not elevated, and must be able to change what an elevated one wrote.
+const HELD: (&str, &str) = (r"HKCU\Software\WinRust", "EfficiencyHeld");
 
-/// The "Game" profile is on (rtaskmgr writes `game` as the first line of profile.txt).
+/// The "Game" profile is on (the first line of what rtaskmgr keeps about it).
 pub fn game_on() -> bool {
-    data_file("profile.txt")
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .is_some_and(|t| t.lines().next().map(str::trim) == Some("game"))
+    crate::machine::profile().is_some_and(|t| t.lines().next().map(str::trim) == Some("game"))
 }
 
-/// The switch file of the everyday mode (rtaskmgr's Speed page writes it).
-pub fn daily_file() -> Option<PathBuf> {
-    data_file("eco-daily.txt")
-}
-
+/// The switch of the everyday mode (rtaskmgr's Speed page sets it).
 pub fn daily_on() -> bool {
-    daily_file().is_some_and(|f| f.is_file())
-}
-
-/// What is held right now, on disk, so that a bar that was killed can still give it back. In the user's folder: a bar that
-/// reshell restarted is not elevated, and must be able to change what an elevated one wrote (see `shared_file`).
-fn held_file() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("WinRust").join("eco-held.txt"))
-}
-
-/// The list of what is held can be written. When it cannot, the everyday mode holds nothing (see `carry_out`).
-pub fn can_save() -> bool {
-    held_file().is_some_and(|f| writable(&f))
-}
-
-/// Changes nothing. A file that is not there yet is fine.
-fn writable(f: &std::path::Path) -> bool {
-    match std::fs::OpenOptions::new().append(true).open(f) {
-        Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
+    crate::machine::is_on(crate::machine::DAILY)
 }
 
 /// How many programs are held back now (a program may have several processes).
@@ -423,15 +397,14 @@ impl Care {
     }
 
     fn save(&self) -> bool {
-        let Some(f) = held_file() else { return false };
         if self.held.is_empty() && self.refused.is_empty() {
-            return std::fs::remove_file(&f).is_ok() || !f.exists();
+            return crate::reg::delete_value(HELD.0, HELD.1);
         }
         let text = write_held(self.held.iter().chain(&self.refused).map(|(k, h)| (*k, h.0, h.1.as_str())));
-        f.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&f, text).is_ok()
+        crate::reg::set_text(HELD.0, HELD.1, &text)
     }
 
-    /// Carries out what was decided. What is given back leaves the disk only afterwards, and what is to be held goes there
+    /// Carries out what was decided. What is given back leaves the list only afterwards, and what is to be held goes there
     /// first: every day, what cannot be written down is not held.
     fn carry_out(&mut self, acts: Vec<Act>) {
         if acts.is_empty() {
@@ -491,7 +464,7 @@ fn read_held(text: &str) -> Vec<(Key, Held, String)> {
 }
 
 fn load() -> Vec<(Key, Held, String)> {
-    held_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| read_held(&t)).unwrap_or_default()
+    crate::reg::get_text(HELD.0, HELD.1).map(|t| read_held(&t)).unwrap_or_default()
 }
 
 /// The bar is closing: `auto_loop` must not hold anything any more.
@@ -653,7 +626,7 @@ fn snapshot() -> Vec<Proc> {
         .collect()
 }
 
-/// Endless loop for topbar. With both modes off: two file checks per tick.
+/// Endless loop for topbar. With both modes off: two registry reads per tick.
 pub fn auto_loop() {
     let windows = windows_dir();
     let start = Instant::now();
@@ -737,21 +710,6 @@ mod tests {
 
     fn one(name: &str, key: Key, parent: u32) -> Vec<Proc> {
         vec![Proc { key, parent, name: name.into(), cpu: 0 }]
-    }
-
-    #[test]
-    fn a_list_that_cannot_be_written_is_noticed() {
-        let f = std::env::temp_dir().join(format!("winrust-eco-{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&f);
-        assert!(writable(&f));
-        assert!(!f.exists());
-        std::fs::write(&f, "1|2|0|0|0|a.exe\n").unwrap();
-        assert!(writable(&f));
-        let lock = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(&f);
-        assert!(!writable(&f)); // another program lets it only be read
-        drop(lock);
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "1|2|0|0|0|a.exe\n");
-        std::fs::remove_file(&f).unwrap();
     }
 
     /// A PC on paper: programs with a load, a clock, and what the rule asked for.

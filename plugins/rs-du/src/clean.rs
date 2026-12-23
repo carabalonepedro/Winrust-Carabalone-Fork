@@ -380,12 +380,12 @@ fn mpath(drive: char) -> PathBuf {
 }
 
 /// Closes the quarantine folder to everyone but administrators and SYSTEM (inherited from a drive root, users could edit it).
-// shortcut: a folder a user created before rs-du ever ran stays owned by them; the trusted list above keeps that harmless.
+/// A folder somebody else made is refused: its owner could open it again and swap the files that `--restore` brings back.
 fn lock(root: &Path) -> bool {
-    use std::os::windows::{fs::MetadataExt, process::CommandExt};
-    const REPARSE_POINT: u32 = 0x400;
+    use std::os::windows::process::CommandExt;
     fs::create_dir_all(root).is_ok()
-        && fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE_POINT == 0)
+        && root.is_dir()
+        && winrust_common::machine::admins_own(root)
         && std::process::Command::new("icacls")
             .arg(root)
             .args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"])

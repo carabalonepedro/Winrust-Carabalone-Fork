@@ -1,7 +1,7 @@
 ﻿# Rebuilds the plugins (cargo only recompiles what changed), refreshes payload\ and runs `plugin-launcher update`: no launcher rebuild.
 #   scripts\update-plugin.ps1 rust-search|rtaskmgr-win32|topbar|rust-explorer|wiztree|photoview|rust-settings|wintools|debloat
 # Build + copy need no admin. The update step does: from a normal shell this script asks for it via a UAC prompt (the user clicks Yes),
-# then prints the last lines of %ProgramData%\plugin-launcher\install.log (the elevated window's own output is lost).
+# then prints the last lines of %ProgramFiles%\winrust-data\install.log (the elevated window's own output is lost).
 param([Parameter(Mandatory)][ValidateSet('rust-search', 'rtaskmgr-win32', 'topbar', 'rust-explorer', 'wiztree', 'photoview', 'rust-settings', 'wintools', 'debloat')][string]$name)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -11,7 +11,7 @@ if (-not (Test-Path $exe)) { throw "build the launcher once first: cargo build -
 # Started through explorer.exe, never as our child: from a packaged app (the Claude desktop app is MSIX) every child process,
 # the elevated launcher included, writes HKCU into the package's private copy of the registry, which the real session
 # never sees (Run keys, ReplaceExplorer, folder verbs were silently lost that way). Explorer asks for admin (UAC) itself.
-$log = "$env:ProgramData\plugin-launcher\install.log"
+$log = "$env:ProgramFiles\winrust-data\install.log"
 $before = if (Test-Path $log) { @(Get-Content $log -Encoding UTF8).Count } else { 0 }
 $lnk = "$root\target\update-$name.lnk"
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath = $exe; $s.Arguments = "update $name"; $s.Save()

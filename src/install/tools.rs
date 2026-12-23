@@ -345,6 +345,12 @@ pub(crate) fn db_uninstall() -> Result<(), String> {
     let exe = db_dir().join("debloat.exe");
     if exe.is_file() {
         out(&exe.display().to_string(), &["--undo"])?; // on failure the exe and the undo file stay, so it can be repeated
+        let old = winrust_common::machine::old_file(r"winrust-debloat\undo.txt");
+        if old.is_file() {
+            WARN.lock().unwrap().push(
+                tf!("не возвращено: {} создан не администратором", "not restored: {} was not made by an administrator", pt: "não restaurado: {} não foi criado por um administrador", old.display()),
+            );
+        }
     }
     tool_remove("debloat.exe", &db_dir(), None);
     Ok(())

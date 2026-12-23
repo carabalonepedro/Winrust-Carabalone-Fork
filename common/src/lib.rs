@@ -20,9 +20,11 @@ pub mod files;
 pub mod frame;
 pub mod journal;
 pub mod launch;
+pub mod machine;
 pub mod mem;
 pub mod mft;
 pub mod mods;
+pub mod modules;
 pub mod motion;
 pub mod power;
 pub mod proc;
@@ -422,15 +424,14 @@ macro_rules! __lang {
 /// runs elevated from its task and unelevated when reshell restarts it: both are this user and may write here, and nobody
 /// else may. (In %ProgramData% a file an elevated program made was the Administrators', so the unelevated bar could not save
 /// a new style; and a folder others may write is no place for elevated programs to write to.) A value saved there by an
-/// older version is taken over once.
+/// older version is taken over once, if an administrator made it.
 pub fn shared_file(name: &str) -> Option<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("WinRust").join(name);
-    if !local.exists() {
-        let old = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join(name));
-        if let Some(old) = old.filter(|o| std::fs::symlink_metadata(o).is_ok_and(|m| m.is_file())) {
-            let _ = std::fs::create_dir_all(local.parent()?);
-            let _ = std::fs::copy(old, &local);
-        }
+    if !local.exists()
+        && let Some(text) = machine::read_admins(&machine::old_file("WinRust").join(name))
+    {
+        let _ = std::fs::create_dir_all(local.parent()?);
+        let _ = std::fs::write(&local, text);
     }
     Some(local)
 }

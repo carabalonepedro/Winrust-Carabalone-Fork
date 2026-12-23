@@ -345,6 +345,22 @@ pub fn download_and_install(
     on_download: impl Fn(Option<f32>),
     on_installing: impl FnOnce(),
 ) -> Result<PathBuf, String> {
+    let args = if installed_exe().is_file() { "update all" } else { "" };
+    download_and_run(release, args, on_download, on_installing)
+}
+
+/// The installer that stays in Program Files, as administrator (Windows asks), with `args`; waits for it.
+pub fn run_installed(args: &str) -> Result<(), String> {
+    launch_elevated_and_wait(&installed_exe(), args)
+}
+
+/// `download_and_install` with a command line of one's own.
+pub fn download_and_run(
+    release: &Release,
+    args: &str,
+    on_download: impl Fn(Option<f32>),
+    on_installing: impl FnOnce(),
+) -> Result<PathBuf, String> {
     if !release.url.starts_with(DOWNLOAD_PREFIX) || !is_sha256_hex(&release.sha256) {
         return Err(t!("Недопустимый адрес или хэш обновления", "Invalid update URL or hash", pt: "Endereço ou hash de atualização inválido").into());
     }
@@ -401,7 +417,6 @@ pub fn download_and_install(
     })?;
 
     on_installing();
-    let args = if installed_exe().is_file() { "update all" } else { "" };
     launch_elevated_and_wait(&dest, args)?;
     Ok(dest)
 }

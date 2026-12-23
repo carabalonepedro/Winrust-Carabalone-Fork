@@ -5,7 +5,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 ## Para conferir na tela
 
 ### Modo eficiência no dia a dia (issue nº 4)
-- **Feito:** opção na página Aceleração, desligada por padrão. A regra fica em `common/src/eco.rs` e a barra a executa. O que está freado fica em `%LOCALAPPDATA%\WinRust\eco-held.txt`, para uma barra reiniciada devolver. Se esse arquivo não puder ser gravado, a linha da opção avisa.
+- **Feito:** opção na página Aceleração, desligada por padrão. A regra fica em `common/src/eco.rs` e a barra a executa. O que está freado fica em `HKCU\Software\WinRust` (`EfficiencyHeld`), para uma barra reiniciada devolver.
 - **Decidido:** o que roda dentro do programa da frente (um conversor no terminal em uso) também fica de fora.
 - **Falta ver na tela:** ligar a opção, ver um programa pesado entrar e sair do modo e o texto da linha no Gerenciador.
 - **Limite conhecido:** se a prioridade "Baixa" for escolhida à mão num programa já freado, ele continua em eficiência até fechar. O Windows não distingue isso de quem escolheu o modo eficiência.
@@ -185,6 +185,9 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Achado na revisão de segurança:** a barra roda como admin e grava nessa pasta, que é do usuário. Um programa sem admin poderia trocar a pasta por uma junção para uma pasta do sistema e fazer a barra gravar lá.
 - **Feito:** o papel de parede do dia baixa e grava num processo separado sem admin (`topbar --daily-wallpaper`).
 - **Falta:** os logs (`peek.log`, `work-area.log`) e os arquivos de opção da barra usam a mesma pasta sem essa checagem. A saída melhor é gravar com o token normal do usuário, ou fazer a barra rodar sem admin.
+
+### Módulos nas Configurações
+- **Feito:** a página "Módulos do WinRust" liga e desliga cada programa do instalador, mostra a versão de cada um, verifica e baixa atualizações. Quem instala e remove é o instalador guardado em Program Files, com o pedido de administrador (`plugins/rust-settings/src/modules.rs`, lista em `common/src/modules.rs`). A versão só aparece depois da primeira atualização feita com ela. **Falta usar com o instalador de verdade.**
 
 ## A fazer
 
