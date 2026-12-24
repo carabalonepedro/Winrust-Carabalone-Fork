@@ -1,0 +1,134 @@
+//! The core from a command line, until it has its window.
+use anyhow::{Context, Result, bail};
+use cine::{
+    addon::Play,
+    serve::Server,
+    shelf::Shelf,
+    torrent::{Engine, Wish},
+};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+const HELP: &str = "cine buscar <nome>
+cine episodios <id da série>
+cine onde <movie|series> <id>
+cine tocar <movie|series> <id> <número da lista de \"onde\">
+cine tocar <magnet>
+cine complementos [mais <endereço> | menos <número>]";
+
+fn home() -> Result<PathBuf> {
+    let d = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME")).context("sem pasta do usuário")?;
+    Ok(PathBuf::from(d).join("WinRust").join("cine"))
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("{e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["tocar", magnet] = args[..] {
+        return torrent(&Wish::magnet(magnet)?).await;
+    }
+    if !matches!(args.first(), Some(&("buscar" | "episodios" | "onde" | "tocar" | "complementos"))) {
+        bail!(HELP);
+    }
+    let mut shelf = Shelf::open(home()?.join("complementos.txt")).await?;
+    for (_, why) in &shelf.silent {
+        eprintln!("um complemento não respondeu: {why}");
+    }
+    let quiet = |bad: Vec<String>| bad.iter().for_each(|b| eprintln!("{b}"));
+    match args[..] {
+        ["buscar", ref words @ ..] if !words.is_empty() => {
+            let (all, bad) = shelf.search(&words.join(" ")).await;
+            quiet(bad);
+            for m in all {
+                println!("{:7} {:12} {} ({})", m.kind, m.id, m.name, m.year);
+            }
+        }
+        ["episodios", id] => {
+            for v in shelf.meta("series", id).await?.videos {
+                println!("{:16} {}x{:02} {}", v.id, v.season.unwrap_or(0), v.episode.unwrap_or(0), v.name);
+            }
+        }
+        ["onde", kind, id] => {
+            let (all, bad) = shelf.streams(kind, id).await;
+            quiet(bad);
+            if all.is_empty() {
+                println!("Nenhum complemento seu tem este título.");
+            }
+            for (i, (addon, s)) in all.iter().enumerate() {
+                println!("{:3} [{addon}] {} {}", i + 1, s.name.replace('\n', " "), s.about().replace('\n', " "));
+            }
+        }
+        ["tocar", kind, id, n] => {
+            let (all, _) = shelf.streams(kind, id).await;
+            let n = n.parse::<usize>()?.checked_sub(1);
+            match n.and_then(|n| all.get(n)).and_then(|s| s.1.play()).context("não há esse número na lista")? {
+                Play::Torrent(w) => torrent(&w).await?,
+                Play::Address(a) => player(&a).await?,
+                Play::Outside(a) => println!("Este abre no site do serviço: {a}"),
+            }
+        }
+        ["complementos"] => {
+            for (i, a) in shelf.addons.iter().enumerate() {
+                println!("{:3} {}: {}", i + 1, a.manifest.name, a.manifest.description);
+            }
+        }
+        ["complementos", "mais", address] => println!("Entrou: {}", shelf.add(address).await?.manifest.name),
+        ["complementos", "menos", n] => {
+            let n = n.parse::<usize>()?.checked_sub(1);
+            let base = n.and_then(|n| shelf.addons.get(n)).context("não há esse número na lista")?.base.clone();
+            shelf.remove(&base)?;
+        }
+        _ => bail!(HELP),
+    }
+    Ok(())
+}
+
+/// Our own player, which lies next to this program once installed.
+async fn player(address: &str) -> Result<()> {
+    let exe = match std::env::var_os("CINE_PLAYER") {
+        Some(p) => p.into(),
+        None => std::env::current_exe()?.with_file_name("wintools.exe"),
+    };
+    let mut c = tokio::process::Command::new(exe);
+    c.args(["player", address]).spawn().context("o Player não abriu")?.wait().await?;
+    Ok(())
+}
+
+async fn torrent(w: &Wish) -> Result<()> {
+    let e = Engine::new(&home()?.join("cache")).await?;
+    let r = tokio::select! {
+        r = show(&e, w) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    e.stop().await;
+    r
+}
+
+async fn show(e: &Engine, w: &Wish) -> Result<()> {
+    println!("Procurando quem compartilha…");
+    let film = Arc::new(e.open(w).await?);
+    println!("{} ({} MB)", film.name, film.len >> 20);
+    let server = Server::new(film.clone()).await?;
+    let watch = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let s = film.stats();
+            let speed = s.live.map(|l| l.download_speed.to_string()).unwrap_or_default();
+            println!("{} de {} MB, {speed}", s.progress_bytes >> 20, s.total_bytes >> 20);
+        }
+    };
+    let r = tokio::select! {
+        r = player(&server.address) => r,
+        _ = watch => Ok(()),
+    };
+    drop(server);
+    e.close(&film).await?;
+    r
+}

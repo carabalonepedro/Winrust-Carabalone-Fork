@@ -1,0 +1,391 @@
+//! The protocol of Stremio's addons: small JSON answers at addresses put together from the kind and the id.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde_json::Value;
+use std::time::Duration;
+use url::{Host, Url};
+
+const MOST: usize = 8 << 20; // no honest answer is longer
+
+/// An addon writes what it wants: a number where text belongs, null for nothing.
+fn text<'d, D: Deserializer<'d>>(d: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => s.chars().filter(|c| !c.is_control() || *c == '\n').collect(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    })
+}
+
+fn number<'d, D: Deserializer<'d>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
+/// One bad entry does not take the others with it.
+fn list<'d, D: Deserializer<'d>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    let Value::Array(all) = Value::deserialize(d)? else { return Ok(vec![]) };
+    Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
+fn lenient<'d, D: Deserializer<'d>, T: DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Manifest {
+    #[serde(deserialize_with = "text")]
+    pub id: String,
+    #[serde(deserialize_with = "text")]
+    pub name: String,
+    #[serde(default, deserialize_with = "text")]
+    pub description: String,
+    #[serde(default, deserialize_with = "list")]
+    pub types: Vec<String>,
+    #[serde(default, deserialize_with = "list")]
+    resources: Vec<Resource>,
+    #[serde(default, deserialize_with = "list", rename = "idPrefixes")]
+    prefixes: Vec<String>,
+    #[serde(default, deserialize_with = "list")]
+    pub catalogs: Vec<Catalog>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Resource {
+    Name(String),
+    Full {
+        name: String,
+        types: Option<Vec<String>>,
+        #[serde(rename = "idPrefixes")]
+        prefixes: Option<Vec<String>>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Catalog {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    #[serde(default, deserialize_with = "text")]
+    pub name: String,
+    #[serde(default, deserialize_with = "list")]
+    extra: Vec<Extra>,
+    #[serde(default, deserialize_with = "list", rename = "extraSupported")]
+    takes: Vec<String>, // the older way to say it
+    #[serde(default, deserialize_with = "list", rename = "extraRequired")]
+    needs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Extra {
+    name: String,
+    #[serde(default, rename = "isRequired")]
+    required: bool,
+}
+
+impl Catalog {
+    pub fn takes(&self, extra: &str) -> bool {
+        self.extra.iter().any(|e| e.name == extra) || self.takes.iter().any(|e| e == extra)
+    }
+    /// Answers when asked with these extras alone.
+    fn enough(&self, given: &[&str]) -> bool {
+        let needs = self.extra.iter().filter(|e| e.required).map(|e| &e.name).chain(&self.needs);
+        needs.into_iter().all(|n| given.contains(&n.as_str()))
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Meta {
+    #[serde(deserialize_with = "text")]
+    pub id: String,
+    #[serde(rename = "type", deserialize_with = "text")]
+    pub kind: String,
+    #[serde(deserialize_with = "text")]
+    pub name: String,
+    #[serde(default, deserialize_with = "text")]
+    pub poster: String,
+    #[serde(default, deserialize_with = "text")]
+    pub background: String,
+    #[serde(default, deserialize_with = "text")]
+    pub description: String,
+    #[serde(default, deserialize_with = "text", rename = "releaseInfo")]
+    pub year: String,
+    #[serde(default, deserialize_with = "text")]
+    pub runtime: String,
+    #[serde(default, deserialize_with = "list")]
+    pub genres: Vec<String>,
+    #[serde(default, deserialize_with = "list")]
+    pub videos: Vec<Video>,
+}
+
+/// An episode.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Video {
+    #[serde(deserialize_with = "text")]
+    pub id: String,
+    #[serde(default, deserialize_with = "text", alias = "title")]
+    pub name: String,
+    #[serde(default, deserialize_with = "number")]
+    pub season: Option<u64>,
+    #[serde(default, deserialize_with = "number")]
+    pub episode: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Stream {
+    #[serde(default, deserialize_with = "text")]
+    pub name: String,
+    #[serde(default, deserialize_with = "text")]
+    title: String,
+    #[serde(default, deserialize_with = "text")]
+    description: String,
+    #[serde(default, deserialize_with = "text")]
+    url: String,
+    #[serde(default, deserialize_with = "text", rename = "externalUrl")]
+    outside: String,
+    #[serde(default, deserialize_with = "text", rename = "infoHash")]
+    hash: String,
+    #[serde(default, deserialize_with = "number", rename = "fileIdx")]
+    file: Option<u64>,
+    #[serde(default, deserialize_with = "list")]
+    sources: Vec<String>,
+    #[serde(default, deserialize_with = "lenient", rename = "behaviorHints")]
+    hints: Hints,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Hints {
+    #[serde(default, deserialize_with = "text")]
+    filename: String,
+}
+
+/// What to do with a stream.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Play {
+    Torrent(crate::torrent::Wish),
+    /// The player opens the address itself.
+    Address(String),
+    /// A service with its own app or site: it opens in the browser.
+    Outside(String),
+}
+
+impl Stream {
+    pub fn about(&self) -> &str {
+        if self.title.is_empty() { &self.description } else { &self.title }
+    }
+
+    /// None for what is not understood (or not safe to open).
+    pub fn play(&self) -> Option<Play> {
+        let web = |s: &str| Url::parse(s).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(String::from);
+        if self.hash.len() == 40 && self.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let trackers = self.sources.iter().filter_map(|s| s.strip_prefix("tracker:")).map(Into::into).collect();
+            return Some(Play::Torrent(crate::torrent::Wish {
+                hash: self.hash.to_lowercase(),
+                trackers,
+                file: self.file.map(|f| f as usize),
+                name: self.hints.filename.clone(),
+            }));
+        }
+        web(&self.url).map(Play::Address).or_else(|| web(&self.outside).map(Play::Outside))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Addon {
+    /// Without the "manifest.json" at its end. It may carry the user's key: never shown whole.
+    pub base: String,
+    pub manifest: Manifest,
+}
+
+/// The address an addon is kept by, from what the user pastes.
+pub fn base_of(pasted: &str) -> Result<String> {
+    let s = pasted.trim();
+    let s = s.strip_prefix("stremio://").map_or_else(|| s.to_string(), |rest| format!("https://{rest}"));
+    let u = Url::parse(&s).context("isso não é um endereço")?;
+    let here = match u.host() {
+        Some(Host::Domain(d)) => d == "localhost",
+        Some(Host::Ipv4(a)) => a.is_loopback() || a.is_private(),
+        Some(Host::Ipv6(a)) => a.is_loopback(),
+        None => false,
+    };
+    ensure!(u.scheme() == "https" || u.scheme() == "http" && here, "o complemento precisa de um endereço https");
+    ensure!(u.query().is_none() && u.fragment().is_none(), "o endereço precisa terminar em manifest.json");
+    let s = u.as_str();
+    Ok(s.strip_suffix("manifest.json").unwrap_or(s).trim_end_matches('/').to_string())
+}
+
+/// As JavaScript's encodeURIComponent, which the addons expect.
+fn encoded(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct Web(reqwest::Client);
+
+impl Web {
+    pub fn new() -> Result<Self> {
+        let c = reqwest::Client::builder()
+            .user_agent("cine")
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        Ok(Self(c))
+    }
+
+    async fn json(&self, address: &str) -> Result<Value> {
+        // the errors of reqwest name the address, and with it the user's key
+        let mut r = self.0.get(address).send().await.map_err(|e| e.without_url())?;
+        if !r.status().is_success() {
+            bail!("o complemento respondeu {}", r.status().as_u16());
+        }
+        let mut all = Vec::new();
+        while let Some(part) = r.chunk().await.map_err(|e| e.without_url())? {
+            ensure!(all.len() + part.len() <= MOST, "a resposta é grande demais");
+            all.extend_from_slice(&part);
+        }
+        serde_json::from_slice(&all).context("a resposta não é de um complemento")
+    }
+
+    pub async fn addon(&self, base: &str) -> Result<Addon> {
+        let v = self.json(&format!("{base}/manifest.json")).await?;
+        let manifest = serde_json::from_value(v).context("a resposta não é de um complemento")?;
+        Ok(Addon { base: base.into(), manifest })
+    }
+
+    pub async fn catalog(&self, a: &Addon, c: &Catalog, extra: &[(&str, &str)]) -> Result<Vec<Meta>> {
+        self.part(a.address("catalog", &c.kind, &c.id, extra), "metas").await
+    }
+
+    pub async fn meta(&self, a: &Addon, kind: &str, id: &str) -> Result<Meta> {
+        self.part(a.address("meta", kind, id, &[]), "meta").await
+    }
+
+    pub async fn streams(&self, a: &Addon, kind: &str, id: &str) -> Result<Vec<Stream>> {
+        self.part(a.address("stream", kind, id, &[]), "streams").await
+    }
+
+    async fn part<T: Answer>(&self, address: String, name: &str) -> Result<T> {
+        T::from(self.json(&address).await?.get_mut(name).map(Value::take).unwrap_or_default())
+    }
+}
+
+trait Answer: Sized {
+    fn from(v: Value) -> Result<Self>;
+}
+impl<T: DeserializeOwned> Answer for Vec<T> {
+    fn from(v: Value) -> Result<Self> {
+        Ok(list(v)?)
+    }
+}
+impl Answer for Meta {
+    fn from(v: Value) -> Result<Self> {
+        serde_json::from_value(v).context("o complemento não conhece este título")
+    }
+}
+
+impl Addon {
+    fn address(&self, what: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> String {
+        let extra: Vec<_> = extra.iter().map(|(k, v)| format!("{}={}", encoded(k), encoded(v))).collect();
+        let extra = if extra.is_empty() { String::new() } else { format!("/{}", extra.join("&")) };
+        format!("{}/{what}/{}/{}{extra}.json", self.base, encoded(kind), encoded(id))
+    }
+
+    /// Whether it says that it knows this about such an id.
+    pub fn knows(&self, what: &str, kind: &str, id: &str) -> bool {
+        let m = &self.manifest;
+        m.resources.iter().any(|r| {
+            let (name, types, prefixes) = match r {
+                Resource::Name(n) => (n, None, None),
+                Resource::Full { name, types, prefixes } => (name, types.as_ref(), prefixes.as_ref()),
+            };
+            let prefixes = prefixes.unwrap_or(&m.prefixes);
+            name == what
+                && types.unwrap_or(&m.types).iter().any(|t| t == kind)
+                && (prefixes.is_empty() || prefixes.iter().any(|p| id.starts_with(p.as_str())))
+        })
+    }
+
+    /// Its catalogs that answer to a search, or those to look through.
+    pub fn catalogs(&self, search: bool) -> impl Iterator<Item = &Catalog> {
+        let given: &[&str] = if search { &["search"] } else { &[] };
+        self.manifest.catalogs.iter().filter(move |c| c.enough(given) && (!search || c.takes("search")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addon() -> Addon {
+        let manifest = serde_json::from_str(
+            r#"{"id":"a","name":"A\u0007","types":["movie","series"],"idPrefixes":["tt"],
+                "resources":["meta",{"name":"stream","types":["movie"],"idPrefixes":["yt:"]},{"name":"subtitles"},7],
+                "catalogs":[{"type":"movie","id":"top","extra":[{"name":"search"},{"name":"skip"}]},
+                            {"type":"movie","id":"find","extra":[{"name":"search","isRequired":true}]},
+                            {"type":"movie","id":"old","extraSupported":["genre"],"extraRequired":["genre"]},{"id":3}]}"#,
+        );
+        Addon { base: "https://x.y/chave".into(), manifest: manifest.unwrap() }
+    }
+
+    #[test]
+    fn addon_says_what_it_knows() {
+        let a = addon();
+        assert_eq!(a.manifest.name, "A");
+        assert!(a.knows("meta", "series", "tt1") && !a.knows("meta", "series", "kitsu:1"));
+        assert!(a.knows("stream", "movie", "yt:1") && !a.knows("stream", "movie", "tt1"));
+        assert!(!a.knows("stream", "series", "yt:1") && a.knows("subtitles", "movie", "tt1"));
+        let ids = |s| a.catalogs(s).map(|c| c.id.as_str()).collect::<Vec<_>>();
+        assert_eq!((ids(true), ids(false)), (vec!["top", "find"], vec!["top"]));
+    }
+
+    #[test]
+    fn addresses() {
+        let a = addon();
+        assert_eq!(a.address("stream", "series", "tt1:2:3", &[]), "https://x.y/chave/stream/series/tt1%3A2%3A3.json");
+        assert_eq!(
+            a.address("catalog", "movie", "top", &[("search", "a&b/ç"), ("skip", "100")]),
+            "https://x.y/chave/catalog/movie/top/search=a%26b%2F%C3%A7&skip=100.json"
+        );
+        assert_eq!(base_of(" stremio://x.y/k/manifest.json ").unwrap(), "https://x.y/k");
+        assert_eq!(base_of("http://127.0.0.1:7000/manifest.json").unwrap(), "http://127.0.0.1:7000");
+        for bad in ["http://x.y/manifest.json", "file:///c:/x", "nada", "https://x.y/manifest.json?a=1"] {
+            assert!(base_of(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn answers_are_read_leniently() {
+        let m: Vec<Meta> = Answer::from(serde_json::json!([
+            {"id":"tt1","type":"movie","name":"Um","releaseInfo":2010,"poster":null},
+            {"nada":1},
+            {"id":"tt2","type":"series","name":"Dois","videos":[{"id":"tt2:1:1","title":"E","season":"1","episode":1},{}]}
+        ]))
+        .unwrap();
+        assert_eq!((m.len(), m[0].year.as_str(), m[0].poster.as_str()), (2, "2010", ""));
+        assert_eq!((m[1].videos.len(), m[1].videos[0].season, m[1].videos[0].name.as_str()), (1, Some(1), "E"));
+        assert!(<Vec<Meta> as Answer>::from(Value::Null).unwrap().is_empty());
+        assert!(<Meta as Answer>::from(Value::Null).is_err());
+    }
+
+    #[test]
+    fn streams_become_something_to_play() {
+        let s = |t: &str| serde_json::from_str::<Stream>(t).unwrap().play();
+        let hash = "08ADA5A7A6183AAE1E09D831DF6748D566095A10";
+        let t = s(&format!(
+            r#"{{"infoHash":"{hash}","fileIdx":2,"sources":["tracker:udp://t:1","dht:x"],"behaviorHints":[]}}"#
+        ));
+        let Some(Play::Torrent(w)) = t else { panic!("{t:?}") };
+        assert_eq!((w.hash, w.file, w.trackers), (hash.to_lowercase(), Some(2), vec!["udp://t:1".to_string()]));
+        assert_eq!(s(r#"{"url":"https://a/b.mp4"}"#), Some(Play::Address("https://a/b.mp4".into())));
+        assert_eq!(s(r#"{"externalUrl":"https://loja/x"}"#), Some(Play::Outside("https://loja/x".into())));
+        for bad in [r#"{"url":"file:///c:/x.exe"}"#, r#"{"externalUrl":"ms-settings:"}"#, r#"{"infoHash":"xyz"}"#, "{}"]
+        {
+            assert_eq!(s(bad), None, "{bad}");
+        }
+    }
+}
