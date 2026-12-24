@@ -5219,7 +5219,14 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                 match PINS.with_borrow(|p| p.iter().position(|x| !lnk.is_empty() && wstr_of(&x.lnk) == lnk)) {
                     Some(p) => unpin(p),
                     None if lnk.is_empty() && manager.is_some() => pin_exe(&launch, ""),
-                    None if lnk.is_empty() => pin_exe(&exe, &proc_args(first_pid)),
+                    None if lnk.is_empty() => {
+                        let mut args = proc_args(first_pid);
+                        if is_wintools(&exe.to_lowercase()) && args.contains("://") {
+                            // the player with a film of the web: the address goes stale and may carry a key
+                            args = args.split_whitespace().next().unwrap_or_default().into();
+                        }
+                        pin_exe(&exe, &args)
+                    }
                     None => {}
                 }
                 refresh_buttons(); // the buttons hold indices into PINS: a stale one would index past the end on the next paint

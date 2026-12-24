@@ -614,14 +614,22 @@ pub fn prompt(owner: HWND, title: &str, initial: &str) -> Option<String> {
     unsafe {
         let mut r: RECT = std::mem::zeroed();
         GetWindowRect(owner, &mut r);
-        SetWindowPos(h, null_mut(), r.left + px(80), r.top + px(80), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        SetWindowLongPtrW(h, GWLP_HWNDPARENT, owner as isize);
+        // else it opens behind an owner that is always on top
+        let above = GetWindowLongPtrW(owner, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        let after = if above { HWND_TOPMOST } else { HWND_TOP };
+        SetWindowPos(h, after, r.left + px(80), r.top + px(80), 0, 0, SWP_NOSIZE);
         EnableWindow(owner, 0);
         crate::anim::open(h);
         ShowWindow(h, SW_SHOW);
         SetFocus(edit);
         send(edit, EM_SETSEL, 0, -1);
         let mut m: MSG = std::mem::zeroed();
-        while PROMPT.get() == 0 && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        while PROMPT.get() == 0 {
+            if GetMessageW(&mut m, null_mut(), 0, 0) <= 0 {
+                PostQuitMessage(m.wParam as i32); // the owner was closed meanwhile: its own loop must hear it too
+                break;
+            }
             if m.message == WM_TIMER && crate::anim::tick(m.hwnd, m.wParam) {
                 continue;
             }

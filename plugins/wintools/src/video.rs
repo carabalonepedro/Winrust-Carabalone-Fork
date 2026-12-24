@@ -160,17 +160,21 @@ impl Video {
         self.wish(|w| w.file = n);
         let (path, opens) = (w(&p.display().to_string()), self.opens.clone());
         let name = p.display().to_string();
+        let web = crate::player::address(p).is_some();
         let engine = Agile(self.engine.clone());
         let (given, gate) = (self.given.clone(), self.gate.clone());
         std::thread::spawn(move || unsafe {
             let (engine, name) = (engine.get(), BSTR::from(name));
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let file = MFCreateFile(
-                MF_ACCESSMODE_READ,
-                MF_OPENMODE_FAIL_IF_NOT_EXIST,
-                MF_FILEFLAGS_NONE,
-                PCWSTR(path.as_ptr()),
-            );
+            // the engine reads an address by itself
+            let file = (!web).then(|| {
+                MFCreateFile(
+                    MF_ACCESSMODE_READ,
+                    MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                    MF_FILEFLAGS_NONE,
+                    PCWSTR(path.as_ptr()),
+                )
+            });
             // one at a time, or an older file could be given after a newer one
             let _one = gate.lock().unwrap_or_else(|e| e.into_inner());
             if opens.load(Relaxed) != n {
@@ -179,8 +183,8 @@ impl Video {
             given.store(n, Relaxed);
             // the empty source answers with the error event the window waits for
             let _ = match file {
-                Ok(f) => engine.SetSourceFromByteStream(&f, &name),
-                Err(_) => engine.SetSource(&name),
+                Some(Ok(f)) => engine.SetSourceFromByteStream(&f, &name),
+                _ => engine.SetSource(&name),
             };
         });
     }

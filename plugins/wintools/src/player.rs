@@ -62,6 +62,7 @@ thread_local! {
     static JUMP: Cell<Option<i64>> = const { Cell::new(None) }; // where the arrows lead, not gone to yet
     static CLICKED: Cell<bool> = const { Cell::new(false) }; // a click that may still become a double one
     static BUSY: Cell<bool> = const { Cell::new(false) }; // the screen is asked to stay on
+    static READY: Cell<bool> = const { Cell::new(false) }; // a file is open; a live stream is so without a length
     static LOADING: Cell<bool> = const { Cell::new(false) }; // the engine still answers for the file before
     static BACK_TO: Cell<Option<(f64, bool)>> = const { Cell::new(None) }; // after the device was lost: where, and paused
     static LOSSES: Cell<(u32, u64)> = const { Cell::new((0, 0)) }; // how many close together, when the last
@@ -115,6 +116,7 @@ const START: usize = 46;
 const FRAME_ON: usize = 47;
 const FRAME_BACK: usize = 48;
 const KEYS: usize = 49;
+const ADDRESS: usize = 50;
 const RESET: usize = 59;
 const VSR: usize = 60; // off, on
 const FRAMES: usize = 62; // as in FRAME_CHOICES
@@ -182,14 +184,77 @@ pub fn srt(text: &str) -> Vec<Cue> {
         .collect()
 }
 
+/// A film may also stand at an address of the web; it travels through the player as a path all the same.
+pub fn address(p: &Path) -> Option<&str> {
+    let s = p.to_str()?;
+    let web = |scheme: &str| s.get(..scheme.len()).is_some_and(|x| x.eq_ignore_ascii_case(scheme));
+    (web("http://") || web("https://")).then_some(s)
+}
+
+/// What the list and the title call it.
+fn name_of(p: &Path) -> String {
+    let Some(a) = address(p) else { return p.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+    let rest = a.split_once("://").map_or(a, |x| x.1);
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest).trim_end_matches('/');
+    let host = rest.split('/').next().unwrap_or(rest);
+    let host = host.rsplit('@').next().unwrap_or(host); // never a password on the screen
+    match rest.rsplit_once('/') {
+        // anything else may be a key, and this is shown and put into file names
+        Some((_, last)) if is_named(Path::new(last)) => decoded(last),
+        _ => host.to_string(),
+    }
+}
+
+fn is_named(p: &Path) -> bool {
+    p.extension().is_some_and(|e| EXTS.iter().chain(&["m3u8", "ts"]).any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// `name_of` without the ending, as part of a file's name.
+fn stem(p: &Path) -> String {
+    let name = name_of(p);
+    let name = name.rsplit_once('.').map_or(name.as_str(), |(n, _)| n);
+    name.chars().filter(|c| !r#"<>:"/\|?*"#.contains(*c)).take(120).collect()
+}
+
+/// `%20` and the like in an address.
+fn decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        let hex = |n: usize| b.get(n).and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(x), Some(y)) => {
+                out.push((x * 16 + y) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The full path of a file, or the address as it is.
+fn whole(p: &Path) -> Option<PathBuf> {
+    if address(p).is_some() { Some(p.into()) } else { std::path::absolute(p).ok() }
+}
+
 /// The entries of an .m3u list; relative ones start at the list's folder. One on another computer is left out, unless the
 /// list is there too: only looking at it would send the user's login to that server.
+/// Addresses of the web stay as they are.
 pub fn m3u(text: &str, dir: &Path) -> Vec<PathBuf> {
+    // the pieces of one film, not a list of films
+    let pieces = text.contains("#EXT-X-");
     text.lines()
+        .filter(|_| !pieces)
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://") && !l.contains('?'))
-        .map(|l| dir.join(l))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| address(Path::new(l)).is_some() || !l.contains("://") && !l.contains('?'))
+        .map(|l| if address(Path::new(l)).is_some() { l.into() } else { dir.join(l) })
         .filter(|f| match root(f) {
+            _ if address(f).is_some() => true,
             None | Some(Prefix::Disk(_)) => true,
             there => there == root(dir),
         })
@@ -226,26 +291,43 @@ fn percent(v: f32) -> i32 {
 }
 
 fn open(h: HWND, p: PathBuf) {
-    let Ok(p) = std::path::absolute(&p) else { return };
+    let Some(p) = whole(&p) else { return };
     let Some(v) = player() else { return };
     remember_place();
     v.rate(RATES[RATE.get()] as f64);
     v.volume(volume() as f64, MUTED.get());
     v.open(&p);
     if !LIST.with_borrow(|l| l.contains(&p)) {
-        set_list(folder_of(&p));
+        set_list(if address(&p).is_some() { vec![p.clone()] } else { folder_of(&p) });
     }
     let at = LIST.with_borrow(|l| l.iter().position(|f| f == &p));
     send(item(PLAYLIST), LB_SETCURSEL, at.unwrap_or(usize::MAX), 0);
-    load_subs(&p.with_extension("srt"));
+    if address(&p).is_some() {
+        SUBS.set(vec![]);
+    } else {
+        load_subs(&p.with_extension("srt"));
+    }
     SUBS_LATE.set(0);
-    set_text(h, &p.file_name().unwrap_or_default().to_string_lossy());
+    set_text(h, &name_of(&p));
     JUMP.set(None);
+    if address(&p).is_some() {
+        show_time(h, 0, 0);
+        slider::set(ctl_h(1), 0);
+        set_text(h, &format!("{} {}", t!("Загрузка…", "Loading…", pt: "Carregando…"), name_of(&p)));
+    }
     TIMES.set((0, 0));
+    READY.set(false);
     LOADING.set(true);
     BACK_TO.set(None);
     FILE.set(Some(p));
     redraw(item(PLAYLIST));
+}
+
+/// An address says in the title that it is loading, until it plays or fails.
+fn titled(h: HWND) {
+    if let Some(name) = FILE.with_borrow(|f| f.as_deref().filter(|f| address(f).is_some()).map(name_of)) {
+        set_text(h, &name);
+    }
 }
 
 fn step(h: HWND, by: isize) {
@@ -305,7 +387,9 @@ fn worth(pos: i64, len: i64) -> bool {
 }
 
 fn remember_place() {
-    let Some(f) = FILE.with_borrow(Clone::clone) else { return };
+    // an address may carry a key anywhere in it: none is written down
+    let keep_it = |f: &PathBuf| address(f).is_none();
+    let Some(f) = FILE.with_borrow(Clone::clone).filter(keep_it) else { return };
     let (pos, len) = TIMES.get();
     if len > 0 {
         let at = Some(pos / TICKS).filter(|&p| worth(p, len / TICKS));
@@ -411,7 +495,7 @@ fn show_look(h: HWND, sliders: bool) {
 }
 
 fn is_media(p: &Path) -> bool {
-    p.extension().is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    address(p).is_some() || p.extension().is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// The media files of a folder, sorted.
@@ -435,12 +519,7 @@ pub fn neighbour(files: &[PathBuf], cur: &Path, step: isize) -> Option<PathBuf> 
 fn set_list(files: Vec<PathBuf>) {
     send(item(PLAYLIST), LB_RESETCONTENT, 0, 0);
     for f in &files {
-        send(
-            item(PLAYLIST),
-            LB_ADDSTRING,
-            0,
-            w(&f.file_name().unwrap_or_default().to_string_lossy()).as_ptr() as isize,
-        );
+        send(item(PLAYLIST), LB_ADDSTRING, 0, w(&name_of(f)).as_ptr() as isize);
     }
     LENGTHS.set(vec![0; files.len()]);
     LIST.set(files.clone());
@@ -455,6 +534,9 @@ fn read_lengths(h: HWND, files: Vec<PathBuf>) {
         for (i, f) in files.iter().enumerate() {
             if LISTS.load(Relaxed) != list {
                 return;
+            }
+            if address(f).is_some() {
+                continue; // only known once it plays
             }
             let Some(seconds) = length(f).map(|t| (t / TICKS) as isize) else { continue };
             // list and row travel in one number, so an answer for an older list is told apart
@@ -509,7 +591,7 @@ fn list_row(dc: HDC, r: RECT, i: usize, name: &str, on: bool) {
 
 /// Files join the end of the list; the first one plays when nothing does.
 fn add(h: HWND, p: PathBuf) {
-    let Ok(p) = std::path::absolute(p) else { return };
+    let Some(p) = whole(&p) else { return };
     let mut all = LIST.with_borrow(Clone::clone);
     if !all.contains(&p) {
         all.push(p.clone());
@@ -532,7 +614,9 @@ fn load_subs(p: &Path) {
 
 /// Several files make a playlist of their own; one .m3u is read as a list; one file brings its folder.
 fn open_all(h: HWND, mut files: Vec<PathBuf>) {
+    // an .m3u8 of the web is a film in pieces, which the engine puts together
     if files.len() == 1
+        && address(&files[0]).is_none()
         && files[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
     {
         let dir = files[0].parent().map(Path::to_path_buf).unwrap_or_default();
@@ -883,7 +967,7 @@ fn tick(h: HWND) {
     let at = pos - SUBS_LATE.get();
     let line = SUBS.with_borrow(|s| s.iter().find(|c| c.0 <= at && at < c.1).map(|c| c.2.clone())).unwrap_or_default();
     v.subtitle(&line);
-    let playing = len > 0 && !v.paused();
+    let playing = READY.get() && !v.paused();
     let glyph = if playing { "\u{E769}" } else { "\u{E768}" };
     if text(item(5)) != glyph {
         set_text(item(5), glyph);
@@ -898,11 +982,18 @@ fn tick(h: HWND) {
 fn loaded(h: HWND) {
     let Some(v) = player() else { return };
     LOADING.set(false);
+    READY.set(true);
+    titled(h);
     show_if(ctl_h(0), v.has_picture());
     show_if(item(DISC), !v.has_picture());
     BUSY.set(false); // sound and picture ask for different things
     let name = FILE.with_borrow(|f| f.as_ref().map(|f| f.display().to_string())).unwrap_or_default();
     let len = v.length() as i64;
+    // the length of an address is known only now
+    if let Some(i) = LIST.with_borrow(|l| l.iter().position(|f| f.to_str() == Some(name.as_str()))) {
+        LENGTHS.with_borrow_mut(|l| l[i] = len);
+        redraw(item(PLAYLIST));
+    }
     if let Some((at, paused)) = BACK_TO.take() {
         v.seek(at, false);
         if paused {
@@ -1033,11 +1124,7 @@ fn save_frame() {
             t!("Не удалось сохранить кадр", "The frame could not be saved", pt: "Não deu para salvar o quadro"),
         );
     }
-    let name = format!(
-        "{} {}",
-        f.file_stem().unwrap_or_default().to_string_lossy(),
-        clock((v.position() * TICKS as f64) as i64).replace(':', "-")
-    );
+    let name = format!("{} {}", stem(&f), clock((v.position() * TICKS as f64) as i64).replace(':', "-"));
     let free = (1..).map(|n| dir.join(if n == 1 { format!("{name}.png") } else { format!("{name} ({n}).png") }));
     if let Some(to) = free.into_iter().find(|p| !p.exists()) {
         v.save_frame(to);
@@ -1067,8 +1154,9 @@ fn keys(h: HWND) {
 }
 
 /// The menu of the right button and of "...".
-fn actions() -> [(usize, &'static str); 11] {
+fn actions() -> [(usize, &'static str); 12] {
     [
+        (ADDRESS, t!("Открыть адрес…\tCtrl+U", "Open an address…\tCtrl+U", pt: "Abrir endereço…\tCtrl+U")),
         (FILTERS, t!("Изображение и фильтры\tI", "Picture and filters\tI", pt: "Imagem e filtros\tI")),
         (22, t!("Список\tL", "List\tL", pt: "Lista\tL")),
         (SCREEN, t!("Полный экран\tF", "Full screen\tF", pt: "Tela cheia\tF")),
@@ -1178,12 +1266,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             video::ENDED => ended(h),
             video::FAILED => {
                 LOADING.set(false);
-                info(
-                    h,
+                titled(h);
+                let web = FILE.with_borrow(|f| f.as_deref().and_then(address).is_some());
+                let s = if web {
+                    t!(
+                        "Этот адрес не открывается. Проверьте интернет и сам адрес; ссылка могла устареть.",
+                        "This address does not open. Check the internet and the address; the link may have expired.",
+                        pt: "Este endereço não abre. Confira a internet e o endereço; o link pode ter vencido.")
+                } else {
                     t!(
                         "Не получается воспроизвести этот файл (нет кодека?)",
-                        "This file cannot be played (missing codec?)", pt: "Não dá para tocar este arquivo (falta o codec?)"),
-                );
+                        "This file cannot be played (missing codec?)", pt: "Não dá para tocar este arquivo (falta o codec?)")
+                };
+                info(h, s);
             }
             _ => {}
         },
@@ -1347,6 +1442,20 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
                 add(h, p);
             }
         }
+        ADDRESS => {
+            let s = t!("Адрес видео (http или https)", "Address of the video (http or https)", pt: "Endereço do vídeo (http ou https)");
+            if let Some(a) = prompt(h, s, "") {
+                let p = PathBuf::from(a.trim());
+                if address(&p).is_some() {
+                    open_all(h, vec![p]);
+                } else if !a.trim().is_empty() {
+                    info(
+                        h,
+                        t!("Это не адрес http или https", "That is not an http or https address", pt: "Isso não é um endereço http ou https"),
+                    );
+                }
+            }
+        }
         20 => save_list(h),
         21 | SCREEN => fullscreen(h, FULL.get().is_none()),
         22 => show_column(h, Column::List),
@@ -1454,6 +1563,7 @@ pub fn run(path: Option<PathBuf>) {
     let mut keys = vec![
         (false, VK_SPACE, 5),
         (true, b'O' as u16, 3),
+        (true, b'U' as u16, ADDRESS),
         (false, VK_PRIOR, 4),
         (false, VK_NEXT, 6),
         (false, b'P' as u16, 4),
@@ -1539,13 +1649,35 @@ mod tests {
     }
 
     #[test]
+    fn addresses_are_told_from_files() {
+        let p = Path::new;
+        assert_eq!(address(p("HTTPS://a.b/c.mp4")), Some("HTTPS://a.b/c.mp4"));
+        for file in [r"C:\http\a.mp4", "a.mp4", "http:", "ftp://a/b.mp4", r"\\srv\a.mp4", "é"] {
+            assert_eq!(address(p(file)), None, "{file}");
+        }
+        assert_eq!(name_of(p("http://127.0.0.1:11470/ab/Um%20filme%C3%A7.mkv?k=1/2#t")), "Um filmeç.mkv");
+        assert_eq!(name_of(p("https://eu:senha@casa.local/?k=1")), "casa.local");
+        assert_eq!(name_of(p("http://a/100%.mp4")), "100%.mp4");
+        assert_eq!(name_of(p("https://srv/play/CHAVE")), "srv");
+        assert_eq!(stem(p("http://a/x%3A%2F..%5Cy.z.mp4")), "x..y.z");
+        assert_eq!(name_of(p(r"C:\x\y.mp4")), "y.mp4");
+        let list = m3u(
+            "#EXTM3U\nhttp://127.0.0.1:11470/h/0?a=b\nftp://a/b.mp4\nfile://srv/x.mp4\nc.mp4\n\\\\srv\\s\\d.mp4",
+            p(r"C:\f"),
+        );
+        assert_eq!(list, [PathBuf::from("http://127.0.0.1:11470/h/0?a=b"), PathBuf::from(r"C:\f\c.mp4")]);
+        assert!(m3u("#EXTM3U\n#EXT-X-VERSION:3\nhttp://a/1.ts", p(r"C:\f")).is_empty());
+        assert_eq!(whole(p("http://a/b c.mp4")), Some("http://a/b c.mp4".into()));
+    }
+
+    #[test]
     fn playlist_wraps_and_skips_other_files() {
         let f = |n: &str| PathBuf::from(n);
         let all = vec![f("b.MP3"), f("a.mp4"), f("c.txt")];
         assert_eq!(neighbour(&all, &f("b.MP3"), 1), Some(f("a.mp4")));
         assert_eq!(neighbour(&all, &f("a.mp4"), -1), Some(f("b.MP3")));
         assert_eq!(neighbour(&all, &f("z"), 1), None);
-        assert_eq!(m3u("#EXTM3U\r\na.mp3\r\nhttp://x/y\r\n", &f("d")), [f("d").join("a.mp3")]);
+        assert_eq!(m3u("#EXTM3U\r\na.mp3\r\nftp://x/y\r\n", &f("d")), [f("d").join("a.mp3")]);
         let far = "\\\\other\\s\\a.mp3\n//other/s/b.mp3\n\\\\?\\UNC\\other\\s\\c.mp3\n\\\\.\\pipe\\x\n";
         assert!(m3u(far, Path::new(r"C:\music")).is_empty());
         assert_eq!(m3u("a.mp3\n\\\\other\\s\\b.mp3", Path::new(r"\\nas\music")), [Path::new(r"\\nas\music\a.mp3")]);
