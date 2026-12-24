@@ -19,6 +19,18 @@ V vs(uint i : SV_VertexID) {
 }
 float luma(float3 c) { return dot(c, float3(.299, .587, .114)); }
 float4 copy(V i) : SV_Target { return float4(A.Sample(S, i.uv).rgb, 1); }
+// To another size. Smaller: the mips. Larger: Catmull-Rom, in nine samples between the texels.
+float4 ps_fit(V i) : SV_Target {
+    if (abs(ddx(i.uv.x)) >= px.x) return float4(A.Sample(S, i.uv).rgb, 1);
+    float2 at = i.uv / px, mid = floor(at - .5) + .5, f = at - mid;
+    float2 w0 = f * (-.5 + f * (1 - .5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (.5 + f * (2 - 1.5 * f)), w3 = f * f * (-.5 + .5 * f), w = w1 + w2;
+    float2 p[3] = { mid - 1, mid + w2 / w, mid + 2 }, k[3] = { w0, w, w3 };
+    float3 c = 0;
+    [unroll] for (int y = 0; y < 3; y++) [unroll] for (int x = 0; x < 3; x++)
+        c += A.SampleLevel(S, float2(p[x].x, p[y].y) * px, 0).rgb * k[x].x * k[y].y;
+    return float4(saturate(c), 1);
+}
 float ps_luma(V i) : SV_Target { return luma(A.Sample(S, i.uv).rgb); }
 
 // Both ends are looked for from the moment in the middle, so the field has no holes.

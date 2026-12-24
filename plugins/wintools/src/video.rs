@@ -42,10 +42,39 @@ pub const SAVED: usize = 0x1_0001;
 /// As many extra frames as the screen can show.
 pub const EVERY: u8 = 255;
 
+/// What NVIDIA's super resolution is asked to make. How hard it works at that is set in NVIDIA's own app.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Vsr {
+    #[default]
+    Off,
+    /// The size the picture is shown at. The driver does nothing when that is less than the film's own.
+    Screen,
+    /// The film's own size: only cleaned, as DLAA does for games.
+    Clean,
+    /// Twice the size shown, made smaller afterwards.
+    Double,
+}
+impl Vsr {
+    pub const ALL: [Vsr; 4] = [Vsr::Off, Vsr::Screen, Vsr::Clean, Vsr::Double];
+
+    /// The size it makes, for a film of one size shown at another.
+    fn size(self, own: (u32, u32), shown: (u32, u32)) -> (u32, u32) {
+        match self {
+            Vsr::Off | Vsr::Screen => shown,
+            Vsr::Clean => own,
+            Vsr::Double => {
+                // more than 4K costs a lot and shows nothing
+                let k = (3840.0 / shown.0 as f32).min(2160.0 / shown.1 as f32).clamp(1.0, 2.0);
+                ((shown.0 as f32 * k) as u32, (shown.1 as f32 * k) as u32)
+            }
+        }
+    }
+}
+
 /// The filters. 0 leaves the picture alone.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Look {
-    pub vsr: bool,
+    pub vsr: Vsr,
     /// Frames shown for each one of the file; 0 or 1 = its own only.
     pub frames: u8,
     /// denoise, sharpness, debanding (0..1), brightness, contrast, saturation, warmth, gamma (-1..1)
@@ -389,7 +418,7 @@ struct Consts {
 }
 
 struct Scaler {
-    key: ((u32, u32), (u32, u32)),
+    key: ((u32, u32), (u32, u32), bool),
     list: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
 }
@@ -405,9 +434,12 @@ struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
-    ps: [ID3D11PixelShader; 7],
+    ps: [ID3D11PixelShader; 8],
     consts: ID3D11Buffer,
+    /// Only ever one: next to a second the driver takes the wish for super resolution and does nothing.
     scaler: Option<Scaler>,
+    /// What super resolution made, when that is not the size shown.
+    middle: Option<Tex>,
     nvidia: bool,
 }
 const COPY: usize = 0;
@@ -417,6 +449,7 @@ const MEDIAN: usize = 3;
 const REST: usize = 4;
 const BETWEEN: usize = 5;
 const FINAL: usize = 6;
+const FIT: usize = 7;
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -428,7 +461,7 @@ impl Gpu {
             let mut v = None;
             device.CreateVertexShader(bytes(&vs), None, Some(&mut v))?;
             let mut ps = Vec::new();
-            for name in ["copy", "ps_luma", "ps_flow", "ps_median", "ps_rest", "ps_between", "ps_final"] {
+            for name in ["copy", "ps_luma", "ps_flow", "ps_median", "ps_rest", "ps_between", "ps_final", "ps_fit"] {
                 let code = compile(name, "ps_5_0")?;
                 let mut p = None;
                 device.CreatePixelShader(bytes(&code), None, Some(&mut p))?;
@@ -450,6 +483,7 @@ impl Gpu {
                 ps: ps.try_into().map_err(|_| none())?,
                 consts: consts.ok_or_else(none)?,
                 scaler: None,
+                middle: None,
                 nvidia: vendor == 0x10DE,
             };
             g.samplers()?;
@@ -521,9 +555,25 @@ impl Gpu {
     }
 
     /// True if the driver accepted super resolution for it.
-    fn scale(&mut self, from: &Tex, to: &Tex, vsr: bool) -> bool {
-        let vsr = vsr && self.nvidia;
-        match self.process(from, to, vsr) {
+    fn scale(&mut self, from: &Tex, to: &Tex, vsr: Vsr) -> bool {
+        let size = vsr.size(from.size, to.size);
+        // made smaller, the driver leaves it as it is
+        let on = vsr != Vsr::Off && self.nvidia && size.0 >= from.size.0 && size.1 >= from.size.1;
+        if on && size != to.size {
+            let mut middle = self.middle.take();
+            let made = self.fit(&mut middle, size, BGRA, size.0.max(size.1).ilog2() + 1).is_ok()
+                && middle.as_ref().is_some_and(|m| self.process(from, m, true).unwrap_or(false));
+            if let Some(m) = middle.as_ref().filter(|_| made) {
+                unsafe { self.ctx.GenerateMips(&m.view) };
+                let c = Consts { px: [1.0 / size.0 as f32, 1.0 / size.1 as f32], ..Default::default() };
+                self.fill(FIT, [Some(m), None, None, None], to, &c);
+            }
+            self.middle = middle;
+            if made {
+                return true;
+            }
+        }
+        match self.process(from, to, on) {
             Ok(on) => on,
             Err(_) => {
                 self.fill(COPY, [Some(from), None, None, None], to, &Consts::default());
@@ -536,7 +586,7 @@ impl Gpu {
         unsafe {
             let dev: ID3D11VideoDevice = self.device.cast()?;
             let ctx: ID3D11VideoContext = self.ctx.cast()?;
-            let key = (from.size, to.size);
+            let key = (from.size, to.size, vsr);
             if self.scaler.as_ref().is_none_or(|s| s.key != key) {
                 let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
                 let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -553,6 +603,7 @@ impl Gpu {
                 let vp = dev.CreateVideoProcessor(&list, 0)?;
                 ctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
                 ctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                self.scaler = None; // before the next one
                 self.scaler = Some(Scaler { key, list, vp });
             }
             let Some(Scaler { list, vp, .. }) = &self.scaler else { return Err(windows::core::Error::empty()) };
@@ -749,8 +800,8 @@ impl Screen {
 
     fn run(h: HWND, owner: isize, engine: &IMFMediaEngineEx, device: ID3D11Device, shared: &Shared) -> Result<()> {
         let mut s = Screen::new(Gpu::new(device)?)?;
-        let (mut shown, mut scaled_for) = (-1.0f32, None::<(u32, u32, bool)>);
-        let (mut asked, mut asked_at) = ((0, 0, false), Instant::now());
+        let (mut shown, mut scaled_for) = (-1.0f32, None::<(u32, u32, Vsr)>);
+        let (mut asked, mut asked_at) = ((0, 0, Vsr::Off), Instant::now());
         let mut before = Instant::now();
         loop {
             let mut want = {
@@ -888,7 +939,7 @@ impl Screen {
     }
 
     /// Fits the frames to `size`: the newest, or both after a change.
-    fn enlarge(&mut self, (cx, cy, vsr): (u32, u32, bool), newest: bool) -> Result<bool> {
+    fn enlarge(&mut self, (cx, cy, vsr): (u32, u32, Vsr), newest: bool) -> Result<bool> {
         let mut on = false;
         for i in if newest { 1..2 } else { 2 - self.have..2 } {
             let Frame { own, scaled, .. } = &mut self.frames[i];
@@ -1312,7 +1363,7 @@ mod tests {
         g.motion(la.as_ref().unwrap(), lc.as_ref().unwrap(), &mut flow).unwrap();
         g.between(&a, &c, &flow, 0.25, &mid);
         assert!(far(&g.read(&mid).unwrap(), &g.read(&a).unwrap()) < 0.5);
-        let _ = g.scale(&a, &mid, false);
+        let _ = g.scale(&a, &mid, Vsr::Off);
     }
 
     #[test]
@@ -1347,6 +1398,46 @@ mod tests {
         let d = far(&g.read(&x).unwrap(), &g.read(&y).unwrap());
         println!("difference {d:.3}, nvidia {}", g.nvidia);
         assert!(d > 0.05);
+        // the last step alone keeps the picture, larger or smaller
+        for size in [(1280, 720), (320, 180)] {
+            let (to, plain) = (g.tex(size, BGRA, 1).unwrap(), g.tex(size, BGRA, 1).unwrap());
+            g.process(&a, &plain, false).unwrap();
+            let c = Consts { px: [1.0 / 640.0, 1.0 / 360.0], ..Default::default() };
+            g.fill(FIT, [Some(&a), None, None, None], &to, &c);
+            let d = far(&g.read(&to).unwrap(), &g.read(&plain).unwrap());
+            println!("fitted to {size:?} and by the driver: {d:.3}");
+            assert!(d < 3.0);
+        }
+        // each of the choices gives another picture, and one of a smaller window none
+        let mut shot = |size, vsr| {
+            let to = g.tex(size, BGRA, 1).unwrap();
+            let mut on = false;
+            for _ in 0..8 {
+                on = g.scale(&a, &to, vsr); // it takes some frames to get going
+                unsafe { g.ctx.Flush() };
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            (on, g.read(&to).unwrap())
+        };
+        let all = Vsr::ALL.map(|v| shot((1280, 720), v));
+        assert_eq!(all.each_ref().map(|x| x.0), [false, true, true, true]);
+        for i in 0..4 {
+            for j in 0..i {
+                let d = far(&all[i].1, &all[j].1);
+                println!("{:?} and {:?}: {d:.3}", Vsr::ALL[i], Vsr::ALL[j]);
+                assert!(d > 0.05);
+            }
+        }
+        let small = Vsr::ALL.map(|v| shot((480, 270), v).0);
+        assert_eq!(small, [false, false, true, true]);
+    }
+
+    #[test]
+    fn super_resolution_makes_the_size_asked_for() {
+        let all = |own, shown| Vsr::ALL.map(|v| v.size(own, shown));
+        assert_eq!(all((1280, 720), (960, 540)), [(960, 540), (960, 540), (1280, 720), (1920, 1080)]);
+        assert_eq!(all((1920, 800), (2560, 1080))[3], (3840, 1620));
+        assert_eq!(all((640, 480), (4096, 3072))[3], (4096, 3072));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! One file of a torrent, readable from any place while it still downloads.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
     TorrentStats, api::TorrentIdOrHash,
@@ -49,6 +49,15 @@ fn is_video(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| VIDEO.iter().any(|v| e.eq_ignore_ascii_case(v)))
 }
 
+/// One name of a file or folder, and nothing Windows would read as something else.
+fn is_plain(n: &str) -> bool {
+    let first = n.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let port = |p: &str| first.strip_prefix(p).is_some_and(|d| d.chars().count() == 1);
+    let device =
+        matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || port("COM") || port("LPT");
+    !n.is_empty() && n != "." && n != ".." && !device && !n.chars().any(|c| c.is_control() || r"/\:".contains(c))
+}
+
 fn choose(files: &[(String, u64)], w: &Wish) -> Option<usize> {
     let videos = || files.iter().enumerate().filter(|(_, f)| is_video(&f.0));
     w.file
@@ -93,6 +102,9 @@ impl Engine {
             .await
             .context("ninguém está compartilhando este arquivo agora")??;
         let AddTorrentResponse::ListOnly(l) = got else { anyhow::bail!("este torrent já está aberto") };
+        // the names are somebody else's: none may lead out of our folder
+        let safe = l.info.iter_file_details().all(|f| f.filename.to_vec().iter().all(|n| is_plain(n)));
+        ensure!(safe && l.info.name().is_none_or(|n| is_plain(&n)), "este torrent tem nomes de arquivo suspeitos");
         let files: Vec<_> = l.info.iter_file_details().map(|f| (f.filename.to_vec().join("/"), f.len)).collect();
         let file = choose(&files, w).context("este torrent não tem vídeo")?;
         let o = AddTorrentOptions {
@@ -149,6 +161,16 @@ mod tests {
             assert_eq!(choose(&files, &odd), Some(2));
         }
         assert_eq!(choose(&files[..1], &w(Some(0), "")), None);
+    }
+
+    #[test]
+    fn names_that_lead_elsewhere_are_refused() {
+        for good in ["Um filme (2010).mkv", "...e o vento.mp4", "ação", "console.mkv", "COM10.mkv"] {
+            assert!(is_plain(good), "{good}");
+        }
+        for bad in ["", ".", "..", "a/b", r"a\b", "C:", "a:b", "nul.mkv", "COM1", "lpt9.txt", "a\0", r"\\srv"] {
+            assert!(!is_plain(bad), "{bad}");
+        }
     }
 
     #[test]

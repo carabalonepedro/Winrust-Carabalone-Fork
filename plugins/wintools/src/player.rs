@@ -5,7 +5,7 @@ use crate::{
     draw::{self, ONE},
     gui::*,
     slider, theme,
-    video::{self, Look, Video},
+    video::{self, Look, Video, Vsr},
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -52,7 +52,7 @@ thread_local! {
     static REPEAT: Cell<Repeat> = const { Cell::new(Repeat::List) };
     static ON_TOP: Cell<bool> = const { Cell::new(false) };
     static COLUMN: Cell<Column> = const { Cell::new(Column::List) };
-    static LOOK: Cell<Look> = const { Cell::new(Look { vsr: false, frames: 1, tune: [0.0; video::TUNES] }) };
+    static LOOK: Cell<Look> = const { Cell::new(Look { vsr: Vsr::Off, frames: 1, tune: [0.0; video::TUNES] }) };
     static FULL: Cell<Option<RECT>> = const { Cell::new(None) }; // the window to come back to
     static AWAKE: Cell<bool> = const { Cell::new(false) }; // the bar shows over the full screen
     static BAR_AT: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // how much of the bar is out, 0..1
@@ -118,7 +118,7 @@ const FRAME_BACK: usize = 48;
 const KEYS: usize = 49;
 const ADDRESS: usize = 50;
 const RESET: usize = 59;
-const VSR: usize = 60; // off, on
+const VSR: usize = 51; // as in Vsr::ALL
 const FRAMES: usize = 62; // as in FRAME_CHOICES
 const TUNE: usize = 70; // the sliders, as in Look::tune
 /// 100 + n: to n tenths of the file.
@@ -438,7 +438,7 @@ fn load_settings(text: &str) {
     MUTED.set(get("muted", 0.0) != 0.0);
     REPEAT.set(REPEATS[(get("repeat", 0.0).max(0.0) as usize).min(REPEATS.len() - 1)]);
     COLUMN.set([Column::Hidden, Column::List, Column::Filters][(get("column", 1.0).max(0.0) as usize).min(2)]);
-    let mut l = Look { vsr: get("vsr", 0.0) != 0.0, ..Default::default() };
+    let mut l = Look { vsr: Vsr::ALL[get("vsr", 0.0).clamp(0.0, 3.0) as usize], ..Default::default() };
     l.frames = Some(get("frames", 1.0) as u8).filter(|f| FRAME_CHOICES.contains(f)).unwrap_or(1);
     for (i, v) in l.tune.iter_mut().enumerate() {
         *v = get(&format!("tune{i}"), 0.0).clamp(if one_way(i) { 0.0 } else { -1.0 }, 1.0);
@@ -483,7 +483,7 @@ fn show_look(h: HWND, sliders: bool) {
     if let Some(v) = player() {
         v.look(l);
     }
-    pick_segment(h, VSR, 2, l.vsr as usize);
+    pick_segment(h, VSR, 4, l.vsr as usize);
     pick_segment(h, FRAMES, 5, FRAME_CHOICES.iter().position(|&f| f == l.frames).unwrap_or(0));
     if sliders {
         for (i, v) in l.tune.iter().enumerate() {
@@ -850,7 +850,7 @@ const TUNE_Y: i32 = 182;
 const TUNE_H: i32 = 29;
 
 fn lay_filters(h: HWND, on: bool, x: i32, top: i32, bar: i32) {
-    for (id, n, y) in [(VSR, 2, VSR_Y), (FRAMES, 5, FRAMES_Y)] {
+    for (id, n, y) in [(VSR, 4, VSR_Y), (FRAMES, 5, FRAMES_Y)] {
         for i in id..id + n {
             show_if(item(i), on);
         }
@@ -886,9 +886,11 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
             head(t!("Изображение", "Picture", pt: "Imagem"));
             let name = t!("Суперразрешение RTX", "RTX super resolution", pt: "Super resolução RTX");
             draw::text(dc, name, line(VSR_Y, 20), p.text, &f, DT_LEFT | ONE);
-            if let Some(v) = player().filter(|v| l.vsr && v.has_picture()) {
+            if let Some(v) = player().filter(|v| l.vsr != Vsr::Off && v.has_picture()) {
                 let s = if v.enhanced() {
                     t!("принято драйвером", "accepted by the driver", pt: "aceita pelo driver")
+                } else if l.vsr == Vsr::Screen {
+                    t!("только при увеличении", "only when enlarged", pt: "só ao ampliar")
                 } else {
                     t!("недоступно", "not available", pt: "indisponível")
                 };
@@ -1210,7 +1212,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             menu_button(h, MORE, "\u{E712}", KIND_FLAT, &actions());
             MENU.set(popup(&actions()) as isize);
             let off = t!("Выкл.", "Off", pt: "Desligada");
-            segments(h, VSR, &[off, t!("Вкл.", "On", pt: "Ligada")]);
+            segments(h, VSR, &[off, t!("Экран", "Screen", pt: "Tela"), "1:1", "2×"]);
             segments(h, FRAMES, &["1×", "2×", "3×", "4×", t!("Макс", "Max", pt: "Máx")]);
             for i in 0..video::TUNES {
                 slider::create(h, TUNE + i);
@@ -1537,9 +1539,22 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
             show_look(h, true);
             note(t!("Фильтры сброшены", "Filters reset", pt: "Filtros zerados"));
         }
-        id if (VSR..VSR + 2).contains(&id) => {
-            LOOK.set(Look { vsr: id > VSR, ..LOOK.get() });
+        id if (VSR..VSR + 4).contains(&id) => {
+            let vsr = Vsr::ALL[id - VSR];
+            LOOK.set(Look { vsr, ..LOOK.get() });
             show_look(h, false);
+            note(match vsr {
+                Vsr::Off => t!("Суперразрешение выключено", "Super resolution off", pt: "Super resolução desligada"),
+                Vsr::Screen => {
+                    t!("Увеличивает до размера экрана", "Enlarges to the size shown", pt: "Amplia até o tamanho da tela")
+                }
+                Vsr::Clean => {
+                    t!("Только очищает, без увеличения (как DLAA)", "Only cleans, without enlarging (like DLAA)", pt: "Só limpa, sem ampliar (como o DLAA)")
+                }
+                Vsr::Double => {
+                    t!("Вдвое больше экрана, затем уменьшает", "Twice the size shown, then reduces", pt: "Faz o dobro da tela e reduz (mais pesado)")
+                }
+            });
         }
         id if (FRAMES..FRAMES + 5).contains(&id) => {
             LOOK.set(Look { frames: FRAME_CHOICES[id - FRAMES], ..LOOK.get() });

@@ -233,6 +233,14 @@ impl Web {
             .user_agent("cine")
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
+            .referer(false) // the address may carry the user's key
+            .redirect(reqwest::redirect::Policy::custom(|a| {
+                let safe = |u: &Url| u.scheme() == "https";
+                if a.previous().len() > 5 || a.previous().iter().any(safe) && !safe(a.url()) {
+                    return a.stop();
+                }
+                a.follow()
+            }))
             .build()?;
         Ok(Self(c))
     }
