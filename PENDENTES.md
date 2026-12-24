@@ -62,7 +62,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Depois da fork.12
 - **Links nos avisos:** um aviso só abre documento ou pasta deste PC, por lista do que pode abrir (antes era uma lista do que não podia).
-- **Cine:** o instalador ainda não leva o `cine.exe`, e o Cine não tem entrada no Iniciar. Sem o arquivo ao lado do `wintools.exe`, a janela abre e só avisa que ele falta. **Falta também:** guardar onde o filme parou, favoritos e o aplicativo da TV.
+- **Cine:** vai no instalador, junto com os Acessórios (`wintools`), com atalho "WinRust Cine" no Iniciar; a instalação ainda não foi testada. **Falta:** guardar onde o filme parou, favoritos, testar com um complemento de verdade e o aplicativo da TV.
 - **Playlists no Player:** itens que apontam para outro computador ficam de fora, a não ser que a playlist esteja no mesmo lugar. Só de olhar esses itens, o Windows tentaria entrar no servidor com o login do usuário.
 
 ### Depois da fork.11

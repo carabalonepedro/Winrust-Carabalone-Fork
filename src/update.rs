@@ -46,7 +46,7 @@ fn leftovers() {
         (bar_dir(), &["topbar", "reshell"]),
         (rx_dir(), &["rust-explorer", "rs-shell"]),
         (files_dir(), &["rs-files"]),
-        (wt_dir(), &["wintools"]),
+        (wt_dir(), &["wintools", "cine"]),
         (wz_dir(), &["wiztree"]),
         (pv_dir(), &["photoview"]),
         (st_dir(), &["rust-settings"]),

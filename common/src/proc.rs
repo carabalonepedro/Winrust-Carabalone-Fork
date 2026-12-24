@@ -107,12 +107,20 @@ pub fn units_in(buf: &[u8], p: *const c_void, units: u32) -> Vec<u16> {
 /// Ends every process started from the exe at `path`. By path, not by name: `taskkill /im wiztree.exe` also ends the real
 /// WizTree (its 32-bit exe is WizTree.exe), and names are no proof of anything. Returns how many were ended.
 pub fn kill_exe(path: &std::path::Path) -> usize {
-    let want = path.to_string_lossy().to_lowercase();
-    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return 0 };
-    let hits: Vec<u32> =
-        pids(&name).into_iter().filter(|&p| exe_path(p).is_some_and(|e| e.to_lowercase() == want)).collect();
+    let hits = of_exe(path);
     hits.iter().for_each(|&p| kill(p));
     hits.len()
+}
+
+/// Some process was started from the exe at `path`.
+pub fn runs(path: &std::path::Path) -> bool {
+    !of_exe(path).is_empty()
+}
+
+fn of_exe(path: &std::path::Path) -> Vec<u32> {
+    let want = path.to_string_lossy().to_lowercase();
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return vec![] };
+    pids(&name).into_iter().filter(|&p| exe_path(p).is_some_and(|e| e.to_lowercase() == want)).collect()
 }
 
 /// Copies `src` over an exe that was running a moment ago. Its process ends some time after it was told to, and an antivirus

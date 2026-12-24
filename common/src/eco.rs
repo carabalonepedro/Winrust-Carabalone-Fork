@@ -166,6 +166,7 @@ const KEEP_DAILY: &[&str] = &[
     "rs-launcher",
     "rs-du",
     "wintools",
+    "cine",
     "photoview",
     "wiztree",
     "winrust-disk",

@@ -49,6 +49,7 @@ jobs:
           workspaces: |
             .
             plugins/rust-search
+            plugins/cine
 
       - name: Build all (plugins, payload, installer)
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
@@ -62,6 +63,10 @@ jobs:
       - name: Test rust-search
         run: cargo test --release
         working-directory: plugins/rust-search
+
+      - name: Test cine
+        run: cargo test --release
+        working-directory: plugins/cine
 
       - name: Stage unsigned release artifacts
         shell: pwsh

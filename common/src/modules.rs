@@ -315,7 +315,7 @@ pub fn what(name: &str) -> &'static str {
             t!("Показывает, что занимает место", "Shows what takes up space", pt: "Mostra o que ocupa espaço", es: "Muestra qué ocupa espacio")
         }
         "wintools" => {
-            t!("Блокнот, калькулятор и ещё шесть", "Notepad, Calculator and six more", pt: "Bloco de Notas, Calculadora e mais seis", es: "Bloc de notas, Calculadora y seis más")
+            t!("Блокнот, калькулятор и ещё семь", "Notepad, Calculator and seven more", pt: "Bloco de Notas, Calculadora e mais sete", es: "Bloc de notas, Calculadora y siete más")
         }
         "debloat" => {
             t!("Отключает рекламу и телеметрию. Обратимо", "Turns off ads and telemetry. Can be undone", pt: "Desliga anúncios e telemetria. Dá para desfazer", es: "Apaga anuncios y telemetría. Se puede deshacer")

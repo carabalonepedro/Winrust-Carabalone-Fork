@@ -12,4 +12,5 @@ wiztree.exe = target/release/wiztree.exe
 photoview.exe = target/release/photoview.exe
 rust-settings.exe = target/release/rust-settings.exe
 wintools.exe = target/release/wintools.exe
+cine.exe = plugins/cine/target/release/cine.exe
 debloat.exe = target/release/debloat.exe

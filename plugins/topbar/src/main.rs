@@ -5221,7 +5221,8 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                     None if lnk.is_empty() && manager.is_some() => pin_exe(&launch, ""),
                     None if lnk.is_empty() => {
                         let mut args = proc_args(first_pid);
-                        if is_wintools(&exe.to_lowercase()) && args.contains("://") {
+                        if is_wintools(&exe.to_lowercase()) && (args.contains("://") || args.trim_end().ends_with(" -"))
+                        {
                             // the player with a film of the web: the address goes stale and may carry a key
                             args = args.split_whitespace().next().unwrap_or_default().into();
                         }

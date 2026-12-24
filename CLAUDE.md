@@ -7,9 +7,9 @@ O que mudou: `FORK.md`. O que falta: `PENDENTES.md`.
 
 - Instalador completo: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-all.ps1` (sai em `target/release/plugin-launcher.exe`)
 - Testes: `cargo test --release --workspace`
-- A Busca é um projeto à parte: rode `cargo test --release` em `plugins/rust-search`
+- A Busca e o Cine são projetos à parte: rode `cargo test --release` em `plugins/rust-search` e `plugins/cine`
 - Só o `common`: `cargo test --release -p winrust-common --features text`
-- Formato: `cargo fmt --all`. Lint: `cargo clippy --release --workspace --all-targets -- -D warnings`. Repita os dois em `plugins/rust-search` e `plugins/chrome-rs`
+- Formato: `cargo fmt --all`. Lint: `cargo clippy --release --workspace --all-targets -- -D warnings`. Repita os dois em `plugins/rust-search`, `plugins/chrome-rs` e `plugins/cine`
 - Ver uma janela sem abrir nada na tela: skill `foto`
 
 ## Estrutura

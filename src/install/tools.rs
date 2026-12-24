@@ -104,7 +104,7 @@ pub(crate) fn wt_dir() -> PathBuf {
 }
 
 /// (Russian name, English name, tool); the position + 1 is the icon in wintools.exe.
-const WT_LINKS: [(&str, &str, &str); 8] = [
+const WT_LINKS: [(&str, &str, &str); 9] = [
     ("Блокнот WinRust", "WinRust Notepad", "notepad"),
     ("Калькулятор WinRust", "WinRust Calculator", "calc"),
     ("Редактор реестра WinRust", "WinRust Registry Editor", "regedit"),
@@ -113,6 +113,7 @@ const WT_LINKS: [(&str, &str, &str); 8] = [
     ("Управление дисками WinRust", "WinRust Disk Management", "disks"),
     ("Плеер WinRust", "WinRust Player", "player"),
     ("Уведомления WinRust", "WinRust Notifications", "notify"),
+    ("Кино WinRust", "WinRust Cine", "cine"),
 ];
 
 /// Windows' programs that older installs redirected to wintools (IFEO); undone on install and uninstall.
@@ -147,8 +148,32 @@ fn wt_unlink() {
     }
 }
 
+/// The helper behind the "cine" tool; it runs only while that window or its film is open.
+const CINE: &str = "cine.exe";
+
+/// Ends the windows, then gives the helper a moment to end by itself: only so does it take the film it was downloading
+/// off the disk.
+fn wt_end() {
+    let cine = wt_dir().join(CINE);
+    i18n::proc::kill_exe(&wt_dir().join("wintools.exe"));
+    for _ in 0..25 {
+        if !i18n::proc::runs(&cine) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    i18n::proc::kill_exe(&cine);
+}
+
 /// Shortcuts, then Windows' own programs are redirected to ours.
 pub(crate) fn wt_install() -> Result<(), String> {
+    wt_end();
+    // without it only Cine does not work, and says so: the rest is not held up by an antivirus that dislikes torrents
+    let cine = tool_install(CINE, &wt_dir(), None);
+    if cine.is_err() {
+        let _ = fs::remove_file(wt_dir().join(CINE)); // one of before would not understand the wintools of now
+    }
+    soft("Cine", cine);
     tool_install("wintools.exe", &wt_dir(), None)?;
     wt_unlink(); // the language may have changed since the last install
     let exe = wt_dir().join("wintools.exe");
@@ -238,6 +263,7 @@ pub(crate) fn wt_uninstall() -> Result<(), String> {
     wt_restore()?; // first: with the exe gone, Notepad and the rest would not start at all
     wt_unlink();
     wt_open_without();
+    wt_end();
     tool_remove("wintools.exe", &wt_dir(), None);
     Ok(())
 }

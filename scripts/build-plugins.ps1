@@ -9,6 +9,7 @@ function Build([string]$dir, [string[]]$a) {
 }
 Build $root '--workspace', '--exclude', 'plugin-launcher' # the launcher embeds payload\, so it is built after the copy
 Build "$root\plugins\rust-search" @()                     # outside the workspace (needs panic = unwind, see Cargo.toml)
+Build "$root\plugins\cine" @()                            # outside the workspace: the TV app will build it alone
 New-Item -ItemType Directory -Force "$root\payload" | Out-Null
 foreach ($l in Get-Content "$root\payload.txt") {
     if ($l -match '^\s*(#|$)') { continue }

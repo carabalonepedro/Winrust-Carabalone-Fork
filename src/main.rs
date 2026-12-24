@@ -213,11 +213,11 @@ const PLUGINS: &[Plugin] = &[
     Plugin {
         name: "wintools",
         desc: Tr(
-            "Свои Блокнот, Калькулятор, редактор реестра, Просмотр событий, Диспетчер устройств, Управление дисками, плеер и уведомления: ярлыки «WinRust …» в меню Пуск.",
-            "Own Notepad, Calculator, Registry Editor, Event Viewer, Device Manager, Disk Management, media player and notifications: 'WinRust ...' Start menu shortcuts.",
-            "独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、メディア プレーヤー、通知: スタート メニューの「WinRust …」ショートカットです。",
-            "Bloco de Notas, Calculadora, Editor do Registro, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco, player e notificações próprios: atalhos 'WinRust ...' no menu Iniciar.",
-            "自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、媒体播放器和通知：开始菜单中的「WinRust …」快捷方式。",
+            "Свои Блокнот, Калькулятор, редактор реестра, Просмотр событий, Диспетчер устройств, Управление дисками, плеер, каталог фильмов и уведомления: ярлыки «WinRust …» в меню Пуск.",
+            "Own Notepad, Calculator, Registry Editor, Event Viewer, Device Manager, Disk Management, media player, film catalogue and notifications: 'WinRust ...' Start menu shortcuts.",
+            "独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、メディア プレーヤー、映画カタログ、通知: スタート メニューの「WinRust …」ショートカットです。",
+            "Bloco de Notas, Calculadora, Editor do Registro, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco, player, catálogo de filmes e notificações próprios: atalhos 'WinRust ...' no menu Iniciar.",
+            "自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、媒体播放器、影片目录和通知：开始菜单中的「WinRust …」快捷方式。",
         ),
         installed: || wt_dir().join("wintools.exe").is_file(),
         actions: Some((wt_install, wt_uninstall)),
