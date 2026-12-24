@@ -58,16 +58,45 @@ struct Kit {
     formats: HashMap<(Vec<u16>, u32, u32, bool), IDWriteTextFormat>,
 }
 
-thread_local! {
-    // Err: DirectWrite is not to be had on this thread; GDI draws
-    static KIT: RefCell<Option<Result<Kit, ()>>> = const { RefCell::new(None) };
+/// A kit that is let go with its thread, but not with the process: the main thread's is dropped after Windows has begun to
+/// take the process down, where Direct2D's device raises STATUS_INVALID_PARAMETER and every program "crashes" at its end.
+struct Held(std::mem::ManuallyDrop<Kit>);
+
+impl std::ops::Deref for Held {
+    type Target = Kit;
+    fn deref(&self) -> &Kit {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Kit {
+        &mut self.0
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlDllShutdownInProgress() -> u8;
+        }
+        unsafe {
+            if RtlDllShutdownInProgress() == 0 {
+                std::mem::ManuallyDrop::drop(&mut self.0);
+            }
+        }
+    }
 }
 
-fn kit() -> Result<Kit, ()> {
+thread_local! {
+    // Err: DirectWrite is not to be had on this thread; GDI draws
+    static KIT: RefCell<Option<Result<Held, ()>>> = const { RefCell::new(None) };
+}
+
+fn kit() -> Result<Held, ()> {
     kit_with(D2D1_ALPHA_MODE_IGNORE)
 }
 
-fn kit_with(alpha: D2D1_ALPHA_MODE) -> Result<Kit, ()> {
+fn kit_with(alpha: D2D1_ALPHA_MODE) -> Result<Held, ()> {
     unsafe {
         let d2: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(drop)?;
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(drop)?;
@@ -83,7 +112,7 @@ fn kit_with(alpha: D2D1_ALPHA_MODE) -> Result<Kit, ()> {
         };
         let rt = d2.CreateDCRenderTarget(&props).map_err(drop)?;
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // as WinUI does; no colour fringes on tinted or layered surfaces
-        Ok(Kit { dw, rt, formats: HashMap::new() })
+        Ok(Held(std::mem::ManuallyDrop::new(Kit { dw, rt, formats: HashMap::new() })))
     }
 }
 
@@ -141,7 +170,7 @@ type LayerKey = (Vec<u16>, [u16; 32], i32, i32, u8, u32, (i32, i32), u32);
 
 #[derive(Default)]
 struct Layers {
-    kit: Option<Result<Kit, ()>>,
+    kit: Option<Result<Held, ()>>,
     made: HashMap<LayerKey, (isize, i32, i32, u64, i32)>, // bitmap, width, height, when last drawn, the height of the line
     clock: u64,
     bytes: usize,

@@ -70,7 +70,8 @@ thread_local! {
 unsafe fn load_card_icon(w: HWND) -> HICON {
     let exe = exe_of(w);
     // Generic hosts represent many unrelated applications; preserve the window's icon.
-    let shell_icon = if exe.is_empty() || is_host(&exe) { null_mut() } else { item_icon(&exe, sc(48)) };
+    let shell_icon =
+        if exe.is_empty() || is_host(&exe) || is_wintools(&exe) { null_mut() } else { item_icon(&exe, sc(48)) };
     if !shell_icon.is_null() {
         return shell_icon;
     }

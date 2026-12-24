@@ -127,9 +127,34 @@ pub fn window(class: &str, title: &str, width: i32, height: i32, proc: Proc, sty
     }
 }
 
+/// The process has its taskbar id, but only one set on the window itself can be read from outside, as our bar does to tell
+/// apart the pins of these programs, which are all one exe.
+fn name_window(h: HWND) {
+    use windows::{
+        Win32::{
+            Foundation::{HWND as WHWND, PROPERTYKEY},
+            System::Com::StructuredStorage::PROPVARIANT,
+            UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+        },
+        core::GUID,
+    };
+    let Some(tool) = ICON.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1).and_then(|i| crate::TOOLS.get(i))
+    else {
+        return;
+    };
+    // PKEY_AppUserModel_ID
+    const KEY: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+    unsafe {
+        if let Ok(all) = SHGetPropertyStoreForWindow::<IPropertyStore>(WHWND(h)) {
+            let _ = all.SetValue(&KEY, &PROPVARIANT::from(format!("WinRust.{tool}").as_str()));
+        }
+    }
+}
+
 /// Shows the window and pumps messages. `keys`: (Ctrl held, virtual key, command id) sent to the window as WM_COMMAND.
 pub fn run(main: HWND, keys: &[(bool, u16, usize)]) {
     theme::attach(main);
+    name_window(main);
     crate::anim::open(main);
     unsafe {
         ShowWindow(main, SW_SHOW);

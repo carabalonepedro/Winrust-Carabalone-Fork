@@ -1,49 +1,92 @@
-//! Audio and video through Media Foundation (MFPlay), so whatever codecs Windows has. The playlist is the file's folder,
-//! or what was dropped / loaded from .m3u. Subtitles come from .srt files and show in a strip under the picture.
+//! Audio and video through `video` (Windows' media engine, so whatever codecs Windows has). The playlist is the file's
+//! folder, or what was dropped / loaded from .m3u. Subtitles come from .srt files. The column at the side holds the
+//! playlist or the filters of the picture; in full screen it and the bar come with the mouse and leave with it.
 use crate::{
     draw::{self, ONE},
     gui::*,
     slider, theme,
+    video::{self, Look, Video},
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use windows::{
     Win32::{
-        Media::MediaFoundation::*,
-        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, StructuredStorage::PROPVARIANT},
-        UI::Shell::PropertiesSystem::{GPS_BESTEFFORT, IPropertyStore, SHGetPropertyStoreFromParsingName},
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
+        UI::Shell::{
+            FOLDERID_Pictures, KF_FLAG_DEFAULT,
+            PropertiesSystem::{GPS_BESTEFFORT, IPropertyStore, SHGetPropertyStoreFromParsingName},
+            SHGetKnownFolderPath,
+        },
     },
     core::{GUID, PCWSTR},
 };
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
-use winrust_common::{style, t};
+use windows_sys::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, SetWindowSubclass,
+};
+use winrust_common::{motion, style, t, tf};
 
 const EXTS: [&str; 16] =
     ["mp3", "wav", "wma", "m4a", "aac", "flac", "ogg", "opus", "mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "3gp"];
 const FILTER: &str =
     "Media|*.mp3;*.wav;*.wma;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.mp4;*.m4v;*.mkv;*.avi;*.wmv;*.mov;*.webm;*.3gp|*.*|*.*|";
-const TICKS: i64 = 10_000_000; // MFPlay times are in 100 ns
+const TICKS: i64 = 10_000_000; // times are in 100 ns
 
 thread_local! {
-    static PLAYER: RefCell<Option<IMFPMediaPlayer>> = const { RefCell::new(None) };
+    static VIDEO: RefCell<Option<Rc<Video>>> = const { RefCell::new(None) };
     static FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static CTL: Cell<[isize; 3]> = const { Cell::new([0; 3]) }; // video, seek, volume
     static TIMES: Cell<(i64, i64)> = const { Cell::new((0, 0)) }; // position and length
     static LENGTHS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) }; // of the files in LIST, 0 = not known
     static DRAG: Cell<bool> = const { Cell::new(false) };
-    static WAIT: Cell<u32> = const { Cell::new(0) }; // timer ticks since open with nothing loaded
     static LIST: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static SUBS: RefCell<Vec<Cue>> = const { RefCell::new(Vec::new()) };
-    static RATE: Cell<f32> = const { Cell::new(1.0) };
-    static LIST_SHOWN: Cell<bool> = const { Cell::new(true) };
+    static SUBS_LATE: Cell<i64> = const { Cell::new(0) };
+    static RATE: Cell<usize> = const { Cell::new(2) }; // in RATES
+    static MUTED: Cell<bool> = const { Cell::new(false) };
+    static REPEAT: Cell<Repeat> = const { Cell::new(Repeat::List) };
+    static ON_TOP: Cell<bool> = const { Cell::new(false) };
+    static COLUMN: Cell<Column> = const { Cell::new(Column::List) };
+    static LOOK: Cell<Look> = const { Cell::new(Look { vsr: false, frames: 1, tune: [0.0; video::TUNES] }) };
     static FULL: Cell<Option<RECT>> = const { Cell::new(None) }; // the window to come back to
+    static AWAKE: Cell<bool> = const { Cell::new(false) }; // the bar shows over the full screen
+    static BAR_AT: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // how much of the bar is out, 0..1
+    static SIDE_AT: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // ... and of the column
+    static PLACES: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the bar's top and the column's left, as laid out
+    static MOUSE: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the pointer last was, on the screen
+    static JUMP: Cell<Option<i64>> = const { Cell::new(None) }; // where the arrows lead, not gone to yet
+    static CLICKED: Cell<bool> = const { Cell::new(false) }; // a click that may still become a double one
+    static BUSY: Cell<bool> = const { Cell::new(false) }; // the screen is asked to stay on
+    static LOADING: Cell<bool> = const { Cell::new(false) }; // the engine still answers for the file before
+    static BACK_TO: Cell<Option<(f64, bool)>> = const { Cell::new(None) }; // after the device was lost: where, and paused
+    static LOSSES: Cell<(u32, u64)> = const { Cell::new((0, 0)) }; // how many close together, when the last
+    static MENU: Cell<isize> = const { Cell::new(0) };
 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Column {
+    Hidden,
+    List,
+    Filters,
+}
+
+/// What comes after the end of a file.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Repeat {
+    List,
+    One,
+    Stop,
+    Shuffle,
+}
+const REPEATS: [Repeat; 4] = [Repeat::List, Repeat::One, Repeat::Stop, Repeat::Shuffle];
 
 const RATES: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const PLAYLIST: usize = 9;
-const SUBTITLE: usize = 10;
 const SEEK: usize = 11;
 const VOLUME: usize = 12;
 const SPEED: usize = 13;
@@ -51,16 +94,63 @@ const CC: usize = 14;
 const ADD: usize = 15;
 const MORE: usize = 16;
 const SCREEN: usize = 17;
-/// What only shows beside the picture, not with the picture alone.
-const BAR_ITEMS: [usize; 10] = [SEEK, 3, 4, 5, 6, VOLUME, SPEED, CC, SCREEN, 18];
 const MUTE: usize = 18;
-const SIDE: i32 = 240;
+/// Stands where the picture would when there is only sound.
+const DISC: usize = 19;
+const FILTERS: usize = 26;
+const SHOT: usize = 27;
+const AFTER: usize = 28;
+const TOP: usize = 29;
+const TRACK: usize = 36;
+const EARLIER: usize = 37;
+const LATER: usize = 38;
+// the arrows
+const BACK: usize = 40;
+const FORTH: usize = 41;
+const LOUDER: usize = 42;
+const QUIETER: usize = 43;
+const FASTER: usize = 44;
+const SLOWER: usize = 45;
+const START: usize = 46;
+const FRAME_ON: usize = 47;
+const FRAME_BACK: usize = 48;
+const KEYS: usize = 49;
+const RESET: usize = 59;
+const VSR: usize = 60; // off, on
+const FRAMES: usize = 62; // as in FRAME_CHOICES
+const TUNE: usize = 70; // the sliders, as in Look::tune
+/// 100 + n: to n tenths of the file.
+const TENTHS: usize = 100;
+const FRAME_CHOICES: [u8; 5] = [1, 2, 3, 4, video::EVERY];
+/// What the full screen hides while the mouse rests.
+const BAR_ITEMS: [usize; 11] = [SEEK, 3, 4, 5, 6, VOLUME, SPEED, CC, FILTERS, SCREEN, MUTE];
+const SIDE: i32 = 280;
 const BAR: i32 = 92;
 const LENGTH: u32 = WM_APP + 1;
+/// How far an arrow goes: in the file (with Shift), and on the volume slider.
+const JUMP_BY: i64 = 5 * TICKS;
+const JUMP_FAR: i64 = 30 * TICKS;
+const VOLUME_BY: i32 = slider::FULL / 20;
+// timers
+const TICK: usize = 1;
+const SLEEP: usize = 2; // hides the bar of the full screen
+const LAND: usize = 3; // the arrows have stopped
+const SLIDE: usize = 4; // the bar or the column is on its way
+const CLICK: usize = 5; // it stayed a single click
+const SLEEP_MS: u32 = 3000;
+const LAND_MS: u32 = 120;
+const CLICK_MS: u32 = 250;
+// WM_APPCOMMAND, from winuser.h
+const APPCOMMAND_MEDIA_NEXTTRACK: u32 = 11;
+const APPCOMMAND_MEDIA_PREVIOUSTRACK: u32 = 12;
+const APPCOMMAND_MEDIA_STOP: u32 = 13;
+const APPCOMMAND_MEDIA_PLAY_PAUSE: u32 = 14;
+const APPCOMMAND_MEDIA_PLAY: u32 = 46;
+const APPCOMMAND_MEDIA_PAUSE: u32 = 47;
 /// Counts the lists: a reader of an older one stops.
 static LISTS: AtomicUsize = AtomicUsize::new(0);
 
-/// (start, end, text), times in MFPlay ticks.
+/// (start, end, text), times in TICKS.
 pub type Cue = (i64, i64, String);
 
 /// SubRip. Blocks without a readable time line are skipped; <i> and {\an8} tags are dropped.
@@ -117,8 +207,207 @@ fn ctl_h(i: usize) -> HWND {
     CTL.get()[i] as HWND
 }
 
-fn player() -> Option<IMFPMediaPlayer> {
-    PLAYER.with_borrow(Clone::clone) // COM calls may pump messages: never call under the borrow
+fn player() -> Option<Rc<Video>> {
+    VIDEO.with_borrow(Clone::clone) // its calls may pump messages: never under the borrow
+}
+
+fn note(s: &str) {
+    if let Some(v) = player() {
+        v.note(s);
+    }
+}
+
+fn volume() -> f32 {
+    slider::get(ctl_h(2)) as f32 / slider::FULL as f32
+}
+
+fn percent(v: f32) -> i32 {
+    (v * 100.0).round() as i32
+}
+
+fn open(h: HWND, p: PathBuf) {
+    let Ok(p) = std::path::absolute(&p) else { return };
+    let Some(v) = player() else { return };
+    remember_place();
+    v.rate(RATES[RATE.get()] as f64);
+    v.volume(volume() as f64, MUTED.get());
+    v.open(&p);
+    if !LIST.with_borrow(|l| l.contains(&p)) {
+        set_list(folder_of(&p));
+    }
+    let at = LIST.with_borrow(|l| l.iter().position(|f| f == &p));
+    send(item(PLAYLIST), LB_SETCURSEL, at.unwrap_or(usize::MAX), 0);
+    load_subs(&p.with_extension("srt"));
+    SUBS_LATE.set(0);
+    set_text(h, &p.file_name().unwrap_or_default().to_string_lossy());
+    JUMP.set(None);
+    TIMES.set((0, 0));
+    LOADING.set(true);
+    BACK_TO.set(None);
+    FILE.set(Some(p));
+    redraw(item(PLAYLIST));
+}
+
+fn step(h: HWND, by: isize) {
+    let Some(cur) = FILE.with_borrow(Clone::clone) else { return };
+    let files = LIST.with_borrow(Clone::clone);
+    let next = if REPEAT.get() == Repeat::Shuffle && by > 0 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        other(&files, &cur, now.map_or(0, |d| d.subsec_nanos() as usize / 100))
+    } else {
+        neighbour(&files, &cur, by)
+    };
+    if let Some(p) = next {
+        open(h, p);
+    }
+}
+
+/// Any file but `cur`, by a number taken at random.
+fn other(files: &[PathBuf], cur: &Path, random: usize) -> Option<PathBuf> {
+    let rest: Vec<&PathBuf> = files.iter().filter(|f| *f != cur).collect();
+    if rest.is_empty() { files.first().cloned() } else { Some(rest[random % rest.len()].clone()) }
+}
+
+fn item(id: usize) -> HWND {
+    unsafe { GetDlgItem(GetParent(ctl_h(0)), id as i32) }
+}
+
+// ---- what is kept between runs ----
+
+fn kept(name: &str) -> String {
+    winrust_common::shared_file(name).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default()
+}
+
+fn keep(name: &str, body: &str) {
+    if let Some(f) = winrust_common::shared_file(name) {
+        let _ = f.parent().map(std::fs::create_dir_all);
+        let _ = crate::notepad::write_atomic(&f, body.as_bytes());
+    }
+}
+
+const PLACES_FILE: &str = "player-places.txt";
+const SETTINGS_FILE: &str = "player.txt";
+
+/// `seconds<TAB>path` of the files left in the middle, the latest first. `at` = None: seen to the end.
+fn with_place(text: &str, file: &str, at: Option<i64>) -> String {
+    let new = at.map(|s| format!("{s}\t{file}"));
+    let old = text.lines().filter(|l| l.split_once('\t').is_some_and(|(_, f)| f != file)).map(str::to_string);
+    new.into_iter().chain(old).take(200).map(|l| l + "\n").collect()
+}
+
+fn place_of(text: &str, file: &str) -> Option<i64> {
+    text.lines().filter_map(|l| l.split_once('\t')).find(|(_, f)| *f == file)?.0.parse().ok()
+}
+
+/// Worth coming back to: neither just begun nor nearly over, and not a song.
+fn worth(pos: i64, len: i64) -> bool {
+    len >= 300 && pos >= 30 && pos < len - (len / 20).max(20)
+}
+
+fn remember_place() {
+    let Some(f) = FILE.with_borrow(Clone::clone) else { return };
+    let (pos, len) = TIMES.get();
+    if len > 0 {
+        let at = Some(pos / TICKS).filter(|&p| worth(p, len / TICKS));
+        let (old, name) = (kept(PLACES_FILE), f.display().to_string());
+        if at.is_some() || place_of(&old, &name).is_some() {
+            keep(PLACES_FILE, &with_place(&old, &name, at));
+        }
+    }
+}
+
+fn save_settings(h: HWND) {
+    let mut r = FULL.get().unwrap_or(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+    if r.right == 0 {
+        let mut p: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        p.length = size_of::<WINDOWPLACEMENT>() as u32;
+        unsafe { GetWindowPlacement(h, &mut p) };
+        r = p.rcNormalPosition;
+    }
+    let l = LOOK.get();
+    let at = |all: &[Repeat]| all.iter().position(|&x| x == REPEAT.get()).unwrap_or(0);
+    let mut s = format!(
+        "volume={}\nmuted={}\nrepeat={}\ncolumn={}\nvsr={}\nframes={}\nwidth={}\nheight={}\n",
+        slider::get(ctl_h(2)),
+        MUTED.get() as u8,
+        at(&REPEATS),
+        COLUMN.get() as u8,
+        l.vsr as u8,
+        l.frames,
+        (r.right - r.left) * 96 / px(96),
+        (r.bottom - r.top) * 96 / px(96),
+    );
+    for (i, v) in l.tune.iter().enumerate() {
+        s += &format!("tune{i}={v:.3}\n");
+    }
+    keep(SETTINGS_FILE, &s);
+}
+
+fn setting(text: &str, name: &str) -> Option<f32> {
+    let v = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| *k == name)?.1;
+    v.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn load_settings(text: &str) {
+    let get = |name: &str, or: f32| setting(text, name).unwrap_or(or);
+    slider::set(ctl_h(2), get("volume", slider::FULL as f32 * 0.8) as i32);
+    MUTED.set(get("muted", 0.0) != 0.0);
+    REPEAT.set(REPEATS[(get("repeat", 0.0).max(0.0) as usize).min(REPEATS.len() - 1)]);
+    COLUMN.set([Column::Hidden, Column::List, Column::Filters][(get("column", 1.0).max(0.0) as usize).min(2)]);
+    let mut l = Look { vsr: get("vsr", 0.0) != 0.0, ..Default::default() };
+    l.frames = Some(get("frames", 1.0) as u8).filter(|f| FRAME_CHOICES.contains(f)).unwrap_or(1);
+    for (i, v) in l.tune.iter_mut().enumerate() {
+        *v = get(&format!("tune{i}"), 0.0).clamp(if one_way(i) { 0.0 } else { -1.0 }, 1.0);
+    }
+    LOOK.set(l);
+}
+
+// ---- the filters ----
+
+/// The first three only add; the others go both ways from the middle.
+fn one_way(tune: usize) -> bool {
+    tune < 3
+}
+
+fn tune_name(i: usize) -> &'static str {
+    [
+        t!("Шумоподавление", "Noise reduction", pt: "Tirar ruído"),
+        t!("Резкость", "Sharpness", pt: "Nitidez"),
+        t!("Сглаживание полос", "Smooth banding", pt: "Suavizar faixas"),
+        t!("Яркость", "Brightness", pt: "Brilho"),
+        t!("Контраст", "Contrast", pt: "Contraste"),
+        t!("Насыщенность", "Saturation", pt: "Saturação"),
+        t!("Теплота", "Warmth", pt: "Calor"),
+        t!("Гамма", "Gamma", pt: "Gama"),
+    ][i]
+}
+
+/// A slider's place for a value and back; the middle holds a little, so that 0 can be found again.
+fn to_slider(i: usize, v: f32) -> i32 {
+    let k = if one_way(i) { v } else { (v + 1.0) / 2.0 };
+    (k * slider::FULL as f32).round() as i32
+}
+fn from_slider(i: usize, at: i32) -> f32 {
+    let k = at as f32 / slider::FULL as f32;
+    let v = if one_way(i) { k } else { k * 2.0 - 1.0 };
+    if v.abs() < 0.04 { 0.0 } else { v }
+}
+
+/// Sends the look to the picture and its state to the controls.
+fn show_look(h: HWND, sliders: bool) {
+    let l = LOOK.get();
+    if let Some(v) = player() {
+        v.look(l);
+    }
+    pick_segment(h, VSR, 2, l.vsr as usize);
+    pick_segment(h, FRAMES, 5, FRAME_CHOICES.iter().position(|&f| f == l.frames).unwrap_or(0));
+    if sliders {
+        for (i, v) in l.tune.iter().enumerate() {
+            slider::set(item(TUNE + i), to_slider(i, *v));
+        }
+    }
+    set_active(item(FILTERS), COLUMN.get() == Column::Filters);
+    redraw(h);
 }
 
 fn is_media(p: &Path) -> bool {
@@ -141,66 +430,6 @@ fn folder_of(file: &Path) -> Vec<PathBuf> {
 pub fn neighbour(files: &[PathBuf], cur: &Path, step: isize) -> Option<PathBuf> {
     let i = files.iter().position(|f| f == cur)?;
     Some(files[(i as isize + step).rem_euclid(files.len() as isize) as usize].clone())
-}
-
-fn volume() -> f32 {
-    slider::get(ctl_h(2)) as f32 / slider::FULL as f32
-}
-
-fn open(h: HWND, p: PathBuf) {
-    let Ok(p) = std::path::absolute(&p) else { return };
-    if let Some(old) = PLAYER.take() {
-        unsafe {
-            let _ = old.Shutdown();
-        }
-    }
-    let url = w(&p.display().to_string());
-    let mut new = None;
-    let r = unsafe {
-        MFPCreateMediaPlayer(
-            PCWSTR(url.as_ptr()),
-            true,
-            MFP_OPTION_NONE,
-            None,
-            Some(windows::Win32::Foundation::HWND(ctl_h(0).cast())),
-            Some(&mut new),
-        )
-    };
-    if let Err(e) = r {
-        return info(h, &format!("{}: {e}", p.display()));
-    }
-    if let Some(n) = &new {
-        unsafe {
-            let _ = n.SetVolume(volume());
-        }
-    }
-    PLAYER.set(new);
-    if RATE.get() != 1.0 {
-        set_rate(RATE.get());
-    }
-    if !LIST.with_borrow(|l| l.contains(&p)) {
-        set_list(folder_of(&p));
-    }
-    let at = LIST.with_borrow(|l| l.iter().position(|f| f == &p));
-    send(item(PLAYLIST), LB_SETCURSEL, at.unwrap_or(usize::MAX), 0);
-    load_subs(&p.with_extension("srt"));
-    set_text(h, &p.file_name().unwrap_or_default().to_string_lossy());
-    WAIT.set(1);
-    TIMES.set((0, 0));
-    FILE.set(Some(p));
-    redraw(item(PLAYLIST));
-}
-
-fn step(h: HWND, by: isize) {
-    let Some(cur) = FILE.with_borrow(Clone::clone) else { return };
-    let files = LIST.with_borrow(Clone::clone);
-    if let Some(p) = neighbour(&files, &cur, by) {
-        open(h, p);
-    }
-}
-
-fn item(id: usize) -> HWND {
-    unsafe { GetDlgItem(GetParent(ctl_h(0)), id as i32) }
 }
 
 fn set_list(files: Vec<PathBuf>) {
@@ -286,7 +515,7 @@ fn add(h: HWND, p: PathBuf) {
         all.push(p.clone());
         set_list(all);
     }
-    if player().is_none() {
+    if FILE.with_borrow(Option::is_none) {
         open(h, p);
     }
 }
@@ -299,8 +528,6 @@ fn read_text(p: &Path) -> Option<String> {
 fn load_subs(p: &Path) {
     let cues = read_text(p).map(|t| srt(&t)).unwrap_or_default();
     SUBS.set(cues);
-    set_text(item(SUBTITLE), "");
-    layout(unsafe { GetParent(ctl_h(0)) });
 }
 
 /// Several files make a playlist of their own; one .m3u is read as a list; one file brings its folder.
@@ -336,13 +563,14 @@ fn save_list(h: HWND) {
     }
 }
 
-fn set_rate(rate: f32) {
-    RATE.set(rate);
-    if let Some(p) = player() {
-        unsafe {
-            let _ = p.SetRate(rate);
-        }
+fn set_rate(i: usize) {
+    RATE.set(i);
+    if let Some(v) = player() {
+        v.rate(RATES[i] as f64);
     }
+    let s = format!("{}×", RATES[i]).replace('.', ",");
+    set_text(item(SPEED), &s);
+    note(&s);
 }
 
 fn fullscreen(h: HWND, on: bool) {
@@ -358,12 +586,23 @@ fn fullscreen(h: HWND, on: bool) {
             m.cbSize = size_of::<MONITORINFO>() as u32;
             GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m);
             FULL.set(Some(r));
+            AWAKE.set(true); // it is seen going away, so one knows it is there
+            SetTimer(h, SLEEP, SLEEP_MS, None);
             theme::full_screen(h, true);
             SetWindowLongPtrW(h, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW as isize));
             let s = m.rcMonitor;
-            SetWindowPos(h, HWND_TOP, s.left, s.top, s.right - s.left, s.bottom - s.top, SWP_FRAMECHANGED);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                s.left,
+                s.top,
+                s.right - s.left,
+                s.bottom - s.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER,
+            );
         } else if let Some(r) = FULL.take() {
             theme::full_screen(h, false);
+            KillTimer(h, SLEEP);
             SetWindowLongPtrW(h, GWL_STYLE, style | WS_OVERLAPPEDWINDOW as isize);
             SetWindowPos(
                 h,
@@ -376,68 +615,219 @@ fn fullscreen(h: HWND, on: bool) {
             );
         }
     }
+    set_text(item(SCREEN), if on { "\u{E73F}" } else { "\u{E740}" });
     layout(h);
 }
 
+/// Shows the bar over the full screen, until the mouse and the keys have rested for a while.
+fn wake(h: HWND) {
+    if FULL.get().is_none() {
+        return;
+    }
+    unsafe { SetTimer(h, SLEEP, SLEEP_MS, None) };
+    if !AWAKE.replace(true) {
+        layout(h);
+    }
+}
+
+fn sleep(h: HWND) {
+    unsafe {
+        // not from under the pointer, a drag or an open menu, nor while filters are tried: the timer asks again
+        let mut at = POINT { x: 0, y: 0 };
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut r);
+        let side = RECT { left: r.right - px(SIDE), ..r };
+        r.top = r.bottom - px(BAR);
+        let mut g: GUITHREADINFO = std::mem::zeroed();
+        g.cbSize = size_of::<GUITHREADINFO>() as u32;
+        let thread = GetWindowThreadProcessId(h, std::ptr::null_mut());
+        let menu = GetGUIThreadInfo(thread, &mut g) != 0 && g.flags & GUI_INMENUMODE != 0;
+        let seen = GetCursorPos(&mut at) != 0;
+        let over =
+            draw::inside(&r, (at.x, at.y)) || COLUMN.get() != Column::Hidden && draw::inside(&side, (at.x, at.y));
+        if menu || !GetCapture().is_null() || seen && over {
+            return;
+        }
+        KillTimer(h, SLEEP);
+        AWAKE.set(false);
+        layout(h);
+        if seen && GetAncestor(WindowFromPoint(at), GA_ROOT) == h {
+            SetCursor(std::ptr::null_mut());
+        }
+    }
+}
+
+/// Windows also sends WM_MOUSEMOVE when only the windows under the pointer change: the place tells.
+fn mouse_moved(h: HWND, from: HWND, lp: LPARAM) {
+    let (x, y) = draw::point(lp);
+    let mut p = POINT { x, y };
+    unsafe { ClientToScreen(from, &mut p) };
+    if MOUSE.replace((p.x, p.y)) != (p.x, p.y) {
+        wake(h);
+    }
+}
+
+unsafe extern "system" fn video_proc(v: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => mouse_moved(unsafe { GetParent(v) }, v, lp),
+        // the picture's thread draws here, nobody else
+        WM_ERASEBKGND => return 1,
+        WM_PAINT if v == ctl_h(0) => {
+            unsafe { ValidateRect(v, std::ptr::null()) };
+            return 0;
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(v, msg, wp, lp) }
+}
+
+fn glide(at: &'static std::thread::LocalKey<Cell<motion::Slide>>, to: bool) -> f32 {
+    let mut s = at.get();
+    let v = s.to(to as u8 as f32, motion::MEDIUM);
+    at.set(s);
+    v
+}
+
+/// The bar and the column slide; the picture is told where it will stand and glides there itself.
 fn layout(h: HWND) {
     let (cx, cy) = client(h);
     let full = FULL.get().is_some();
-    let (top, bar) = if full { (0, cy) } else { (theme::head(h), cy - px(BAR)) };
-    let side = if LIST_SHOWN.get() && !full { px(SIDE) } else { 0 };
-    let subs = if SUBS.with_borrow(Vec::is_empty) { 0 } else { px(if full { 110 } else { 56 }) };
-    for id in BAR_ITEMS {
-        show_if(item(id), !full);
-    }
-    for id in [PLAYLIST, ADD] {
-        show_if(item(id), side > 0);
-    }
-    // hidden with the list, nothing would bring it back
-    show_if(item(MORE), !full);
-    place(ctl_h(0), 0, top, cx - side, bar - subs - top);
-    place(item(SUBTITLE), 0, bar - subs + px(8), cx - side, subs - px(8));
-    show_if(item(SUBTITLE), subs > 0);
-    place(item(PLAYLIST), cx - side + px(8), top + px(50), side - px(10), bar - top - px(54));
-    place(item(ADD), cx - px(44), top + px(8), px(34), px(34));
-    if side > 0 {
-        place(item(MORE), cx - px(80), top + px(8), px(34), px(34));
+    let column = COLUMN.get();
+    motion::BUSY.set(false);
+    let out = if full {
+        glide(&BAR_AT, AWAKE.get())
     } else {
-        place(item(MORE), px(16) + button_width(item(3)) + px(8), bar + px(42), px(34), px(34));
+        BAR_AT.set(motion::Slide::NEW);
+        1.0
+    };
+    let open = glide(&SIDE_AT, column != Column::Hidden && (!full || AWAKE.get()));
+    if motion::BUSY.get() {
+        motion::frame(h, SLIDE);
     }
+    let top = if full { 0 } else { theme::head(h) };
+    let bar = cy - (px(BAR) as f32 * out).round() as i32;
+    let side = cx - (px(SIDE) as f32 * open).round() as i32;
+    PLACES.set((bar, side));
+
+    for id in BAR_ITEMS {
+        show_if(item(id), out > 0.0);
+    }
+    let (list, filters) = (open > 0.0 && column == Column::List, open > 0.0 && column == Column::Filters);
+    for id in [PLAYLIST, ADD] {
+        show_if(item(id), list);
+    }
+    place(item(PLAYLIST), side + px(8), top + px(50), px(SIDE - 10), bar - top - px(54));
+    place(item(ADD), side + px(SIDE - 44), top + px(8), px(34), px(34));
+    lay_filters(h, filters, side + px(16), top, bar);
+
+    let (canvas, room) = if full {
+        ((cx, cy), [0, 0, cx, cy])
+    } else {
+        let high = bar - top;
+        ((cx, high), [0, 0, cx - if column == Column::Hidden { 0 } else { px(SIDE) }, high])
+    };
+    for v in [ctl_h(0), item(DISC)] {
+        place(v, 0, top, side, bar - top);
+    }
+    if let Some(v) = player() {
+        v.place(canvas, room, bar - top);
+    }
+
     // the times stand at both ends of the slider
     place(item(SEEK), px(72), bar + px(9), cx - px(144), px(20));
     let (y, high) = (bar + px(42), px(34));
-    place(item(3), px(16), y, button_width(item(3)), high);
+    let wide = button_width(item(3));
+    place(item(3), px(16), y, wide, high);
+    place(item(MORE), px(16) + wide + px(8), y, px(34), high);
+    show_if(item(MORE), out > 0.0);
     let mid = cx / 2;
     place(item(5), mid - px(24), bar + px(38), px(48), px(40));
     place(item(4), mid - px(24 + 42), y, high, high);
     place(item(6), mid + px(24 + 8), y, high, high);
+    // a narrow window has no room for the volume's slider: the wheel, the arrows and the mute button remain
+    let roomy = mid >= px(402);
+    show_if(item(VOLUME), out > 0.0 && roomy);
     let mut x = cx - px(12);
-    for (id, n) in [(SCREEN, 34), (CC, 34), (SPEED, 58), (VOLUME, 92), (MUTE, 34)] {
+    for (id, n) in [(SCREEN, 34), (FILTERS, 34), (CC, 34), (SPEED, 58), (VOLUME, 92), (MUTE, 34)] {
+        if id == VOLUME && !roomy {
+            continue;
+        }
         x -= px(n);
         place(item(id), x, if id == VOLUME { y + px(7) } else { y }, px(n), if id == VOLUME { px(20) } else { high });
         x -= px(6);
     }
-    if let Some(p) = player() {
-        unsafe {
-            let _ = p.UpdateVideo();
-        }
-    }
     redraw(h);
 }
 
+/// From the top of the column: super resolution, frames, then a line for each slider.
+const VSR_Y: i32 = 50;
+const FRAMES_Y: i32 = 114;
+const TUNE_Y: i32 = 182;
+const TUNE_H: i32 = 29;
+
+fn lay_filters(h: HWND, on: bool, x: i32, top: i32, bar: i32) {
+    for (id, n, y) in [(VSR, 2, VSR_Y), (FRAMES, 5, FRAMES_Y)] {
+        for i in id..id + n {
+            show_if(item(i), on);
+        }
+        if on {
+            place_segments(h, id, n, x, top + px(y + 22));
+        }
+    }
+    show_if(item(RESET), on);
+    place(item(RESET), x + px(SIDE - 60), top + px(8), px(34), px(34));
+    for i in 0..video::TUNES {
+        let y = top + px(TUNE_Y + i as i32 * TUNE_H);
+        show_if(item(TUNE + i), on && y + px(TUNE_H) <= bar);
+        place(item(TUNE + i), x + px(128), y + px(4), px(SIDE - 156), px(20));
+    }
+}
+
 fn paint(h: HWND, dc: HDC, r: RECT) {
-    if FULL.get().is_some() {
+    let (bar, side) = PLACES.get();
+    let top = theme::head(h);
+    let p = style::pal();
+    if side < r.right {
+        let x = side;
+        draw::fill(dc, &RECT { left: x, right: x + 1, top, bottom: bar }, p.line);
+        let line = |y: i32, high: i32| RECT {
+            left: x + px(18),
+            top: top + px(y),
+            right: x + px(SIDE - 18),
+            bottom: top + px(y + high),
+        };
+        let head = |s: &str| draw::text(dc, s, line(8, 34), p.text, &draw::ui(14, 600), DT_LEFT | ONE);
+        if COLUMN.get() == Column::Filters {
+            let (l, f) = (LOOK.get(), draw::ui(13, 400));
+            head(t!("Изображение", "Picture", pt: "Imagem"));
+            let name = t!("Суперразрешение RTX", "RTX super resolution", pt: "Super resolução RTX");
+            draw::text(dc, name, line(VSR_Y, 20), p.text, &f, DT_LEFT | ONE);
+            if let Some(v) = player().filter(|v| l.vsr && v.has_picture()) {
+                let s = if v.enhanced() {
+                    t!("принято драйвером", "accepted by the driver", pt: "aceita pelo driver")
+                } else {
+                    t!("недоступно", "not available", pt: "indisponível")
+                };
+                draw::text(dc, s, line(VSR_Y, 20), p.dim, &f, DT_RIGHT | ONE);
+            }
+            let name = t!("Генерация кадров", "Frame generation", pt: "Geração de quadros");
+            draw::text(dc, name, line(FRAMES_Y, 20), p.text, &f, DT_LEFT | ONE);
+            for (i, v) in l.tune.iter().enumerate() {
+                let at = line(TUNE_Y + i as i32 * TUNE_H, TUNE_H - 1);
+                if at.bottom <= bar {
+                    let ink = if *v == 0.0 { p.dim } else { p.text };
+                    draw::text(dc, tune_name(i), at, ink, &f, DT_LEFT | ONE);
+                }
+            }
+        } else {
+            head(t!("Список", "List", pt: "Lista"));
+        }
+    }
+    if bar >= r.bottom {
         return;
     }
-    let p = style::pal();
-    let (top, bar) = (theme::head(h), r.bottom - px(BAR));
-    draw::line(dc, r.left, r.right, bar);
-    if LIST_SHOWN.get() {
-        let x = r.right - px(SIDE);
-        draw::fill(dc, &RECT { left: x, right: x + 1, top, bottom: bar }, p.line);
-        let at = RECT { left: x + px(18), top: top + px(8), right: r.right - px(84), bottom: top + px(42) };
-        draw::text(dc, t!("Список", "List", pt: "Lista"), at, p.text, &draw::ui(14, 600), DT_LEFT | ONE);
-    }
+    // over the full screen the column stops at the bar
+    draw::fill(dc, &RECT { left: 0, top: bar, right: r.right, bottom: bar + 1 }, p.line);
     let (pos, len) = TIMES.get();
     let line = RECT { left: px(16), top: bar + px(9), right: r.right - px(16), bottom: bar + px(29) };
     let f = draw::ui(14, 400);
@@ -445,30 +835,18 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
     draw::text(dc, &clock(len), line, p.dim, &f, DT_RIGHT | ONE);
 }
 
-fn state(p: &IMFPMediaPlayer) -> MFP_MEDIAPLAYER_STATE {
-    unsafe { p.GetState() }.unwrap_or(MFP_MEDIAPLAYER_STATE_EMPTY)
-}
-
-fn has_video(p: &IMFPMediaPlayer) -> bool {
-    let mut size = windows::Win32::Foundation::SIZE::default();
-    unsafe { p.GetNativeVideoSize(Some(&mut size), None) }.is_ok() && size.cx > 0
-}
-
 fn toggle() {
-    if let Some(p) = player() {
-        unsafe {
-            let _ = if state(&p) == MFP_MEDIAPLAYER_STATE_PLAYING { p.Pause() } else { p.Play() };
-        }
+    let Some(v) = player() else { return };
+    if v.ended() {
+        v.seek(0.0, false);
+        v.play();
+    } else if v.paused() {
+        v.play();
+        note(t!("Воспроизведение", "Play", pt: "Reproduzir"));
+    } else {
+        v.pause();
+        note(t!("Пауза", "Pause", pt: "Pausado"));
     }
-}
-
-fn time(get: windows::core::Result<PROPVARIANT>) -> i64 {
-    get.ok().and_then(|v| i64::try_from(&v).ok()).unwrap_or(0)
-}
-
-fn position_and_duration(p: &IMFPMediaPlayer) -> (i64, i64) {
-    let t100ns: *const GUID = &MFP_POSITIONTYPE_100NS;
-    unsafe { (time(p.GetPosition(t100ns)), time(p.GetDuration(t100ns))) }
 }
 
 pub fn clock(ticks: i64) -> String {
@@ -480,72 +858,250 @@ pub fn clock(ticks: i64) -> String {
     }
 }
 
-fn tick(h: HWND) {
-    let Some(p) = player() else { return };
-    let (pos, len) = position_and_duration(&p);
+fn show_time(h: HWND, pos: i64, len: i64) {
     if (pos / TICKS, len) != (TIMES.get().0 / TICKS, TIMES.get().1) {
-        let (cx, cy) = client(h);
+        let (bar, _) = PLACES.get();
         // the two times; the slider between them paints itself
-        let r = RECT { left: 0, top: cy - px(BAR) + 1, right: cx, bottom: cy - px(BAR - 32) };
+        let r = RECT { left: 0, top: bar + 1, right: client(h).0, bottom: bar + px(32) };
         unsafe { InvalidateRect(h, &r, 0) };
     }
     TIMES.set((pos, len));
     if len > 0 && !DRAG.get() {
         slider::set(ctl_h(1), (pos * slider::FULL as i64 / len) as i32);
     }
-    let line =
-        SUBS.with_borrow(|s| s.iter().find(|c| c.0 <= pos && pos < c.1).map(|c| c.2.clone())).unwrap_or_default();
-    if text(item(SUBTITLE)) != line {
-        set_text(item(SUBTITLE), &line);
-    }
-    let glyph = if state(&p) == MFP_MEDIAPLAYER_STATE_PLAYING { "\u{E769}" } else { "\u{E768}" };
+}
+
+fn position_and_duration(v: &Video) -> (i64, i64) {
+    ((v.position() * TICKS as f64) as i64, (v.length() * TICKS as f64) as i64)
+}
+
+fn tick(h: HWND) {
+    let Some(v) = player().filter(|_| !LOADING.get()) else { return };
+    let (now, len) = position_and_duration(&v);
+    let pos = JUMP.get().unwrap_or(now);
+    show_time(h, pos, len);
+    let at = pos - SUBS_LATE.get();
+    let line = SUBS.with_borrow(|s| s.iter().find(|c| c.0 <= at && at < c.1).map(|c| c.2.clone())).unwrap_or_default();
+    v.subtitle(&line);
+    let playing = len > 0 && !v.paused();
+    let glyph = if playing { "\u{E769}" } else { "\u{E768}" };
     if text(item(5)) != glyph {
         set_text(item(5), glyph);
     }
-    // MFPlay reports a bad file only through a callback; nothing loaded after 5 s means the same
-    if WAIT.get() > 0 {
-        if state(&p) != MFP_MEDIAPLAYER_STATE_EMPTY || len > 0 {
-            WAIT.set(0);
-        } else {
-            WAIT.set(WAIT.get() + 1);
-            if WAIT.get() > 20 {
-                WAIT.set(0);
-                info(
-                    h,
-                    t!(
-                        "Не получается воспроизвести этот файл (нет кодека?)",
-                        "This file cannot be played (missing codec?)", pt: "Não dá para tocar este arquivo (falta o codec?)"),
-                );
-            }
-        }
-    } else if len > 0 && pos >= len - TICKS / 4 && state(&p) == MFP_MEDIAPLAYER_STATE_STOPPED {
-        step(h, 1);
+    if BUSY.replace(playing) != playing {
+        let screen = if v.has_picture() { ES_DISPLAY_REQUIRED } else { 0 };
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | if playing { ES_SYSTEM_REQUIRED | screen } else { 0 }) };
     }
 }
 
-fn seek() {
-    let Some(p) = player() else { return };
-    let len = position_and_duration(&p).1;
-    let to = len * slider::get(ctl_h(1)) as i64 / slider::FULL as i64;
-    if len > 0 {
-        unsafe {
-            let _ = p.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(to));
+/// The file is ready: where it was left, and either its picture or the disc.
+fn loaded(h: HWND) {
+    let Some(v) = player() else { return };
+    LOADING.set(false);
+    show_if(ctl_h(0), v.has_picture());
+    show_if(item(DISC), !v.has_picture());
+    BUSY.set(false); // sound and picture ask for different things
+    let name = FILE.with_borrow(|f| f.as_ref().map(|f| f.display().to_string())).unwrap_or_default();
+    let len = v.length() as i64;
+    if let Some((at, paused)) = BACK_TO.take() {
+        v.seek(at, false);
+        if paused {
+            v.pause();
         }
+    } else if let Some(at) = place_of(&kept(PLACES_FILE), &name).filter(|&at| worth(at, len)) {
+        v.seek(at as f64, false);
+        let at = clock(at * TICKS);
+        note(&tf!("Продолжение с {at}", "Continuing at {at}", pt: "Continuando em {at}"));
     }
+    redraw(h);
+}
+
+/// The graphics device is gone: another engine takes over at the same place, the third time without the card.
+fn lost(h: HWND) {
+    let (n, last) = LOSSES.get();
+    let n = if motion::now().saturating_sub(last) < 30_000 { n + 1 } else { 1 };
+    LOSSES.set((n, motion::now()));
+    let at = player().map(|v| (TIMES.get().0 as f64 / TICKS as f64, v.paused()));
+    drop(VIDEO.take()); // before the next one: a window takes one swap chain
+    if n > 3 {
+        let s = t!("Видеокарта не отвечает", "The graphics card does not answer", pt: "A placa de vídeo não responde");
+        return info(h, s);
+    }
+    match Video::new(ctl_h(0) as isize, h as isize, n > 2) {
+        Ok(v) => VIDEO.set(Some(Rc::new(v))),
+        Err(e) => return info(h, &e.to_string()),
+    }
+    show_look(h, false);
+    layout(h);
+    if let (Some(v), Some(p)) = (player(), FILE.with_borrow(Clone::clone)) {
+        v.rate(RATES[RATE.get()] as f64);
+        v.volume(volume() as f64, MUTED.get());
+        LOADING.set(true);
+        BACK_TO.set(at);
+        v.open(&p);
+    }
+}
+
+fn ended(h: HWND) {
+    let Some(v) = player() else { return };
+    TIMES.set((0, TIMES.get().1)); // seen: nothing to come back to
+    match REPEAT.get() {
+        Repeat::One => {
+            v.seek(0.0, false);
+            v.play();
+        }
+        Repeat::Stop => {}
+        _ => step(h, 1),
+    }
+}
+
+fn seek(rough: bool) {
+    let Some(v) = player() else { return };
+    let len = v.length();
+    if len > 0.0 && !(rough && v.seeking()) {
+        v.seek(len * slider::get(ctl_h(1)) as f64 / slider::FULL as f64, rough);
+    }
+}
+
+/// Where a jump of `by` from `pos` lands. Just before the end, which would start the next file.
+fn landing(pos: i64, by: i64, len: i64) -> i64 {
+    (pos + by).min(len - TICKS).max(0)
+}
+
+/// The bar follows at once; the file is moved when the key rests, as a held one repeats faster than a file can seek.
+fn jump(h: HWND, by: i64) {
+    let Some(v) = player() else { return };
+    let (now, len) = position_and_duration(&v);
+    if len <= 0 || LOADING.get() {
+        return JUMP.set(None);
+    }
+    let to = landing(JUMP.get().unwrap_or(now), by, len);
+    JUMP.set(Some(to));
+    show_time(h, to, len);
+    note(&format!("{} {} s  ·  {}", if by < 0 { "−" } else { "+" }, by.abs() / TICKS, clock(to)));
+    unsafe { SetTimer(h, LAND, LAND_MS, None) };
+}
+
+/// The slider's place becomes the volume; what was silent is heard again.
+fn set_volume() {
+    MUTED.set(false);
+    show_volume();
+    note(&tf!("Громкость {} %", "Volume {}%", pt: "Volume {}%", percent(volume())));
+}
+
+fn show_volume() {
+    if let Some(v) = player() {
+        v.volume(volume() as f64, MUTED.get());
+    }
+    let glyph = match volume() {
+        _ if MUTED.get() => "\u{E74F}",
+        v if v < 0.01 => "\u{E992}",
+        v if v < 0.34 => "\u{E993}",
+        v if v < 0.67 => "\u{E994}",
+        _ => "\u{E767}",
+    };
+    if text(item(MUTE)) != glyph {
+        set_text(item(MUTE), glyph);
+    }
+}
+
+fn louder(h: HWND, by: i32) {
+    slider::set(ctl_h(2), slider::get(ctl_h(2)) + by);
+    set_volume();
+    wake(h);
+}
+
+fn show_column(h: HWND, c: Column) {
+    let to = if COLUMN.get() == c { Column::Hidden } else { c };
+    COLUMN.set(to);
+    set_active(item(FILTERS), to == Column::Filters);
+    wake(h);
+    layout(h);
+}
+
+/// Into Pictures\WinRust, named after the file and the moment.
+fn save_frame() {
+    let (Some(v), Some(f)) = (player().filter(|v| v.has_picture()), FILE.with_borrow(Clone::clone)) else { return };
+    let dir = unsafe {
+        let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) else { return };
+        let dir = PathBuf::from(p.to_string().unwrap_or_default()).join("WinRust");
+        CoTaskMemFree(Some(p.0 as *const _));
+        dir
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return note(
+            t!("Не удалось сохранить кадр", "The frame could not be saved", pt: "Não deu para salvar o quadro"),
+        );
+    }
+    let name = format!(
+        "{} {}",
+        f.file_stem().unwrap_or_default().to_string_lossy(),
+        clock((v.position() * TICKS as f64) as i64).replace(':', "-")
+    );
+    let free = (1..).map(|n| dir.join(if n == 1 { format!("{name}.png") } else { format!("{name} ({n}).png") }));
+    if let Some(to) = free.into_iter().find(|p| !p.exists()) {
+        v.save_frame(to);
+    }
+}
+
+fn next_repeat() {
+    let i = REPEATS.iter().position(|&r| r == REPEAT.get()).unwrap_or(0);
+    REPEAT.set(REPEATS[(i + 1) % REPEATS.len()]);
+    note(match REPEAT.get() {
+        Repeat::List => t!("Повтор списка", "Repeat the list", pt: "Repetir a lista"),
+        Repeat::One => t!("Повтор файла", "Repeat this file", pt: "Repetir este arquivo"),
+        Repeat::Stop => t!("Остановиться в конце", "Stop at the end", pt: "Parar no fim"),
+        Repeat::Shuffle => t!("В случайном порядке", "Shuffle", pt: "Ordem aleatória"),
+    });
+}
+
+fn keys(h: HWND) {
+    info(
+        h,
+        t!(
+            "Пробел или щелчок:  пауза\nF, F11, двойной щелчок:  полный экран\n← →:  5 секунд (с Shift 30)\n↑ ↓, колесо:  громкость\nM:  без звука\n0…9:  к части файла\nHome:  в начало\n, .:  по кадрам\n+ −:  скорость\nN, P:  следующий, предыдущий\nI:  изображение и фильтры\nL:  список\nS:  сохранить кадр\nR:  повтор\nA:  звуковая дорожка\nG, H:  субтитры раньше, позже\nT:  поверх всех окон",
+            "Space or click:  pause\nF, F11, double click:  full screen\n← →:  5 seconds (30 with Shift)\n↑ ↓, wheel:  volume\nM:  mute\n0…9:  to a part of the file\nHome:  to the start\n, .:  frame by frame\n+ −:  speed\nN, P:  next, previous\nI:  picture and filters\nL:  list\nS:  save the frame\nR:  repeat\nA:  sound track\nG, H:  subtitles earlier, later\nT:  always on top",
+            pt: "Espaço ou clique:  pausa\nF, F11, clique duplo:  tela cheia\n← →:  5 segundos (30 com Shift)\n↑ ↓, roda do mouse:  volume\nM:  sem som\n0…9:  pula para uma parte do arquivo\nHome:  volta ao começo\n, .:  quadro a quadro\n+ −:  velocidade\nN, P:  próximo, anterior\nI:  imagem e filtros\nL:  lista\nS:  salva o quadro\nR:  repetição\nA:  faixa de áudio\nG, H:  legenda antes, depois\nT:  sempre no topo"
+        ),
+    );
+}
+
+/// The menu of the right button and of "...".
+fn actions() -> [(usize, &'static str); 11] {
+    [
+        (FILTERS, t!("Изображение и фильтры\tI", "Picture and filters\tI", pt: "Imagem e filtros\tI")),
+        (22, t!("Список\tL", "List\tL", pt: "Lista\tL")),
+        (SCREEN, t!("Полный экран\tF", "Full screen\tF", pt: "Tela cheia\tF")),
+        (TOP, t!("Поверх всех окон\tT", "Always on top\tT", pt: "Sempre no topo\tT")),
+        (0, ""),
+        (AFTER, t!("Повтор\tR", "Repeat mode\tR", pt: "Modo de repetição\tR")),
+        (TRACK, t!("Звуковая дорожка\tA", "Sound track\tA", pt: "Faixa de áudio\tA")),
+        (SHOT, t!("Сохранить кадр\tS", "Save the frame\tS", pt: "Salvar o quadro\tS")),
+        (20, t!("Сохранить список…", "Save playlist…", pt: "Salvar a lista…")),
+        (0, ""),
+        (KEYS, t!("Клавиши\tF1", "Keyboard shortcuts\tF1", pt: "Atalhos do teclado\tF1")),
+    ]
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let video = ctl(h, "STATIC", "", 0xD | 0x100 /* SS_OWNERDRAW | SS_NOTIFY */, 0, 1);
+            let video = ctl(h, "STATIC", "", 0x100 /* SS_NOTIFY */ | WS_CLIPSIBLINGS, 0, 1);
+            let disc = ctl(h, "STATIC", "", 0xD | 0x100 /* SS_OWNERDRAW | SS_NOTIFY */, 0, DISC);
+            show_if(video, false);
             theme::own_paint(h, paint);
             let (seek, vol) = (slider::create(h, SEEK), slider::create(h, VOLUME));
-            slider::set(vol, slider::FULL * 4 / 5);
             CTL.set([video, seek, vol].map(|h| h as isize));
             button(h, 3, t!("\u{E8B7}Открыть", "\u{E8B7}Open", pt: "\u{E8B7}Abrir"), 0);
-            for (id, icon) in
-                [(4, "\u{E892}"), (6, "\u{E893}"), (MUTE, "\u{E767}"), (SCREEN, "\u{E740}"), (ADD, "\u{E710}")]
-            {
+            for (id, icon) in [
+                (4, "\u{E892}"),
+                (6, "\u{E893}"),
+                (MUTE, "\u{E767}"),
+                (SCREEN, "\u{E740}"),
+                (ADD, "\u{E710}"),
+                (FILTERS, "\u{E9E9}"),
+                (RESET, "\u{E7A7}"),
+            ] {
                 button(h, id, icon, KIND_FLAT);
             }
             button(h, 5, "\u{E768}", KIND_ACCENT);
@@ -559,37 +1115,111 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 &[
                     (23, t!("Загрузить субтитры…", "Load subtitles…", pt: "Abrir legenda…")),
                     (24, t!("Выключить субтитры", "Subtitles off", pt: "Desligar legenda")),
+                    (EARLIER, t!("Раньше на 0,1 с\tG", "0.1 s earlier\tG", pt: "Adiantar 0,1 s\tG")),
+                    (LATER, t!("Позже на 0,1 с\tH", "0.1 s later\tH", pt: "Atrasar 0,1 s\tH")),
                 ],
             );
-            menu_button(
-                h,
-                MORE,
-                "\u{E712}",
-                KIND_FLAT,
-                &[
-                    (20, t!("Сохранить список…", "Save playlist…", pt: "Salvar a lista…")),
-                    (22, t!("Скрыть список\tL", "Hide the list\tL", pt: "Esconder a lista\tL")),
-                ],
-            );
+            menu_button(h, MORE, "\u{E712}", KIND_FLAT, &actions());
+            MENU.set(popup(&actions()) as isize);
+            let off = t!("Выкл.", "Off", pt: "Desligada");
+            segments(h, VSR, &[off, t!("Вкл.", "On", pt: "Ligada")]);
+            segments(h, FRAMES, &["1×", "2×", "3×", "4×", t!("Макс", "Max", pt: "Máx")]);
+            for i in 0..video::TUNES {
+                slider::create(h, TUNE + i);
+            }
             list_box(h, PLAYLIST, 40, list_row);
-            let sub = ctl(h, "STATIC", "", 1 /* SS_CENTER */ | 0x80 /* SS_NOPREFIX */, 0, SUBTITLE);
-            send(sub, WM_SETFONT, font(style::ui_face(), 18, 400) as usize, 1);
+            load_settings(&kept(SETTINGS_FILE));
+            match Video::new(video as isize, h as isize, false) {
+                Ok(v) => VIDEO.set(Some(Rc::new(v))),
+                Err(e) => info(h, &e.to_string()),
+            }
+            show_look(h, true);
+            show_volume();
             unsafe {
                 DragAcceptFiles(h, 1);
-                SetTimer(h, 1, 250, None);
+                SetTimer(h, TICK, 60, None);
+                for v in [video, disc] {
+                    SetWindowSubclass(v, Some(video_proc), 8, 0);
+                }
             }
         }
         WM_SIZE if !ctl_h(0).is_null() => layout(h),
+        // any narrower and the buttons of the bar would run into each other
+        WM_GETMINMAXINFO => unsafe {
+            DefWindowProcW(h, msg, wp, lp);
+            (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: px(660), y: px(400) };
+        },
+        WM_TIMER if wp == SLEEP => sleep(h),
+        WM_TIMER if wp == SLIDE => layout(h),
+        WM_TIMER if wp == LAND => {
+            unsafe { KillTimer(h, LAND) };
+            if let (Some(to), Some(v)) = (JUMP.take(), player()) {
+                v.seek(to as f64 / TICKS as f64, false);
+            }
+        }
+        WM_TIMER if wp == CLICK => {
+            unsafe { KillTimer(h, CLICK) };
+            if CLICKED.take() {
+                toggle();
+            }
+        }
         WM_TIMER => tick(h),
-        // under the picture, or instead of it when there is only sound
+        video::EVENT => match wp {
+            video::LOST => lost(h),
+            video::SAVED if lp != 0 => note(
+                t!("Кадр сохранён в «Изображения»", "Frame saved to Pictures", pt: "Quadro salvo em Imagens\\WinRust"),
+            ),
+            video::SAVED => note(
+                t!("Не удалось сохранить кадр", "The frame could not be saved", pt: "Não deu para salvar o quadro"),
+            ),
+            // of a file that is not the one asked for any more
+            _ if player().is_none_or(|v| v.turn() != lp) => {}
+            video::LOADED => loaded(h),
+            video::ENDED => ended(h),
+            video::FAILED => {
+                LOADING.set(false);
+                info(
+                    h,
+                    t!(
+                        "Не получается воспроизвести этот файл (нет кодека?)",
+                        "This file cannot be played (missing codec?)", pt: "Não dá para tocar este arquivo (falta o codec?)"),
+                );
+            }
+            _ => {}
+        },
+        WM_MOUSEMOVE => mouse_moved(h, h, lp),
+        WM_MOUSEWHEEL => louder(h, ((wp >> 16) as i16 as i32) * VOLUME_BY / 120),
+        WM_CONTEXTMENU => {
+            let (mut x, mut y) = draw::point(lp);
+            if (x, y) == (-1, -1) {
+                let mut p = POINT { x: px(40), y: px(80) }; // from the keyboard
+                unsafe { ClientToScreen(h, &mut p) };
+                (x, y) = (p.x, p.y);
+            }
+            let m = MENU.get() as HMENU;
+            theme::menu_bg(m);
+            unsafe { TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN, x, y, 0, h, std::ptr::null()) };
+        }
+        WM_APPCOMMAND => {
+            // the media keys of a keyboard or a headset
+            match ((lp >> 16) & 0xfff) as u32 {
+                APPCOMMAND_MEDIA_PLAY_PAUSE => toggle(),
+                APPCOMMAND_MEDIA_NEXTTRACK => step(h, 1),
+                APPCOMMAND_MEDIA_PREVIOUSTRACK => step(h, -1),
+                APPCOMMAND_MEDIA_PLAY => player().iter().for_each(|v| v.play()),
+                APPCOMMAND_MEDIA_PAUSE | APPCOMMAND_MEDIA_STOP => player().iter().for_each(|v| v.pause()),
+                _ => return unsafe { DefWindowProcW(h, msg, wp, lp) },
+            }
+            return 1;
+        }
+        // the children ask here first
+        WM_SETCURSOR if FULL.get().is_some() && !AWAKE.get() => {
+            unsafe { SetCursor(std::ptr::null_mut()) };
+            return 1;
+        }
+        // instead of the picture when there is only sound
         WM_DRAWITEM => {
             let d = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
-            if let Some(p) = player().filter(has_video) {
-                unsafe {
-                    let _ = p.UpdateVideo();
-                }
-                return 1;
-            }
             draw::buffered(d.hDC, d.rcItem, |dc, r| {
                 draw::fill(dc, &r, 0);
                 if FILE.with_borrow(Option::is_some) {
@@ -599,10 +1229,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             return 1;
         }
         WM_HSCROLL if lp == ctl_h(1) as isize => {
-            let done = (wp & 0xffff) as u32 == SB_ENDSCROLL as u32;
-            DRAG.set(!done);
-            if done {
-                seek();
+            let len = TIMES.get().1;
+            match (wp & 0xffff) as u32 {
+                slider::HOVER => {
+                    let x = (wp >> 16) as i32;
+                    let at = slider::at(x, client(ctl_h(1)).0, px(14)) as i64;
+                    if let Some(v) = player().filter(|_| len > 0) {
+                        v.hover(Some((px(72) + x, clock(len * at / slider::FULL as i64))));
+                    }
+                }
+                slider::AWAY => player().iter().for_each(|v| v.hover(None)),
+                code => {
+                    let done = code == SB_ENDSCROLL as u32;
+                    DRAG.set(!done);
+                    JUMP.set(None);
+                    seek(!done);
+                }
             }
         }
         LENGTH => {
@@ -615,123 +1257,237 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 redraw(item(PLAYLIST));
             }
         }
-        WM_HSCROLL if lp == ctl_h(2) as isize => {
-            if let Some(p) = player() {
-                unsafe {
-                    let _ = p.SetVolume(volume());
-                    let _ = p.SetMute(false);
+        WM_HSCROLL if (wp & 0xffff) as u32 >= slider::HOVER => {}
+        WM_HSCROLL if lp == ctl_h(2) as isize => set_volume(),
+        WM_HSCROLL => {
+            let id = unsafe { GetDlgCtrlID(lp as HWND) } as usize;
+            if (TUNE..TUNE + video::TUNES).contains(&id) {
+                let (i, mut l) = (id - TUNE, LOOK.get());
+                l.tune[i] = from_slider(i, slider::get(lp as HWND));
+                if l != LOOK.replace(l) {
+                    show_look(h, false);
+                    note(&format!("{} {:+}", tune_name(i), percent(l.tune[i])));
                 }
             }
-            set_text(item(MUTE), "\u{E767}");
         }
-        WM_COMMAND => match wp & 0xffff {
-            // a double click on the picture (STN_DBLCLK)
-            1 if lp != 0 && (wp >> 16) == 1 => fullscreen(h, FULL.get().is_none()),
-            3 => {
-                if let Some(p) = open_file(h, FILTER) {
-                    open_all(h, vec![p]);
-                }
-            }
-            4 => step(h, -1),
-            5 => toggle(),
-            6 => step(h, 1),
-            PLAYLIST if (wp >> 16) as u32 == LBN_DBLCLK => {
-                let i = send(item(PLAYLIST), LB_GETCURSEL, 0, 0);
-                if let Some(p) = LIST.with_borrow(|l| l.get(i.max(0) as usize).cloned()) {
-                    open(h, p);
-                }
-            }
-            MUTE => {
-                if let Some(p) = player() {
-                    unsafe {
-                        let off = !p.GetMute().is_ok_and(|m| m.as_bool());
-                        let _ = p.SetMute(off);
-                        set_text(item(MUTE), if off { "\u{E74F}" } else { "\u{E767}" });
-                    }
-                }
-            }
-            ADD => {
-                if let Some(p) = open_file(h, FILTER) {
-                    add(h, p);
-                }
-            }
-            20 => save_list(h),
-            21 | SCREEN => fullscreen(h, FULL.get().is_none()),
-            22 => {
-                LIST_SHOWN.set(!LIST_SHOWN.get());
-                layout(h);
-            }
-            23 => {
-                if let Some(p) = open_file(h, "*.srt|*.srt|") {
-                    load_subs(&p);
-                    if SUBS.with_borrow(Vec::is_empty) {
-                        info(
-                            h,
-                            t!("В файле нет субтитров", "No subtitles in that file", pt: "Não há legendas nesse arquivo"),
-                        );
-                    }
-                }
-            }
-            24 => {
-                SUBS.set(vec![]);
-                set_text(item(SUBTITLE), "");
-                layout(h);
-            }
-            25 => fullscreen(h, false),
-            id @ 30..=35 => {
-                set_rate(RATES[id - 30]);
-                set_text(item(SPEED), &format!("{}×", RATES[id - 30]).replace('.', ","));
-            }
-            _ => {}
-        },
+        WM_COMMAND => command(h, wp, lp),
         WM_DROPFILES => {
             let drop = wp as HDROP;
             let mut b = vec![0u16; 32768];
             let count = unsafe { DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0) };
-            let files = (0..count)
-                .filter_map(|i| {
-                    if unsafe { DragQueryFileW(drop, i, b.as_mut_ptr(), b.len() as u32) } > 0 {
-                        Some(from_w(&b).into())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            unsafe { DragFinish(drop) };
-            open_all(h, files);
-        }
-        WM_DESTROY => unsafe {
-            if let Some(p) = PLAYER.take() {
-                let _ = p.Shutdown();
+            let mut files: Vec<PathBuf> = Vec::new();
+            for i in 0..count {
+                if unsafe { DragQueryFileW(drop, i, b.as_mut_ptr(), b.len() as u32) } > 0 {
+                    files.push(from_w(&b).into());
+                }
             }
-            PostQuitMessage(0)
-        },
+            unsafe { DragFinish(drop) };
+            // subtitles go to the film that is playing
+            if let [one] = &files[..]
+                && one.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+            {
+                load_subs(one);
+            } else {
+                open_all(h, files);
+            }
+        }
+        WM_DESTROY => {
+            remember_place();
+            save_settings(h);
+            drop(VIDEO.take());
+            unsafe { PostQuitMessage(0) }
+        }
         _ => return unsafe { DefWindowProcW(h, msg, wp, lp) },
     }
     0
+}
+
+fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
+    match wp & 0xffff {
+        // on the picture: STN_CLICKED, then perhaps STN_DBLCLK
+        1 | DISC if lp != 0 => match wp >> 16 {
+            0 => {
+                CLICKED.set(true);
+                unsafe { SetTimer(h, CLICK, CLICK_MS, None) };
+            }
+            1 => {
+                unsafe { KillTimer(h, CLICK) };
+                if !CLICKED.take() {
+                    toggle(); // a slow double click had already paused it
+                }
+                fullscreen(h, FULL.get().is_none());
+            }
+            _ => {}
+        },
+        3 => {
+            if let Some(p) = open_file(h, FILTER) {
+                open_all(h, vec![p]);
+            }
+        }
+        4 => step(h, -1),
+        5 => toggle(),
+        6 => step(h, 1),
+        PLAYLIST if (wp >> 16) as u32 == LBN_DBLCLK => {
+            let i = send(item(PLAYLIST), LB_GETCURSEL, 0, 0);
+            if let Some(p) = LIST.with_borrow(|l| l.get(i.max(0) as usize).cloned()) {
+                open(h, p);
+            }
+        }
+        MUTE => {
+            MUTED.set(!MUTED.get());
+            show_volume();
+            note(&if MUTED.get() {
+                t!("Без звука", "Muted", pt: "Sem som").to_string()
+            } else {
+                tf!("Громкость {} %", "Volume {}%", pt: "Volume {}%", percent(volume()))
+            });
+        }
+        ADD => {
+            if let Some(p) = open_file(h, FILTER) {
+                add(h, p);
+            }
+        }
+        20 => save_list(h),
+        21 | SCREEN => fullscreen(h, FULL.get().is_none()),
+        22 => show_column(h, Column::List),
+        FILTERS => show_column(h, Column::Filters),
+        23 => {
+            if let Some(p) = open_file(h, "*.srt|*.srt|") {
+                load_subs(&p);
+                if SUBS.with_borrow(Vec::is_empty) {
+                    info(
+                        h,
+                        t!("В файле нет субтитров", "No subtitles in that file", pt: "Não há legendas nesse arquivo"),
+                    );
+                }
+            }
+        }
+        24 => SUBS.set(vec![]),
+        id @ (EARLIER | LATER) => {
+            SUBS_LATE.set(SUBS_LATE.get() + if id == LATER { TICKS / 10 } else { -TICKS / 10 });
+            let s = format!("{:+.1} s", SUBS_LATE.get() as f32 / TICKS as f32);
+            note(&tf!("Субтитры {s}", "Subtitles {s}", pt: "Legenda {s}"));
+        }
+        25 => fullscreen(h, false),
+        id @ 30..=35 => set_rate(id - 30),
+        FASTER => set_rate((RATE.get() + 1).min(RATES.len() - 1)),
+        SLOWER => set_rate(RATE.get().saturating_sub(1)),
+        SHOT => save_frame(),
+        AFTER => next_repeat(),
+        TOP => {
+            ON_TOP.set(!ON_TOP.get());
+            let after = if ON_TOP.get() { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            unsafe { SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+            note(if ON_TOP.get() {
+                t!("Поверх всех окон", "Always on top", pt: "Sempre no topo")
+            } else {
+                t!("Обычное окно", "No longer on top", pt: "Janela normal")
+            });
+        }
+        TRACK => match player().and_then(|v| v.next_track()) {
+            Some((n, all)) => note(&tf!("Дорожка {n} из {all}", "Track {n} of {all}", pt: "Faixa {n} de {all}")),
+            None => note(t!("Дорожка одна", "Only one sound track", pt: "Só há uma faixa de áudio")),
+        },
+        KEYS => keys(h),
+        START => {
+            JUMP.set(Some(0));
+            jump(h, 0);
+        }
+        id @ (FRAME_ON | FRAME_BACK) => {
+            if let Some(v) = player() {
+                v.pause();
+                v.step(id == FRAME_ON);
+            }
+        }
+        id if (TENTHS..TENTHS + 10).contains(&id) => {
+            JUMP.set(Some(TIMES.get().1 * (id - TENTHS) as i64 / 10));
+            jump(h, 0);
+        }
+        id @ (BACK | FORTH) => {
+            // on a filter's slider these move it
+            let on = unsafe { GetFocus() };
+            if (TUNE..TUNE + video::TUNES).contains(&(unsafe { GetDlgCtrlID(on) } as usize)) {
+                send(on, WM_KEYDOWN, if id == BACK { VK_LEFT } else { VK_RIGHT } as usize, 0);
+            } else {
+                let by = if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 { JUMP_FAR } else { JUMP_BY };
+                jump(h, if id == BACK { -by } else { by });
+            }
+            wake(h);
+        }
+        id @ (LOUDER | QUIETER) => {
+            let list = item(PLAYLIST);
+            // in the list these walk the files
+            if unsafe { GetFocus() } == list {
+                send(list, WM_KEYDOWN, if id == LOUDER { VK_UP } else { VK_DOWN } as usize, 0);
+            } else {
+                louder(h, if id == LOUDER { VOLUME_BY } else { -VOLUME_BY });
+            }
+        }
+        RESET => {
+            LOOK.set(Look { frames: 1, ..Default::default() });
+            show_look(h, true);
+            note(t!("Фильтры сброшены", "Filters reset", pt: "Filtros zerados"));
+        }
+        id if (VSR..VSR + 2).contains(&id) => {
+            LOOK.set(Look { vsr: id > VSR, ..LOOK.get() });
+            show_look(h, false);
+        }
+        id if (FRAMES..FRAMES + 5).contains(&id) => {
+            LOOK.set(Look { frames: FRAME_CHOICES[id - FRAMES], ..LOOK.get() });
+            show_look(h, false);
+        }
+        _ => {}
+    }
 }
 
 pub fn run(path: Option<PathBuf>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let h = window("wintools-player", t!("Плеер", "Player", pt: "Player"), 900, 560, proc, MAIN, 0);
+    let old = kept(SETTINGS_FILE);
+    let size = |name: &str, or: i32, least: i32| setting(&old, name).map_or(or, |v| (v as i32).clamp(least, 8000));
+    let (cx, cy) = (size("width", 1100, 640), size("height", 660, 360));
+    let h = window("wintools-player", t!("Плеер", "Player", pt: "Player"), cx, cy, proc, MAIN, 0);
     if let Some(p) = path {
         open_all(h, vec![p]);
     }
-    crate::gui::run(
-        h,
-        &[
-            (false, VK_SPACE, 5),
-            (true, b'O' as u16, 3),
-            (false, VK_PRIOR, 4),
-            (false, VK_NEXT, 6),
-            (false, VK_F11, 21),
-            (false, b'F' as u16, 21),
-            (false, VK_ESCAPE, 25),
-            (false, b'L' as u16, 22),
-        ],
-    );
+    let mut keys = vec![
+        (false, VK_SPACE, 5),
+        (true, b'O' as u16, 3),
+        (false, VK_PRIOR, 4),
+        (false, VK_NEXT, 6),
+        (false, b'P' as u16, 4),
+        (false, b'N' as u16, 6),
+        (false, VK_F11, 21),
+        (false, b'F' as u16, 21),
+        (false, VK_ESCAPE, 25),
+        (false, b'L' as u16, 22),
+        (false, b'I' as u16, FILTERS),
+        (false, b'M' as u16, MUTE),
+        (false, b'S' as u16, SHOT),
+        (false, b'R' as u16, AFTER),
+        (false, b'T' as u16, TOP),
+        (false, b'A' as u16, TRACK),
+        (false, b'G' as u16, EARLIER),
+        (false, b'H' as u16, LATER),
+        (false, VK_LEFT, BACK),
+        (false, VK_RIGHT, FORTH),
+        (false, VK_UP, LOUDER),
+        (false, VK_DOWN, QUIETER),
+        (false, VK_OEM_PLUS, FASTER),
+        (false, VK_ADD, FASTER),
+        (false, VK_OEM_MINUS, SLOWER),
+        (false, VK_SUBTRACT, SLOWER),
+        (false, VK_HOME, START),
+        (false, VK_OEM_PERIOD, FRAME_ON),
+        (false, VK_OEM_COMMA, FRAME_BACK),
+        (false, VK_F1, KEYS),
+    ];
+    for n in 0..10 {
+        keys.push((false, b'0' as u16 + n, TENTHS + n as usize));
+        keys.push((false, VK_NUMPAD0 + n, TENTHS + n as usize));
+    }
+    crate::gui::run(h, &keys);
 }
 
 #[cfg(test)]
@@ -748,6 +1504,38 @@ mod tests {
             [(15 * TICKS / 10, 2 * TICKS, "Привет\r\nмир".to_string()), (3600 * TICKS, 3601 * TICKS, "b".to_string())]
         );
         assert!(srt("9999999999999999999:00:00,000 --> 1,0").is_empty());
+    }
+
+    #[test]
+    fn a_jump_stays_inside_the_file() {
+        let len = 60 * TICKS;
+        assert_eq!(landing(10 * TICKS, JUMP_BY, len), 15 * TICKS);
+        assert_eq!(landing(2 * TICKS, -JUMP_BY, len), 0);
+        assert_eq!(landing(58 * TICKS, JUMP_BY, len), 59 * TICKS);
+        assert_eq!(landing(0, JUMP_BY, TICKS / 2), 0); // shorter than the margin
+    }
+
+    #[test]
+    fn places_are_kept_for_films_left_in_the_middle() {
+        let one = with_place("", r"C:\\a.mkv", Some(90));
+        let two = with_place(&one, r"C:\\b.mkv", Some(45));
+        assert_eq!((place_of(&two, r"C:\\a.mkv"), place_of(&two, r"C:\\b.mkv")), (Some(90), Some(45)));
+        assert_eq!(place_of(&with_place(&two, r"C:\\a.mkv", None), r"C:\\a.mkv"), None);
+        assert_eq!(with_place(&two, r"C:\\a.mkv", Some(99)).lines().count(), 2);
+        assert!(worth(600, 3600) && !worth(10, 3600) && !worth(3500, 3600) && !worth(100, 200));
+    }
+
+    #[test]
+    fn a_filter_slider_goes_there_and_back() {
+        for i in 0..video::TUNES {
+            for v in [0.0, 0.5, 1.0] {
+                assert!((from_slider(i, to_slider(i, v)) - v).abs() < 0.01);
+            }
+        }
+        assert_eq!(from_slider(4, slider::FULL / 2 + 100), 0.0); // the middle holds
+        assert_eq!(setting("a=1\nvolume=0.5\n", "volume"), Some(0.5));
+        let f = [PathBuf::from("a"), PathBuf::from("b")];
+        assert_eq!(other(&f, &f[0], 7), Some(f[1].clone()));
     }
 
     #[test]

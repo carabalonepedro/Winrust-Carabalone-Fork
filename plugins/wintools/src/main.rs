@@ -19,6 +19,7 @@ mod richedit;
 mod slider;
 mod theme;
 mod toast;
+mod video;
 
 /// Order = icon resource ids 1.. in app.rc.
 const TOOLS: [&str; 8] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify"];

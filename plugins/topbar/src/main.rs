@@ -1948,7 +1948,7 @@ unsafe fn win_icon(w: HWND) -> HICON {
         let i = icon_of(w);
         if i.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { i } // never a blank button (#91)
     };
-    if exe.is_empty() || is_host(&exe) {
+    if exe.is_empty() || is_host(&exe) || is_wintools(&exe) {
         // a Store app lives in ApplicationFrameHost: the shell draws the icon of the app id of the frame's CoreWindow
         if exe.ends_with("applicationframehost.exe") {
             let ic = store_icon(w);
@@ -1965,6 +1965,20 @@ unsafe fn win_icon(w: HWND) -> HICON {
         })
     });
     if ic.is_null() { own(w) } else { ic }
+}
+
+/// In the order of the icons in wintools.exe.
+const WINTOOLS: [&str; 8] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify"];
+
+/// One exe with a program per icon (Notepad's first): only the window knows which one it is.
+fn is_wintools(exe: &str) -> bool {
+    exe.rsplit('\\').next() == Some("wintools.exe")
+}
+
+/// The AppUserModelID wintools gives its windows, from a shortcut's (lower-case) target and arguments; the shortcuts carry none.
+fn wintools_aumid(target: &str, args: &str) -> Option<String> {
+    let tool = args.split_whitespace().next().filter(|_| is_wintools(target))?;
+    Some(format!("winrust.{}", tool.to_lowercase()))
 }
 
 fn is_host(exe: &str) -> bool {
@@ -2342,6 +2356,7 @@ unsafe fn load_pin_files(
         } else {
             let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
             let icon = lnk_icon(&lnk, &target);
+            let aumid = if aumid.is_empty() { wintools_aumid(&target, &args).unwrap_or_default() } else { aumid };
             pins.push(Pin { lnk, target, args, aumid, icon, file_manager: false });
         }
     }
@@ -5478,6 +5493,11 @@ unsafe fn pin_exe(path: &str, args: &str) {
             if !args.is_empty() {
                 sl.SetArguments(PCWSTR(wide(&args).as_ptr())).ok()?;
             }
+            if let Some(i) = wintools_aumid(exe, &args)
+                .and_then(|id| WINTOOLS.iter().position(|t| id.strip_prefix("winrust.") == Some(*t)))
+            {
+                sl.SetIconLocation(PCWSTR(wide(exe).as_ptr()), i as i32).ok()?;
+            }
             sl.cast::<IPersistFile>().ok()?.Save(PCWSTR(lnk.as_ptr()), true).ok()
         })()
     };
@@ -5495,8 +5515,8 @@ unsafe fn pin_exe(path: &str, args: &str) {
             p.push(Pin {
                 lnk,
                 target: exe.to_string(),
+                aumid: wintools_aumid(exe, &args).unwrap_or_default(),
                 args,
-                aumid: String::new(),
                 icon,
                 file_manager: manager.is_some(),
             })
@@ -6840,6 +6860,10 @@ mod pin_match_tests {
         assert!(!pin_of_other_exe(up, "--processStart Slack.exe", "", app, ""));
         assert!(!pin_of_other_exe(r"c:\x\launcher.exe", "", "", app, ""));
         assert!(!pin_of_other_exe("", "", "", app, ""));
+        let tools = r"c:\program files\wintools\wintools.exe";
+        assert_eq!(super::wintools_aumid(tools, "Player \"C:\\a b.mp4\"").as_deref(), Some("winrust.player"));
+        assert_eq!(super::wintools_aumid(tools, ""), None);
+        assert_eq!(super::wintools_aumid(app, "player"), None);
     }
 }
 

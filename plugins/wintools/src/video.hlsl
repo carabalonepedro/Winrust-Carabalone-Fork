@@ -1,0 +1,123 @@
+// The player's passes. Every one is a triangle over the whole target; `flow` holds motion in parts of the picture.
+Texture2D A : register(t0);
+Texture2D B : register(t1);
+Texture2D<float2> F : register(t2);
+Texture2D<float> R : register(t3);
+SamplerState S : register(s0);
+cbuffer C : register(b0) {
+    float2 px; float t; float level;      // one texel of the source, moment between the frames, mip
+    float denoise, sharp, deband, top;    // top: the coarsest flow pass
+    float bright, contrast, sat, warm;
+    float gamma, seed, last, pad;         // last: the smallest mip of R
+};
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD; };
+
+V vs(uint i : SV_VertexID) {
+    V o; o.uv = float2((i << 1) & 2, i & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+float luma(float3 c) { return dot(c, float3(.299, .587, .114)); }
+float4 copy(V i) : SV_Target { return float4(A.Sample(S, i.uv).rgb, 1); }
+float ps_luma(V i) : SV_Target { return luma(A.Sample(S, i.uv).rgb); }
+
+// Both ends are looked for from the moment in the middle, so the field has no holes.
+float cost(float2 uv, float2 v) {
+    float s = 0;
+    [unroll] for (int y = -2; y <= 2; y++) [unroll] for (int x = -2; x <= 2; x++) {
+        float2 o = float2(x, y) * px;
+        s += abs(A.SampleLevel(S, uv - v * .5 + o, level).r - B.SampleLevel(S, uv + v * .5 + o, level).r);
+    }
+    return s / 25;
+}
+float2 ps_flow(V i) : SV_Target {
+    float2 best = 0; float c = cost(i.uv, 0);
+    if (top == 0) {
+        static const float2 near[5] = { {0,0}, {2,0}, {-2,0}, {0,2}, {0,-2} };
+        [loop] for (int k = 0; k < 5; k++) {
+            float2 v = F.SampleLevel(S, i.uv + near[k] * px, 0);
+            float n = cost(i.uv, v);
+            if (n < c) { c = n; best = v; }
+        }
+    }
+    float2 from = best;
+    float reach = top > 0 ? 3 : 1;
+    [loop] for (float y = -reach; y <= reach; y++) [loop] for (float x = -reach; x <= reach; x++) {
+        float2 v = from + float2(x, y) * px;
+        float n = cost(i.uv, v) + .002 * length(float2(x, y)); // flat areas keep the simpler answer
+        if (n < c) { c = n; best = v; }
+    }
+    from = best;
+    [loop] for (float q = -.5; q <= .5; q += .5) [loop] for (float p = -.5; p <= .5; p += .5) {
+        float2 v = from + float2(p, q) * px;
+        float n = cost(i.uv, v) + .0005;
+        if (n < c) { c = n; best = v; }
+    }
+    return best;
+}
+// vector median: drops the lone wrong answers, keeps the edges
+float2 ps_median(V i) : SV_Target {
+    float2 v[9]; int n = 0;
+    [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)
+        v[n++] = F.SampleLevel(S, i.uv + float2(x, y) * px, 0);
+    float2 best = v[4]; float least = 1e9;
+    [unroll] for (int a = 0; a < 9; a++) {
+        float d = 0;
+        [unroll] for (int b = 0; b < 9; b++) d += length(v[a] - v[b]);
+        if (d < least - 1e-6) { least = d; best = v[a]; }
+    }
+    return best;
+}
+float ps_rest(V i) : SV_Target {
+    float2 v = F.SampleLevel(S, i.uv, 0);
+    return abs(A.SampleLevel(S, i.uv - v * .5, 1).r - B.SampleLevel(S, i.uv + v * .5, 1).r);
+}
+float4 ps_between(V i) : SV_Target {
+    float4 still = t < .5 ? A.Sample(S, i.uv) : B.Sample(S, i.uv);
+    if (R.SampleLevel(S, .5, last) > .07) return still; // another scene: nothing moved from one to the other
+    static const float2 near[5] = { {0,0}, {1.5,0}, {-1.5,0}, {0,1.5}, {0,-1.5} };
+    float3 a = 0, b = 0; float least = 1e9;
+    [loop] for (int k = 0; k < 5; k++) {
+        float2 v = F.SampleLevel(S, i.uv + near[k] * px, 0);
+        float3 x = A.SampleLevel(S, i.uv - v * t, 0).rgb, y = B.SampleLevel(S, i.uv + v * (1 - t), 0).rgb;
+        float d = dot(abs(x - y), 1) + (k > 0 ? .03 : 0);
+        if (d < least) { least = d; a = x; b = y; }
+    }
+    // the ends disagree (something was covered or came out): the nearer frame alone, not a ghost of both
+    float w = lerp(t, t < .5 ? 0 : 1, smoothstep(.25, .7, least));
+    return float4(lerp(a, b, w), 1);
+}
+
+float noise(float2 p) { return frac(52.9829189 * frac(dot(p + seed, float2(.06711056, .00583715)))); }
+float4 ps_final(V i) : SV_Target {
+    float3 raw = A.Sample(S, i.uv).rgb, c = raw;
+    [branch] if (denoise > 0) {
+        float3 sum = 0; float all = 0, k = 1 / (.0006 + .012 * denoise * denoise);
+        [unroll] for (int y = -2; y <= 2; y++) [unroll] for (int x = -2; x <= 2; x++) {
+            float3 n = A.SampleLevel(S, i.uv + float2(x, y) * px, 0).rgb, d = n - raw;
+            float w = exp(-dot(d, d) * k - (x * x + y * y) * .15);
+            sum += n * w; all += w;
+        }
+        c = sum / all;
+    }
+    [branch] if (deband > 0) {
+        float a = noise(i.p.xy) * 6.2831853, r = (4 + 14 * noise(i.p.yx + 7)) * (.5 + deband);
+        float2 d = float2(cos(a), sin(a)) * px * r, e = float2(-d.y * px.x / px.y, d.x * px.y / px.x);
+        float3 s = (A.SampleLevel(S, i.uv + d, 0).rgb + A.SampleLevel(S, i.uv - d, 0).rgb
+                  + A.SampleLevel(S, i.uv + e, 0).rgb + A.SampleLevel(S, i.uv - e, 0).rgb) / 4;
+        float3 flat_ = step(abs(s - c), (.006 + .014 * deband).xxx);
+        c = lerp(c, s, flat_) + (noise(i.p.xy + 31) - .5) / 255;
+    }
+    [branch] if (sharp > 0) {
+        float3 n = A.SampleLevel(S, i.uv + float2(0, -px.y), 0).rgb, s = A.SampleLevel(S, i.uv + float2(0, px.y), 0).rgb;
+        float3 w = A.SampleLevel(S, i.uv + float2(-px.x, 0), 0).rgb, e = A.SampleLevel(S, i.uv + float2(px.x, 0), 0).rgb;
+        float3 lo = min(raw, min(min(n, s), min(w, e))), hi = max(raw, max(max(n, s), max(w, e)));
+        float3 slack = (hi - lo) * .15 * sharp; // little beyond the neighbours: no halos
+        c = clamp(c + (raw - (n + s + w + e) / 4) * 1.6 * sharp, lo - slack, hi + slack);
+    }
+    c *= float3(1 + .18 * warm, 1, 1 - .18 * warm);
+    c = (c - .5) * (1 + contrast * (contrast > 0 ? 1 : .8)) + .5 + bright * .3;
+    c = lerp(luma(c).xxx, c, 1 + sat);
+    c = pow(saturate(c), exp2(-gamma));
+    return float4(c, 1);
+}

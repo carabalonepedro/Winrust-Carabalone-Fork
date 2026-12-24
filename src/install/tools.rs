@@ -203,10 +203,16 @@ fn wt_open_with() -> Result<(), String> {
         add(&format!(r"HKLM\SOFTWARE\Classes\{prog}"), None, what)?;
         let icon_index =
             WT_LINKS.iter().position(|(_, _, name)| *name == tool).ok_or_else(|| format!("Missing icon for {tool}"))?;
-        add(&format!(r"HKLM\SOFTWARE\Classes\{prog}\DefaultIcon"), None, &format!("\"{exe}\",{icon_index}"))?;
+        let icon = format!("\"{exe}\",{icon_index}");
+        add(&format!(r"HKLM\SOFTWARE\Classes\{prog}\DefaultIcon"), None, &icon)?;
         add(&format!(r"HKLM\SOFTWARE\Classes\{prog}\shell\open\command"), None, &format!("\"{exe}\" {tool} \"%1\""))?;
         let caps = format!(r"SOFTWARE\WinRust\wintools\{tool}\Capabilities");
         add(&format!(r"HKLM\{caps}"), Some("ApplicationName"), app)?;
+        // without it Windows shows the exe's first icon, Notepad's
+        add(&format!(r"HKLM\{caps}"), Some("ApplicationIcon"), &icon)?;
+        let own = format!(r"HKLM\SOFTWARE\Classes\{prog}\Application");
+        add(&own, Some("ApplicationName"), app)?;
+        add(&own, Some("ApplicationIcon"), &icon)?;
         add(&format!(r"HKLM\{caps}"), Some("ApplicationDescription"), what)?;
         for e in exts {
             add(&format!(r"HKLM\{caps}\FileAssociations"), Some(&format!(".{e}")), prog)?;

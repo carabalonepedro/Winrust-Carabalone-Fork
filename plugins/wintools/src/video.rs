@@ -1,0 +1,1383 @@
+//! Picture and sound of the player. Windows' media engine reads, decodes and keeps the time; a thread of ours takes its
+//! frames, enlarges them (NVIDIA's super resolution where the driver has it), makes the ones in between, applies the
+//! filters of `Look` and puts subtitles and notes on top. All on the graphics card; the window's thread only sets wishes.
+use crate::gui::{WM_APP, w};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{HWND, RECT, S_OK},
+        Graphics::{
+            Direct2D::{Common::*, *},
+            Direct3D::{Fxc::D3DCompile, *},
+            Direct3D11::*,
+            DirectWrite::*,
+            Dxgi::{Common::*, *},
+            Imaging::*,
+        },
+        Media::MediaFoundation::*,
+        System::Com::*,
+    },
+    core::{BSTR, GUID, Interface, PCSTR, PCWSTR, Result, implement},
+};
+use winrust_common::{motion, style};
+
+/// What the media engine tells: MF_MEDIA_ENGINE_EVENT in wp, in lp the file it is about (`Video::turn`).
+pub const EVENT: u32 = WM_APP + 2;
+pub const LOADED: usize = MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as usize;
+pub const ENDED: usize = MF_MEDIA_ENGINE_EVENT_ENDED.0 as usize;
+pub const FAILED: usize = MF_MEDIA_ENGINE_EVENT_ERROR.0 as usize;
+
+/// The graphics device is gone (a new driver, a hung card): this `Video` shows nothing more, another must be made.
+pub const LOST: usize = 0x1_0000;
+/// The frame asked for is on the disk (lp = 1) or could not be put there (0).
+pub const SAVED: usize = 0x1_0001;
+
+/// As many extra frames as the screen can show.
+pub const EVERY: u8 = 255;
+
+/// The filters. 0 leaves the picture alone.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Look {
+    pub vsr: bool,
+    /// Frames shown for each one of the file; 0 or 1 = its own only.
+    pub frames: u8,
+    /// denoise, sharpness, debanding (0..1), brightness, contrast, saturation, warmth, gamma (-1..1)
+    pub tune: [f32; TUNES],
+}
+pub const TUNES: usize = 8;
+
+#[derive(Clone, Default)]
+struct Want {
+    look: Look,
+    canvas: (i32, i32),
+    area: [i32; 4],
+    /// Where the visible part of the canvas ends.
+    foot: i32,
+    file: u32,
+    line: String,
+    note: String,
+    note_at: u64,
+    note_since: u64,
+    hover: Option<(i32, String)>,
+    shot: Option<PathBuf>,
+    fresh: bool,
+    quit: bool,
+}
+
+struct Shared {
+    want: Mutex<Want>,
+    wake: Condvar,
+    vsr: AtomicBool,
+}
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Want> {
+        self.want.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The media engine and the device are free-threaded.
+struct Agile<T>(T);
+unsafe impl<T> Send for Agile<T> {}
+impl<T> Agile<T> {
+    fn get(self) -> T {
+        self.0
+    }
+}
+
+#[implement(IMFMediaEngineNotify)]
+struct Notify(isize, Arc<AtomicU32>);
+impl IMFMediaEngineNotify_Impl for Notify_Impl {
+    fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
+        tell(self.0, event as usize, self.1.load(Relaxed) as isize);
+        Ok(())
+    }
+}
+
+fn tell(owner: isize, what: usize, more: isize) {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(owner as _, EVENT, what, more) };
+}
+
+pub struct Video {
+    engine: IMFMediaEngineEx,
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    opens: Arc<AtomicU32>,
+    /// The file the engine has been given, and who may give it one.
+    given: Arc<AtomicU32>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl Video {
+    /// Draws into `picture`; `EVENT` goes to `owner`. `soft`: without the graphics card, which has failed.
+    pub fn new(picture: isize, owner: isize, soft: bool) -> Result<Video> {
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+            let device = device(soft)?;
+            let given = Arc::<AtomicU32>::default();
+            let (mut token, mut manager) = (0, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.ok_or_else(windows::core::Error::empty)?;
+            manager.ResetDevice(&device, token)?;
+            let mut a = None;
+            MFCreateAttributes(&mut a, 3)?;
+            let a = a.ok_or_else(windows::core::Error::empty)?;
+            let notify: IMFMediaEngineNotify = Notify(owner, given.clone()).into();
+            a.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+            a.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
+            a.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+            let make: IMFMediaEngineClassFactory =
+                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            let engine: IMFMediaEngineEx = make.CreateInstance(0, &a)?.cast()?;
+            engine.SetAutoPlay(true)?;
+            let shared = Arc::new(Shared { want: Mutex::default(), wake: Condvar::new(), vsr: AtomicBool::new(false) });
+            let all = Agile((engine.clone(), device, shared.clone()));
+            let thread = std::thread::Builder::new().name("picture".into()).spawn(move || {
+                let (engine, device, shared) = all.get();
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                if Screen::run(HWND(picture as _), owner, &engine, device, &shared).is_err() {
+                    tell(owner, LOST, 0);
+                }
+            });
+            Ok(Video { engine, shared, thread: thread.ok(), opens: Arc::default(), given, gate: Arc::default() })
+        }
+    }
+
+    /// The number of the file last asked for.
+    pub fn turn(&self) -> isize {
+        self.opens.load(Relaxed) as isize
+    }
+
+    /// The file is opened on a thread of its own: it may be on a slow disk.
+    pub fn open(&self, p: &Path) {
+        let n = self.opens.fetch_add(1, Relaxed) + 1;
+        self.wish(|w| w.file = n);
+        let (path, opens) = (w(&p.display().to_string()), self.opens.clone());
+        let name = p.display().to_string();
+        let engine = Agile(self.engine.clone());
+        let (given, gate) = (self.given.clone(), self.gate.clone());
+        std::thread::spawn(move || unsafe {
+            let (engine, name) = (engine.get(), BSTR::from(name));
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let file = MFCreateFile(
+                MF_ACCESSMODE_READ,
+                MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                MF_FILEFLAGS_NONE,
+                PCWSTR(path.as_ptr()),
+            );
+            // one at a time, or an older file could be given after a newer one
+            let _one = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if opens.load(Relaxed) != n {
+                return; // another was asked for meanwhile
+            }
+            given.store(n, Relaxed);
+            // the empty source answers with the error event the window waits for
+            let _ = match file {
+                Ok(f) => engine.SetSourceFromByteStream(&f, &name),
+                Err(_) => engine.SetSource(&name),
+            };
+        });
+    }
+
+    fn wish(&self, f: impl FnOnce(&mut Want)) {
+        let mut w = self.shared.lock();
+        f(&mut w);
+        w.fresh = true;
+        self.shared.wake.notify_one();
+    }
+
+    pub fn play(&self) {
+        unsafe {
+            let _ = self.engine.Play();
+        }
+    }
+    pub fn pause(&self) {
+        unsafe {
+            let _ = self.engine.Pause();
+        }
+    }
+    pub fn paused(&self) -> bool {
+        unsafe { self.engine.IsPaused().as_bool() || self.engine.IsEnded().as_bool() }
+    }
+    pub fn ended(&self) -> bool {
+        unsafe { self.engine.IsEnded().as_bool() }
+    }
+    /// Seconds; 0 while nothing is loaded.
+    pub fn length(&self) -> f64 {
+        Some(unsafe { self.engine.GetDuration() }).filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0)
+    }
+    pub fn position(&self) -> f64 {
+        unsafe { self.engine.GetCurrentTime() }.max(0.0)
+    }
+    pub fn seeking(&self) -> bool {
+        unsafe { self.engine.IsSeeking().as_bool() }
+    }
+    /// `rough` lands on the nearest whole frame of the file, which is much faster.
+    pub fn seek(&self, to: f64, rough: bool) {
+        let mode = if rough { MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE } else { MF_MEDIA_ENGINE_SEEK_MODE_NORMAL };
+        unsafe {
+            let _ = self.engine.SetCurrentTimeEx(to, mode);
+        }
+    }
+    pub fn step(&self, forward: bool) {
+        unsafe {
+            let _ = self.engine.FrameStep(forward);
+        }
+    }
+    /// Also for the files that come after this one.
+    pub fn rate(&self, r: f64) {
+        unsafe {
+            let _ = self.engine.SetDefaultPlaybackRate(r);
+            let _ = self.engine.SetPlaybackRate(r);
+        }
+    }
+    pub fn volume(&self, v: f64, muted: bool) {
+        unsafe {
+            let _ = self.engine.SetVolume(v.clamp(0.0, 1.0));
+            let _ = self.engine.SetMuted(muted);
+        }
+    }
+    pub fn has_picture(&self) -> bool {
+        unsafe { self.engine.HasVideo().as_bool() }
+    }
+    /// Picks the next sound track; its number and how many there are, None with only one.
+    pub fn next_track(&self) -> Option<(usize, usize)> {
+        unsafe {
+            let sound: Vec<u32> = (0..self.engine.GetNumberOfStreams().ok()?)
+                .filter(|&i| {
+                    self.engine
+                        .GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)
+                        .ok()
+                        .is_some_and(|v| v.Anonymous.Anonymous.vt.0 == 72 /* VT_CLSID */ && *v.Anonymous.Anonymous.Anonymous.puuid == MFMediaType_Audio)
+                })
+                .collect();
+            if sound.len() < 2 {
+                return None;
+            }
+            let on = |i: &u32| self.engine.GetStreamSelection(*i).is_ok_and(|b| b.as_bool());
+            let next = (sound.iter().position(on).unwrap_or(0) + 1) % sound.len();
+            for (n, &i) in sound.iter().enumerate() {
+                self.engine.SetStreamSelection(i, n == next).ok()?;
+            }
+            self.engine.ApplyStreamSelections().ok()?;
+            Some((next + 1, sound.len()))
+        }
+    }
+
+    pub fn look(&self, l: Look) {
+        self.wish(|w| w.look = l);
+    }
+    /// The canvas starts at the window's corner and may be larger than the window; the picture is fitted into `area`.
+    pub fn place(&self, canvas: (i32, i32), area: [i32; 4], foot: i32) {
+        self.wish(|w| (w.canvas, w.area, w.foot) = (canvas, area, foot));
+    }
+    pub fn subtitle(&self, line: &str) {
+        if self.shared.lock().line != line {
+            self.wish(|w| w.line = line.to_string());
+        }
+    }
+    /// A short word over the picture that goes away by itself.
+    pub fn note(&self, s: &str) {
+        let now = motion::now();
+        self.wish(|w| {
+            // one that is still up changes its words without coming in again
+            if now.saturating_sub(w.note_at) > NOTE {
+                w.note_since = now;
+            }
+            (w.note, w.note_at) = (s.to_string(), now);
+        });
+    }
+    /// The time under the pointer on the seek bar, `x` on the canvas.
+    pub fn hover(&self, at: Option<(i32, String)>) {
+        if self.shared.lock().hover != at {
+            self.wish(|w| w.hover = at);
+        }
+    }
+    pub fn save_frame(&self, to: PathBuf) {
+        self.wish(|w| w.shot = Some(to));
+    }
+    /// Super resolution is at work on this picture.
+    pub fn enhanced(&self) -> bool {
+        self.shared.vsr.load(Relaxed)
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.wish(|w| w.quit = true);
+        self.opens.fetch_add(1, Relaxed);
+        if let Some(t) = self.thread.take() {
+            // its swap chain may be sending our window a message: those are answered while waiting
+            let start = Instant::now();
+            while !t.is_finished() && start.elapsed() < Duration::from_secs(2) {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PeekMessageW};
+                unsafe { PeekMessageW(&mut std::mem::zeroed(), std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        unsafe {
+            let _ = self.engine.Shutdown();
+        }
+    }
+}
+
+/// How long a note stays, ms.
+const NOTE: u64 = 1100;
+
+fn device(soft: bool) -> Result<ID3D11Device> {
+    let make = |kind, flags| unsafe {
+        let mut d = None;
+        D3D11CreateDevice(
+            None,
+            kind,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut d),
+            None,
+            None,
+        )?;
+        d.ok_or_else(windows::core::Error::empty)
+    };
+    let hard = if soft {
+        Err(windows::core::Error::empty())
+    } else {
+        make(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+            .or_else(|_| make(D3D_DRIVER_TYPE_HARDWARE, Default::default()))
+    };
+    let d = hard.or_else(|_| make(D3D_DRIVER_TYPE_WARP, Default::default()))?;
+    unsafe {
+        let _ = d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true); // shared with the media engine
+    }
+    Ok(d)
+}
+
+struct Tex {
+    tex: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    target: ID3D11RenderTargetView,
+    size: (u32, u32),
+    mips: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Consts {
+    px: [f32; 2],
+    t: f32,
+    level: f32,
+    denoise: f32,
+    sharp: f32,
+    deband: f32,
+    top: f32,
+    colour: [f32; 4],
+    gamma: f32,
+    seed: f32,
+    last: f32,
+    pad: f32,
+}
+
+struct Scaler {
+    key: ((u32, u32), (u32, u32)),
+    list: ID3D11VideoProcessorEnumerator,
+    vp: ID3D11VideoProcessor,
+}
+
+/// The motion between two frames, coarse to fine.
+#[derive(Default)]
+struct Flow {
+    steps: Vec<(Tex, Tex)>, // the field and its cleaned copy, the finest last
+    rest: Option<Tex>,
+}
+
+struct Gpu {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vs: ID3D11VertexShader,
+    ps: [ID3D11PixelShader; 7],
+    consts: ID3D11Buffer,
+    scaler: Option<Scaler>,
+    nvidia: bool,
+}
+const COPY: usize = 0;
+const LUMA: usize = 1;
+const FLOW: usize = 2;
+const MEDIAN: usize = 3;
+const REST: usize = 4;
+const BETWEEN: usize = 5;
+const FINAL: usize = 6;
+
+const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+impl Gpu {
+    fn new(device: ID3D11Device) -> Result<Gpu> {
+        unsafe {
+            let ctx = device.GetImmediateContext()?;
+            let vs = compile("vs", "vs_5_0")?;
+            let mut v = None;
+            device.CreateVertexShader(bytes(&vs), None, Some(&mut v))?;
+            let mut ps = Vec::new();
+            for name in ["copy", "ps_luma", "ps_flow", "ps_median", "ps_rest", "ps_between", "ps_final"] {
+                let code = compile(name, "ps_5_0")?;
+                let mut p = None;
+                device.CreatePixelShader(bytes(&code), None, Some(&mut p))?;
+                ps.extend(p);
+            }
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<Consts>() as u32,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut consts = None;
+            device.CreateBuffer(&desc, None, Some(&mut consts))?;
+            let vendor = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.VendorId;
+            let none = windows::core::Error::empty;
+            let g = Gpu {
+                device,
+                ctx,
+                vs: v.ok_or_else(none)?,
+                ps: ps.try_into().map_err(|_| none())?,
+                consts: consts.ok_or_else(none)?,
+                scaler: None,
+                nvidia: vendor == 0x10DE,
+            };
+            g.samplers()?;
+            Ok(g)
+        }
+    }
+
+    fn tex(&self, (cx, cy): (u32, u32), format: DXGI_FORMAT, mips: u32) -> Result<Tex> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: cx.max(1),
+            Height: cy.max(1),
+            MipLevels: mips,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            MiscFlags: if mips > 1 { D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 } else { 0 },
+            ..Default::default()
+        };
+        let (mut tex, mut view, mut target) = (None, None, None);
+        unsafe {
+            self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex: ID3D11Texture2D = tex.ok_or_else(windows::core::Error::empty)?;
+            self.device.CreateShaderResourceView(&tex, None, Some(&mut view))?;
+            self.device.CreateRenderTargetView(&tex, None, Some(&mut target))?;
+            match (view, target) {
+                (Some(view), Some(target)) => Ok(Tex { tex, view, target, size: (cx.max(1), cy.max(1)), mips }),
+                _ => Err(windows::core::Error::empty()),
+            }
+        }
+    }
+
+    /// Makes `slot` a texture of this kind if it is not one already.
+    fn fit(&self, slot: &mut Option<Tex>, size: (u32, u32), format: DXGI_FORMAT, mips: u32) -> Result<()> {
+        if slot.as_ref().is_none_or(|t| t.size != size || t.mips != mips) {
+            *slot = Some(self.tex(size, format, mips)?);
+        }
+        Ok(())
+    }
+
+    fn pass(&self, shader: usize, from: [Option<&Tex>; 4], to: &ID3D11RenderTargetView, at: [f32; 4], c: &Consts) {
+        unsafe {
+            let none = [const { None }; 4];
+            self.ctx.PSSetShaderResources(0, Some(&none)); // the last target may be a source now
+            self.ctx.OMSetRenderTargets(Some(&[Some(to.clone())]), None);
+            let port = D3D11_VIEWPORT {
+                TopLeftX: at[0],
+                TopLeftY: at[1],
+                Width: at[2],
+                Height: at[3],
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.ctx.RSSetViewports(Some(&[port]));
+            self.ctx.UpdateSubresource(&self.consts, 0, None, (c as *const Consts).cast(), 0, 0);
+            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
+            self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs, None);
+            self.ctx.PSSetShader(&self.ps[shader], None);
+            self.ctx.PSSetShaderResources(0, Some(&from.map(|t| t.map(|t| t.view.clone()))));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&none));
+            self.ctx.OMSetRenderTargets(None, None);
+        }
+    }
+
+    fn fill(&self, shader: usize, from: [Option<&Tex>; 4], to: &Tex, c: &Consts) {
+        self.pass(shader, from, &to.target, [0.0, 0.0, to.size.0 as f32, to.size.1 as f32], c);
+    }
+
+    /// True if the driver accepted super resolution for it.
+    fn scale(&mut self, from: &Tex, to: &Tex, vsr: bool) -> bool {
+        let vsr = vsr && self.nvidia;
+        match self.process(from, to, vsr) {
+            Ok(on) => on,
+            Err(_) => {
+                self.fill(COPY, [Some(from), None, None, None], to, &Consts::default());
+                false
+            }
+        }
+    }
+
+    fn process(&mut self, from: &Tex, to: &Tex, vsr: bool) -> Result<bool> {
+        unsafe {
+            let dev: ID3D11VideoDevice = self.device.cast()?;
+            let ctx: ID3D11VideoContext = self.ctx.cast()?;
+            let key = (from.size, to.size);
+            if self.scaler.as_ref().is_none_or(|s| s.key != key) {
+                let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
+                let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate: rate,
+                    InputWidth: from.size.0,
+                    InputHeight: from.size.1,
+                    OutputFrameRate: rate,
+                    OutputWidth: to.size.0,
+                    OutputHeight: to.size.1,
+                    Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                };
+                let list = dev.CreateVideoProcessorEnumerator(&desc)?;
+                let vp = dev.CreateVideoProcessor(&list, 0)?;
+                ctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+                ctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                self.scaler = Some(Scaler { key, list, vp });
+            }
+            let Some(Scaler { list, vp, .. }) = &self.scaler else { return Err(windows::core::Error::empty()) };
+            let mut on = false;
+            if self.nvidia {
+                // the driver's own switch, as in Chromium's swap_chain_presenter.cc: version, method, on
+                const PPE: GUID = GUID::from_u128(0xd43ce1b3_1f4b_48ac_baee_c3c25375e6f7);
+                let ask = [1u32, 2, vsr as u32];
+                on = ctx.VideoProcessorSetStreamExtension(vp, 0, &PPE, 12, ask.as_ptr().cast()) >= 0 && vsr;
+            }
+            let (mut input, mut output) = (None, None);
+            let mut d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC::default();
+            d.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            dev.CreateVideoProcessorInputView(&from.tex, list, &d, Some(&mut input))?;
+            let mut d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC::default();
+            d.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            dev.CreateVideoProcessorOutputView(&to.tex, list, &d, Some(&mut output))?;
+            let output = output.ok_or_else(windows::core::Error::empty)?;
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), ..Default::default() };
+            stream.pInputSurface = std::mem::ManuallyDrop::new(input);
+            let r = ctx.VideoProcessorBlt(vp, &output, 0, std::slice::from_ref(&stream));
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+            r.map(|()| on)
+        }
+    }
+
+    /// The brightness of a frame, small enough to look for motion in, with its mips.
+    fn luma(&self, from: &Tex, slot: &mut Option<Tex>) -> Result<()> {
+        let k = (960.0 / from.size.0.max(from.size.1) as f32).min(1.0);
+        let size = ((from.size.0 as f32 * k) as u32, (from.size.1 as f32 * k) as u32);
+        let size = (size.0.max(1), size.1.max(1));
+        self.fit(slot, size, DXGI_FORMAT_R16_FLOAT, size.0.max(size.1).ilog2() + 1)?;
+        if let Some(t) = slot {
+            self.fill(LUMA, [Some(from), None, None, None], t, &Consts::default());
+            unsafe { self.ctx.GenerateMips(&t.view) };
+        }
+        Ok(())
+    }
+
+    fn motion(&self, a: &Tex, b: &Tex, flow: &mut Flow) -> Result<()> {
+        let size = |level: u32| ((a.size.0 >> level).max(1), (a.size.1 >> level).max(1));
+        let coarsest = (a.size.0.min(a.size.1).max(16) / 8).ilog2().max(1);
+        if flow.steps.len() != coarsest as usize || flow.steps.last().is_none_or(|s| s.0.size != size(1)) {
+            flow.steps.clear();
+            for level in (1..=coarsest).rev() {
+                let new = || self.tex(size(level), DXGI_FORMAT_R16G16_FLOAT, 1);
+                flow.steps.push((new()?, new()?));
+            }
+            let s = size(1);
+            flow.rest = Some(self.tex(s, DXGI_FORMAT_R16_FLOAT, s.0.max(s.1).ilog2() + 1)?);
+        }
+        let mut before: Option<&Tex> = None;
+        for ((raw, clean), level) in flow.steps.iter().zip((1..=coarsest).rev()) {
+            let px = [1.0 / raw.size.0 as f32, 1.0 / raw.size.1 as f32];
+            let c = Consts { px, level: level as f32, top: before.is_none() as u8 as f32, ..Default::default() };
+            self.fill(FLOW, [Some(a), Some(b), before, None], raw, &c);
+            self.fill(MEDIAN, [None, None, Some(raw), None], clean, &c);
+            before = Some(clean);
+        }
+        if let Some(rest) = &flow.rest {
+            self.fill(REST, [Some(a), Some(b), before, None], rest, &Consts::default());
+            unsafe { self.ctx.GenerateMips(&rest.view) };
+        }
+        Ok(())
+    }
+
+    fn between(&self, a: &Tex, b: &Tex, flow: &Flow, t: f32, to: &Tex) {
+        let (Some((_, f)), Some(rest)) = (flow.steps.last(), &flow.rest) else { return };
+        let px = [1.0 / f.size.0 as f32, 1.0 / f.size.1 as f32];
+        let c = Consts { px, t, last: (rest.mips - 1) as f32, ..Default::default() };
+        self.fill(BETWEEN, [Some(a), Some(b), Some(f), Some(rest)], to, &c);
+    }
+
+    /// The pixels, 4 bytes each (BGRA).
+    fn read(&self, t: &Tex) -> Result<Vec<u8>> {
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            t.tex.GetDesc(&mut d);
+            d.Usage = D3D11_USAGE_STAGING;
+            (d.BindFlags, d.MiscFlags, d.CPUAccessFlags) = (0, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut copy = None;
+            self.device.CreateTexture2D(&d, None, Some(&mut copy))?;
+            let copy = copy.ok_or_else(windows::core::Error::empty)?;
+            self.ctx.CopyResource(&copy, &t.tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let line = t.size.0 as usize * 4;
+            let out = (0..t.size.1 as usize)
+                .flat_map(|y| {
+                    std::slice::from_raw_parts(m.pData.cast::<u8>().add(y * m.RowPitch as usize), line).to_vec()
+                })
+                .collect();
+            self.ctx.Unmap(&copy, 0);
+            Ok(out)
+        }
+    }
+}
+
+fn compile(entry: &str, model: &str) -> Result<ID3DBlob> {
+    const CODE: &str = include_str!("video.hlsl");
+    let (entry, model) = (format!("{entry}\0"), format!("{model}\0"));
+    let (mut code, mut why) = (None, None);
+    let r = unsafe {
+        D3DCompile(
+            CODE.as_ptr().cast(),
+            CODE.len(),
+            None,
+            None,
+            None,
+            PCSTR(entry.as_ptr()),
+            PCSTR(model.as_ptr()),
+            0,
+            0,
+            &mut code,
+            Some(&mut why),
+        )
+    };
+    #[cfg(test)]
+    if let (Err(_), Some(why)) = (&r, &why) {
+        eprintln!("{entry}: {}", String::from_utf8_lossy(unsafe { bytes(why) }));
+    }
+    r?;
+    code.ok_or_else(windows::core::Error::empty)
+}
+
+unsafe fn bytes(b: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast(), b.GetBufferSize()) }
+}
+
+/// The largest rectangle of this shape in the middle of `area`.
+fn fit(area: [i32; 4], shape: (u32, u32)) -> [f32; 4] {
+    let (cx, cy) = (area[2].max(1) as f32, area[3].max(1) as f32);
+    let k = (cx / shape.0.max(1) as f32).min(cy / shape.1.max(1) as f32);
+    let (x, y) = ((shape.0 as f32 * k).round().max(1.0), (shape.1 as f32 * k).round().max(1.0));
+    [area[0] as f32 + ((cx - x) / 2.0).round(), area[1] as f32 + ((cy - y) / 2.0).round(), x, y]
+}
+
+/// Which moment between two frames is shown when the second came `gone` ago and they are `apart`: 0 = the first,
+/// 1 = the second. `frames` for each one of the file.
+fn moment(gone: f32, apart: f32, frames: u8) -> f32 {
+    let t = (gone / apart).clamp(0.0, 1.0);
+    if frames == EVERY || t >= 1.0 { t } else { (t * frames as f32).floor() / frames as f32 }
+}
+
+#[derive(Default)]
+struct Frame {
+    own: Option<Tex>,
+    scaled: Option<Tex>,
+    luma: Option<Tex>,
+    pts: i64,
+}
+
+/// What stands on the window: the frames, where the picture is, the words over it.
+struct Screen {
+    gpu: Gpu,
+    chain: Option<IDXGISwapChain1>,
+    back: Option<ID3D11RenderTargetView>,
+    words: Words,
+    canvas: (i32, i32),
+    frames: [Frame; 2], // the older, the newer
+    have: usize,
+    shape: (u32, u32),
+    file: u32,
+    flow: Flow,
+    mid: Option<Tex>,
+    paired: bool,
+    came: Instant,
+    apart: f32,
+    at: [motion::Slide; 4],
+    hover: f32,
+}
+
+impl Screen {
+    fn new(gpu: Gpu) -> Result<Screen> {
+        Ok(Screen {
+            gpu,
+            chain: None,
+            back: None,
+            words: Words::new()?,
+            canvas: (0, 0),
+            frames: Default::default(),
+            have: 0,
+            shape: (0, 0),
+            file: 0,
+            flow: Flow::default(),
+            mid: None,
+            paired: false,
+            came: Instant::now(),
+            apart: 0.0,
+            at: [motion::Slide::NEW; 4],
+            hover: 0.0,
+        })
+    }
+
+    fn run(h: HWND, owner: isize, engine: &IMFMediaEngineEx, device: ID3D11Device, shared: &Shared) -> Result<()> {
+        let mut s = Screen::new(Gpu::new(device)?)?;
+        let (mut shown, mut scaled_for) = (-1.0f32, None::<(u32, u32, bool)>);
+        let (mut asked, mut asked_at) = ((0, 0, false), Instant::now());
+        let mut before = Instant::now();
+        loop {
+            let mut want = {
+                let mut w = shared.lock();
+                let copy = w.clone();
+                (w.fresh, w.shot) = (false, None);
+                copy
+            };
+            if want.quit {
+                return Ok(());
+            }
+            let dt = before.elapsed().as_secs_f32() * 1000.0;
+            before = Instant::now();
+            if want.file != s.file {
+                (s.file, s.have, s.paired) = (want.file, 0, false);
+            }
+            let shape = s.shape;
+            let new = s.take(engine)?;
+            if new && (s.have == 1 || s.shape != shape) {
+                scaled_for = None;
+            }
+            if want.canvas.0 <= 0 || want.canvas.1 <= 0 || unseen(h) {
+                // the frames are taken, nothing is made of them
+                (scaled_for, s.paired) = (None, false);
+                if let Some(to) = want.shot.take() {
+                    s.save(to, owner);
+                }
+                let w = shared.lock();
+                if !w.quit {
+                    drop(shared.wake.wait_timeout(w, Duration::from_millis(30)));
+                }
+                continue;
+            }
+            motion::BUSY.set(false);
+            let rect = s.glide(&want, new && s.have == 1);
+            // enlarged once for where the picture will stand; while it glides that is stretched
+            let goal = fit(want.area, s.shape);
+            let mut key = (goal[2] as u32, goal[3] as u32, want.look.vsr);
+            if key != asked {
+                (asked, asked_at) = (key, Instant::now());
+            }
+            // while a window's edge is dragged the size changes at every step: the old one is stretched until it rests
+            if let Some(old) = scaled_for.filter(|o| o.2 == key.2 && asked_at.elapsed() < Duration::from_millis(100)) {
+                key = old;
+            }
+            let rescale = s.have > 0 && scaled_for != Some(key);
+            if new || rescale {
+                scaled_for = Some(key);
+                let on = s.enlarge(key, new && !rescale)?;
+                shared.vsr.store(on, Relaxed);
+            }
+            let making = want.look.frames > 1;
+            if new {
+                s.pair(making)?;
+            }
+            let rate = unsafe { engine.GetPlaybackRate() }.max(0.05) as f32;
+            let t = if making && s.paired {
+                moment(s.came.elapsed().as_secs_f32() * rate, s.apart, want.look.frames)
+            } else {
+                1.0
+            };
+            let now = motion::now();
+            let note = now.saturating_sub(want.note_at) < NOTE + motion::OUT as u64 && !want.note.is_empty();
+            s.hover =
+                motion::step(s.hover, want.hover.is_some() as u8 as f32, dt.min(50.0), motion::TOUCH, motion::RELEASE);
+            let moving = motion::BUSY.get() || note || s.hover > 0.0 && s.hover < 1.0;
+            if new || rescale || want.fresh || moving || t != shown {
+                shown = t;
+                if let Some(to) = want.shot.take() {
+                    s.save(to, owner);
+                }
+                s.draw(h, &want, rect, t, now)?;
+                let start = Instant::now();
+                if let Some(c) = &s.chain {
+                    let r = unsafe { c.Present(1, DXGI_PRESENT(0)) };
+                    r.ok()?;
+                    if r.0 == 0x087A_0001
+                    /* DXGI_STATUS_OCCLUDED */
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                if start.elapsed() < Duration::from_micros(200) {
+                    std::thread::sleep(Duration::from_millis(4)); // hidden: it does not wait for the screen
+                }
+            } else if s.have == 0 || unsafe { engine.IsPaused().as_bool() } {
+                let w = shared.lock();
+                if !w.fresh && !w.quit {
+                    drop(shared.wake.wait_timeout(w, Duration::from_millis(60)));
+                }
+            } else {
+                let start = Instant::now();
+                let ok = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } == 0;
+                if !ok || start.elapsed() < Duration::from_micros(200) {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
+        }
+    }
+
+    /// The engine's next frame, if there is one.
+    fn take(&mut self, engine: &IMFMediaEngineEx) -> Result<bool> {
+        unsafe {
+            let mut pts = 0i64;
+            // S_FALSE = nothing new, which the wrapper hides
+            if (Interface::vtable(engine).base__.OnVideoStreamTick)(Interface::as_raw(engine), &mut pts) != S_OK {
+                return Ok(false);
+            }
+            let (mut cx, mut cy, mut ax, mut ay) = (0, 0, 0, 0);
+            // between two files it has none
+            if engine.GetNativeVideoSize(Some(&mut cx), Some(&mut cy)).is_err()
+                || cx == 0
+                || cy == 0
+                || engine.GetVideoAspectRatio(Some(&mut ax), Some(&mut ay)).is_err()
+                || ax == 0
+                || ay == 0
+            {
+                return Ok(false);
+            }
+            self.shape = shape((cx, cy), (ax, ay));
+            self.frames.swap(0, 1);
+            let f = &mut self.frames[1];
+            self.gpu.fit(&mut f.own, (cx, cy), BGRA, 1)?;
+            let Some(own) = &f.own else { return Ok(false) };
+            let r = RECT { left: 0, top: 0, right: cx as i32, bottom: cy as i32 };
+            if engine.TransferVideoFrame(&own.tex, None, &r, None).is_err() {
+                self.frames.swap(0, 1);
+                return Ok(false);
+            }
+            f.pts = pts;
+            self.have = (self.have + 1).min(2);
+            self.came = Instant::now();
+            Ok(true)
+        }
+    }
+
+    /// Fits the frames to `size`: the newest, or both after a change.
+    fn enlarge(&mut self, (cx, cy, vsr): (u32, u32, bool), newest: bool) -> Result<bool> {
+        let mut on = false;
+        for i in if newest { 1..2 } else { 2 - self.have..2 } {
+            let Frame { own, scaled, .. } = &mut self.frames[i];
+            self.gpu.fit(scaled, (cx, cy), BGRA, 1)?;
+            if let (Some(own), Some(to)) = (own, scaled) {
+                on = self.gpu.scale(own, to, vsr);
+            }
+        }
+        Ok(on)
+    }
+
+    /// Looks for the motion between the last two frames, if they follow each other.
+    fn pair(&mut self, wanted: bool) -> Result<()> {
+        self.paired = false;
+        if !wanted {
+            return Ok(());
+        }
+        let [a, b] = &mut self.frames;
+        self.apart = (b.pts - a.pts) as f32 / 1e7;
+        let same = |x: &Option<Tex>, y: &Option<Tex>| matches!((x, y), (Some(x), Some(y)) if x.size == y.size);
+        if self.have < 2 || !(0.004..0.2).contains(&self.apart) || !same(&a.own, &b.own) {
+            return Ok(());
+        }
+        // the older one's is there unless the frames have only now been asked for
+        for f in [a, b] {
+            if let Some(own) = &f.own {
+                self.gpu.luma(own, &mut f.luma)?;
+            }
+        }
+        let [a, b] = &self.frames;
+        if let (Some(x), Some(y)) = (&a.luma, &b.luma) {
+            self.gpu.motion(x, y, &mut self.flow)?;
+            self.paired = same(&a.scaled, &b.scaled);
+        }
+        Ok(())
+    }
+
+    /// Where the picture stands now, on its way to where it should.
+    fn glide(&mut self, want: &Want, first: bool) -> [f32; 4] {
+        let goal = fit(want.area, self.shape);
+        if first || want.canvas != self.canvas {
+            self.at = [motion::Slide::NEW; 4]; // a new window size or file: simply there
+        }
+        let mut r = goal;
+        for (r, at) in r.iter_mut().zip(&mut self.at) {
+            *r = at.to(*r, motion::MEDIUM);
+        }
+        r
+    }
+
+    fn draw(&mut self, h: HWND, want: &Want, rect: [f32; 4], t: f32, now: u64) -> Result<()> {
+        let (cx, cy) = want.canvas;
+        if cx <= 0 || cy <= 0 {
+            return Ok(());
+        }
+        unsafe {
+            if self.canvas != want.canvas || self.chain.is_none() {
+                self.canvas = want.canvas;
+                (self.back, self.words.on) = (None, None);
+                self.gpu.ctx.ClearState();
+                self.gpu.ctx.Flush();
+                match &self.chain {
+                    Some(c) => c.ResizeBuffers(0, cx as u32, cy as u32, DXGI_FORMAT_UNKNOWN, Default::default())?,
+                    None => self.chain = Some(chain(&self.gpu.device, h, want.canvas)?),
+                }
+                self.gpu.samplers()?;
+            }
+            let Some(chain) = &self.chain else { return Ok(()) };
+            if self.back.is_none() {
+                let tex: ID3D11Texture2D = chain.GetBuffer(0)?;
+                self.gpu.device.CreateRenderTargetView(&tex, None, Some(&mut self.back))?;
+                self.words.on = self.words.target(&chain.GetBuffer(0)?).ok();
+            }
+            let Some(back) = &self.back else { return Ok(()) };
+            self.gpu.ctx.ClearRenderTargetView(back, &[0.0, 0.0, 0.0, 1.0]);
+            if self.have > 0 {
+                let [a, b] = &self.frames;
+                let mut from = if t <= 0.0 { &a.scaled } else { &b.scaled };
+                if let (true, Some(x), Some(y)) = (t > 0.0 && t < 1.0, &a.scaled, &b.scaled) {
+                    self.gpu.fit(&mut self.mid, y.size, BGRA, 1)?;
+                    if let Some(mid) = &self.mid {
+                        self.gpu.between(x, y, &self.flow, t, mid);
+                    }
+                    from = &self.mid;
+                }
+                if let Some(from) = from {
+                    self.gpu.pass(
+                        FINAL,
+                        [Some(from), None, None, None],
+                        back,
+                        rect,
+                        &filters(&want.look, from.size, now),
+                    );
+                }
+            }
+            self.words.draw(want, rect, now, self.hover)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, to: PathBuf, owner: isize) {
+        let Some((px, size)) =
+            self.frames[1].own.as_ref().filter(|_| self.have > 0).and_then(|t| Some((self.gpu.read(t).ok()?, t.size)))
+        else {
+            return tell(owner, SAVED, 0);
+        };
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let ok = unsafe { png(&to, &px, size) }.is_ok();
+            if !ok {
+                let _ = std::fs::remove_file(&to); // ours, begun and not finished
+            }
+            tell(owner, SAVED, ok as isize);
+        });
+    }
+}
+
+/// Minimized, or hidden as with a file that has only sound.
+fn unseen(h: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsIconic, IsWindowVisible};
+    unsafe { IsWindowVisible(h.0) == 0 || IsIconic(GetAncestor(h.0, GA_ROOT)) != 0 }
+}
+
+impl Gpu {
+    /// ClearState takes the sampler away with the rest.
+    fn samplers(&self) -> Result<()> {
+        let desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut s = None;
+        unsafe {
+            self.device.CreateSamplerState(&desc, Some(&mut s))?;
+            self.ctx.PSSetSamplers(0, Some(&[s]));
+        }
+        Ok(())
+    }
+}
+
+fn filters(l: &Look, size: (u32, u32), now: u64) -> Consts {
+    let [denoise, sharp, deband, bright, contrast, sat, warm, gamma] = l.tune;
+    Consts {
+        px: [1.0 / size.0 as f32, 1.0 / size.1 as f32],
+        denoise,
+        sharp,
+        deband,
+        colour: [bright, contrast, sat, warm],
+        gamma,
+        seed: (now % 997) as f32,
+        ..Default::default()
+    }
+}
+
+/// The size of a picture whose pixels are not square, as it should be seen.
+fn shape((cx, cy): (u32, u32), (ax, ay): (u32, u32)) -> (u32, u32) {
+    let wide = (cy as u64 * ax as u64 / ay as u64) as u32;
+    // the ratio is rounded in some files: a pixel or two is not a different shape
+    if wide.abs_diff(cx) * 100 <= cx { (cx, cy) } else { (wide.max(1), cy) }
+}
+
+unsafe fn chain(device: &ID3D11Device, h: HWND, (cx, cy): (i32, i32)) -> Result<IDXGISwapChain1> {
+    unsafe {
+        let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: cx as u32,
+            Height: cy as u32,
+            Format: BGRA,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 3,
+            Scaling: DXGI_SCALING_NONE, // the window may be smaller: it cuts the picture off, not squeezes it
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            ..Default::default()
+        };
+        let c = factory.CreateSwapChainForHwnd(device, h, &desc, None, None)?;
+        let _ = factory.MakeWindowAssociation(h, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+        let _ = device.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1);
+        Ok(c)
+    }
+}
+
+unsafe fn png(to: &Path, px: &[u8], (cx, cy): (u32, u32)) -> Result<()> {
+    unsafe {
+        let make: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let file = make.CreateStream()?;
+        file.InitializeFromFilename(
+            PCWSTR(w(&to.display().to_string()).as_ptr()),
+            0x4000_0000, /* GENERIC_WRITE */
+        )?;
+        let enc = make.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        enc.Initialize(&file, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or_else(windows::core::Error::empty)?;
+        frame.Initialize(None)?;
+        frame.SetSize(cx, cy)?;
+        let mut kind = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut kind)?;
+        let rgb: Vec<u8> = px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        frame.WritePixels(cy, cx * 3, &rgb)?;
+        frame.Commit()?;
+        enc.Commit()
+    }
+}
+
+/// Text over the picture. Only `on` belongs to the size of the window.
+struct Words {
+    make: ID2D1Factory,
+    write: IDWriteFactory,
+    on: Option<(ID2D1RenderTarget, ID2D1SolidColorBrush)>,
+    laid: Vec<Laid>,
+}
+
+/// A text ready to be drawn: the same one stands there for many frames.
+#[derive(Clone)]
+struct Laid {
+    key: (String, u32, i32, u32),
+    text: IDWriteTextLayout,
+    size: (f32, f32),
+}
+
+impl Words {
+    fn new() -> Result<Words> {
+        unsafe {
+            Ok(Words {
+                make: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+                write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                on: None,
+                laid: Vec::new(),
+            })
+        }
+    }
+
+    fn target(&self, on: &IDXGISurface) -> Result<(ID2D1RenderTarget, ID2D1SolidColorBrush)> {
+        unsafe {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let target = self.make.CreateDxgiSurfaceRenderTarget(on, &props)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let ink = target.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
+            Ok((target, ink))
+        }
+    }
+
+    unsafe fn lay(&mut self, s: &str, size: f32, weight: i32, wide: f32) -> Result<(IDWriteTextLayout, f32, f32)> {
+        let key = (s.to_string(), size.to_bits(), weight, wide.to_bits());
+        if let Some(l) = self.laid.iter().find(|l| l.key == key) {
+            return Ok((l.text.clone(), l.size.0, l.size.1));
+        }
+        unsafe {
+            let face = w(style::ui_face());
+            let f = self.write.CreateTextFormat(
+                PCWSTR(face.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT(weight),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                windows::core::w!(""),
+            )?;
+            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let s: Vec<u16> = s.encode_utf16().collect();
+            let l = self.write.CreateTextLayout(&s, &f, wide, 10_000.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            if self.laid.len() >= 4 {
+                self.laid.remove(0);
+            }
+            self.laid.push(Laid { key, text: l.clone(), size: (m.width, m.height) });
+            Ok((l, m.width, m.height))
+        }
+    }
+
+    /// Words on a dark ground, their middle at `x`, the ground's top at `y`.
+    unsafe fn pill(&mut self, s: &str, size: f32, x: f32, y: f32, alpha: f32, room: f32) -> Result<()> {
+        unsafe {
+            let (l, cx, cy) = self.lay(s, size, 600, room)?;
+            let Some((target, ink)) = &self.on else { return Ok(()) };
+            let (px, py) = (size * 0.85, size * 0.45);
+            let half = cx / 2.0 + px;
+            let x = within(x, half, room);
+            let r = D2D_RECT_F { left: x - half, top: y, right: x + half, bottom: y + cy + py * 2.0 };
+            let round = if style::style().square() { 0.0 } else { size * 0.5 };
+            ink.SetColor(&rgba(0x14_1414, 0.78 * alpha));
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: round, radiusY: round }, ink);
+            ink.SetColor(&rgba(0xFF_FFFF, alpha));
+            target.DrawTextLayout(at(x - room / 2.0, y + py), &l, ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            Ok(())
+        }
+    }
+
+    unsafe fn draw(&mut self, want: &Want, rect: [f32; 4], now: u64, hover: f32) -> Result<()> {
+        let foot = want.foot.min(want.canvas.1) as f32;
+        // of the picture's own part: the side column is not under the words
+        let (left, wide) = (want.area[0] as f32, want.area[2].max(1) as f32);
+        let one = crate::gui::px(96) as f32 / 96.0;
+        let Some((target, ink)) = self.on.clone() else { return Ok(()) };
+        unsafe {
+            target.BeginDraw();
+            if !want.line.is_empty() {
+                let size = (rect[3] / 19.0).clamp(17.0 * one, 60.0 * one);
+                let (l, _, cy) = self.lay(&want.line, size, 600, wide * 0.9)?;
+                let low = (rect[1] + rect[3]).min(foot) - size * 0.7;
+                let (x, y, edge) = (left + wide * 0.05, low - cy, size / 14.0);
+                ink.SetColor(&rgba(0, 0.9));
+                for (dx, dy) in [
+                    (-1.0, 0.0),
+                    (1.0, 0.0),
+                    (0.0, -1.0),
+                    (0.0, 1.0),
+                    (-0.7, -0.7),
+                    (0.7, -0.7),
+                    (-0.7, 0.7),
+                    (0.7, 0.7),
+                    (0.6, 1.6),
+                ] {
+                    target.DrawTextLayout(at(x + dx * edge, y + dy * edge), &l, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                ink.SetColor(&rgba(0xFF_FFFF, 1.0));
+                target.DrawTextLayout(at(x, y), &l, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+            if !want.note.is_empty() {
+                let come = motion::enter(motion::progress(want.note_since, 0.0, motion::QUICK));
+                let gone = now.saturating_sub(want.note_at) as f32 - NOTE as f32;
+                let go = motion::leave((gone / motion::OUT).clamp(0.0, 1.0));
+                let up = if motion::enabled() { (1.0 - come + go) * 10.0 * one } else { 0.0 };
+                if go < 1.0 {
+                    target.SetTransform(&shift(left));
+                    self.pill(&want.note, 17.0 * one, wide / 2.0, 22.0 * one - up, come * (1.0 - go), wide)?;
+                    target.SetTransform(&shift(0.0));
+                }
+            }
+            if let (Some((x, s)), true) = (&want.hover, hover > 0.0) {
+                let y = foot - 34.0 * one - 4.0 * one * motion::blade(hover);
+                self.pill(s, 13.0 * one, *x as f32, y, hover, want.canvas.0 as f32)?;
+            }
+            target.EndDraw(None, None)
+        }
+    }
+}
+
+/// `x` moved so that what reaches `half` to both sides stays in the room, 4 from its edges.
+fn within(x: f32, half: f32, room: f32) -> f32 {
+    if room >= half * 2.0 + 8.0 { x.clamp(half + 4.0, room - half - 4.0) } else { room / 2.0 }
+}
+
+fn shift(x: f32) -> windows_numerics::Matrix3x2 {
+    windows_numerics::Matrix3x2::translation(x, 0.0)
+}
+fn at(x: f32, y: f32) -> windows_numerics::Vector2 {
+    windows_numerics::Vector2 { X: x, Y: y }
+}
+fn rgba(c: u32, a: f32) -> D2D1_COLOR_F {
+    let f = |s: u32| ((c >> s) & 255) as f32 / 255.0;
+    D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upload(g: &Gpu, size: (u32, u32), f: impl Fn(i32, i32) -> [u8; 3]) -> Tex {
+        let t = g.tex(size, BGRA, 1).unwrap();
+        let px: Vec<u8> = (0..size.1 as i32)
+            .flat_map(|y| (0..size.0 as i32).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let c = f(x, y);
+                [c[0], c[1], c[2], 255]
+            })
+            .collect();
+        unsafe { g.ctx.UpdateSubresource(&t.tex, 0, None, px.as_ptr().cast(), size.0 * 4, 0) };
+        t
+    }
+
+    fn far(a: &[u8], b: &[u8]) -> f64 {
+        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as f64).sum::<f64>() / a.len() as f64
+    }
+
+    /// A textured block going right over a quiet ground.
+    fn scene(x0: i32) -> impl Fn(i32, i32) -> [u8; 3] {
+        move |x, y| {
+            if (x0..x0 + 120).contains(&x) && (100..220).contains(&y) {
+                let (u, v) = (x - x0, y - 100);
+                [(u * 2) as u8, 200 - v as u8, if (u / 12 + v / 12) % 2 == 0 { 230 } else { 90 }]
+            } else {
+                [40 + (x / 16 % 3) as u8 * 6, 40, 44 + (y / 16 % 4) as u8 * 5]
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_in_between_shows_the_block_half_way() {
+        let mut g = Gpu::new(device(false).unwrap()).unwrap();
+        let size = (640, 360);
+        let (a, b, truth) = (upload(&g, size, scene(200)), upload(&g, size, scene(248)), upload(&g, size, scene(224)));
+        let (mut la, mut lb, mut flow) = (None, None, Flow::default());
+        g.luma(&a, &mut la).unwrap();
+        g.luma(&b, &mut lb).unwrap();
+        g.motion(la.as_ref().unwrap(), lb.as_ref().unwrap(), &mut flow).unwrap();
+        let mid = g.tex(size, BGRA, 1).unwrap();
+        g.between(&a, &b, &flow, 0.5, &mid);
+        let (made, truth) = (g.read(&mid).unwrap(), g.read(&truth).unwrap());
+        let (ours, still) = (far(&made, &truth), far(&g.read(&a).unwrap(), &truth));
+        println!("made {ours:.2}, repeated {still:.2}");
+        assert!(ours * 4.0 < still, "{ours} against {still}");
+        // another scene: one of the two frames, not a mixture
+        let c = upload(&g, size, |x, y| [(x * 7 % 251) as u8, (y * 5 % 241) as u8, 250]);
+        let mut lc = None;
+        g.luma(&c, &mut lc).unwrap();
+        g.motion(la.as_ref().unwrap(), lc.as_ref().unwrap(), &mut flow).unwrap();
+        g.between(&a, &c, &flow, 0.25, &mid);
+        assert!(far(&g.read(&mid).unwrap(), &g.read(&a).unwrap()) < 0.5);
+        let _ = g.scale(&a, &mid, false);
+    }
+
+    #[test]
+    fn untouched_filters_leave_the_picture_alone() {
+        let g = Gpu::new(device(false).unwrap()).unwrap();
+        let a = upload(&g, (320, 180), scene(100));
+        let out = g.tex(a.size, BGRA, 1).unwrap();
+        let run = |l: Look| {
+            g.fill(FINAL, [Some(&a), None, None, None], &out, &filters(&l, a.size, 5));
+            g.read(&out).unwrap()
+        };
+        let plain = g.read(&a).unwrap();
+        assert!(far(&run(Look::default()), &plain) < 0.3);
+        for i in 0..TUNES {
+            let mut l = Look::default();
+            l.tune[i] = 1.0;
+            let d = far(&run(l), &plain);
+            println!("{i}: {d:.2}");
+            assert!(d > 0.02, "filter {i} does nothing");
+        }
+    }
+
+    /// Needs an NVIDIA card: does the driver's super resolution take our frames?
+    #[test]
+    #[ignore = "needs an NVIDIA RTX card"]
+    fn super_resolution_changes_the_picture() {
+        let mut g = Gpu::new(device(false).unwrap()).unwrap();
+        let a = upload(&g, (640, 360), scene(200));
+        let (x, y) = (g.tex((1920, 1080), BGRA, 1).unwrap(), g.tex((1920, 1080), BGRA, 1).unwrap());
+        g.process(&a, &x, false).unwrap();
+        g.process(&a, &y, true).unwrap();
+        let d = far(&g.read(&x).unwrap(), &g.read(&y).unwrap());
+        println!("difference {d:.3}, nvidia {}", g.nvidia);
+        assert!(d > 0.05);
+    }
+
+    #[test]
+    fn frames_in_between_come_in_even_steps() {
+        assert_eq!([0.0, 0.01, 0.021, 0.04, 9.0].map(|g| moment(g, 0.04, 2)), [0.0, 0.0, 0.5, 1.0, 1.0]);
+        assert_eq!(moment(0.03, 0.04, 4), 0.75);
+        assert!((moment(0.013, 0.04, EVERY) - 0.325).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_frame_is_saved_as_a_picture() {
+        let to = std::env::temp_dir().join(format!("wr-quadro ção {}.png", std::process::id()));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            png(&to, &[9; 3 * 2 * 4], (3, 2)).unwrap();
+        }
+        let saved = std::fs::read(&to).unwrap();
+        std::fs::remove_file(&to).unwrap();
+        assert_eq!(&saved[1..4], b"PNG");
+        assert_eq!((saved[19], saved[23]), (3, 2)); // width and height
+    }
+
+    #[test]
+    fn words_find_a_place_in_any_room() {
+        assert_eq!((within(0.0, 50.0, 300.0), within(299.0, 50.0, 300.0)), (54.0, 246.0));
+        for room in 90..120 {
+            assert_eq!(within(0.0, 50.0, room as f32), if room < 108 { room as f32 / 2.0 } else { 54.0 });
+        }
+    }
+
+    #[test]
+    fn the_picture_keeps_its_shape() {
+        assert_eq!(fit([0, 0, 1920, 1080], (640, 480)), [240.0, 0.0, 1440.0, 1080.0]);
+        assert_eq!(fit([10, 20, 100, 100], (200, 100)), [10.0, 45.0, 100.0, 50.0]);
+        assert_eq!(shape((720, 576), (16, 9)), (1024, 576));
+        assert_eq!(shape((1920, 1088), (30, 17)), (1920, 1088));
+    }
+}

@@ -136,6 +136,11 @@ O executável não tem assinatura digital: SmartScreen e antivírus podem alerta
 - **Sem IFEO:** busca, wintools e o bloqueio do shell do rtaskmgr não usam mais "Debugger" de IFEO (o antivírus marca). Ctrl+Shift+Esc abre o gerenciador do WinRust pela barra.
 - **Papel de parede do dia:** a imagem do dia do Bing vira o papel de parede todo dia, no lugar do Destaque do Windows (que precisa do Explorer).
 - **Apps extras refeitos:** Bloco de Notas, Calculadora, Registro, Eventos, Dispositivos, Discos, Player e Avisos (`plugins/wintools`) seguem o desenho do fork em todos os estilos e falam português.
+- **Tela cheia do Player:** mexer o mouse ou usar as setas mostra a barra, que some depois de 3 segundos. Setas para os lados pulam 5 segundos; para cima e para baixo mudam o volume.
+- **Filtros do Player** (tecla I), todos opcionais e desligados de início: geração de quadros 2×, 3×, 4× ou até a taxa do monitor (cálculo próprio na placa de vídeo, não é o DLSS), super resolução RTX (do driver da NVIDIA, só em placas RTX), tirar ruído, nitidez, suavizar faixas, brilho, contraste, saturação, calor e gama. O Player agora desenha o vídeo por Direct3D 11.
+- **Uso do Player:** continua de onde parou, clique pausa e clique duplo abre a tela cheia, roda do mouse muda o volume, repetição, velocidade, quadro a quadro, salvar quadro, faixa de áudio, atraso da legenda, sempre no topo e teclas de mídia. F1 mostra os atalhos.
+- **Fechar sem erro:** os programas não registram mais uma falha no Windows ao fechar (`common/src/text.rs`).
+- **Ícones dos apps extras:** barra, miniaturas, fixados e "Abrir com" mostram o ícone de cada programa, não o do Bloco de Notas.
 - **Avisos de todos os programas:** com o Explorer desligado, os avisos dos outros programas aparecem em cartões com botões, campo Responder e barra de progresso. O conteúdo é lido do banco de avisos do Windows, e a resposta volta pelo canal que cada programa registrou. Precisa dos apps extras instalados; sem eles, continua o balão simples.
 - **Explorer que volta sozinho:** se ele assumir a tela sem ser chamado, com a barra dele por cima da nossa, o `rs-shell` o encerra e recoloca o ShellAppRuntime.
 - **Captura e tecla Windows enviadas por programas:** as teclas que o Logi Options+ e o teclado virtual enviam também abrem a captura e o Iniciar do WinRust.
