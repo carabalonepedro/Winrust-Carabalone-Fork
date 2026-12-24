@@ -773,6 +773,13 @@ fn glide(at: &'static std::thread::LocalKey<Cell<motion::Slide>>, to: bool) -> f
 }
 
 /// The bar and the column slide; the picture is told where it will stand and glides there itself.
+/// `place` for the bar. Windows would carry the old pixels along, and with neighbours that move over one another it now
+/// and then carries the neighbour's.
+fn put(c: HWND, x: i32, y: i32, cx: i32, cy: i32) {
+    let flags = SWP_NOCOPYBITS | SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(c, std::ptr::null_mut(), x, y, cx.max(0), cy.max(0), flags) };
+}
+
 fn layout(h: HWND) {
     let (cx, cy) = client(h);
     let full = FULL.get().is_some();
@@ -818,16 +825,16 @@ fn layout(h: HWND) {
     }
 
     // the times stand at both ends of the slider
-    place(item(SEEK), px(72), bar + px(9), cx - px(144), px(20));
+    put(item(SEEK), px(72), bar + px(9), cx - px(144), px(20));
     let (y, high) = (bar + px(42), px(34));
     let wide = button_width(item(3));
-    place(item(3), px(16), y, wide, high);
-    place(item(MORE), px(16) + wide + px(8), y, px(34), high);
+    put(item(3), px(16), y, wide, high);
+    put(item(MORE), px(16) + wide + px(8), y, px(34), high);
     show_if(item(MORE), out > 0.0);
     let mid = cx / 2;
-    place(item(5), mid - px(24), bar + px(38), px(48), px(40));
-    place(item(4), mid - px(24 + 42), y, high, high);
-    place(item(6), mid + px(24 + 8), y, high, high);
+    put(item(5), mid - px(24), bar + px(38), px(48), px(40));
+    put(item(4), mid - px(24 + 42), y, high, high);
+    put(item(6), mid + px(24 + 8), y, high, high);
     // a narrow window has no room for the volume's slider: the wheel, the arrows and the mute button remain
     let roomy = mid >= px(402);
     show_if(item(VOLUME), out > 0.0 && roomy);
@@ -837,7 +844,7 @@ fn layout(h: HWND) {
             continue;
         }
         x -= px(n);
-        place(item(id), x, if id == VOLUME { y + px(7) } else { y }, px(n), if id == VOLUME { px(20) } else { high });
+        put(item(id), x, if id == VOLUME { y + px(7) } else { y }, px(n), if id == VOLUME { px(20) } else { high });
         x -= px(6);
     }
     redraw(h);
