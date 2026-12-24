@@ -6,11 +6,13 @@ use std::time::Duration;
 use url::{Host, Url};
 
 const MOST: usize = 8 << 20; // no honest answer is longer
+const LONG: usize = 8000; // nor a text in it, in letters
+const MANY: usize = 5000; // nor a list
 
 /// An addon writes what it wants: a number where text belongs, null for nothing.
 fn text<'d, D: Deserializer<'d>>(d: D) -> Result<String, D::Error> {
     Ok(match Value::deserialize(d)? {
-        Value::String(s) => s.chars().filter(|c| !c.is_control() || *c == '\n').collect(),
+        Value::String(s) => s.chars().filter(|c| !c.is_control() || *c == '\n').take(LONG).collect(),
         Value::Number(n) => n.to_string(),
         _ => String::new(),
     })
@@ -24,7 +26,7 @@ fn number<'d, D: Deserializer<'d>>(d: D) -> Result<Option<u64>, D::Error> {
 /// One bad entry does not take the others with it.
 fn list<'d, D: Deserializer<'d>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
     let Value::Array(all) = Value::deserialize(d)? else { return Ok(vec![]) };
-    Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+    Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).take(MANY).collect())
 }
 
 fn lenient<'d, D: Deserializer<'d>, T: DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
@@ -224,6 +226,23 @@ fn encoded(s: &str) -> String {
         .collect()
 }
 
+/// JPEG, PNG or WebP: what the posters are, and nothing rarer for Windows to decode.
+fn is_picture(b: &[u8]) -> bool {
+    b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"\x89PNG\r\n\x1a\n")
+        || b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP")
+}
+
+/// In words for the screen. The errors of reqwest name the address, and with it the user's key: only the site is told.
+fn plain(e: &reqwest::Error, address: &str) -> anyhow::Error {
+    let site = Url::parse(address).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    if e.is_timeout() {
+        anyhow::anyhow!("{site} demorou demais para responder")
+    } else {
+        anyhow::anyhow!("sem conexão com {site}")
+    }
+}
+
 #[derive(Clone)]
 pub struct Web(reqwest::Client);
 
@@ -236,7 +255,10 @@ impl Web {
             .referer(false) // the address may carry the user's key
             .redirect(reqwest::redirect::Policy::custom(|a| {
                 let safe = |u: &Url| u.scheme() == "https";
-                if a.previous().len() > 5 || a.previous().iter().any(safe) && !safe(a.url()) {
+                // nor from the open internet into the local network
+                let moved = a.previous().last().is_some_and(|u| u.host() != a.url().host());
+                let inside = !matches!(a.url().host(), Some(Host::Domain(d)) if d != "localhost");
+                if moved && inside || a.previous().len() > 5 || a.previous().iter().any(safe) && !safe(a.url()) {
                     return a.stop();
                 }
                 a.follow()
@@ -246,17 +268,30 @@ impl Web {
     }
 
     async fn json(&self, address: &str) -> Result<Value> {
-        // the errors of reqwest name the address, and with it the user's key
-        let mut r = self.0.get(address).send().await.map_err(|e| e.without_url())?;
+        let all = self.bytes(address, MOST).await?;
+        serde_json::from_slice(&all).context("a resposta não é de um complemento")
+    }
+
+    /// A poster. Only from the open internet: an addon must not make us ask around in the local network.
+    pub async fn picture(&self, address: &str) -> Result<Vec<u8>> {
+        let u = Url::parse(address)?;
+        ensure!(u.scheme() == "https" && matches!(u.host(), Some(Host::Domain(d)) if d != "localhost"), "sem capa");
+        let all = self.bytes(address, 6 << 20).await?;
+        ensure!(is_picture(&all), "sem capa");
+        Ok(all)
+    }
+
+    async fn bytes(&self, address: &str, most: usize) -> Result<Vec<u8>> {
+        let mut r = self.0.get(address).send().await.map_err(|e| plain(&e, address))?;
         if !r.status().is_success() {
-            bail!("o complemento respondeu {}", r.status().as_u16());
+            bail!("o endereço respondeu {}", r.status().as_u16());
         }
         let mut all = Vec::new();
-        while let Some(part) = r.chunk().await.map_err(|e| e.without_url())? {
-            ensure!(all.len() + part.len() <= MOST, "a resposta é grande demais");
+        while let Some(part) = r.chunk().await.map_err(|e| plain(&e, address))? {
+            ensure!(all.len() + part.len() <= most, "a resposta é grande demais");
             all.extend_from_slice(&part);
         }
-        serde_json::from_slice(&all).context("a resposta não é de um complemento")
+        Ok(all)
     }
 
     pub async fn addon(&self, base: &str) -> Result<Addon> {

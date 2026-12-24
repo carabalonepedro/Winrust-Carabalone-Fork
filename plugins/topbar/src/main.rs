@@ -1968,7 +1968,7 @@ unsafe fn win_icon(w: HWND) -> HICON {
 }
 
 /// In the order of the icons in wintools.exe.
-const WINTOOLS: [&str; 8] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify"];
+const WINTOOLS: [&str; 9] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify", "cine"];
 
 /// One exe with a program per icon (Notepad's first): only the window knows which one it is.
 fn is_wintools(exe: &str) -> bool {

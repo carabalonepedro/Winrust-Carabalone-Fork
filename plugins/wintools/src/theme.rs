@@ -388,7 +388,11 @@ fn draw_button(c: &NMCUSTOMDRAW) -> LRESULT {
     let active = flag(h, "wr-active") != 0;
     let mix = anim::mix;
     let raised = kind == KIND_SEG || flag(unsafe { GetParent(h) }, "wr-float") != 0;
-    let base = if raised { p.hover } else { p.bg };
+    let base = match raised {
+        _ if flag(h, "wr-card") != 0 => draw::card(),
+        true => p.hover,
+        false => p.bg,
+    };
     let up = if raised { p.active } else { p.hover };
     let (back, ink) = match kind {
         KIND_ACCENT => (if pressed { t.accent_press } else { mix(p.accent, t.accent_hover, level) }, t.on_accent),
@@ -613,9 +617,9 @@ pub fn status(dc: HDC, r: RECT, left: &str, right: &[&str]) {
 /// The picture of this tool in its own title.
 fn title_glyph() -> &'static str {
     // in the order of main's TOOLS, the icon resources 1..
-    const G: [&str; 8] =
-        ["\u{E8A5}", "\u{E8EF}", "\u{E7B8}", "\u{E8FD}", "\u{E950}", "\u{EDA2}", "\u{E768}", "\u{EA8F}"];
-    G[(ICON.load(std::sync::atomic::Ordering::Relaxed).max(1) - 1) % 8]
+    const G: [&str; 9] =
+        ["\u{E8A5}", "\u{E8EF}", "\u{E7B8}", "\u{E8FD}", "\u{E950}", "\u{EDA2}", "\u{E768}", "\u{EA8F}", "\u{E8B2}"];
+    G[(ICON.load(std::sync::atomic::Ordering::Relaxed).max(1) - 1) % G.len()]
 }
 
 fn paint(h: HWND) {

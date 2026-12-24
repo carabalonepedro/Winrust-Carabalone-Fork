@@ -4,12 +4,17 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
-use tokio::task::JoinSet;
+use tokio::{sync::Semaphore, task::JoinSet};
+
+const CATALOGS: usize = 40; // asked of one addon
+const AT_ONCE: usize = 32;
 
 /// The official catalogue: titles, posters and episodes, no films.
 pub const CINEMETA: &str = "https://v3-cinemeta.strem.io";
 
+#[derive(Clone)]
 pub struct Shelf {
     pub web: Web,
     pub addons: Vec<Addon>,
@@ -89,7 +94,7 @@ impl Shelf {
     }
 
     async fn look(&self, search: Option<&str>) -> Found<Meta> {
-        let ask = self.addons.iter().flat_map(|a| a.catalogs(search.is_some()).map(move |c| (a, c)));
+        let ask = self.addons.iter().flat_map(|a| a.catalogs(search.is_some()).take(CATALOGS).map(move |c| (a, c)));
         let (names, asked): (Vec<_>, Vec<_>) = ask
             .map(|(a, c)| {
                 let (web, a, c, s) = (self.web.clone(), a.clone(), c.clone(), search.map(String::from));
@@ -146,13 +151,18 @@ fn joined<T>(names: Vec<String>, got: Vec<Result<Vec<T>>>) -> Found<T> {
     (all, bad)
 }
 
-/// All at the same time, the answers in the order of the questions.
+/// All at the same time (within reason), the answers in the order of the questions.
 async fn every<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
     asked: impl IntoIterator<Item = F>,
 ) -> Vec<Result<T>> {
+    let turns = Arc::new(Semaphore::new(AT_ONCE));
     let mut set = JoinSet::new();
     for (i, f) in asked.into_iter().enumerate() {
-        set.spawn(async move { (i, f.await) });
+        let turns = turns.clone();
+        set.spawn(async move {
+            let _turn = turns.acquire().await;
+            (i, f.await)
+        });
     }
     let mut all: Vec<_> = set.join_all().await;
     all.sort_by_key(|x| x.0);

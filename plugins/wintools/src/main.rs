@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
-// wintools <notepad|calc|regedit|events|devices|disks|player|notify> [args]
+// wintools <notepad|calc|regedit|events|devices|disks|player|notify|cine> [args]
 // Small replacements of the Windows accessories, one exe. Nothing of Windows is replaced or hooked.
 mod anim;
 mod calc;
+mod cine;
+mod cine_link;
 mod devices;
 mod disks;
 mod draw;
@@ -22,7 +24,7 @@ mod toast;
 mod video;
 
 /// Order = icon resource ids 1.. in app.rc.
-const TOOLS: [&str; 8] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify"];
+const TOOLS: [&str; 9] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify", "cine"];
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
@@ -58,11 +60,16 @@ fn main() {
         "events" => events::run(),
         "devices" => devices::run(),
         "disks" => disks::run(),
+        // from cine.exe: the address may carry a key, and a command line is there for all to read
+        "player" if file.as_deref() == Some("-".as_ref()) => {
+            player::run(std::env::var_os("CINE_ADDRESS").map(Into::into))
+        }
         "player" => player::run(file),
+        "cine" => cine::run(),
         "notify" => notify::run(&rest.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()),
         _ => gui::info(
             std::ptr::null_mut(),
-            "wintools notepad | calc | regedit | events | devices | disks | player | notify <title> <text>",
+            "wintools notepad | calc | regedit | events | devices | disks | player | cine | notify <title> <text>",
         ),
     }
 }

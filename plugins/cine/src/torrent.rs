@@ -121,9 +121,11 @@ impl Engine {
         Ok(Film { torrent, file, name: name.rsplit('/').next().unwrap_or_default().into(), len })
     }
 
-    /// Ends a film and deletes what came of it.
-    pub async fn close(&self, f: &Film) -> Result<()> {
-        self.session.delete(TorrentIdOrHash::Id(f.torrent.id()), true).await
+    /// Ends whatever is open, also what was still opening, and deletes what came of it.
+    pub async fn clear(&self) {
+        for id in self.session.with_torrents(|all| all.map(|t| t.0).collect::<Vec<_>>()) {
+            let _ = self.session.delete(TorrentIdOrHash::Id(id), true).await;
+        }
     }
 
     pub async fn stop(self) {

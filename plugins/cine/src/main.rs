@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, bail};
 use cine::{
     addon::Play,
+    desk::{self, player},
     serve::Server,
     shelf::Shelf,
     torrent::{Engine, Wish},
@@ -20,6 +21,20 @@ fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(d).join("WinRust").join("cine"))
 }
 
+/// The player must not hold the line to the screen open when we are gone.
+fn keep_to_ourselves() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+            System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+        };
+        for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
+            unsafe { SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -33,6 +48,11 @@ async fn run() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if let ["tocar", magnet] = args[..] {
         return torrent(&Wish::magnet(magnet)?).await;
+    }
+    if args == ["conversar"] {
+        keep_to_ourselves();
+        let (out, input) = (tokio::io::stdout(), tokio::io::BufReader::new(tokio::io::stdin()));
+        return desk::run(home()?, input, out).await;
     }
     if !matches!(args.first(), Some(&("buscar" | "episodios" | "onde" | "tocar" | "complementos"))) {
         bail!(HELP);
@@ -90,17 +110,6 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-/// Our own player, which lies next to this program once installed.
-async fn player(address: &str) -> Result<()> {
-    let exe = match std::env::var_os("CINE_PLAYER") {
-        Some(p) => p.into(),
-        None => std::env::current_exe()?.with_file_name("wintools.exe"),
-    };
-    let mut c = tokio::process::Command::new(exe);
-    c.args(["player", address]).spawn().context("o Player não abriu")?.wait().await?;
-    Ok(())
-}
-
 async fn torrent(w: &Wish) -> Result<()> {
     let e = Engine::new(&home()?.join("cache")).await?;
     let r = tokio::select! {
@@ -124,11 +133,8 @@ async fn show(e: &Engine, w: &Wish) -> Result<()> {
             println!("{} de {} MB, {speed}", s.progress_bytes >> 20, s.total_bytes >> 20);
         }
     };
-    let r = tokio::select! {
+    tokio::select! {
         r = player(&server.address) => r,
         _ = watch => Ok(()),
-    };
-    drop(server);
-    e.close(&film).await?;
-    r
+    }
 }
