@@ -64,6 +64,7 @@ thread_local! {
     static SIDE_AT: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // ... and of the column
     static PLACES: Cell<Places> = const { Cell::new(Places { bar: 0, side: 0, top: 0, foot: 0 }) };
     static REST: Cell<Column> = const { Cell::new(Column::List) }; // the column to come back to after a film
+    static ENHANCED: Cell<bool> = const { Cell::new(false) }; // the driver took the wish for super resolution
     static MOVED: Cell<u64> = const { Cell::new(0) }; // when the pointer last moved
     static AWAY: Cell<u64> = const { Cell::new(0) }; // when it left the window, 0 = it is here
     static MOUSE: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the pointer last was, on the screen
@@ -77,6 +78,7 @@ thread_local! {
     static WAITING: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; // to be opened when the engine is there
     static BROKEN: RefCell<Option<String>> = const { RefCell::new(None) }; // why there is no engine and will be none
     static MAKER: RefCell<Option<std::thread::JoinHandle<()>>> = const { RefCell::new(None) }; // of MADE
+    static KEPT: Cell<u64> = const { Cell::new(0) }; // when the place was last written down
     static WOKEN: Cell<u64> = const { Cell::new(0) }; // when the bar was last called for
     static MENU: Cell<isize> = const { Cell::new(0) };
 }
@@ -399,14 +401,28 @@ fn worth(pos: i64, len: i64) -> bool {
     len >= 300 && pos >= 30 && pos < len - (len / 20).max(20)
 }
 
+/// By what the place in a file is remembered. An address may carry a key anywhere in it, so none is written down; for the
+/// one that came from Cine there is the title.
+fn place_name(f: &Path, cine: Option<&Path>, title: &str) -> Option<String> {
+    if address(f).is_none() {
+        return Some(f.display().to_string());
+    }
+    let plain = title.len() < 120 && !title.contains(char::is_control) && !title.contains("://");
+    let ours = cine == Some(f) && title.starts_with("cine:") && plain;
+    ours.then(|| title.to_string())
+}
+
+fn known_as(f: &Path) -> Option<String> {
+    let cine = std::env::var_os("CINE_ADDRESS").and_then(|a| whole(Path::new(&a)));
+    place_name(f, cine.as_deref(), &std::env::var("CINE_TITLE").unwrap_or_default())
+}
+
 fn remember_place() {
-    // an address may carry a key anywhere in it: none is written down
-    let keep_it = |f: &PathBuf| address(f).is_none();
-    let Some(f) = FILE.with_borrow(Clone::clone).filter(keep_it) else { return };
+    let Some(name) = FILE.with_borrow(|f| f.as_deref().and_then(known_as)) else { return };
     let (pos, len) = TIMES.get();
     if len > 0 {
         let at = Some(pos / TICKS).filter(|&p| worth(p, len / TICKS));
-        let (old, name) = (kept(PLACES_FILE), f.display().to_string());
+        let old = kept(PLACES_FILE);
         if at.is_some() || place_of(&old, &name).is_some() {
             keep(PLACES_FILE, &with_place(&old, &name, at));
         }
@@ -1119,8 +1135,16 @@ fn tick(h: HWND) {
     let (now, len) = position_and_duration(&v);
     let pos = JUMP.get().unwrap_or(now);
     show_time(h, pos, len);
+    if ENHANCED.replace(v.enhanced()) != v.enhanced() {
+        refresh(h); // the column says so
+    }
     v.subtitle(&tracks::line(&v, pos));
     let playing = READY.get() && !v.paused();
+    // Cine may end this program at once
+    if playing && pos >= 30 * TICKS && motion::now() - KEPT.get() > 30_000 {
+        KEPT.set(motion::now());
+        remember_place();
+    }
     let glyph = if playing { "\u{E769}" } else { "\u{E768}" };
     if text(item(5)) != glyph {
         set_text(item(5), glyph);
@@ -1153,7 +1177,11 @@ fn loaded(h: HWND) {
         if paused {
             v.pause();
         }
-    } else if let Some(at) = place_of(&kept(PLACES_FILE), &name).filter(|&at| worth(at, len)) {
+    } else if let Some(at) = FILE
+        .with_borrow(|f| f.as_deref().and_then(known_as))
+        .and_then(|name| place_of(&kept(PLACES_FILE), &name))
+        .filter(|&at| worth(at, len))
+    {
         v.seek(at as f64, false);
         let at = clock(at * TICKS);
         note(&tf!("Продолжение с {at}", "Continuing at {at}", pt: "Continuando em {at}"));
@@ -1821,6 +1849,16 @@ mod tests {
         assert_eq!(place_of(&with_place(&two, r"C:\\a.mkv", None), r"C:\\a.mkv"), None);
         assert_eq!(with_place(&two, r"C:\\a.mkv", Some(99)).lines().count(), 2);
         assert!(worth(600, 3600) && !worth(10, 3600) && !worth(3500, 3600) && !worth(100, 200));
+    }
+
+    #[test]
+    fn a_film_of_cine_is_known_by_its_title() {
+        let (a, b) = (Path::new("http://127.0.0.1:1/k/a.mkv"), Path::new("https://x.y/key/b.mkv"));
+        assert_eq!(place_name(a, Some(a), "cine:movie:tt1").as_deref(), Some("cine:movie:tt1"));
+        assert_eq!(place_name(b, Some(a), "cine:movie:tt1"), None);
+        assert_eq!(place_name(a, Some(a), ""), None);
+        assert_eq!(place_name(a, Some(a), "cine:a\nb"), None);
+        assert_eq!(place_name(Path::new(r"C:\a.mkv"), None, "").as_deref(), Some(r"C:\a.mkv"));
     }
 
     #[test]

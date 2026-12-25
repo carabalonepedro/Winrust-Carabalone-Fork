@@ -1,0 +1,293 @@
+//! Films stay on this disk for a few days, so that one can go back to them; then they make room by themselves.
+//! `t/<hash>` holds the files of a torrent, `s/<hash>.*` what is known about it.
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const DAYS: u64 = 5;
+/// All of them together.
+const MOST: u64 = 40 << 30;
+/// Films of other days do not fill the disk further than this ...
+const LEFT: u64 = 10 << 30;
+/// ... and the one that is watched no further than this.
+const LEAST: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+struct Note {
+    /// When it was last watched, in seconds.
+    seen: u64,
+    /// It was closed in order: the list of what is there can be trusted.
+    whole: bool,
+}
+
+/// Only one program at a time has it.
+pub struct Keep {
+    dir: PathBuf,
+    _lock: File,
+}
+
+fn is_hash(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Hash, when it was seen, bytes on the disk.
+type Held = (String, u64, u64);
+
+/// Which have to go: those past their days, then the oldest until the rest is no more than `room`.
+fn expired(mut all: Vec<Held>, now: u64, room: u64) -> Vec<String> {
+    all.sort_by_key(|x| x.1);
+    let mut sum: u64 = all.iter().map(|x| x.2).sum();
+    all.retain(|&(_, seen, size)| {
+        let old = now.saturating_sub(seen) > DAYS * 24 * 3600;
+        let goes = old || sum > room;
+        if goes {
+            sum -= size;
+        }
+        goes
+    });
+    all.into_iter().map(|x| x.0).collect()
+}
+
+#[cfg(windows)]
+fn free(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut n = 0;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut n,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(n)
+}
+#[cfg(not(windows))]
+fn free(_: &Path) -> Option<u64> {
+    None
+}
+
+/// What a file really takes: those that are still coming have holes.
+fn size(file: &Path) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        let mut high = 0;
+        let low = unsafe { windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+        if low != u32::MAX {
+            return (high as u64) << 32 | low as u64;
+        }
+    }
+    file.metadata().map_or(0, |m| m.len())
+}
+
+/// Every file in a folder, however deep. Links are not followed.
+fn within(dir: &Path) -> Vec<PathBuf> {
+    let mut all = vec![];
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match f.file_type() {
+            Ok(t) if t.is_dir() => all.extend(within(&f.path())),
+            Ok(t) if t.is_file() => all.push(f.path()),
+            _ => {}
+        }
+    }
+    all
+}
+
+impl Keep {
+    /// None while another program has it.
+    pub fn open(home: &Path) -> Option<Self> {
+        let dir = home.join("filmes");
+        std::fs::create_dir_all(dir.join("s")).ok()?;
+        let lock = File::create(dir.join("lock")).ok()?;
+        lock.try_lock().ok()?;
+        // the engine would open all of them again by this list; it is to know only the one that is watched
+        let _ = std::fs::remove_file(dir.join("s/session.json"));
+        Some(Self { dir, _lock: lock })
+    }
+
+    pub fn notes(&self) -> PathBuf {
+        self.dir.join("s")
+    }
+
+    pub fn files(&self) -> PathBuf {
+        self.dir.join("t")
+    }
+
+    fn of(&self, hash: &str, what: &str) -> PathBuf {
+        self.dir.join("s").join(format!("{hash}.{what}"))
+    }
+
+    fn note(&self, hash: &str) -> Option<Note> {
+        serde_json::from_slice(&std::fs::read(self.of(hash, "json")).ok()?).ok()
+    }
+
+    fn write(&self, hash: &str, n: Note) -> Result<()> {
+        std::fs::write(self.of(hash, "json"), serde_json::to_vec(&n)?).context("o disco não aceitou o filme")
+    }
+
+    /// The torrent itself, if it was open before: nobody has to be asked for it again.
+    pub fn torrent(&self, hash: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.of(hash, "torrent")).ok()
+    }
+
+    pub fn put_torrent(&self, hash: &str, b: &[u8]) {
+        let _ = std::fs::write(self.of(hash, "torrent"), b);
+    }
+
+    /// Before it is watched. `anew`: the engine does not have it yet.
+    pub fn begin(&self, hash: &str, anew: bool) -> Result<()> {
+        let was = self.note(hash).unwrap_or_default();
+        if anew && !was.whole {
+            let _ = std::fs::remove_file(self.of(hash, "bitv")); // all of it is looked at once more
+        }
+        self.write(hash, Note { seen: now(), whole: false })
+    }
+
+    pub fn end(&self, hash: &str) {
+        let _ = self.write(hash, Note { seen: now(), whole: true });
+    }
+
+    fn held(&self) -> Vec<Held> {
+        let mut all = std::collections::BTreeSet::<String>::new();
+        for f in std::fs::read_dir(self.files()).into_iter().flatten().flatten() {
+            all.insert(f.file_name().to_string_lossy().into());
+        }
+        for f in std::fs::read_dir(self.notes()).into_iter().flatten().flatten() {
+            all.insert(f.file_name().to_string_lossy().split('.').next().unwrap_or_default().into());
+        }
+        all.retain(|hash| is_hash(hash));
+        let size = |hash: &str| within(&self.files().join(hash)).iter().map(|f| size(f)).sum();
+        all.into_iter()
+            .map(|hash| {
+                let n = self.note(&hash).unwrap_or_default();
+                let size = size(&hash);
+                (hash, n.seen, size)
+            })
+            .collect()
+    }
+
+    /// What has to go because of its age or the space.
+    pub fn old(&self) -> Vec<String> {
+        self.room("", 0).0
+    }
+
+    /// What has to go before `need` more bytes come to `stays`, which is not among it, and whether the other files of
+    /// `stays` have to go as well.
+    fn room(&self, stays: &str, need: u64) -> (Vec<String>, bool) {
+        let mut all = self.held();
+        let held: u64 = all.iter().map(|x| x.2).sum();
+        let room = free(&self.dir).map_or(MOST, |f| (f + held).saturating_sub(LEFT)).min(MOST);
+        let mine = all.iter().find(|x| x.0 == stays).map_or(0, |x| x.2).saturating_add(need);
+        all.retain(|x| x.0 != stays);
+        (expired(all, now(), room.saturating_sub(mine)), mine > room)
+    }
+
+    /// How much of a file that is to have `len` bytes is not on the disk yet, and what has to go for it: see `room`.
+    pub fn plan(&self, hash: &str, file: &str, len: u64) -> (u64, Vec<String>, bool) {
+        let need = len.saturating_sub(size(&self.files().join(hash).join(file)));
+        let (old, crowded) = self.room(hash, need);
+        (need, old, crowded)
+    }
+
+    /// Of a torrent the engine does not have open only `file` remains; what is there is looked at once more.
+    pub fn only(&self, hash: &str, file: &str) {
+        let dir = self.files().join(hash);
+        let stays = dir.join(file);
+        for f in within(&dir) {
+            if f != stays {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        let _ = std::fs::remove_file(self.of(hash, "bitv"));
+    }
+
+    /// `need` more bytes can come.
+    pub fn fits(&self, need: u64) -> bool {
+        need == 0 || free(&self.dir).is_none_or(|f| f >= need.saturating_add(LEAST))
+    }
+
+    pub fn forget(&self, hash: &str) {
+        let files = self.files().join(hash);
+        // what cannot go now goes the next time
+        if std::fs::remove_dir_all(&files).is_ok() || !files.exists() {
+            for what in ["torrent", "bitv", "json"] {
+                let _ = std::fs::remove_file(self.of(hash, what));
+            }
+        }
+    }
+}
+
+/// Lets the engine write down what it has.
+pub const SETTLE: Duration = Duration::from_millis(200);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_old_ones_go_first() {
+        let day = 24 * 3600;
+        let now = 100 * day;
+        let n = |name: &str, days, done| (name.to_string(), now - days * day, done);
+        let all = || vec![n("a", 1, 10), n("b", 6, 10), n("c", 3, 10), n("d", 0, 10)];
+        assert_eq!(expired(all(), now, 100), ["b"]);
+        assert_eq!(expired(all(), now, 20), ["b", "c"]);
+        assert_eq!(expired(all(), now, 0).len(), 4);
+        // a clock that was set back throws nothing away
+        assert_eq!(expired(all(), 0, 100), [""; 0]);
+    }
+
+    #[test]
+    fn what_was_watched_stays_and_strangers_go() {
+        let home = std::env::temp_dir().join(format!("cine-keep-{}", crate::serve::token()));
+        let k = Keep::open(&home).unwrap();
+        assert!(Keep::open(&home).is_none(), "one at a time");
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        for h in [&a, &b, &c] {
+            std::fs::create_dir_all(k.files().join(h)).unwrap();
+        }
+        std::fs::create_dir_all(k.files().join("meu")).unwrap();
+        k.begin(&a, true).unwrap();
+        std::fs::write(k.of(&a, "bitv"), "x").unwrap();
+        k.end(&a);
+        k.begin(&a, true).unwrap();
+        assert!(k.of(&a, "bitv").exists());
+        k.begin(&a, false).unwrap();
+        assert!(k.of(&a, "bitv").exists());
+        k.begin(&a, true).unwrap(); // it was not closed in between
+        assert!(!k.of(&a, "bitv").exists());
+        // nothing is known of the other two
+        assert_eq!(k.room(&c, 0).0.join(","), b);
+        k.forget(&b);
+        let there = |h: &str| k.files().join(h).exists();
+        assert_eq!((there(&a), there(&b), there(&c), there("meu")), (true, false, true, true));
+        assert!(k.fits(0) && !k.fits(u64::MAX));
+        // the files themselves are counted, and only what lacks is asked for
+        let dir = k.files().join(&a);
+        std::fs::create_dir_all(dir.join("x")).unwrap();
+        std::fs::write(dir.join("x/1.mkv"), vec![1; 100_000]).unwrap();
+        std::fs::write(dir.join("x/2.mkv"), vec![1; 200_000]).unwrap();
+        assert!(k.held().iter().any(|x| x.0 == a && x.2 >= 300_000));
+        assert_eq!(k.plan(&a, "x/1.mkv", 100_000).0, 0);
+        assert_eq!(k.plan(&a, "x/3.mkv", 7).0, 7);
+        let (old, crowded) = k.room(&c, u64::MAX);
+        assert!(old.contains(&a) && crowded, "it makes room for a larger one");
+        k.only(&a, "x/1.mkv");
+        assert_eq!(within(&dir), [dir.join("x/1.mkv")]);
+        k.forget(&a);
+        assert!(!there(&a) && k.note(&a).is_none());
+        drop(k);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

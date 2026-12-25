@@ -1,13 +1,16 @@
 //! One file of a torrent, readable from any place while it still downloads.
+use crate::keep::{Keep, SETTLE};
 use anyhow::{Context, Result, ensure};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
-    TorrentStats, api::TorrentIdOrHash,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, DhtSessionConfig, ListOnlyResponse,
+    ManagedTorrent, ManagedTorrentState, Session, SessionOptions, SessionPersistenceConfig, TorrentStats,
+    ValidatedTorrentMetaV1Info, api::TorrentIdOrHash,
 };
 use std::{
+    collections::HashSet,
     fs::File,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -29,11 +32,15 @@ impl Wish {
     }
 }
 
-/// The engine. What it downloads lies in a folder of its own, which goes away with it.
+/// The engine. What it downloads stays for some days with a `Keep`; else it lies in a folder of its own, which goes away
+/// with it.
 pub struct Engine {
     session: Arc<Session>,
     dir: PathBuf,
-    _lock: File,
+    keep: Option<Keep>,
+    /// The torrent last opened: stopped just then, the engine leaves half of it on the disk.
+    last: Mutex<Option<(String, Vec<u8>)>>,
+    _lock: Option<File>,
 }
 
 pub struct Film {
@@ -82,64 +89,162 @@ fn sweep(root: &Path) {
     }
 }
 
+fn names(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> Vec<(String, u64)> {
+    info.iter_file_details().map(|f| (f.filename.to_vec().join("/"), f.len)).collect()
+}
+
 impl Engine {
-    pub async fn new(root: &Path) -> Result<Self> {
-        sweep(root);
-        let dir = root.join(format!("{}-{}", std::process::id(), crate::serve::token()));
-        std::fs::create_dir_all(&dir)?;
-        let lock = File::create(dir.join("lock"))?;
-        lock.lock()?;
-        // nothing of it is kept elsewhere on the disk, and the local network is not told
-        let dht = Some(DhtSessionConfig { persistence: None, ..Default::default() });
-        let o = SessionOptions { dht, disable_local_service_discovery: true, ..Default::default() };
-        let session = Session::new_with_opts(dir.join("t"), o).await?;
-        Ok(Self { session, dir, _lock: lock })
+    pub async fn new(home: &Path, keep: Option<Keep>) -> Result<Self> {
+        let root = home.join("cache");
+        sweep(&root);
+        // the local network is not told
+        // and the tests ask nobody out there
+        let dht = (!cfg!(test)).then(|| DhtSessionConfig { persistence: None, ..Default::default() });
+        let mut o = SessionOptions { dht, disable_local_service_discovery: true, ..Default::default() };
+        let (dir, lock) = match &keep {
+            Some(k) => {
+                k.old().iter().for_each(|h| k.forget(h));
+                o.persistence = Some(SessionPersistenceConfig::Json { folder: Some(k.notes()) });
+                o.fastresume = true;
+                (k.files(), None)
+            }
+            None => {
+                let dir = root.join(format!("{}-{}", std::process::id(), crate::serve::token()));
+                std::fs::create_dir_all(&dir)?;
+                let lock = File::create(dir.join("lock"))?;
+                lock.lock()?;
+                (dir, Some(lock))
+            }
+        };
+        let files = if keep.is_some() { dir.clone() } else { dir.join("t") };
+        let session = Session::new_with_opts(files, o).await?;
+        Ok(Self { session, dir, keep, last: Mutex::default(), _lock: lock })
     }
 
-    pub async fn open(&self, w: &Wish) -> Result<Film> {
+    /// What it downloads is there the next time.
+    pub fn keeps(&self) -> bool {
+        self.keep.is_some()
+    }
+
+    /// Its files, the torrent itself and who shares it.
+    async fn look(&self, w: &Wish) -> Result<ListOnlyResponse> {
+        let only_list = || Some(AddTorrentOptions { list_only: true, ..Default::default() });
+        if let Some(b) = self.keep.as_ref().and_then(|k| k.torrent(&w.hash))
+            && let Ok(AddTorrentResponse::ListOnly(l)) =
+                self.session.add_torrent(AddTorrent::from_bytes(b), only_list()).await
+            && l.info_hash.as_string() == w.hash
+        {
+            return Ok(l);
+        }
         let mut magnet = format!("magnet:?xt=urn:btih:{}", w.hash);
         for t in &w.trackers {
             magnet += "&tr=";
             magnet.extend(url::form_urlencoded::byte_serialize(t.as_bytes()));
         }
-        let only_list = AddTorrentOptions { list_only: true, ..Default::default() };
-        let asked = self.session.add_torrent(AddTorrent::from_url(magnet), Some(only_list));
+        let asked = self.session.add_torrent(AddTorrent::from_url(magnet), only_list());
         let got = tokio::time::timeout(Duration::from_secs(60), asked)
             .await
             .context("ninguém está compartilhando este arquivo agora")??;
         let AddTorrentResponse::ListOnly(l) = got else { anyhow::bail!("este torrent já está aberto") };
+        Ok(l)
+    }
+
+    pub async fn open(&self, w: &Wish) -> Result<Film> {
+        let l = self.look(w).await?;
         // the names are somebody else's: none may lead out of our folder
         let safe = l.info.iter_file_details().all(|f| f.filename.to_vec().iter().all(|n| is_plain(n)));
         ensure!(safe && l.info.name().is_none_or(|n| is_plain(&n)), "este torrent tem nomes de arquivo suspeitos");
-        let files: Vec<_> = l.info.iter_file_details().map(|f| (f.filename.to_vec().join("/"), f.len)).collect();
+        let files = names(&l.info);
         let file = choose(&files, w).context("este torrent não tem vídeo")?;
         let films = files.iter().filter(|f| is_video(&f.0) && !f.0.to_lowercase().contains("sample")).count();
         let texts = crate::words::of_torrent(&files, file, films);
-        let o = AddTorrentOptions {
-            only_files: Some(texts.iter().map(|t| t.0).chain([file]).collect()),
-            initial_peers: Some(l.seen_peers),
-            overwrite: true,
-            trackers: Some(w.trackers.clone()),
-            ..Default::default()
-        };
-        let got = self.session.add_torrent(AddTorrent::from_bytes(l.torrent_bytes), Some(o)).await?;
-        let torrent = got.into_handle().context("o torrent não abriu")?;
-        torrent.wait_until_initialized().await?;
+        let wanted: HashSet<usize> = texts.iter().map(|t| t.0).chain([file]).collect();
         let (name, len) = files[file].clone();
+        let mut old = self.session.get(TorrentIdOrHash::Hash(l.info_hash));
+        if let Some(k) = &self.keep {
+            let (need, gone, crowded) = k.plan(&w.hash, &name, len);
+            for hash in gone {
+                if let Ok(id) = TorrentIdOrHash::parse(&hash) {
+                    let _ = self.session.delete(id, false).await;
+                }
+                k.forget(&hash);
+            }
+            if crowded {
+                // the other episodes make room too
+                if old.take().is_some() {
+                    self.session.delete(TorrentIdOrHash::Hash(l.info_hash), false).await?;
+                }
+                k.only(&w.hash, &name);
+            }
+            *self.last.lock().unwrap() = Some((w.hash.clone(), l.torrent_bytes.to_vec()));
+            ensure!(k.fits(need), "não há espaço no disco para este filme");
+            k.begin(&w.hash, old.is_none())?;
+        }
+        let torrent = match old {
+            // watched before, since this program runs
+            Some(t) => {
+                // not `is_paused`: that is the wish, and one that was still opening runs all the same
+                if !t.with_state(|s| matches!(s, ManagedTorrentState::Live(_) | ManagedTorrentState::Initializing(_))) {
+                    self.session.unpause(&t).await?;
+                }
+                t.wait_until_initialized().await?;
+                self.session.update_only_files(&t, &wanted).await?;
+                t
+            }
+            None => {
+                let o = AddTorrentOptions {
+                    only_files: Some(wanted.into_iter().collect()),
+                    initial_peers: Some(l.seen_peers),
+                    overwrite: true,
+                    trackers: Some(w.trackers.clone()),
+                    output_folder: self.keep.as_ref().map(|_| self.dir.join(&w.hash).display().to_string()),
+                    ..Default::default()
+                };
+                let got = self.session.add_torrent(AddTorrent::from_bytes(l.torrent_bytes), Some(o)).await?;
+                got.into_handle().context("o torrent não abriu")?
+            }
+        };
+        torrent.wait_until_initialized().await?;
         Ok(Film { torrent, file, name: name.rsplit('/').next().unwrap_or_default().into(), len, texts })
     }
 
-    /// Ends whatever is open, also what was still opening, and deletes what came of it.
+    /// Ends whatever is open, also what was still opening: it rests, or goes when nothing is to stay.
     pub async fn clear(&self) {
-        for id in self.session.with_torrents(|all| all.map(|t| t.0).collect::<Vec<_>>()) {
-            let _ = self.session.delete(TorrentIdOrHash::Id(id), true).await;
+        for (id, t) in self.session.with_torrents(|all| all.map(|(i, t)| (i, t.clone())).collect::<Vec<_>>()) {
+            let Some(k) = &self.keep else {
+                let _ = self.session.delete(TorrentIdOrHash::Id(id), true).await;
+                continue;
+            };
+            if t.with_state(|s| matches!(s, ManagedTorrentState::Paused(_))) {
+                continue;
+            }
+            // one that is still looked through cannot be paused; mostly that takes a moment
+            let _ = tokio::time::timeout(Duration::from_secs(2), t.wait_until_initialized()).await;
+            let hash = t.info_hash().as_string();
+            let live = t.with_state(|s| matches!(s, ManagedTorrentState::Live(_)));
+            if live && self.session.pause(&t).await.is_ok() {
+                k.end(&hash);
+                continue;
+            }
+            // the engine lets go of it; the files and the torrent stay
+            let _ = self.session.delete(TorrentIdOrHash::Id(id), false).await;
+        }
+        if let (Some(k), Some((hash, b))) = (&self.keep, self.last.lock().unwrap().take())
+            && k.torrent(&hash).as_ref() != Some(&b)
+        {
+            k.put_torrent(&hash, &b);
         }
     }
 
     pub async fn stop(self) {
+        self.clear().await;
+        tokio::time::sleep(SETTLE).await;
         self.session.stop().await;
-        let Self { session, dir, _lock } = self;
+        let Self { session, dir, keep, _lock, .. } = self;
         drop((session, _lock));
+        if keep.is_some() {
+            return;
+        }
         // Windows lets go of the files a moment later
         for _ in 0..20 {
             if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
@@ -156,9 +261,150 @@ impl Film {
     }
 }
 
+/// Somebody on this computer who shares films, and a tracker that knows it.
+#[cfg(test)]
+pub(crate) mod trial {
+    use super::*;
+    use librqbit::{CreateTorrentOptions, ListenerOptions, create_torrent, spawn_utils::BlockingSpawner};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    pub struct Seeder {
+        pub session: Arc<Session>,
+        pub wish: Wish,
+        tracker: tokio::task::JoinHandle<()>,
+    }
+
+    impl Seeder {
+        /// `files`: name and size.
+        pub async fn new(dir: &Path, files: &[(&str, usize)]) -> Self {
+            let from = dir.join("de");
+            std::fs::create_dir_all(&from).unwrap();
+            for (name, len) in files {
+                std::fs::write(from.join(name), body(name, *len)).unwrap();
+            }
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let tracker = format!("http://{}/announce", l.local_addr().unwrap());
+            let o = CreateTorrentOptions { name: Some("pacote"), trackers: vec![], piece_length: Some(1 << 16) };
+            let made = create_torrent(&from, o, &BlockingSpawner::new(1)).await.unwrap();
+            let listen =
+                ListenerOptions { listen_addr: "127.0.0.1:0".parse().unwrap(), ipv4_only: true, ..Default::default() };
+            let o = SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                listen: Some(listen),
+                ..Default::default()
+            };
+            let session = Session::new_with_opts(dir.join("nada"), o).await.unwrap();
+            let port = session.listen_addr().unwrap().port();
+            let o = AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(from.display().to_string()),
+                ..Default::default()
+            };
+            let add = AddTorrent::from_bytes(made.as_bytes().unwrap());
+            let t = session.add_torrent(add, Some(o)).await.unwrap().into_handle().unwrap();
+            t.wait_until_completed().await.unwrap();
+            let task = tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let _ = s.read(&mut [0; 4096]).await;
+                    let mut b = b"d8:intervali60e5:peers6:\x7f\0\0\x01".to_vec();
+                    b.extend(port.to_be_bytes());
+                    b.push(b'e');
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                    let _ = s.write_all(&[head.as_bytes(), &b].concat()).await;
+                }
+            });
+            let hash = made.info_hash().as_string();
+            let wish = Wish { hash, trackers: vec![tracker], file: None, name: String::new() };
+            Self { session, wish, tracker: task }
+        }
+
+        pub async fn stop(self) {
+            self.tracker.abort();
+            self.session.stop().await;
+        }
+    }
+
+    pub fn body(name: &str, len: usize) -> Vec<u8> {
+        let mut n = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+        (0..len)
+            .map(|_| {
+                n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+                (n >> 24) as u8
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    async fn read(f: &Film) -> Vec<u8> {
+        let mut all = vec![];
+        let from = f.torrent.clone().stream(f.file).await.unwrap();
+        let get = async { from.take(f.len).read_to_end(&mut all).await.unwrap() };
+        tokio::time::timeout(Duration::from_secs(60), get).await.expect("the film does not come");
+        all
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_film_can_be_gone_back_to() {
+        let dir = std::env::temp_dir().join(format!("cine-film-{}", crate::serve::token()));
+        let home = dir.join("casa");
+        let files = [("a.mkv", 900_000), ("b.mkv", 1_200_000), ("b.srt", 300)];
+        let seeder = trial::Seeder::new(&dir, &files).await;
+        let w = |name: &str| Wish { name: name.into(), ..seeder.wish.clone() };
+        let (a, b) = (w("a.mkv"), w("b.mkv"));
+
+        let e = Engine::new(&home, Keep::open(&home)).await.unwrap();
+        let f = e.open(&b).await.unwrap();
+        assert_eq!((f.name.as_str(), f.texts.len()), ("b.mkv", 1));
+        assert!(read(&f).await == trial::body("b.mkv", 1_200_000));
+        drop(f);
+        e.clear().await;
+        // another part of the same torrent, and back
+        assert!(read(&e.open(&a).await.unwrap()).await == trial::body("a.mkv", 900_000));
+        e.clear().await;
+        assert!(read(&e.open(&b).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
+        e.clear().await;
+        // the other files make room; a piece they shared with this one comes again
+        let id = TorrentIdOrHash::parse(&b.hash).unwrap();
+        e.session.delete(id, false).await.unwrap();
+        e.keep.as_ref().unwrap().only(&b.hash, "b.mkv");
+        assert!(!home.join("filmes/t").join(&a.hash).join("a.mkv").exists());
+        assert!(read(&e.open(&b).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
+        // a second window has nothing to do with it
+        assert!(Keep::open(&home).is_none());
+        e.stop().await;
+        let nobody = Wish { trackers: vec![], ..b.clone() };
+        seeder.stop().await;
+
+        // nobody shares it any more
+        let e = Engine::new(&home, Keep::open(&home)).await.unwrap();
+        let f = e.open(&nobody).await.unwrap();
+        let torrent = e.keep.as_ref().unwrap().torrent(&b.hash).unwrap();
+        assert!(read(&f).await == trial::body("b.mkv", 1_200_000));
+        drop(f);
+        // stopped while it is still opening: it neither goes on by itself nor refuses to come back
+        for wait in [0, 1, 5, 20] {
+            e.clear().await;
+            e.session.delete(TorrentIdOrHash::parse(&b.hash).unwrap(), false).await.unwrap();
+            e.keep.as_ref().unwrap().put_torrent(&b.hash, &torrent);
+            let _ = tokio::time::timeout(Duration::from_millis(wait), e.open(&nobody)).await;
+            e.clear().await;
+            let runs = |t: &Arc<ManagedTorrent>| !t.with_state(|s| matches!(s, ManagedTorrentState::Paused(_)));
+            assert!(e.session.with_torrents(|all| all.filter(|x| runs(x.1)).count()) == 0);
+            assert!(read(&e.open(&nobody).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
+        }
+        e.stop().await;
+        assert!(home.join("filmes/t").join(&a.hash).join("b.mkv").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_film_is_chosen() {

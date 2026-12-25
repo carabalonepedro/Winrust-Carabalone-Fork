@@ -2,6 +2,7 @@
 //! both speak it; neither ever sees an address that carries the user's key.
 use crate::{
     addon::{Meta, Play, Stream},
+    keep::Keep,
     serve::Server,
     shelf::Shelf,
     torrent::{Engine, Wish},
@@ -104,6 +105,10 @@ struct Desk {
 /// Until the screen hangs up; a film that is being watched then still runs to its end.
 pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl AsyncWrite + Unpin) -> Result<()> {
     let (out, mut said) = mpsc::unbounded_channel::<Value>();
+    // also when no film is watched this time; not while another window of ours has them
+    if let Some(k) = Keep::open(&home) {
+        k.old().iter().for_each(|h| k.forget(h));
+    }
     let desk = Arc::new(Desk {
         home,
         shelf: Mutex::default(),
@@ -371,8 +376,15 @@ impl Desk {
         self.tell("searching", title, Value::Null);
         let film = {
             let mut e = self.engine.lock().await;
+            // the window that had the films may be gone by now
+            let keep = if e.as_ref().is_some_and(|e| e.keeps()) { None } else { Keep::open(&self.home) };
+            if keep.is_some()
+                && let Some(e) = e.take()
+            {
+                e.stop().await;
+            }
             if e.is_none() {
-                *e = Some(Engine::new(&self.home.join("cache")).await?);
+                *e = Some(Engine::new(&self.home, keep).await?);
             }
             Arc::new(e.as_ref().context("sem motor")?.open(w).await?)
         };
@@ -418,6 +430,7 @@ fn old_pictures(dir: &Path) {
 }
 
 /// Our own player, which lies next to this program once installed; it ends with us.
+/// It remembers where a film was left by its kind and id, as the address is another one each time.
 pub async fn player(address: &str, words: Option<Words>) -> Result<()> {
     let exe = match std::env::var_os("CINE_PLAYER") {
         Some(p) => p.into(),
@@ -428,6 +441,7 @@ pub async fn player(address: &str, words: Option<Words>) -> Result<()> {
     let line = || if words.is_some() { Stdio::piped() } else { Stdio::null() };
     c.args(["player", "-"])
         .env("CINE_ADDRESS", address)
+        .env("CINE_TITLE", words.as_ref().map_or(String::new(), |w| format!("cine:{}:{}", w.kind, w.id)))
         .stdin(line())
         .stdout(line())
         .stderr(Stdio::null())

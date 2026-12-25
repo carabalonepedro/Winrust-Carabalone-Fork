@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail};
 use cine::{
     addon::Play,
     desk::{self, player},
+    keep::Keep,
     serve::Server,
     shelf::Shelf,
     torrent::{Engine, Wish},
@@ -120,7 +121,8 @@ async fn run() -> Result<()> {
 }
 
 async fn torrent(w: &Wish) -> Result<()> {
-    let e = Engine::new(&home()?.join("cache")).await?;
+    let home = home()?;
+    let e = Engine::new(&home, Keep::open(&home)).await?;
     let r = tokio::select! {
         r = show(&e, w) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
