@@ -42,6 +42,8 @@ pub struct Pixels {
 pub enum News {
     Answer(u64, std::result::Result<Value, String>),
     Film(Value),
+    /// The downloads, as they are now.
+    Down(Value),
     Picture(Key, Option<Pixels>),
     /// cine.exe is not there any more.
     Gone,
@@ -105,7 +107,8 @@ impl Link {
             for l in BufReader::new(from).lines().map_while(std::result::Result::ok) {
                 let Ok(mut v) = serde_json::from_str::<Value>(&l) else { continue };
                 let Some(n) = v["n"].as_u64() else {
-                    tell(&told, News::Film(v["film"].take()));
+                    let film = v["film"].is_object();
+                    tell(&told, if film { News::Film(v["film"].take()) } else { News::Down(v["down"].take()) });
                     continue;
                 };
                 let picture = wanted.lock().unwrap().remove(&n);

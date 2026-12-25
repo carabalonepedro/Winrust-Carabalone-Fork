@@ -3,12 +3,13 @@
 use crate::{
     addon::{Meta, Play, Stream},
     keep::Keep,
+    queue::{Job, Like, Queue, library, stem},
     serve::Server,
     shelf::Shelf,
-    torrent::{Engine, Wish},
+    torrent::{Engine, Who, Wish},
     words::{self, Words},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -20,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, Semaphore, mpsc, oneshot},
+    sync::{Mutex, Semaphore, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -62,6 +63,24 @@ enum Ask {
         of: u64,
         at: usize,
         title: String,
+        #[serde(default)]
+        work: Work,
+    },
+    /// For good. `parts`: the episodes, all from offers like this one; none for a film.
+    Download {
+        of: u64,
+        at: usize,
+        work: Work,
+        #[serde(default)]
+        parts: Vec<(String, u64, u64)>,
+    },
+    Downloads,
+    /// A download, with what there is of it.
+    Forget {
+        job: u64,
+    },
+    Again {
+        job: u64,
     },
     Stop,
     Addons,
@@ -77,6 +96,15 @@ enum Ask {
     },
 }
 
+/// What a file is called in the library.
+#[derive(Clone, Default, Deserialize)]
+struct Work {
+    name: String,
+    year: String,
+    /// Season and episode.
+    part: Option<(u64, u64)>,
+}
+
 type Showing = (oneshot::Sender<()>, JoinHandle<()>);
 
 /// The newest answer to `Streams`: its number, what was asked and what there is.
@@ -85,17 +113,21 @@ struct Told {
     n: u64,
     kind: String,
     id: String,
-    all: Vec<Stream>,
+    /// With the addon each is from.
+    all: Vec<(String, Stream)>,
 }
 
-struct Desk {
-    home: PathBuf,
+pub(crate) struct Desk {
+    pub(crate) home: PathBuf,
     shelf: Mutex<Option<Shelf>>,
     streams: Now<Told>,
     /// One film at a time.
     film: Mutex<Option<Showing>>,
     playing: Now<bool>,
-    engine: Mutex<Option<Engine>>,
+    pub(crate) engine: Mutex<Option<Arc<Engine>>>,
+    pub(crate) queue: Queue,
+    /// A film is watched that is not here yet.
+    pub(crate) busy: watch::Sender<bool>,
     pictures: Semaphore,
     /// Makes names for the addons out of their addresses, which are not told.
     names: RandomState,
@@ -105,11 +137,9 @@ struct Desk {
 /// Until the screen hangs up; a film that is being watched then still runs to its end.
 pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl AsyncWrite + Unpin) -> Result<()> {
     let (out, mut said) = mpsc::unbounded_channel::<Value>();
-    // also when no film is watched this time; not while another window of ours has them
-    if let Some(k) = Keep::open(&home) {
-        k.old().iter().for_each(|h| k.forget(h));
-    }
     let desk = Arc::new(Desk {
+        queue: Queue::new(&home, out.clone()),
+        busy: watch::Sender::new(false),
         home,
         shelf: Mutex::default(),
         streams: Now::default(),
@@ -123,6 +153,14 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
     old_pictures(&desk.home.join("capas"));
     words::sweep(&desk.home.join("legendas"));
     let mut asked = JoinSet::new();
+    let start = tokio::spawn({
+        let desk = desk.clone();
+        async move { desk.settle_in().await }
+    });
+    let fetching = tokio::spawn({
+        let desk = desk.clone();
+        async move { desk.fetch_all().await }
+    });
     let mut lines = input.lines();
     loop {
         tokio::select! {
@@ -146,6 +184,7 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
             Some(_) = asked.join_next() => {}
         }
     }
+    said.close();
     asked.shutdown().await;
     let showing = desk.film.lock().await.take();
     if let Some((stop, done)) = showing {
@@ -157,11 +196,44 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
             drop(stop);
         }
     }
+    // what is to be downloaded goes on without a window, until another one takes it over
+    // the one that had them may be letting go of them right now
+    for _ in 0..40 {
+        if !desk.queue.waits() || desk.engine.lock().await.as_ref().is_some_and(|e| e.keeps()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let mine = {
+        // not in the middle of taking them over
+        let e = desk.engine.lock().await;
+        start.abort();
+        let _ = start.await;
+        e.as_ref().is_some_and(|e| e.keeps())
+    };
+    if !mine {
+        Keep::no_more(&desk.home);
+    }
+    // a film may have held them up until now
+    desk.queue.touch();
+    while mine && desk.queue.waits() && !Keep::asked_for(&desk.home) && desk.queue.still() < ALONE {
+        let at = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // the computer slept: that is not the time in which nothing came
+        if at.elapsed() > Duration::from_secs(10) {
+            desk.queue.touch();
+        }
+    }
+    fetching.abort();
+    let _ = fetching.await;
     if let Some(e) = desk.engine.lock().await.take() {
         e.stop().await;
     }
     Ok(())
 }
+
+/// Without a window, and nothing comes.
+const ALONE: Duration = Duration::from_secs(30 * 60);
 
 fn short(m: &Meta) -> Value {
     json!({ "id": m.id, "kind": m.kind, "name": m.name, "year": m.year, "rating": m.rating, "poster": m.poster })
@@ -169,7 +241,7 @@ fn short(m: &Meta) -> Value {
 
 impl Desk {
     /// The addons are asked for their manifests once, at the first need of them.
-    async fn shelf(&self, again: bool) -> Result<Shelf> {
+    pub(crate) async fn shelf(&self, again: bool) -> Result<Shelf> {
         let mut s = self.shelf.lock().await;
         if s.as_ref().is_none_or(|s| again && !s.silent.is_empty()) {
             *s = Some(Shelf::open(self.home.join("complementos.txt")).await?);
@@ -225,21 +297,35 @@ impl Desk {
                 // a slow answer to an earlier question does not take the place of the newest
                 let mut kept = self.streams.lock().unwrap();
                 if n > kept.n {
-                    *kept = Told { n, kind, id, all: all.into_iter().map(|x| x.1).collect() };
+                    *kept = Told { n, kind, id, all };
                 }
                 drop(kept);
                 v
             }
-            Ask::Play { of, at, title } => {
+            Ask::Play { of, at, title, work } => {
                 let of = {
                     let s = self.streams.lock().unwrap();
                     let stream = s.all.get(at).filter(|_| s.n == of);
-                    stream.and_then(|x| Some((x.play()?, x.clone(), s.kind.clone(), s.id.clone())))
+                    stream.and_then(|x| Some((x.1.play()?, x.clone(), s.kind.clone(), s.id.clone())))
                 };
-                let (play, stream, kind, id) = of.context("esta lista já mudou")?;
+                let (play, (addon, stream), kind, id) = of.context("esta lista já mudou")?;
                 match play {
                     Play::Outside(a) => json!({ "open": a }),
                     play => {
+                        let job = Job {
+                            kind: kind.clone(),
+                            id: id.clone(),
+                            title: title.clone(),
+                            stem: stem(
+                                &work.name,
+                                &work.year,
+                                work.part,
+                                &format!("{} {}", stream.name, stream.about()),
+                            ),
+                            like: Like::new(&addon, &stream),
+                            wish: if let Play::Torrent(w) = &play { Some(w.clone()) } else { None },
+                            ..Default::default()
+                        };
                         let words = Words {
                             shelf: self.shelf(false).await?,
                             kind,
@@ -249,10 +335,56 @@ impl Desk {
                             film: None,
                             dir: self.home.join("legendas"),
                         };
-                        self.show(play, title, words).await;
+                        self.show(play, title, words, (!work.name.is_empty()).then_some(job)).await;
                         Value::Null
                     }
                 }
+            }
+            Ask::Download { of, at, work, parts } => {
+                ensure!(library(&self.home), "conecte o Google Drive para baixar");
+                let of = {
+                    let s = self.streams.lock().unwrap();
+                    s.all.get(at).filter(|_| s.n == of).map(|x| (x.clone(), s.kind.clone(), s.id.clone()))
+                };
+                let ((addon, stream), kind, told) = of.context("esta lista já mudou")?;
+                let like = Like::new(&addon, &stream);
+                let wish = match stream.play() {
+                    Some(Play::Torrent(w)) => Some(w),
+                    Some(Play::Address(_)) => None,
+                    _ => bail!("este só abre no site do serviço"),
+                };
+                let about = format!("{} {}", stream.name, stream.about());
+                let job = |id: String, part: Option<(u64, u64)>| Job {
+                    title: part.map_or(work.name.clone(), |(s, n)| format!("{} {s}×{n:02}", work.name)),
+                    stem: stem(&work.name, &work.year, part, &about),
+                    // of the others it is not known yet
+                    wish: wish.clone().filter(|_| id == told),
+                    kind: kind.clone(),
+                    like: like.clone(),
+                    id,
+                    ..Default::default()
+                };
+                let new = match parts.is_empty() {
+                    true => vec![job(told.clone(), None)],
+                    false => parts.into_iter().map(|(id, s, n)| job(id, Some((s, n)))).collect(),
+                };
+                ensure!(self.engine().await?.keeps(), "outra janela do Cine cuida dos downloads");
+                let n = self.queue.add(new)?;
+                self.pin().await;
+                ensure!(n > 0, "já está nos downloads");
+                n.into()
+            }
+            Ask::Downloads => self.queue.view(),
+            Ask::Forget { job } => {
+                self.engine().await?;
+                self.queue.remove(job)?;
+                self.pin().await;
+                Value::Null
+            }
+            Ask::Again { job } => {
+                self.engine().await?;
+                self.queue.again(job)?;
+                Value::Null
             }
             Ask::Stop => {
                 self.stop().await;
@@ -339,22 +471,25 @@ impl Desk {
         }
     }
 
-    async fn show(self: &Arc<Self>, play: Play, title: String, words: Words) {
+    async fn show(self: &Arc<Self>, play: Play, title: String, words: Words, job: Option<Job>) {
         // held until the new one stands there: two asked for at once would otherwise clean up beside each other
         let mut f = self.film.lock().await;
         Self::end(&mut f).await;
+        self.busy.send_replace(true);
         let (stop, stopped) = oneshot::channel();
         let desk = self.clone();
         let done = tokio::spawn(async move {
             let r = tokio::select! {
-                r = desk.film(&play, &title, words) => r,
+                r = desk.film(&play, &title, words, job) => r,
                 // also when the desk itself is gone
                 _ = stopped => Ok(()),
             };
             *desk.playing.lock().unwrap() = false;
-            if let Some(e) = &*desk.engine.lock().await {
-                e.clear().await;
+            let engine = desk.engine.lock().await.clone();
+            if let Some(e) = engine {
+                e.leave(Who::Watch).await;
             }
+            desk.busy.send_replace(false);
             match r {
                 Ok(()) => desk.tell("ended", &title, Value::Null),
                 Err(e) => desk.tell("failed", &title, json!({ "error": format!("{e:#}") })),
@@ -363,7 +498,7 @@ impl Desk {
         *f = Some((stop, done));
     }
 
-    async fn film(&self, play: &Play, title: &str, mut words: Words) -> Result<()> {
+    async fn film(&self, play: &Play, title: &str, mut words: Words, mut job: Option<Job>) -> Result<()> {
         let w: &Wish = match play {
             Play::Torrent(w) => w,
             Play::Address(a) => {
@@ -374,33 +509,27 @@ impl Desk {
             Play::Outside(_) => bail!("este abre no navegador"),
         };
         self.tell("searching", title, Value::Null);
-        let film = {
-            let mut e = self.engine.lock().await;
-            // the window that had the films may be gone by now
-            let keep = if e.as_ref().is_some_and(|e| e.keeps()) { None } else { Keep::open(&self.home) };
-            if keep.is_some()
-                && let Some(e) = e.take()
-            {
-                e.stop().await;
-            }
-            if e.is_none() {
-                *e = Some(Engine::new(&self.home, keep).await?);
-            }
-            Arc::new(e.as_ref().context("sem motor")?.open(w).await?)
-        };
+        // kept to the end: an engine that is in use is not changed for another
+        let e = self.engine().await?;
+        let film = Arc::new(e.open(w, Who::Watch).await?);
         words.name = film.name.clone();
         words.film = Some(film.clone());
         let server = Server::new(film.clone()).await?;
         *self.playing.lock().unwrap() = true;
         let watch = async {
             loop {
-                let s = film.stats();
-                let speed = s.live.map(|l| l.download_speed.mbps).unwrap_or_default();
-                self.tell(
-                    "playing",
-                    title,
-                    json!({ "done": s.progress_bytes, "total": s.total_bytes, "speed": speed }),
-                );
+                let (done, all) = film.there();
+                let speed = film.stats().live.map(|l| l.download_speed.mbps).unwrap_or_default();
+                self.tell("playing", title, json!({ "done": done, "total": film.len, "speed": speed }));
+                self.busy.send_replace(!all);
+                // seen to be whole: the library gets it too
+                if all
+                    && library(&self.home)
+                    && let Some(j) = job.take()
+                {
+                    let _ = self.queue.add(vec![j]);
+                    self.pin().await;
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
@@ -508,9 +637,14 @@ mod tests {
             self.2 += 1;
             v["n"] = self.2.into();
             self.1.write_all(format!("nada\n{v}\n").as_bytes()).await.unwrap();
-            let r: Value = serde_json::from_str(&self.0.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(r["n"], self.2);
-            r
+            loop {
+                let r: Value = serde_json::from_str(&self.0.next_line().await.unwrap().unwrap()).unwrap();
+                // the state of the downloads comes unasked
+                if r["down"].is_null() {
+                    assert_eq!(r["n"], self.2);
+                    return r;
+                }
+            }
         }
     }
 

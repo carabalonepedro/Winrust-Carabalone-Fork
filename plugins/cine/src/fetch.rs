@@ -1,0 +1,457 @@
+//! Downloads what is in the queue, one after another, whenever no film needs the line for itself.
+use crate::{
+    addon::Play,
+    desk::Desk,
+    keep::Keep,
+    queue::{Job, library, put},
+    torrent::{Engine, Film, Who},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const TICK: Duration = Duration::from_secs(1);
+/// Nobody sends anything: the next one has its turn.
+const STILL: Duration = Duration::from_secs(5 * 60);
+
+enum End {
+    Done(Vec<String>),
+    /// All of the torrent's that is wanted.
+    Whole(Film),
+    /// Nobody shares it now.
+    Later,
+}
+
+/// The one that is in our language, and else the first.
+fn best(texts: &[(usize, String)]) -> Option<&(usize, String)> {
+    let ours = |n: &str| {
+        let n = n.to_lowercase();
+        n.split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "pt" | "ptbr" | "pob" | "por" | "br" | "portuguese"))
+    };
+    texts.iter().find(|t| ours(&t.1)).or(texts.first())
+}
+
+fn ending(name: &str) -> Option<String> {
+    let e = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    (e.len() <= 4 && e.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(e)
+}
+
+/// The film, and one of its subtitles, under the names of the library.
+fn settle(film: &Film, stem: &str, ready: &Path) -> Result<Vec<String>> {
+    let mut all = vec![];
+    for (i, name) in std::iter::once(&(film.file, film.name.clone())).chain(best(&film.texts)) {
+        let to = format!("{stem}.{}", ending(name).context("um arquivo sem tipo")?);
+        put(&film.path(*i).context("o arquivo sumiu")?, ready, &to)?;
+        all.push(to);
+    }
+    Ok(all)
+}
+
+impl Desk {
+    /// The engine, made at the first need of it; it has the films unless another program does.
+    pub(crate) async fn engine(&self) -> Result<Arc<Engine>> {
+        let mut e = self.engine.lock().await;
+        // the window that had the films may be gone by now
+        let keep = if e.as_ref().is_some_and(|e| e.keeps()) { None } else { Keep::open(&self.home) };
+        self.made(&mut e, keep).await
+    }
+
+    async fn made(&self, e: &mut Option<Arc<Engine>>, keep: Option<Keep>) -> Result<Arc<Engine>> {
+        // clones are only made under the lock: one more, and a film is watched with it. Another time, then
+        if let Some(e) = e.as_ref().filter(|e| Arc::strong_count(e) > 1) {
+            return Ok(e.clone());
+        }
+        if keep.is_some() {
+            self.queue.own()?;
+            if let Some(e) = e.take() {
+                e.stop().await;
+            }
+        }
+        if e.is_none() {
+            *e = Some(Arc::new(Engine::new(&self.home, keep).await?));
+        }
+        e.clone().context("sem motor")
+    }
+
+    /// At the start films past their days go, and the downloads go on. While another one of us has them they are asked for
+    /// again and again: one without a window hands them over, and one with a window may be closed later. Never ends.
+    pub(crate) async fn settle_in(&self) {
+        let (mut swept, mut i) = (false, 0u32);
+        loop {
+            let waits = self.queue.waits();
+            let ours = {
+                let mut e = self.engine.lock().await;
+                let ours = e.as_ref().is_some_and(|e| e.keeps());
+                // opened only with something to do: another one might need it just then
+                if !ours
+                    && (waits || !swept)
+                    && let Some(k) = Keep::open(&self.home)
+                {
+                    if !swept {
+                        k.old().iter().for_each(|h| k.forget(h));
+                        swept = true;
+                    }
+                    if waits {
+                        let _ = self.made(&mut e, Some(k)).await;
+                        self.queue.tell();
+                    }
+                }
+                ours || e.as_ref().is_some_and(|e| e.keeps())
+            };
+            if waits && !ours && i.is_multiple_of(10) {
+                Keep::ask_for(&self.home);
+            }
+            tokio::time::sleep(Duration::from_millis(if i < 20 { 500 } else { 2000 })).await;
+            i = i.wrapping_add(1);
+        }
+    }
+
+    pub(crate) async fn pin(&self) {
+        if let (Some(k), Some(all)) = (self.engine.lock().await.as_ref().and_then(|e| e.keep()), self.queue.pins()) {
+            k.pin(all);
+        }
+    }
+
+    /// Never ends by itself.
+    pub(crate) async fn fetch_all(&self) {
+        let (mut turn, mut busy) = (self.queue.turn.subscribe(), self.busy.subscribe());
+        loop {
+            turn.borrow_and_update();
+            if *busy.borrow_and_update() {
+                let _ = busy.changed().await;
+                continue;
+            }
+            let job = if library(&self.home) { self.queue.next() } else { None };
+            let Some(job) = job else {
+                tokio::select! {
+                    _ = turn.changed() => {}
+                    _ = tokio::time::sleep(TICK * 5) => {}
+                }
+                continue;
+            };
+            let r = tokio::select! {
+                r = self.fetch(&job) => Some(r),
+                _ = busy.wait_for(|b| *b) => None,
+                _ = async {
+                    while self.queue.has(job.n) {
+                        let _ = turn.changed().await;
+                    }
+                } => None,
+            };
+            // not to be broken off: files nobody knows of would stay
+            let r = match r {
+                Some(Ok(End::Whole(film))) => {
+                    let (stem, ready) = (job.stem.clone(), self.queue.ready());
+                    let all = tokio::task::spawn_blocking(move || settle(&film, &stem, &ready)).await;
+                    Some(all.map_err(Into::into).flatten().map(End::Done))
+                }
+                r => r,
+            };
+            let engine = self.engine.lock().await.clone();
+            if let Some(e) = engine {
+                e.leave(Who::Fetch).await;
+            }
+            match r {
+                Some(Ok(End::Done(files))) if self.queue.has(job.n) => self.queue.finish(job.n, files),
+                Some(Ok(End::Done(files))) => {
+                    files.iter().for_each(|f| drop(std::fs::remove_file(self.queue.ready().join(f))));
+                }
+                Some(Ok(End::Later | End::Whole(_))) => self.queue.rest(job.n, Some(String::new())),
+                Some(Err(e)) => self.queue.rest(job.n, Some(format!("{e:#}"))),
+                None => self.queue.rest(job.n, None),
+            }
+            self.pin().await;
+        }
+    }
+
+    /// What the addon has for it now. One that was silent when the addons were asked is asked anew.
+    async fn offer(&self, job: &Job) -> Result<Play> {
+        let mut why = None;
+        for again in [false, true] {
+            let shelf = self.shelf(again).await?;
+            let (all, bad) = shelf.streams(&job.kind, &job.id).await;
+            if let Some(p) = job.like.find(&all).and_then(|s| s.play()) {
+                return Ok(p);
+            }
+            why = bad.first().or(shelf.silent.first().map(|x| &x.1)).cloned();
+            if shelf.silent.is_empty() {
+                break;
+            }
+        }
+        bail!("{}", why.unwrap_or("esta fonte não tem este título; escolha outra".into()))
+    }
+
+    async fn fetch(&self, job: &Job) -> Result<End> {
+        let play = match &job.wish {
+            Some(w) if !w.trackers.is_empty() => Play::Torrent(w.clone()),
+            // where to ask is not written down; without an answer there is still the open network
+            Some(w) => {
+                let mut w = w.clone();
+                if let Ok(Play::Torrent(now)) = self.offer(job).await
+                    && now.hash == w.hash
+                {
+                    w.trackers = now.trackers;
+                }
+                Play::Torrent(w)
+            }
+            None => self.offer(job).await?,
+        };
+        let e = self.engine().await?;
+        ensure!(e.keeps(), "outra janela do Cine cuida dos downloads");
+        let ready = self.queue.ready();
+        match play {
+            Play::Torrent(w) => {
+                self.queue.wish(job.n, &w)?;
+                self.pin().await;
+                let film = e.open(&w, Who::Fetch).await?;
+                let (mut had, mut since) = (0, Instant::now());
+                loop {
+                    let (done, all) = film.there();
+                    let speed = film.stats().live.map(|l| l.download_speed.mbps).unwrap_or_default();
+                    self.queue.progress(job.n, done, film.len, speed);
+                    if all {
+                        return Ok(End::Whole(film));
+                    }
+                    ensure!(film.stats().error.is_none(), "não foi possível gravar o filme: veja o espaço no disco");
+                    if done > had {
+                        (had, since) = (done, Instant::now());
+                    }
+                    if since.elapsed() > STILL && self.queue.others(job.n) {
+                        return Ok(End::Later);
+                    }
+                    tokio::time::sleep(TICK).await;
+                }
+            }
+            Play::Address(a) => {
+                std::fs::create_dir_all(&ready)?;
+                let part = self.queue.part(job.n);
+                let keep = e.keep().context("sem pasta")?;
+                let (mut at, mut had) = (Instant::now(), None);
+                let web = self.shelf(false).await?.web;
+                web.film(&a, &part, |done, total| {
+                    let Some(before) = had else {
+                        ensure!(keep.fits(total.saturating_sub(done), true), "não há espaço no disco para este filme");
+                        had = Some(done);
+                        self.queue.progress(job.n, done, total, 0.0);
+                        return Ok(());
+                    };
+                    let past = at.elapsed();
+                    if past >= TICK {
+                        let speed = (done - before) as f64 / past.as_secs_f64() / 1048576.0;
+                        self.queue.progress(job.n, done, total, speed);
+                        (at, had) = (Instant::now(), Some(done));
+                    }
+                    Ok(())
+                })
+                .await?;
+                let path = url::Url::parse(&a).map(|u| u.path().to_string()).unwrap_or_default();
+                let end = ending(&path).filter(|e| crate::torrent::is_video(&format!("x.{e}"))).unwrap_or("mkv".into());
+                let to = format!("{}.{end}", job.stem);
+                put(&part, &ready, &to)?;
+                let _ = std::fs::remove_file(part);
+                Ok(End::Done(vec![to]))
+            }
+            Play::Outside(_) => bail!("este só abre no site do serviço"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{desk::run, torrent::trial};
+    use serde_json::{Value, json};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, split},
+        net::TcpListener,
+    };
+
+    /// An addon that knows a series, two episodes of it in one torrent and the third at an address, whose line breaks
+    /// once in the middle.
+    async fn addon(w: &crate::torrent::Wish) -> String {
+        let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let (hash, tracker, base) = (w.hash.clone(), w.trackers[0].clone(), at.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut b = vec![0; 4096];
+                let n = s.read(&mut b).await.unwrap_or(0);
+                let ask = String::from_utf8_lossy(&b[..n]).into_owned();
+                let what = ask.split(' ').nth(1).unwrap_or_default();
+                let torrent = |i: usize, name: &str| {
+                    json!({ "streams": [{ "name": "outra", "url": "https://x.y/z.mkv" }, { "name": "T", "title": name, "infoHash": hash,
+                        "fileIdx": i, "sources": [format!("tracker:{tracker}")] }] })
+                };
+                let film = trial::body("c", 700_000);
+                if what == "/c.mp4" {
+                    let from = ask
+                        .to_lowercase()
+                        .split("range: bytes=")
+                        .nth(1)
+                        .map(|r| r.split('-').next().unwrap().parse::<usize>().unwrap());
+                    let (code, from, to) = match from {
+                        Some(f) => ("206 Partial Content", f, film.len()),
+                        None => ("200 OK", 0, 300_000),
+                    };
+                    let range = format!("Content-Range: bytes {from}-{}/{}\r\n", film.len() - 1, film.len());
+                    let head = format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: video/mp4\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        if from > 0 { range.as_str() } else { "" },
+                        film.len() - from
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&film[from..to]).await;
+                    continue;
+                }
+                let r = match what {
+                    "/manifest.json" => json!({ "id": "a", "name": "P", "types": ["series"], "resources": ["stream"] }),
+                    w if w.ends_with("1.json") => torrent(0, "E1"),
+                    w if w.ends_with("2.json") => torrent(1, "E2"),
+                    _ => json!({ "streams": [{ "name": "T", "url": format!("{base}/c.mp4") }] }),
+                }
+                .to_string();
+                let out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r}", r.len());
+                let _ = s.write_all(out.as_bytes()).await;
+            }
+        });
+        at
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_season_is_downloaded() {
+        let dir = std::env::temp_dir().join(format!("cine-fetch-{}", crate::serve::token()));
+        let home = dir.join("casa");
+        std::fs::create_dir_all(&home).unwrap();
+        let files = [("a.mkv", 900_000), ("b.mkv", 1_200_000), ("b.pt.srt", 300)];
+        let seeder = trial::Seeder::new(&dir, &files).await;
+        std::fs::write(home.join("complementos.txt"), format!("{}/manifest.json\n", addon(&seeder.wish).await))
+            .unwrap();
+
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (from, to) = split(theirs);
+        let desk = tokio::spawn(run(home.clone(), BufReader::new(from), to));
+        let (from, mut to) = split(ours);
+        let mut lines = BufReader::new(from).lines();
+        let mut n = 0;
+        let mut ask = async |v: Value| {
+            n += 1;
+            let mut v = v;
+            v["n"] = n.into();
+            to.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+            loop {
+                let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                if r["n"] == n {
+                    return r;
+                }
+            }
+        };
+        let list = ask(json!({ "do": "streams", "kind": "series", "id": "tt1:1:1" })).await;
+        assert_eq!(list["ok"]["list"][1]["how"], "torrent", "{list}");
+        let get = json!({ "do": "download", "of": list["n"], "at": 1, "work": { "name": "Um", "year": "2020-" },
+            "parts": [["tt1:1:1", 1, 1], ["tt1:1:2", 1, 2], ["tt1:1:3", 1, 3]] });
+        assert!(ask(get.clone()).await["error"].is_string(), "no library");
+        std::fs::write(home.join("drive.json"), "{}").unwrap();
+        assert_eq!(ask(get.clone()).await["ok"], 3);
+        assert!(ask(get).await["error"].is_string(), "twice");
+        let end = Instant::now() + Duration::from_secs(90);
+        loop {
+            let v = ask(json!({ "do": "downloads" })).await;
+            assert_eq!(v["ok"]["on"], true);
+            let jobs = v["ok"]["jobs"].as_array().unwrap().clone();
+            if jobs.iter().all(|j| j["state"] == "done") {
+                break;
+            }
+            assert!(Instant::now() < end, "{v}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let at = home.join("enviar/Séries/Um (2020)/Temporada 01");
+        let is = |name: &str, body: Vec<u8>| assert!(std::fs::read(at.join(name)).unwrap() == body, "{name}");
+        is("Um S01E01.mkv", trial::body("a.mkv", 900_000));
+        is("Um S01E02.mkv", trial::body("b.mkv", 1_200_000));
+        is("Um S01E02.srt", trial::body("b.pt.srt", 300));
+        is("Um S01E03.mp4", trial::body("c", 700_000));
+        assert_eq!(std::fs::read_dir(home.join("enviar")).unwrap().count(), 1, "nothing half is left");
+        assert!(ask(json!({ "do": "forget", "job": 2 })).await["error"].is_null());
+        assert_eq!(std::fs::read_dir(&at).unwrap().count(), 2);
+        drop((lines, to));
+        desk.await.unwrap().unwrap();
+        seeder.stop().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn half_a_film_is_gone_on_with_only_when_it_is_the_same() {
+        let wish = crate::torrent::Wish { hash: "a".repeat(40), trackers: vec![String::new()], ..Default::default() };
+        let at = format!("{}/c.mp4", addon(&wish).await);
+        let file = std::env::temp_dir().join(format!("cine-half-{}", crate::serve::token()));
+        let web = crate::addon::Web::new().unwrap();
+        // of another film
+        std::fs::write(&file, trial::body("x", 400_000)).unwrap();
+        assert!(web.film(&at, &file, |_, _| Ok(())).await.is_err(), "the line breaks");
+        assert!(std::fs::read(&file).unwrap() == trial::body("c", 300_000));
+        for _ in 0..2 {
+            // the second time all of it is there
+            web.film(&at, &file, |_, _| Ok(())).await.unwrap();
+            assert!(std::fs::read(&file).unwrap() == trial::body("c", 700_000));
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_window_takes_the_downloads_over() {
+        let home = std::env::temp_dir().join(format!("cine-turn-{}", crate::serve::token()));
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, text) in [
+            ("complementos.txt", ""),
+            ("drive.json", "{}"),
+            (
+                "fila.json",
+                r#"[{"n":1,"kind":"movie","id":"tt1","title":"Um","stem":"Filmes/Um","state":"wait","wish":null,
+                "like":{"addon":"A","group":"","name":"x","about":"","hash":""}}]"#,
+            ),
+        ] {
+            std::fs::write(home.join(name), text).unwrap();
+        }
+        let open = || {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let (from, to) = split(theirs);
+            (tokio::spawn(run(home.clone(), BufReader::new(from), to)), ours)
+        };
+        let ends = async |t: tokio::task::JoinHandle<anyhow::Result<()>>| {
+            tokio::time::timeout(Duration::from_secs(20), t).await.expect("it goes on").unwrap().unwrap()
+        };
+        let had = || Keep::open(&home).is_none();
+        let (a, screen) = open();
+        while !had() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(screen);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!a.is_finished(), "there is something left to do");
+        let (b, screen) = open();
+        ends(a).await;
+        while !had() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(screen);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!b.is_finished(), "its own asking does not end it");
+        std::fs::remove_file(home.join("drive.json")).unwrap();
+        ends(b).await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn our_subtitles_come_first() {
+        let t = |n: &str| (0, n.to_string());
+        assert_eq!(best(&[t("a.eng.srt"), t("a.pt-BR.srt")]).unwrap().1, "a.pt-BR.srt");
+        assert_eq!(best(&[t("a.eng.srt"), t("a.report.srt")]).unwrap().1, "a.eng.srt");
+        assert!(best(&[]).is_none());
+        assert_eq!((ending("a/B.MKV"), ending("x"), ending("a.b/c")), (Some("mkv".into()), None, None));
+    }
+}

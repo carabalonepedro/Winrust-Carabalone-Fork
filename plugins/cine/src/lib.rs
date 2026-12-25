@@ -4,7 +4,9 @@
 //! user registers. Services with copy protection are only pointed to, never read.
 pub mod addon;
 pub mod desk;
+mod fetch;
 pub mod keep;
+pub mod queue;
 pub mod serve;
 pub mod shelf;
 pub mod torrent;

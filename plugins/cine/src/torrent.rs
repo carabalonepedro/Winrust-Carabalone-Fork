@@ -6,6 +6,7 @@ use librqbit::{
     ManagedTorrent, ManagedTorrentState, Session, SessionOptions, SessionPersistenceConfig, TorrentStats,
     ValidatedTorrentMetaV1Info, api::TorrentIdOrHash,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::File,
@@ -14,9 +15,11 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Wish {
     pub hash: String,
+    /// Never written down: those of a private tracker carry the user's key.
+    #[serde(default, skip_serializing)]
     pub trackers: Vec<String>,
     /// The number of the file, and else its name; else the largest video is taken.
     pub file: Option<usize>,
@@ -32,15 +35,27 @@ impl Wish {
     }
 }
 
+/// For whom a torrent is open. Each has one at a time, and both may want the same.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Who {
+    Watch,
+    Fetch,
+}
+
+type Wants = [Option<(String, HashSet<usize>)>; 2];
+
 /// The engine. What it downloads stays for some days with a `Keep`; else it lies in a folder of its own, which goes away
 /// with it.
 pub struct Engine {
     session: Arc<Session>,
     dir: PathBuf,
     keep: Option<Keep>,
+    wants: Mutex<Wants>,
+    /// Held while torrents come and go.
+    turn: tokio::sync::Mutex<()>,
     /// The torrent last opened: stopped just then, the engine leaves half of it on the disk.
     last: Mutex<Option<(String, Vec<u8>)>>,
-    _lock: Option<File>,
+    lock: Mutex<Option<File>>,
 }
 
 pub struct Film {
@@ -48,13 +63,16 @@ pub struct Film {
     pub file: usize,
     pub name: String,
     pub len: u64,
+    /// Where it lies, and its subtitles.
+    pub dir: PathBuf,
+    lens: Vec<(usize, u64)>,
     /// The subtitles that come with it.
     pub texts: Vec<(usize, String)>,
 }
 
 const VIDEO: [&str; 10] = ["mp4", "mkv", "avi", "m4v", "mov", "webm", "wmv", "ts", "mpg", "3gp"];
 
-fn is_video(name: &str) -> bool {
+pub fn is_video(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| VIDEO.iter().any(|v| e.eq_ignore_ascii_case(v)))
 }
 
@@ -118,12 +136,29 @@ impl Engine {
         };
         let files = if keep.is_some() { dir.clone() } else { dir.join("t") };
         let session = Session::new_with_opts(files, o).await?;
-        Ok(Self { session, dir, keep, last: Mutex::default(), _lock: lock })
+        Ok(Self {
+            session,
+            dir,
+            keep,
+            last: Mutex::default(),
+            wants: Mutex::default(),
+            turn: Default::default(),
+            lock: Mutex::new(lock),
+        })
     }
 
     /// What it downloads is there the next time.
     pub fn keeps(&self) -> bool {
         self.keep.is_some()
+    }
+
+    pub fn keep(&self) -> Option<&Keep> {
+        self.keep.as_ref()
+    }
+
+    /// The files of this torrent that anyone wants.
+    fn wanted(&self, hash: &str) -> HashSet<usize> {
+        self.wants.lock().unwrap().iter().flatten().filter(|w| w.0 == hash).flat_map(|w| w.1.clone()).collect()
     }
 
     /// Its files, the torrent itself and who shares it.
@@ -149,8 +184,9 @@ impl Engine {
         Ok(l)
     }
 
-    pub async fn open(&self, w: &Wish) -> Result<Film> {
+    pub async fn open(&self, w: &Wish, who: Who) -> Result<Film> {
         let l = self.look(w).await?;
+        let turn = self.turn.lock().await;
         // the names are somebody else's: none may lead out of our folder
         let safe = l.info.iter_file_details().all(|f| f.filename.to_vec().iter().all(|n| is_plain(n)));
         ensure!(safe && l.info.name().is_none_or(|n| is_plain(&n)), "este torrent tem nomes de arquivo suspeitos");
@@ -160,9 +196,16 @@ impl Engine {
         let texts = crate::words::of_torrent(&files, file, films);
         let wanted: HashSet<usize> = texts.iter().map(|t| t.0).chain([file]).collect();
         let (name, len) = files[file].clone();
+        let lens = wanted.iter().map(|&i| (i, files[i].1)).collect();
+        let open: Vec<String> = {
+            let mut all = self.wants.lock().unwrap();
+            all[who as usize] = Some((w.hash.clone(), wanted));
+            all.iter().flatten().map(|x| x.0.clone()).collect()
+        };
+        let wanted = self.wanted(&w.hash);
         let mut old = self.session.get(TorrentIdOrHash::Hash(l.info_hash));
         if let Some(k) = &self.keep {
-            let (need, gone, crowded) = k.plan(&w.hash, &name, len);
+            let (need, gone, crowded) = k.plan(&w.hash, &name, len, &open);
             for hash in gone {
                 if let Ok(id) = TorrentIdOrHash::parse(&hash) {
                     let _ = self.session.delete(id, false).await;
@@ -177,7 +220,7 @@ impl Engine {
                 k.only(&w.hash, &name);
             }
             *self.last.lock().unwrap() = Some((w.hash.clone(), l.torrent_bytes.to_vec()));
-            ensure!(k.fits(need), "não há espaço no disco para este filme");
+            ensure!(k.fits(need, who == Who::Fetch), "não há espaço no disco para este filme");
             k.begin(&w.hash, old.is_none())?;
         }
         let torrent = match old {
@@ -204,13 +247,22 @@ impl Engine {
                 got.into_handle().context("o torrent não abriu")?
             }
         };
+        drop(turn); // a film that is looked through again takes minutes
         torrent.wait_until_initialized().await?;
-        Ok(Film { torrent, file, name: name.rsplit('/').next().unwrap_or_default().into(), len, texts })
+        let dir = if self.keep.is_some() { self.dir.join(&w.hash) } else { self.dir.join("t") };
+        Ok(Film { torrent, file, dir, lens, name: name.rsplit('/').next().unwrap_or_default().into(), len, texts })
     }
 
-    /// Ends whatever is open, also what was still opening: it rests, or goes when nothing is to stay.
-    pub async fn clear(&self) {
+    /// Ends what `who` has open, also what was still opening: it rests, or goes when nothing is to stay.
+    pub async fn leave(&self, who: Who) {
+        let _turn = self.turn.lock().await;
+        self.wants.lock().unwrap()[who as usize] = None;
         for (id, t) in self.session.with_torrents(|all| all.map(|(i, t)| (i, t.clone())).collect::<Vec<_>>()) {
+            let wanted = self.wanted(&t.info_hash().as_string());
+            if !wanted.is_empty() {
+                let _ = self.session.update_only_files(&t, &wanted).await;
+                continue;
+            }
             let Some(k) = &self.keep else {
                 let _ = self.session.delete(TorrentIdOrHash::Id(id), true).await;
                 continue;
@@ -236,18 +288,19 @@ impl Engine {
         }
     }
 
-    pub async fn stop(self) {
-        self.clear().await;
+    pub async fn stop(&self) {
+        self.leave(Who::Fetch).await;
+        self.leave(Who::Watch).await;
         tokio::time::sleep(SETTLE).await;
         self.session.stop().await;
-        let Self { session, dir, keep, _lock, .. } = self;
-        drop((session, _lock));
-        if keep.is_some() {
+        drop(self.lock.lock().unwrap().take());
+        let dir = &self.dir;
+        if self.keep.is_some() {
             return;
         }
         // Windows lets go of the files a moment later
         for _ in 0..20 {
-            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+            if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -258,6 +311,19 @@ impl Engine {
 impl Film {
     pub fn stats(&self) -> TorrentStats {
         self.torrent.stats()
+    }
+
+    /// Bytes of the film itself that are there, and whether all is, with the subtitles.
+    pub fn there(&self) -> (u64, bool) {
+        let all = self.stats().file_progress;
+        let of = |i: usize| all.get(i).copied().unwrap_or(0);
+        (of(self.file), self.lens.iter().all(|&(i, len)| of(i) >= len))
+    }
+
+    /// By its number in the torrent.
+    pub fn path(&self, file: usize) -> Option<PathBuf> {
+        let name = self.torrent.with_metadata(|m| names(&m.info).get(file).map(|f| f.0.clone())).ok()??;
+        Some(self.dir.join(name))
     }
 }
 
@@ -362,44 +428,45 @@ mod tests {
         let (a, b) = (w("a.mkv"), w("b.mkv"));
 
         let e = Engine::new(&home, Keep::open(&home)).await.unwrap();
-        let f = e.open(&b).await.unwrap();
+        let f = e.open(&b, Who::Watch).await.unwrap();
         assert_eq!((f.name.as_str(), f.texts.len()), ("b.mkv", 1));
         assert!(read(&f).await == trial::body("b.mkv", 1_200_000));
         drop(f);
-        e.clear().await;
+        e.leave(Who::Watch).await;
         // another part of the same torrent, and back
-        assert!(read(&e.open(&a).await.unwrap()).await == trial::body("a.mkv", 900_000));
-        e.clear().await;
-        assert!(read(&e.open(&b).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
-        e.clear().await;
+        assert!(read(&e.open(&a, Who::Watch).await.unwrap()).await == trial::body("a.mkv", 900_000));
+        e.leave(Who::Watch).await;
+        assert!(read(&e.open(&b, Who::Watch).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
+        e.leave(Who::Watch).await;
         // the other files make room; a piece they shared with this one comes again
         let id = TorrentIdOrHash::parse(&b.hash).unwrap();
         e.session.delete(id, false).await.unwrap();
         e.keep.as_ref().unwrap().only(&b.hash, "b.mkv");
         assert!(!home.join("filmes/t").join(&a.hash).join("a.mkv").exists());
-        assert!(read(&e.open(&b).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
+        assert!(read(&e.open(&b, Who::Watch).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
         // a second window has nothing to do with it
         assert!(Keep::open(&home).is_none());
         e.stop().await;
+        drop(e);
         let nobody = Wish { trackers: vec![], ..b.clone() };
         seeder.stop().await;
 
         // nobody shares it any more
         let e = Engine::new(&home, Keep::open(&home)).await.unwrap();
-        let f = e.open(&nobody).await.unwrap();
+        let f = e.open(&nobody, Who::Watch).await.unwrap();
         let torrent = e.keep.as_ref().unwrap().torrent(&b.hash).unwrap();
         assert!(read(&f).await == trial::body("b.mkv", 1_200_000));
         drop(f);
         // stopped while it is still opening: it neither goes on by itself nor refuses to come back
         for wait in [0, 1, 5, 20] {
-            e.clear().await;
+            e.leave(Who::Watch).await;
             e.session.delete(TorrentIdOrHash::parse(&b.hash).unwrap(), false).await.unwrap();
             e.keep.as_ref().unwrap().put_torrent(&b.hash, &torrent);
-            let _ = tokio::time::timeout(Duration::from_millis(wait), e.open(&nobody)).await;
-            e.clear().await;
+            let _ = tokio::time::timeout(Duration::from_millis(wait), e.open(&nobody, Who::Watch)).await;
+            e.leave(Who::Watch).await;
             let runs = |t: &Arc<ManagedTorrent>| !t.with_state(|s| matches!(s, ManagedTorrentState::Paused(_)));
             assert!(e.session.with_torrents(|all| all.filter(|x| runs(x.1)).count()) == 0);
-            assert!(read(&e.open(&nobody).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
+            assert!(read(&e.open(&nobody, Who::Watch).await.unwrap()).await == trial::body("b.mkv", 1_200_000));
         }
         e.stop().await;
         assert!(home.join("filmes/t").join(&a.hash).join("b.mkv").exists());

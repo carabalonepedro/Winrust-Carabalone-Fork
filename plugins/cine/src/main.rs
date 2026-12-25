@@ -6,7 +6,7 @@ use cine::{
     keep::Keep,
     serve::Server,
     shelf::Shelf,
-    torrent::{Engine, Wish},
+    torrent::{Engine, Who, Wish},
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -133,7 +133,7 @@ async fn torrent(w: &Wish) -> Result<()> {
 
 async fn show(e: &Engine, w: &Wish) -> Result<()> {
     println!("Procurando quem compartilha…");
-    let film = Arc::new(e.open(w).await?);
+    let film = Arc::new(e.open(w, Who::Watch).await?);
     println!("{} ({} MB)", film.name, film.len >> 20);
     let server = Server::new(film.clone()).await?;
     let watch = async {

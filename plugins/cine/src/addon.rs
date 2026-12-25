@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use url::{Host, Url};
 
 const MOST: usize = 8 << 20; // no honest answer is longer
@@ -205,6 +205,8 @@ impl From<RawText> for Text {
 struct Hints {
     #[serde(default, deserialize_with = "text")]
     filename: String,
+    #[serde(default, deserialize_with = "text", rename = "bingeGroup")]
+    group: String,
 }
 
 /// What to do with a stream.
@@ -220,6 +222,10 @@ pub enum Play {
 impl Stream {
     pub fn file_name(&self) -> &str {
         &self.hints.filename
+    }
+    /// The same for the offer of the same kind for other episodes.
+    pub fn group(&self) -> &str {
+        &self.hints.group
     }
     pub fn about(&self) -> &str {
         if self.title.is_empty() { &self.description } else { &self.title }
@@ -349,6 +355,75 @@ impl Web {
             all.extend_from_slice(&part);
         }
         Ok(all)
+    }
+
+    /// Downloads a film into `file`, from where it stops. `tell`: how much there is, and of how much.
+    pub async fn film(&self, address: &str, file: &Path, mut tell: impl FnMut(u64, u64) -> Result<()>) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        const SAME: u64 = 1 << 16;
+        let ask = |from: u64| {
+            let ask = self.0.get(address).timeout(Duration::from_secs(7 * 24 * 3600));
+            let ask = if from > 0 { ask.header("Range", format!("bytes={from}-")) } else { ask };
+            async move { ask.send().await.map_err(|e| plain(&e, address)) }
+        };
+        let head = |r: &reqwest::Response, n: &str| {
+            r.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase()
+        };
+        // the end of what is there comes once more: only when it is the same, the file still is
+        let mut had = file.metadata().map_or(0, |m| m.len());
+        let from = had.saturating_sub(SAME);
+        let mut r = ask(from).await?;
+        let mut first = vec![];
+        if from > 0 {
+            let code = r.status();
+            // busy just now: what is there is not thrown away for that
+            ensure!(code.is_success() || code.as_u16() == 416, "o endereço respondeu {}", code.as_u16());
+            let mut same = false;
+            if r.status().as_u16() == 206 && head(&r, "content-range").starts_with(&format!("bytes {from}-")) {
+                while first.len() < SAME as usize {
+                    let part =
+                        tokio::time::timeout(Duration::from_secs(60), r.chunk()).await.context("a conexão parou")?;
+                    let Some(part) = part.map_err(|e| plain(&e, address))? else { break };
+                    first.extend_from_slice(&part);
+                }
+                let mut end = vec![];
+                let mut f = std::fs::File::open(file)?;
+                f.seek(SeekFrom::Start(from))?;
+                f.take(SAME).read_to_end(&mut end)?;
+                same = first.starts_with(&end);
+            }
+            if same {
+                first.drain(..SAME as usize);
+            } else {
+                (had, first) = (0, vec![]);
+                r = ask(0).await?;
+            }
+        } else {
+            had = 0;
+        }
+        let whole = |r: &reqwest::Response| head(r, "content-range").rsplit('/').next().and_then(|n| n.parse().ok());
+        if !r.status().is_success() {
+            bail!("o endereço respondeu {}", r.status().as_u16());
+        }
+        let kind = head(&r, "content-type");
+        ensure!(!kind.contains("mpegurl") && !kind.contains("dash+xml"), "este só dá para assistir, não para baixar");
+        ensure!(!kind.starts_with("text/") && !kind.contains("json"), "o endereço não trouxe um filme");
+        let total = whole(&r).or(head(&r, "content-length").parse().ok()).unwrap_or(0);
+        tell(had, total)?;
+        let mut to = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(file)?;
+        to.set_len(had)?;
+        to.seek(SeekFrom::Start(had))?;
+        to.write_all(&first)?;
+        had += first.len() as u64;
+        loop {
+            let part = tokio::time::timeout(Duration::from_secs(60), r.chunk()).await.context("a conexão parou")?;
+            let Some(part) = part.map_err(|e| plain(&e, address))? else { break };
+            to.write_all(&part)?;
+            had += part.len() as u64;
+            tell(had, total)?;
+        }
+        ensure!(total == 0 || had == total, "a conexão caiu antes do fim");
+        Ok(to.sync_all()?)
     }
 
     pub async fn addon(&self, base: &str) -> Result<Addon> {

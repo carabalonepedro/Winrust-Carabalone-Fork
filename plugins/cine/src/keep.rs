@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +28,8 @@ struct Note {
 /// Only one program at a time has it.
 pub struct Keep {
     dir: PathBuf,
+    /// Those that are downloaded for good: they stay, whatever their age and size.
+    pins: Mutex<Vec<String>>,
     _lock: File,
 }
 
@@ -113,7 +116,33 @@ impl Keep {
         lock.try_lock().ok()?;
         // the engine would open all of them again by this list; it is to know only the one that is watched
         let _ = std::fs::remove_file(dir.join("s/session.json"));
-        Some(Self { dir, _lock: lock })
+        // what the queue needs must not go, whoever opens this; not known, nothing is touched
+        let pins = Mutex::new(crate::queue::pins(home).ok()?);
+        let _ = std::fs::remove_file(dir.join("vez"));
+        Some(Self { dir, pins, _lock: lock })
+    }
+
+    pub fn pin(&self, all: Vec<String>) {
+        *self.pins.lock().unwrap() = all;
+    }
+
+    fn pinned(&self, hash: &str) -> bool {
+        self.pins.lock().unwrap().iter().any(|h| h == hash)
+    }
+
+    /// Another program would like to have it: the one without a window lets go of it.
+    pub fn ask_for(home: &Path) {
+        let _ = std::fs::write(home.join("filmes/vez"), "");
+    }
+
+    /// It is not waited for any more.
+    pub fn no_more(home: &Path) {
+        let _ = std::fs::remove_file(home.join("filmes/vez"));
+    }
+
+    pub fn asked_for(home: &Path) -> bool {
+        let at = home.join("filmes/vez").metadata().and_then(|m| m.modified());
+        at.is_ok_and(|t| t.elapsed().is_ok_and(|d| d < Duration::from_secs(30)))
     }
 
     pub fn notes(&self) -> PathBuf {
@@ -179,24 +208,32 @@ impl Keep {
 
     /// What has to go because of its age or the space.
     pub fn old(&self) -> Vec<String> {
-        self.room("", 0).0
+        self.room("", 0, &[]).0
     }
 
     /// What has to go before `need` more bytes come to `stays`, which is not among it, and whether the other files of
-    /// `stays` have to go as well.
-    fn room(&self, stays: &str, need: u64) -> (Vec<String>, bool) {
+    /// `stays` have to go as well. `open`: others that are in use.
+    fn room(&self, stays: &str, need: u64, open: &[String]) -> (Vec<String>, bool) {
         let mut all = self.held();
+        all.retain(|x| !self.pinned(&x.0));
+        if self.pinned(stays) {
+            // it does not count among those that make way for one another
+            let held: u64 = all.iter().map(|x| x.2).sum();
+            let room = free(&self.dir).map_or(MOST, |f| (f + held).saturating_sub(LEFT.saturating_add(need))).min(MOST);
+            all.retain(|x| !open.contains(&x.0));
+            return (expired(all, now(), room), false);
+        }
         let held: u64 = all.iter().map(|x| x.2).sum();
         let room = free(&self.dir).map_or(MOST, |f| (f + held).saturating_sub(LEFT)).min(MOST);
         let mine = all.iter().find(|x| x.0 == stays).map_or(0, |x| x.2).saturating_add(need);
-        all.retain(|x| x.0 != stays);
+        all.retain(|x| x.0 != stays && !open.contains(&x.0));
         (expired(all, now(), room.saturating_sub(mine)), mine > room)
     }
 
     /// How much of a file that is to have `len` bytes is not on the disk yet, and what has to go for it: see `room`.
-    pub fn plan(&self, hash: &str, file: &str, len: u64) -> (u64, Vec<String>, bool) {
+    pub fn plan(&self, hash: &str, file: &str, len: u64, open: &[String]) -> (u64, Vec<String>, bool) {
         let need = len.saturating_sub(size(&self.files().join(hash).join(file)));
-        let (old, crowded) = self.room(hash, need);
+        let (old, crowded) = self.room(hash, need, open);
         (need, old, crowded)
     }
 
@@ -212,9 +249,9 @@ impl Keep {
         let _ = std::fs::remove_file(self.of(hash, "bitv"));
     }
 
-    /// `need` more bytes can come.
-    pub fn fits(&self, need: u64) -> bool {
-        need == 0 || free(&self.dir).is_none_or(|f| f >= need.saturating_add(LEAST))
+    /// `need` more bytes can come. What is downloaded for later leaves more of the disk alone.
+    pub fn fits(&self, need: u64, later: bool) -> bool {
+        need == 0 || free(&self.dir).is_none_or(|f| f >= need.saturating_add(if later { LEFT } else { LEAST }))
     }
 
     pub fn forget(&self, hash: &str) {
@@ -268,21 +305,25 @@ mod tests {
         k.begin(&a, true).unwrap(); // it was not closed in between
         assert!(!k.of(&a, "bitv").exists());
         // nothing is known of the other two
-        assert_eq!(k.room(&c, 0).0.join(","), b);
+        assert_eq!(k.room(&c, 0, &[]).0.join(","), b);
         k.forget(&b);
         let there = |h: &str| k.files().join(h).exists();
         assert_eq!((there(&a), there(&b), there(&c), there("meu")), (true, false, true, true));
-        assert!(k.fits(0) && !k.fits(u64::MAX));
+        assert!(k.fits(0, true) && !k.fits(u64::MAX, false));
         // the files themselves are counted, and only what lacks is asked for
         let dir = k.files().join(&a);
         std::fs::create_dir_all(dir.join("x")).unwrap();
         std::fs::write(dir.join("x/1.mkv"), vec![1; 100_000]).unwrap();
         std::fs::write(dir.join("x/2.mkv"), vec![1; 200_000]).unwrap();
         assert!(k.held().iter().any(|x| x.0 == a && x.2 >= 300_000));
-        assert_eq!(k.plan(&a, "x/1.mkv", 100_000).0, 0);
-        assert_eq!(k.plan(&a, "x/3.mkv", 7).0, 7);
-        let (old, crowded) = k.room(&c, u64::MAX);
+        assert_eq!(k.plan(&a, "x/1.mkv", 100_000, &[]).0, 0);
+        assert_eq!(k.plan(&a, "x/3.mkv", 7, &[]).0, 7);
+        let (old, crowded) = k.room(&c, u64::MAX, &[]);
         assert!(old.contains(&a) && crowded, "it makes room for a larger one");
+        assert!(k.room(&c, u64::MAX, std::slice::from_ref(&a)).0.is_empty(), "it is in use");
+        k.pin(vec![a.clone()]);
+        assert!(k.room(&c, u64::MAX, &[]).0.is_empty() && !k.room(&a, u64::MAX, &[]).1, "it is to stay");
+        k.pin(vec![]);
         k.only(&a, "x/1.mkv");
         assert_eq!(within(&dir), [dir.join("x/1.mkv")]);
         k.forget(&a);

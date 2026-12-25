@@ -1,0 +1,533 @@
+//! What is to be downloaded for good, one after another, and what already lies ready for the library: whole files under the
+//! names the library knows them by, in `enviar`.
+use crate::{
+    addon::{Play, Stream},
+    torrent::Wish,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+
+/// With longer and longer waits between them, half an hour in all: the line may be down.
+const TRIES: u32 = 8;
+const MANY: usize = 1000;
+const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    #[default]
+    Wait,
+    Run,
+    /// It lies in `enviar`.
+    Done,
+    Bad,
+}
+
+/// By what the same offer is found again: for another episode, or later, when its address is another one. No address is
+/// written down, as it may carry the user's key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Like {
+    addon: String,
+    group: String,
+    name: String,
+    about: String,
+    hash: String,
+}
+
+impl Like {
+    pub fn new(addon: &str, s: &Stream) -> Self {
+        let hash = if let Some(Play::Torrent(w)) = s.play() { w.hash } else { String::new() };
+        Self { addon: addon.into(), group: s.group().into(), name: s.name.clone(), about: s.about().into(), hash }
+    }
+
+    /// The offer that is most like it.
+    pub fn find<'a>(&self, all: &'a [(String, Stream)]) -> Option<&'a Stream> {
+        let same = |f: &dyn Fn(&Like) -> bool| {
+            all.iter()
+                .filter(|(a, s)| *a == self.addon && matches!(s.play(), Some(Play::Torrent(_) | Play::Address(_))))
+                .find(|(a, s)| f(&Like::new(a, s)))
+                .map(|x| &x.1)
+        };
+        same(&|l| l == self)
+            .or_else(|| same(&|l| !l.hash.is_empty() && l.hash == self.hash))
+            .or_else(|| same(&|l| !l.group.is_empty() && l.group == self.group))
+            .or_else(|| same(&|l| !l.name.is_empty() && l.name == self.name))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Job {
+    pub n: u64,
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    /// Where it goes in the library, without its ending.
+    pub stem: String,
+    pub like: Like,
+    /// Once it is known; a direct address is asked for anew each time.
+    pub wish: Option<Wish>,
+    pub state: State,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub total: u64,
+    /// The files in `enviar`.
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(skip)]
+    pub speed: f64,
+    /// The most there was: past it, a failure is a new one.
+    #[serde(skip)]
+    pub best: u64,
+    #[serde(skip)]
+    pub tries: u32,
+    #[serde(skip)]
+    pub after: Option<Instant>,
+}
+
+/// A name for a file on Windows and in the Drive.
+fn plain(name: &str) -> String {
+    let s = name.replace(": ", " - ");
+    let s: String = s.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { ' ' } else { c }).collect();
+    let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+    let s = s.trim_matches(['.', ' ']);
+    if s.is_empty() { "Sem nome".into() } else { s.into() }
+}
+
+/// "2008–2013" began in 2008.
+fn dated(name: &str, year: &str) -> String {
+    let year: String = year.chars().take(4).collect();
+    let is = year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit());
+    if is { format!("{} ({year})", plain(name)) } else { format!("{} ", plain(name)).trim_end().into() }
+}
+
+/// As the library on the TV reads it. `part`: season and episode.
+pub fn stem(name: &str, year: &str, part: Option<(u64, u64)>, about: &str) -> String {
+    let title = dated(name, year);
+    match part {
+        Some((s, e)) => format!("Séries/{title}/Temporada {s:02}/{} S{s:02}E{e:02}", plain(name)),
+        None => {
+            let about = about.to_lowercase();
+            let fine = about.contains("2160p") || about.split(|c: char| !c.is_alphanumeric()).any(|w| w == "4k");
+            format!("Filmes/{title}{}", if fine { " 2160p" } else { "" })
+        }
+    }
+}
+
+/// There is a library to keep films in: only then are they downloaded for good.
+pub fn library(home: &Path) -> bool {
+    home.join("drive.json").is_file()
+}
+
+/// An error when the file is there but cannot be read now: that is not an empty queue.
+fn read(home: &Path) -> Result<Vec<Job>> {
+    let file = home.join("fila.json");
+    let all = match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r.context("não foi possível ler a fila de downloads")?,
+    };
+    let Ok(mut all) = serde_json::from_slice::<Vec<Job>>(&all) else {
+        std::fs::rename(file, home.join("fila.ruim"))?;
+        return Ok(vec![]);
+    };
+    for j in all.iter_mut().filter(|j| j.state == State::Run) {
+        j.state = State::Wait;
+    }
+    Ok(all)
+}
+
+/// The torrents that must not go away.
+pub fn pins(home: &Path) -> Result<Vec<String>> {
+    Ok(pinned(&read(home)?))
+}
+
+fn pinned(all: &[Job]) -> Vec<String> {
+    let open = all.iter().filter(|j| j.state != State::Done);
+    open.filter_map(|j| j.wish.as_ref()).map(|w| w.hash.clone()).collect()
+}
+
+pub struct Queue {
+    home: PathBuf,
+    /// None until this program is the one that has the films.
+    jobs: Mutex<Option<Vec<Job>>>,
+    /// Counts what was added, taken away or asked for again.
+    pub turn: watch::Sender<u64>,
+    /// When something last went on.
+    moved: Mutex<Instant>,
+    /// The number last given: none is given twice.
+    last: AtomicU64,
+    out: mpsc::UnboundedSender<Value>,
+}
+
+impl Queue {
+    pub fn new(home: &Path, out: mpsc::UnboundedSender<Value>) -> Self {
+        let turn = watch::Sender::new(0);
+        Self {
+            home: home.into(),
+            jobs: Mutex::default(),
+            turn,
+            moved: Mutex::new(Instant::now()),
+            last: AtomicU64::new(0),
+            out,
+        }
+    }
+
+    /// From now on it is ours. What failed is tried again.
+    pub fn own(&self) -> Result<()> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.is_none() {
+            let mut all = read(&self.home)?;
+            all.iter_mut().filter(|j| j.state == State::Bad).for_each(|j| j.state = State::Wait);
+            // halves nobody goes on with
+            for f in std::fs::read_dir(self.ready()).into_iter().flatten().flatten() {
+                let name = f.file_name();
+                let n = name.to_str().and_then(|n| n.strip_suffix(".parte")).and_then(|n| n.parse::<u64>().ok());
+                if n.is_some_and(|n| all.iter().all(|j| j.n != n)) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+            *jobs = Some(all);
+        }
+        drop(jobs);
+        self.turn.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// The time without anything going on counts from now.
+    pub fn touch(&self) {
+        *self.moved.lock().unwrap() = Instant::now();
+    }
+
+    /// Something is left to do, now or by the one who has it.
+    pub fn waits(&self) -> bool {
+        let is = |all: &[Job]| all.iter().any(|j| matches!(j.state, State::Wait | State::Run));
+        library(&self.home)
+            && self
+                .jobs
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or_else(|| read(&self.home).map_or(true, |all| is(&all)), |all| is(all))
+    }
+
+    pub fn still(&self) -> Duration {
+        self.moved.lock().unwrap().elapsed()
+    }
+
+    /// The torrents that must not go away; None while it is not ours.
+    pub fn pins(&self) -> Option<Vec<String>> {
+        self.jobs.lock().unwrap().as_ref().map(|all| pinned(all))
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut Vec<Job>) -> T) -> Result<T> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let all = jobs.as_mut().ok_or_else(|| anyhow::anyhow!("outra janela do Cine cuida dos downloads"))?;
+        let r = f(all);
+        // whole or not at all
+        let new = self.home.join("fila.new");
+        let mut f = std::fs::File::create(&new)?;
+        f.write_all(&serde_json::to_vec(all)?)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(new, self.home.join("fila.json"))?;
+        Ok(r)
+    }
+
+    /// How many of them were not there yet.
+    pub fn add(&self, new: Vec<Job>) -> Result<usize> {
+        self.touch();
+        let mut gone = vec![];
+        let n = self.change(|all| {
+            let mut n = 0;
+            for mut j in new {
+                all.retain(|o| {
+                    let stays = (&o.kind, &o.id) != (&j.kind, &j.id) || o.state != State::Bad;
+                    if !stays {
+                        gone.push(o.n);
+                    }
+                    stays
+                });
+                if all.len() >= MANY || all.iter().any(|o| (&o.kind, &o.id) == (&j.kind, &j.id)) {
+                    continue;
+                }
+                j.n = all.iter().map(|j| j.n).max().unwrap_or(0).max(self.last.load(Relaxed)) + 1;
+                self.last.store(j.n, Relaxed);
+                // two episodes without a number, say, must not take the place of each other
+                let name = j.stem.clone();
+                let mut i = 2;
+                while all.iter().any(|o| o.stem.to_lowercase() == j.stem.to_lowercase()) {
+                    j.stem = format!("{name} ({i})");
+                    i += 1;
+                }
+                all.push(j);
+                n += 1;
+            }
+            n
+        })?;
+        for n in gone {
+            let _ = std::fs::remove_file(self.part(n));
+        }
+        self.turned();
+        Ok(n)
+    }
+
+    pub fn remove(&self, n: u64) -> Result<()> {
+        let gone = self.change(|all| all.iter().position(|j| j.n == n).map(|i| all.remove(i)))?;
+        self.turned();
+        ensure!(gone.is_some(), "este download não existe mais");
+        let _ = std::fs::remove_file(self.part(n));
+        for f in gone.into_iter().flat_map(|j| j.files) {
+            let f = self.ready().join(f);
+            let _ = std::fs::remove_file(&f);
+            // the folders of its season, once empty
+            for d in f.ancestors().skip(1).take_while(|d| *d != self.ready()) {
+                if std::fs::remove_dir(d).is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Now, also one that would wait a while.
+    pub fn again(&self, n: u64) -> Result<()> {
+        self.touch();
+        self.change(|all| {
+            if let Some(j) = all.iter_mut().find(|j| j.n == n && matches!(j.state, State::Bad | State::Wait)) {
+                (j.state, j.tries, j.after) = (State::Wait, 0, None);
+                j.error.clear();
+            }
+        })?;
+        self.turned();
+        Ok(())
+    }
+
+    fn turned(&self) {
+        self.turn.send_modify(|n| *n += 1);
+        self.tell();
+    }
+
+    pub fn has(&self, n: u64) -> bool {
+        self.jobs.lock().unwrap().iter().flatten().any(|j| j.n == n)
+    }
+
+    pub fn others(&self, n: u64) -> bool {
+        self.jobs.lock().unwrap().iter().flatten().any(|j| j.n != n && j.state == State::Wait)
+    }
+
+    /// The one whose turn it is; it runs now.
+    pub fn next(&self) -> Option<Job> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let now = Instant::now();
+        let j = jobs.iter_mut().flatten().find(|j| j.state == State::Wait && j.after.is_none_or(|t| t <= now))?;
+        (j.state, j.speed) = (State::Run, 0.0);
+        let j = j.clone();
+        drop(jobs);
+        self.tell();
+        Some(j)
+    }
+
+    pub fn wish(&self, n: u64, w: &Wish) -> Result<()> {
+        self.change(|all| all.iter_mut().filter(|j| j.n == n).for_each(|j| j.wish = Some(w.clone())))
+    }
+
+    pub fn progress(&self, n: u64, done: u64, total: u64, speed: f64) {
+        if let Some(j) = self.jobs.lock().unwrap().iter_mut().flatten().find(|j| j.n == n) {
+            if done > j.done {
+                *self.moved.lock().unwrap() = Instant::now();
+            }
+            if done > j.best {
+                (j.best, j.tries) = (done, 0);
+            }
+            (j.done, j.total, j.speed) = (done, total, speed);
+        }
+        self.tell();
+    }
+
+    pub fn finish(&self, n: u64, files: Vec<String>) {
+        self.touch();
+        let _ = self.change(|all| {
+            if let Some(j) = all.iter_mut().find(|j| j.n == n) {
+                (j.state, j.files, j.done) = (State::Done, files, j.total);
+            }
+        });
+        self.tell();
+    }
+
+    /// It goes on another time: at once when it was only interrupted, else after the others and after a while.
+    pub fn rest(&self, n: u64, why: Option<String>) {
+        let _ = self.change(|all| {
+            let Some(i) = all.iter().position(|j| j.n == n) else { return };
+            all[i].state = State::Wait;
+            let Some(why) = why else { return };
+            let mut j = all.remove(i);
+            if !why.is_empty() {
+                j.tries += 1;
+                if j.tries >= TRIES {
+                    j.state = State::Bad;
+                }
+            }
+            let wait = AGAIN * (1 << j.tries.saturating_sub(1).min(5));
+            (j.error, j.after) = (why, Some(Instant::now() + wait));
+            all.push(j);
+        });
+        self.tell();
+    }
+
+    pub fn ready(&self) -> PathBuf {
+        self.home.join("enviar")
+    }
+
+    /// What is there so far of one that comes from a direct address.
+    pub fn part(&self, n: u64) -> PathBuf {
+        self.home.join("enviar").join(format!("{n}.parte"))
+    }
+
+    pub fn view(&self) -> Value {
+        let jobs = self.jobs.lock().unwrap();
+        let theirs = jobs.is_none();
+        let other = if theirs { read(&self.home).unwrap_or_default() } else { vec![] };
+        let all = jobs.as_ref().unwrap_or(&other).iter().map(|j| {
+            json!({ "n": j.n, "title": j.title, "state": j.state, "error": j.error, "done": j.done, "total": j.total,
+                "speed": j.speed })
+        });
+        json!({ "on": library(&self.home), "jobs": all.collect::<Vec<_>>() })
+    }
+
+    pub fn tell(&self) {
+        let _ = self.out.send(json!({ "down": self.view() }));
+    }
+}
+
+/// A whole file takes its place in `ready`: as a second name of the same file where the disk can do that.
+pub fn put(from: &Path, ready: &Path, to: &str) -> Result<()> {
+    let to = ready.join(to);
+    std::fs::create_dir_all(to.parent().unwrap_or(ready))?;
+    let _ = std::fs::remove_file(&to);
+    if std::fs::hard_link(from, &to).is_err() {
+        // half of it must not look like the whole
+        let new = to.with_extension("copia");
+        std::fs::copy(from, &new)?;
+        std::fs::rename(new, &to)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_fit_the_library() {
+        assert_eq!(stem("Duna: Parte Dois", "2024", None, "x 4K HDR"), "Filmes/Duna - Parte Dois (2024) 2160p");
+        assert_eq!(stem("Um", "", None, "1080p"), "Filmes/Um");
+        assert_eq!(
+            stem("Ruptura", "2022–", Some((1, 2)), "2160p"),
+            "Séries/Ruptura (2022)/Temporada 01/Ruptura S01E02"
+        );
+        assert_eq!([r"..\..\a?", "...", "a\0b"].map(plain), ["a", "Sem nome", "a b"]);
+    }
+
+    fn offer(name: &str, about: &str, group: &str, hash: char) -> (String, Stream) {
+        let v = json!({ "name": name, "title": about, "infoHash": hash.to_string().repeat(40),
+            "behaviorHints": { "bingeGroup": group } });
+        ("A".into(), serde_json::from_value(v).unwrap())
+    }
+
+    #[test]
+    fn the_same_offer_is_found_for_another_episode() {
+        let first = offer("1080p", "E1", "g1", 'a');
+        let l = Like::new("A", &first.1);
+        let at =
+            |all: &[(String, Stream)]| l.find(all).map(|s| all.iter().position(|x| std::ptr::eq(&x.1, s)).unwrap());
+        assert_eq!(at(&[offer("4K", "E2", "g2", 'b'), offer("1080p", "E2", "g1", 'c')]), Some(1));
+        // the whole season in one torrent
+        assert_eq!(at(&[offer("1080p", "E2", "g1", 'c'), offer("x", "E2", "", 'a')]), Some(1));
+        assert_eq!(at(&[offer("4K", "", "", 'b'), offer("1080p", "", "", 'c')]), Some(1));
+        assert_eq!(at(&[offer("4K", "", "", 'b')]), None);
+        assert_eq!(at(&[("B".into(), first.1.clone())]), None, "another addon");
+    }
+
+    #[test]
+    fn jobs_take_turns_and_are_remembered() {
+        let home = std::env::temp_dir().join(format!("cine-queue-{}", crate::serve::token()));
+        std::fs::create_dir_all(&home).unwrap();
+        let q = || Queue::new(&home, mpsc::unbounded_channel().0);
+        let job = |id: &str| Job { id: id.into(), stem: format!("Filmes/{id}"), ..Default::default() };
+        let a = q();
+        assert!(a.add(vec![job("1")]).is_err(), "not ours");
+        a.own().unwrap();
+        assert_eq!(a.add(vec![job("1"), job("2"), job("1")]).unwrap(), 2);
+        let one = a.next().unwrap();
+        assert_eq!((one.id.as_str(), one.n), ("1", 1));
+        // interrupted: it stays the first
+        a.rest(1, None);
+        assert_eq!(a.next().unwrap().n, 1);
+        // failed: the next one has its turn, and this one waits a little
+        a.rest(1, Some("não".into()));
+        assert_eq!(a.next().unwrap().n, 2);
+        assert!(a.next().is_none() && !a.waits(), "no library");
+        std::fs::write(home.join("drive.json"), "{}").unwrap();
+        assert!(a.waits());
+        std::fs::create_dir_all(a.ready().join("Filmes")).unwrap();
+        std::fs::write(home.join("f"), "x").unwrap();
+        put(&home.join("f"), &a.ready(), "Filmes/2.mkv").unwrap();
+        a.finish(2, vec!["Filmes/2.mkv".into()]);
+        for _ in 0..TRIES - 1 {
+            a.rest(1, Some("não".into()));
+        }
+        assert!(!a.waits());
+        let b = q();
+        assert_eq!(b.view()["jobs"][1]["state"], "bad");
+        std::fs::write(b.part(1), "x").unwrap();
+        std::fs::write(b.part(9), "x").unwrap();
+        b.own().unwrap();
+        assert_eq!(b.view()["jobs"][1]["state"], "wait", "another program tries it again");
+        assert!(b.part(1).exists() && !b.part(9).exists());
+        assert_eq!(b.add(vec![job("2")]).unwrap(), 0);
+        assert_eq!(b.next().unwrap().n, 1);
+        // what goes on is not given up
+        for i in 1..20 {
+            b.progress(1, i, 100, 0.0);
+            b.rest(1, Some("não".into()));
+        }
+        assert_eq!(b.view()["jobs"][1]["state"], "wait");
+        for _ in 0..TRIES {
+            b.rest(1, Some("não".into()));
+        }
+        // another source for it: neither its half nor its number are those of the old one
+        assert_eq!(b.add(vec![job("1")]).unwrap(), 1);
+        assert!(!b.part(1).exists() && !b.has(1) && b.has(3));
+        // another title of the same name has a file of its own
+        b.add(vec![Job { stem: "filmes/1".into(), ..job("4") }]).unwrap();
+        assert_eq!(b.jobs.lock().unwrap().as_ref().unwrap()[2].stem, "filmes/1 (2)");
+        b.wish(
+            4,
+            &Wish { hash: "a".repeat(40), trackers: vec!["http://t/chave".into()], file: None, name: String::new() },
+        )
+        .unwrap();
+        assert!(!std::fs::read_to_string(home.join("fila.json")).unwrap().contains("chave"));
+        assert_eq!(pins(&home).unwrap(), ["a".repeat(40)]);
+        b.remove(2).unwrap();
+        assert!(!a.ready().join("Filmes").exists() && home.join("f").exists());
+        assert!(b.remove(2).is_err());
+        std::fs::write(home.join("fila.json"), "[{").unwrap();
+        assert!(read(&home).unwrap().is_empty() && home.join("fila.ruim").exists());
+        std::fs::create_dir(home.join("fila.json")).unwrap();
+        assert!(q().own().is_err() && crate::keep::Keep::open(&home).is_none(), "not known is not empty");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
