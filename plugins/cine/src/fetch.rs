@@ -189,7 +189,7 @@ impl Desk {
         let mut why = None;
         for again in [false, true] {
             let shelf = self.shelf(again).await?;
-            let (all, bad) = shelf.streams(&job.kind, &job.id).await;
+            let (all, bad) = shelf.streams(&job.kind, &job.id, |_| ()).await;
             if let Some(p) = job.like.find(&all).and_then(|s| s.play()) {
                 return Ok(p);
             }
@@ -377,7 +377,7 @@ mod tests {
             to.write_all(format!("{v}\n").as_bytes()).await.unwrap();
             loop {
                 let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                if r["n"] == n {
+                if r["n"] == n && r["part"].is_null() {
                     return r;
                 }
             }

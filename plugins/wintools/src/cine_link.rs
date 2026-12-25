@@ -41,6 +41,10 @@ pub struct Pixels {
 
 pub enum News {
     Answer(u64, std::result::Result<Value, String>),
+    /// What there is of an answer that is still coming.
+    Part(u64, Value),
+    /// The addons are others than they were.
+    Shelf,
     Film(Value),
     /// The downloads, as they are now.
     Down(Value),
@@ -107,10 +111,18 @@ impl Link {
             for l in BufReader::new(from).lines().map_while(std::result::Result::ok) {
                 let Ok(mut v) = serde_json::from_str::<Value>(&l) else { continue };
                 let Some(n) = v["n"].as_u64() else {
-                    let film = v["film"].is_object();
-                    tell(&told, if film { News::Film(v["film"].take()) } else { News::Down(v["down"].take()) });
+                    let n = match () {
+                        _ if v["film"].is_object() => News::Film(v["film"].take()),
+                        _ if v["shelf"] == true => News::Shelf,
+                        _ => News::Down(v["down"].take()),
+                    };
+                    tell(&told, n);
                     continue;
                 };
+                if !v["part"].is_null() {
+                    tell(&told, News::Part(n, v["part"].take()));
+                    continue;
+                }
                 let picture = wanted.lock().unwrap().remove(&n);
                 match (picture, v["ok"].as_str(), v["error"].as_str()) {
                     (Some(key), Some(file), _) => drop(cut.send((key, file.into()))),

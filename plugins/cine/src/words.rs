@@ -1,7 +1,7 @@
 //! Subtitles for the film that is shown: from the addons, from the stream itself and from its torrent. The player hears
 //! what there is and asks for one, a JSON object per line each way; it never sees an address.
 use crate::{
-    addon::Text,
+    addon::{Addon, Text},
     shelf::Shelf,
     torrent::{Film, is_text},
 };
@@ -78,8 +78,10 @@ impl Words {
                 if !me.name.is_empty() {
                     about.push(("filename", me.name.as_str()));
                 }
-                let (found, _) = me.shelf.texts(&me.kind, &me.id, &about).await;
-                tell(found.into_iter().map(|(a, t)| web(t, &a.base, a.manifest.name)).collect());
+                let hear = |new: Vec<_>| {
+                    tell(new.into_iter().map(|(a, t): (Addon, _)| web(t, &a.base, a.manifest.name)).collect())
+                };
+                me.shelf.texts(&me.kind, &me.id, &about, hear).await;
                 let _ =
                     out.send(json!({ "all": true, "addons": me.shelf.addons.iter().any(|a| a.offers("subtitles")) }));
             }
@@ -190,7 +192,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cine-words-{}", crate::serve::token()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("c.txt"), &at).unwrap();
-        let shelf = Shelf::open(dir.join("c.txt")).await.unwrap();
+        let shelf = Shelf::open(dir.join("c.txt"), true).await.unwrap();
         let (kind, id, name) = ("movie".into(), "tt1".into(), "Um.mkv".into());
         let words = Words { shelf, kind, id, name, own: vec![], film: None, dir: dir.clone() };
         let (ours, theirs) = tokio::io::duplex(1 << 16);

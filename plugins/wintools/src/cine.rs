@@ -101,6 +101,8 @@ struct Title {
     year: String,
     rating: String,
     poster: String,
+    /// How well it fits the search; 0 is the very name.
+    fit: u64,
 }
 
 struct Part {
@@ -143,6 +145,8 @@ struct Addon {
     name: String,
     about: String,
     ok: bool,
+    /// Why it gave no answer the last time.
+    ill: String,
     streams: bool,
     subs: bool,
 }
@@ -205,6 +209,8 @@ struct State {
     link: Option<Link>,
     page: Page,
     query: String,
+    /// The kind was chosen by hand since the search began.
+    picked: bool,
     kind: usize,
     lists: Vec<List>,
     /// The one that is looked through, and what it is narrowed to.
@@ -281,6 +287,16 @@ fn title(v: &Value) -> Title {
         year: years(&string(&v["year"])),
         rating: string(&v["rating"]),
         poster: string(&v["poster"]),
+        fit: v["fit"].as_u64().unwrap_or(0),
+    }
+}
+
+fn source(v: &Value) -> Source {
+    Source {
+        addon: string(&v["addon"]),
+        name: string(&v["name"]).replace('\n', " "),
+        about: string(&v["about"]).replace('\n', "  "),
+        how: string(&v["how"]),
     }
 }
 
@@ -306,23 +322,55 @@ impl State {
         self.wait.iter().any(|x| x.1 == want)
     }
 
-    /// The titles are new: another kind is shown when the chosen one has none, or when only it has the very title that was
-    /// searched for.
+    /// The titles are new: another kind is shown when the chosen one has none, or when only others have what fits best.
     fn sort_out(&mut self) {
-        let query = self.query.to_lowercase();
-        let mut same = self.titles.iter().filter(|t| t.name.to_lowercase() == query).map(|t| kind_of(&t.kind));
-        if let Some(k) = same.clone().find(|&k| k == self.kind).or_else(|| same.next()) {
-            self.kind = k;
-        }
         let of = |s: &State, k| -> Vec<usize> {
             s.titles.iter().enumerate().filter(|(_, t)| kind_of(&t.kind) == k).map(|x| x.0).collect()
         };
+        let best = self.titles.iter().map(|t| t.fit).min();
+        let mut fitting = self.titles.iter().filter(|t| Some(t.fit) == best).map(|t| kind_of(&t.kind));
+        if !self.picked
+            && let Some(k) = fitting.clone().find(|&k| k == self.kind).or_else(|| fitting.next())
+        {
+            self.kind = k;
+        }
         self.shown = of(self, self.kind);
         if self.shown.is_empty()
             && let Some(k) = (0..3).find(|&k| !of(self, k).is_empty())
         {
             self.kind = k;
             self.shown = of(self, k);
+        }
+    }
+
+    /// What a search has found so far.
+    fn take_found(&mut self, new: Vec<Title>) {
+        // nothing moves away under someone who is already looking through it
+        let still = self.page == Page::Shelf && self.at == 0 && self.scroll == 0;
+        if still {
+            self.titles = new;
+        } else {
+            let known: std::collections::HashSet<_> =
+                self.titles.iter().map(|t| (t.kind.clone(), t.id.clone())).collect();
+            self.titles.extend(new.into_iter().filter(|t| !known.contains(&(t.kind.clone(), t.id.clone()))));
+        }
+        let kind = self.kind;
+        self.sort_out();
+        if self.page == Page::Shelf && kind != self.kind {
+            self.top();
+        }
+    }
+
+    /// Part of an answer; the rest is still waited for.
+    fn learn_part(&mut self, want: Want, n: u64, v: &Value) {
+        let all = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        match want {
+            Want::Shelf if !self.query.is_empty() => self.take_found(all(v).iter().map(title).collect()),
+            Want::Streams => {
+                self.open.sources.get_or_insert_default().extend(all(&v["list"]).iter().map(source));
+                self.open.asked = n;
+            }
+            _ => {}
         }
     }
 
@@ -599,7 +647,9 @@ impl State {
                 let same = self.lists.iter().position(|l| l.kind == self.kind && Some(&l.id) == was.as_ref());
                 let first = || self.lists.iter().position(|l| l.kind == self.kind);
                 self.list = same.or_else(first).unwrap_or(0);
-                if self.query.is_empty() {
+                let stays = same.is_some()
+                    && (self.waits(Want::Shelf) || self.place().is_some_and(|p| self.seen.contains_key(&p)));
+                if self.query.is_empty() && !stays {
                     self.kind = self.lists.first().map_or(0, |_| self.lists[self.list].kind);
                     self.browse();
                 }
@@ -610,12 +660,11 @@ impl State {
                 if self.query.is_empty() {
                     (self.titles, self.got) = (vec![], 0);
                     self.take(new);
+                    if self.page == Page::Shelf {
+                        self.top();
+                    }
                 } else {
-                    self.titles = new;
-                    self.sort_out();
-                }
-                if self.page == Page::Shelf {
-                    self.top();
+                    self.take_found(new);
                 }
             }
             Want::Meta => {
@@ -657,14 +706,7 @@ impl State {
                 }
             }
             Want::Streams => {
-                let list = all(&v["list"]);
-                let list = list.iter().map(|s| Source {
-                    addon: string(&s["addon"]),
-                    name: string(&s["name"]).replace('\n', " "),
-                    about: string(&s["about"]).replace('\n', "  "),
-                    how: string(&s["how"]),
-                });
-                self.open.sources = Some(list.collect());
+                self.open.sources = Some(all(&v["list"]).iter().map(source).collect());
                 self.open.bad = all(&v["bad"]).iter().map(string).collect();
                 self.open.asked = n;
             }
@@ -676,6 +718,7 @@ impl State {
                         name: string(&a["name"]),
                         about: string(&a["about"]).replace('\n', " "),
                         ok: a["ok"] == true,
+                        ill: string(&a["ill"]),
                         streams: a["streams"] == true,
                         subs: a["subs"] == true,
                     })
@@ -1089,6 +1132,10 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
     match s.page {
         Page::Addons => {
             let a = &s.addons[i];
+            if !a.ill.is_empty() {
+                let tag = t!("сейчас не работает", "out of order now", pt: "com problema agora");
+                return (theme::WARNING, a.name.clone(), a.ill.clone(), tag.into());
+            }
             let (icon, tag) = match (a.ok, a.streams) {
                 (false, _) => (theme::WARNING, t!("не отвечает", "no answer", pt: "não respondeu")),
                 (_, true) => ("\u{E768}", t!("где смотреть", "where to watch", pt: "diz onde assistir")),
@@ -1176,7 +1223,7 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
             draw::text(dc, &n, mark, p.dim, &draw::ui(15, 600), DT_CENTER | draw::ONE);
         } else {
             let bad = match s.page {
-                Page::Addons => !s.addons[i].ok,
+                Page::Addons => !s.addons[i].ok || !s.addons[i].ill.is_empty(),
                 Page::Downs => s.downs[i].state == "bad",
                 _ => false,
             };
@@ -1251,6 +1298,12 @@ fn about(s: &mut State, dc: HDC, cx: i32, top: i32) {
         Some(e) => (row.left + px(130), format!("{}×{:02}  {}", e.season, e.n, e.name)),
         None if s.waits(Want::Meta) && kind_of(&of.kind) != 0 => return,
         None => (row.left, t!("Где смотреть", "Where to watch", pt: "Onde assistir").into()),
+    };
+    let more = o.sources.as_ref().is_some_and(|s| !s.is_empty()) && s.waits(Want::Streams);
+    let text = if more {
+        format!("{text}  ·  {}", t!("ищем ещё…", "looking for more…", pt: "procurando mais…"))
+    } else {
+        text
     };
     draw::text(dc, &text, RECT { left, ..row }, p.text, &draw::ui(16, 600), CUT);
 }
@@ -1623,6 +1676,7 @@ fn search(h: HWND) {
     let kept = with(|s| {
         let same = s.query == q;
         s.query = q;
+        s.picked &= same;
         s.side_at = None;
         // the search may have shown the other kind
         if s.query.is_empty()
@@ -1866,6 +1920,17 @@ fn hear(h: HWND) {
                         later.push(e)
                     }
                     Err(e) => s.fail(want, e),
+                }
+            }),
+            News::Part(n, v) => with(|s| {
+                if let Some(want) = s.wait.iter().find(|x| x.0 == n).map(|x| x.1) {
+                    s.learn_part(want, n, &v);
+                }
+            }),
+            News::Shelf => with(|s| {
+                s.ask(Want::Lists, json!({ "do": "lists" }));
+                if s.page == Page::Addons {
+                    s.ask(Want::Addons, json!({ "do": "addons" }));
                 }
             }),
             News::Down(v) => with(|s| s.take_downs(&v)),
@@ -2293,6 +2358,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                             (s.side_scroll, s.side_at) = (0, None);
                             return s.browse();
                         }
+                        s.picked = true;
                         s.shown = (0..s.titles.len()).filter(|&i| kind_of(&s.titles[i].kind) == s.kind).collect();
                         s.top();
                     });
@@ -2374,15 +2440,42 @@ mod tests {
     }
 
     #[test]
-    fn a_search_shows_the_kind_that_has_the_very_title() {
-        let mut s = State { query: "Breaking".into(), ..Default::default() };
-        s.learn(Want::Shelf, 1, json!([film("El Camino", "movie"), film("breaking", "series"), film("x", "series")]));
+    fn a_search_shows_the_kind_that_fits_best() {
+        let hit = |name: &str, kind: &str, fit: u64| {
+            let mut v = film(name, kind);
+            v["fit"] = fit.into();
+            v
+        };
+        let mut s = State { query: "breaking".into(), ..Default::default() };
+        s.learn_part(Want::Shelf, 1, &json!([hit("El Camino", "movie", 5)]));
+        assert_eq!((s.kind, s.count()), (0, 1));
+        let all = json!([hit("breaking", "series", 0), hit("x", "series", 5), hit("El Camino", "movie", 5)]);
+        s.learn_part(Want::Shelf, 1, &all);
         assert_eq!((s.kind, s.found()), (1, Some([1, 2, 0])));
-        s.kind = 0;
-        s.learn(Want::Shelf, 2, json!([film("breaking", "series"), film("breaking", "movie")]));
+        // chosen by hand
+        (s.kind, s.picked) = (0, true);
+        s.learn(Want::Shelf, 1, all);
+        assert_eq!((s.kind, s.count()), (0, 1));
+        s.picked = false;
+        s.learn(Want::Shelf, 2, json!([hit("breaking", "series", 0), hit("breaking", "movie", 0)]));
         assert_eq!(s.kind, 0);
+        // looked through already: what comes now stands at the end
+        s.at = 1;
+        s.learn(Want::Shelf, 2, json!([hit("new", "movie", 0), hit("breaking", "movie", 0)]));
+        assert_eq!((s.titles.len(), s.titles.last().unwrap().name.as_str(), s.at), (3, "new", 1));
         s.query.clear();
         assert_eq!(s.found(), None);
+    }
+
+    #[test]
+    fn sources_come_bit_by_bit() {
+        let mut s = State { page: Page::Title, ..Default::default() };
+        let one = |n: &str| json!({ "addon": n, "name": n, "about": "", "how": "torrent" });
+        s.learn_part(Want::Streams, 7, &json!({ "list": [one("a")] }));
+        s.learn_part(Want::Streams, 7, &json!({ "list": [one("b")] }));
+        assert_eq!((s.count(), s.open.asked), (2, 7));
+        s.learn(Want::Streams, 7, json!({ "list": [one("a"), one("b")], "bad": ["c: x"] }));
+        assert_eq!((s.count(), s.open.bad.len()), (2, 1));
     }
 
     #[test]
@@ -2438,6 +2531,7 @@ mod tests {
                 name: String::new(),
                 about: String::new(),
                 ok: true,
+                ill: String::new(),
                 streams: false,
                 subs: false,
             })

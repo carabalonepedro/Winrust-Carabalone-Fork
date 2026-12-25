@@ -67,16 +67,16 @@ async fn run() -> Result<()> {
     if !matches!(args.first(), Some(&("buscar" | "episodios" | "onde" | "tocar" | "complementos"))) {
         bail!(HELP);
     }
-    let mut shelf = Shelf::open(home()?.join("complementos.txt")).await?;
+    let mut shelf = Shelf::open(home()?.join("complementos.txt"), true).await?;
     for (_, why) in &shelf.silent {
         eprintln!("um complemento não respondeu: {why}");
     }
     let quiet = |bad: Vec<String>| bad.iter().for_each(|b| eprintln!("{b}"));
     match args[..] {
         ["buscar", ref words @ ..] if !words.is_empty() => {
-            let (all, bad) = shelf.search(&words.join(" ")).await;
+            let (all, bad) = shelf.search(&words.join(" "), |_| ()).await;
             quiet(bad);
-            for m in all {
+            for m in all.into_iter().map(|h| h.meta) {
                 println!("{:7} {:12} {} ({})", m.kind, m.id, m.name, m.year);
             }
         }
@@ -86,7 +86,7 @@ async fn run() -> Result<()> {
             }
         }
         ["onde", kind, id] => {
-            let (all, bad) = shelf.streams(kind, id).await;
+            let (all, bad) = shelf.streams(kind, id, |_| ()).await;
             quiet(bad);
             if all.is_empty() {
                 println!("Nenhum complemento seu tem este título.");
@@ -96,7 +96,7 @@ async fn run() -> Result<()> {
             }
         }
         ["tocar", kind, id, n] => {
-            let (all, _) = shelf.streams(kind, id).await;
+            let (all, _) = shelf.streams(kind, id, |_| ()).await;
             let n = n.parse::<usize>()?.checked_sub(1);
             match n.and_then(|n| all.get(n)).and_then(|s| s.1.play()).context("não há esse número na lista")? {
                 Play::Torrent(w) => torrent(&w).await?,

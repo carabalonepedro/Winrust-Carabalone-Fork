@@ -291,12 +291,23 @@ fn is_picture(b: &[u8]) -> bool {
 /// In words for the screen. The errors of reqwest name the address, and with it the user's key: only the site is told.
 fn plain(e: &reqwest::Error, address: &str) -> anyhow::Error {
     let site = Url::parse(address).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
-    if e.is_timeout() {
-        anyhow::anyhow!("{site} demorou demais para responder")
+    let why = if e.is_timeout() {
+        format!("{site} demorou demais para responder")
     } else {
-        anyhow::anyhow!("sem conexão com {site}")
+        format!("sem conexão com {site}")
+    };
+    Down(why).into()
+}
+
+/// The addon itself is out of order; anything else only says that it does not know what was asked.
+#[derive(Debug)]
+pub struct Down(pub String);
+impl std::fmt::Display for Down {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
+impl std::error::Error for Down {}
 
 /// Not one of the local network.
 fn is_public(i: std::net::IpAddr) -> bool {
@@ -427,6 +438,9 @@ impl Web {
 
     async fn bytes(&self, address: &str, most: usize) -> Result<Vec<u8>> {
         let mut r = self.any.get(address).send().await.map_err(|e| plain(&e, address))?;
+        if r.status().is_server_error() {
+            return Err(Down(format!("o endereço respondeu {}", r.status().as_u16())).into());
+        }
         if !r.status().is_success() {
             bail!("o endereço respondeu {}", r.status().as_u16());
         }
@@ -508,10 +522,9 @@ impl Web {
         Ok(to.sync_all()?)
     }
 
-    pub async fn addon(&self, base: &str) -> Result<Addon> {
-        let v = self.json(&format!("{base}/manifest.json")).await?;
-        let manifest = serde_json::from_value(v).context("a resposta não é de um complemento")?;
-        Ok(Addon { base: base.into(), manifest })
+    /// What the addon says of itself.
+    pub async fn manifest(&self, base: &str) -> Result<Value> {
+        self.json(&format!("{base}/manifest.json")).await
     }
 
     pub async fn catalog(&self, a: &Addon, c: &Catalog, extra: &[(&str, &str)]) -> Result<Vec<Meta>> {
@@ -554,6 +567,11 @@ impl Answer for Meta {
 }
 
 impl Addon {
+    pub fn new(base: &str, manifest: Value) -> Result<Self> {
+        let manifest = serde_json::from_value(manifest).context("a resposta não é de um complemento")?;
+        Ok(Self { base: base.into(), manifest })
+    }
+
     fn address(&self, what: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> String {
         let extra: Vec<_> = extra.iter().map(|(k, v)| format!("{}={}", encoded(k), encoded(v))).collect();
         let extra = if extra.is_empty() { String::new() } else { format!("/{}", extra.join("&")) };
