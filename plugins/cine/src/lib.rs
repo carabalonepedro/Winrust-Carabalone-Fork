@@ -7,3 +7,4 @@ pub mod desk;
 pub mod serve;
 pub mod shelf;
 pub mod torrent;
+pub mod words;

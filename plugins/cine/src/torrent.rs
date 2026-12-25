@@ -41,12 +41,18 @@ pub struct Film {
     pub file: usize,
     pub name: String,
     pub len: u64,
+    /// The subtitles that come with it.
+    pub texts: Vec<(usize, String)>,
 }
 
 const VIDEO: [&str; 10] = ["mp4", "mkv", "avi", "m4v", "mov", "webm", "wmv", "ts", "mpg", "3gp"];
 
 fn is_video(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| VIDEO.iter().any(|v| e.eq_ignore_ascii_case(v)))
+}
+
+pub fn is_text(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| ["srt", "vtt", "ass", "ssa"].iter().any(|v| e.eq_ignore_ascii_case(v)))
 }
 
 /// One name of a file or folder, and nothing Windows would read as something else.
@@ -107,8 +113,10 @@ impl Engine {
         ensure!(safe && l.info.name().is_none_or(|n| is_plain(&n)), "este torrent tem nomes de arquivo suspeitos");
         let files: Vec<_> = l.info.iter_file_details().map(|f| (f.filename.to_vec().join("/"), f.len)).collect();
         let file = choose(&files, w).context("este torrent não tem vídeo")?;
+        let films = files.iter().filter(|f| is_video(&f.0) && !f.0.to_lowercase().contains("sample")).count();
+        let texts = crate::words::of_torrent(&files, file, films);
         let o = AddTorrentOptions {
-            only_files: Some(vec![file]),
+            only_files: Some(texts.iter().map(|t| t.0).chain([file]).collect()),
             initial_peers: Some(l.seen_peers),
             overwrite: true,
             trackers: Some(w.trackers.clone()),
@@ -118,7 +126,7 @@ impl Engine {
         let torrent = got.into_handle().context("o torrent não abriu")?;
         torrent.wait_until_initialized().await?;
         let (name, len) = files[file].clone();
-        Ok(Film { torrent, file, name: name.rsplit('/').next().unwrap_or_default().into(), len })
+        Ok(Film { torrent, file, name: name.rsplit('/').next().unwrap_or_default().into(), len, texts })
     }
 
     /// Ends whatever is open, also what was still opening, and deletes what came of it.

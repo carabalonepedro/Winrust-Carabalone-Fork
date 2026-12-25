@@ -5,8 +5,10 @@ mod anim;
 mod calc;
 mod cine;
 mod cine_link;
+mod cine_side;
 mod devices;
 mod disks;
+mod dolby;
 mod draw;
 mod events;
 mod gui;
@@ -19,6 +21,8 @@ mod regperm;
 mod regsearch;
 mod richedit;
 mod slider;
+mod subs;
+mod sync;
 mod theme;
 mod toast;
 mod video;
@@ -62,9 +66,9 @@ fn main() {
         "disks" => disks::run(),
         // from cine.exe: the address may carry a key, and a command line is there for all to read
         "player" if file.as_deref() == Some("-".as_ref()) => {
-            player::run(std::env::var_os("CINE_ADDRESS").map(Into::into))
+            player::run(std::env::var_os("CINE_ADDRESS").map(Into::into), true)
         }
-        "player" => player::run(file),
+        "player" => player::run(file, false),
         "cine" => cine::run(),
         "notify" => notify::run(&rest.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()),
         _ => gui::info(

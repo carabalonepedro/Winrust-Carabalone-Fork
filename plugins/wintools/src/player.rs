@@ -1,6 +1,6 @@
 //! Audio and video through `video` (Windows' media engine, so whatever codecs Windows has). The playlist is the file's
-//! folder, or what was dropped / loaded from .m3u. Subtitles come from .srt files. The column at the side holds the
-//! playlist or the filters of the picture; in full screen it and the bar come with the mouse and leave with it.
+//! folder, or what was dropped / loaded from .m3u. The column at the side holds the playlist, the filters of the picture
+//! or the subtitles and sound tracks (`tracks`); in full screen it and the bar come with the mouse and leave with it.
 use crate::{
     draw::{self, ONE},
     gui::*,
@@ -11,6 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+mod tracks;
+
 use windows::{
     Win32::{
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
@@ -45,8 +47,6 @@ thread_local! {
     static LENGTHS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) }; // of the files in LIST, 0 = not known
     static DRAG: Cell<bool> = const { Cell::new(false) };
     static LIST: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    static SUBS: RefCell<Vec<Cue>> = const { RefCell::new(Vec::new()) };
-    static SUBS_LATE: Cell<i64> = const { Cell::new(0) };
     static RATE: Cell<usize> = const { Cell::new(2) }; // in RATES
     static MUTED: Cell<bool> = const { Cell::new(false) };
     static REPEAT: Cell<Repeat> = const { Cell::new(Repeat::List) };
@@ -74,6 +74,8 @@ enum Column {
     Hidden,
     List,
     Filters,
+    /// Subtitles and sound.
+    Words,
 }
 
 /// What comes after the end of a file.
@@ -151,38 +153,6 @@ const APPCOMMAND_MEDIA_PLAY: u32 = 46;
 const APPCOMMAND_MEDIA_PAUSE: u32 = 47;
 /// Counts the lists: a reader of an older one stops.
 static LISTS: AtomicUsize = AtomicUsize::new(0);
-
-/// (start, end, text), times in TICKS.
-pub type Cue = (i64, i64, String);
-
-/// SubRip. Blocks without a readable time line are skipped; <i> and {\an8} tags are dropped.
-pub fn srt(text: &str) -> Vec<Cue> {
-    let time = |t: &str| {
-        let (hms, ms) = t.trim().split_once([',', '.'])?;
-        let s = hms.split(':').try_fold(0i64, |a, p| a.checked_mul(60)?.checked_add(p.parse().ok()?))?;
-        s.checked_mul(TICKS)?.checked_add(ms.get(..3)?.parse::<i64>().ok()? * (TICKS / 1000))
-    };
-    let plain = |l: &str| {
-        let mut tag = false;
-        l.chars()
-            .filter(|&c| {
-                tag |= c == '<' || c == '{';
-                let keep = !tag;
-                tag &= c != '>' && c != '}';
-                keep
-            })
-            .collect::<String>()
-    };
-    text.replace('\r', "")
-        .split("\n\n")
-        .filter_map(|block| {
-            let mut lines = block.lines().skip_while(|l| !l.contains("-->"));
-            let (a, b) = lines.next()?.split_once("-->")?;
-            let body = lines.map(plain).collect::<Vec<_>>().join("\r\n");
-            Some((time(a)?, time(b.split_whitespace().next()?)?, body))
-        })
-        .collect()
-}
 
 /// A film may also stand at an address of the web; it travels through the player as a path all the same.
 pub fn address(p: &Path) -> Option<&str> {
@@ -302,12 +272,6 @@ fn open(h: HWND, p: PathBuf) {
     }
     let at = LIST.with_borrow(|l| l.iter().position(|f| f == &p));
     send(item(PLAYLIST), LB_SETCURSEL, at.unwrap_or(usize::MAX), 0);
-    if address(&p).is_some() {
-        SUBS.set(vec![]);
-    } else {
-        load_subs(&p.with_extension("srt"));
-    }
-    SUBS_LATE.set(0);
     set_text(h, &name_of(&p));
     JUMP.set(None);
     if address(&p).is_some() {
@@ -319,7 +283,8 @@ fn open(h: HWND, p: PathBuf) {
     READY.set(false);
     LOADING.set(true);
     BACK_TO.set(None);
-    FILE.set(Some(p));
+    FILE.set(Some(p.clone()));
+    tracks::opened(h, &p);
     redraw(item(PLAYLIST));
 }
 
@@ -424,6 +389,7 @@ fn save_settings(h: HWND) {
     for (i, v) in l.tune.iter().enumerate() {
         s += &format!("tune{i}={v:.3}\n");
     }
+    s += &tracks::settings();
     keep(SETTINGS_FILE, &s);
 }
 
@@ -437,7 +403,10 @@ fn load_settings(text: &str) {
     slider::set(ctl_h(2), get("volume", slider::FULL as f32 * 0.8) as i32);
     MUTED.set(get("muted", 0.0) != 0.0);
     REPEAT.set(REPEATS[(get("repeat", 0.0).max(0.0) as usize).min(REPEATS.len() - 1)]);
-    COLUMN.set([Column::Hidden, Column::List, Column::Filters][(get("column", 1.0).max(0.0) as usize).min(2)]);
+    COLUMN.set(
+        [Column::Hidden, Column::List, Column::Filters, Column::Words][(get("column", 1.0).max(0.0) as usize).min(3)],
+    );
+    tracks::load_settings(text);
     let mut l = Look { vsr: Vsr::ALL[get("vsr", 0.0).clamp(0.0, 3.0) as usize], ..Default::default() };
     l.frames = Some(get("frames", 1.0) as u8).filter(|f| FRAME_CHOICES.contains(f)).unwrap_or(1);
     for (i, v) in l.tune.iter_mut().enumerate() {
@@ -490,8 +459,14 @@ fn show_look(h: HWND, sliders: bool) {
             slider::set(item(TUNE + i), to_slider(i, *v));
         }
     }
-    set_active(item(FILTERS), COLUMN.get() == Column::Filters);
+    show_active();
     redraw(h);
+}
+
+/// The buttons of the bar tell which column is open.
+fn show_active() {
+    set_active(item(FILTERS), COLUMN.get() == Column::Filters);
+    set_active(item(CC), COLUMN.get() == Column::Words);
 }
 
 fn is_media(p: &Path) -> bool {
@@ -605,11 +580,6 @@ fn add(h: HWND, p: PathBuf) {
 fn read_text(p: &Path) -> Option<String> {
     let small = std::fs::metadata(p).is_ok_and(|m| m.len() < 4 << 20);
     small.then(|| std::fs::read(p).ok()).flatten().and_then(|b| crate::notepad::decode(&b)).map(|d| d.0)
-}
-
-fn load_subs(p: &Path) {
-    let cues = read_text(p).map(|t| srt(&t)).unwrap_or_default();
-    SUBS.set(cues);
 }
 
 /// Several files make a playlist of their own; one .m3u is read as a list; one file brings its folder.
@@ -810,6 +780,7 @@ fn layout(h: HWND) {
     place(item(PLAYLIST), side + px(8), top + px(50), px(SIDE - 10), bar - top - px(54));
     place(item(ADD), side + px(SIDE - 44), top + px(8), px(34), px(34));
     lay_filters(h, filters, side + px(16), top, bar);
+    tracks::lay(h, open > 0.0 && column == Column::Words, side, top, bar);
 
     let (canvas, room) = if full {
         ((cx, cy), [0, 0, cx, cy])
@@ -912,6 +883,8 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
                     draw::text(dc, tune_name(i), at, ink, &f, DT_LEFT | ONE);
                 }
             }
+        } else if COLUMN.get() == Column::Words {
+            tracks::paint(dc, x, top, bar);
         } else {
             head(t!("Список", "List", pt: "Lista"));
         }
@@ -973,9 +946,7 @@ fn tick(h: HWND) {
     let (now, len) = position_and_duration(&v);
     let pos = JUMP.get().unwrap_or(now);
     show_time(h, pos, len);
-    let at = pos - SUBS_LATE.get();
-    let line = SUBS.with_borrow(|s| s.iter().find(|c| c.0 <= at && at < c.1).map(|c| c.2.clone())).unwrap_or_default();
-    v.subtitle(&line);
+    v.subtitle(&tracks::line(&v, pos));
     let playing = READY.get() && !v.paused();
     let glyph = if playing { "\u{E769}" } else { "\u{E768}" };
     if text(item(5)) != glyph {
@@ -1003,7 +974,9 @@ fn loaded(h: HWND) {
         LENGTHS.with_borrow_mut(|l| l[i] = len);
         redraw(item(PLAYLIST));
     }
-    if let Some((at, paused)) = BACK_TO.take() {
+    let back = BACK_TO.take();
+    tracks::loaded(h, back.is_some());
+    if let Some((at, paused)) = back {
         v.seek(at, false);
         if paused {
             v.pause();
@@ -1114,7 +1087,7 @@ fn louder(h: HWND, by: i32) {
 fn show_column(h: HWND, c: Column) {
     let to = if COLUMN.get() == c { Column::Hidden } else { c };
     COLUMN.set(to);
-    set_active(item(FILTERS), to == Column::Filters);
+    show_active();
     wake(h);
     layout(h);
 }
@@ -1155,18 +1128,19 @@ fn keys(h: HWND) {
     info(
         h,
         t!(
-            "Пробел или щелчок:  пауза\nF, F11, двойной щелчок:  полный экран\n← →:  5 секунд (с Shift 30)\n↑ ↓, колесо:  громкость\nM:  без звука\n0…9:  к части файла\nHome:  в начало\n, .:  по кадрам\n+ −:  скорость\nN, P:  следующий, предыдущий\nI:  изображение и фильтры\nL:  список\nS:  сохранить кадр\nR:  повтор\nA:  звуковая дорожка\nG, H:  субтитры раньше, позже\nT:  поверх всех окон",
-            "Space or click:  pause\nF, F11, double click:  full screen\n← →:  5 seconds (30 with Shift)\n↑ ↓, wheel:  volume\nM:  mute\n0…9:  to a part of the file\nHome:  to the start\n, .:  frame by frame\n+ −:  speed\nN, P:  next, previous\nI:  picture and filters\nL:  list\nS:  save the frame\nR:  repeat\nA:  sound track\nG, H:  subtitles earlier, later\nT:  always on top",
-            pt: "Espaço ou clique:  pausa\nF, F11, clique duplo:  tela cheia\n← →:  5 segundos (30 com Shift)\n↑ ↓, roda do mouse:  volume\nM:  sem som\n0…9:  pula para uma parte do arquivo\nHome:  volta ao começo\n, .:  quadro a quadro\n+ −:  velocidade\nN, P:  próximo, anterior\nI:  imagem e filtros\nL:  lista\nS:  salva o quadro\nR:  repetição\nA:  faixa de áudio\nG, H:  legenda antes, depois\nT:  sempre no topo"
+            "Пробел или щелчок:  пауза\nF, F11, двойной щелчок:  полный экран\n← →:  5 секунд (с Shift 30)\n↑ ↓, колесо:  громкость\nM:  без звука\n0…9:  к части файла\nHome:  в начало\n, .:  по кадрам\n+ −:  скорость\nN, P:  следующий, предыдущий\nI:  изображение и фильтры\nL:  список\nS:  сохранить кадр\nR:  повтор\nC:  субтитры и звук\nV:  вкл./выкл. субтитры\nG, H:  субтитры раньше, позже (с Shift 1 с)\nJ:  подогнать субтитры по звуку\nA:  звуковая дорожка\nT:  поверх всех окон",
+            "Space or click:  pause\nF, F11, double click:  full screen\n← →:  5 seconds (30 with Shift)\n↑ ↓, wheel:  volume\nM:  mute\n0…9:  to a part of the file\nHome:  to the start\n, .:  frame by frame\n+ −:  speed\nN, P:  next, previous\nI:  picture and filters\nL:  list\nS:  save the frame\nR:  repeat\nC:  subtitles and sound\nV:  subtitles on, off\nG, H:  subtitles earlier, later (1 s with Shift)\nJ:  match the subtitles to the sound\nA:  sound track\nT:  always on top",
+            pt: "Espaço ou clique:  pausa\nF, F11, clique duplo:  tela cheia\n← →:  5 segundos (30 com Shift)\n↑ ↓, roda do mouse:  volume\nM:  sem som\n0…9:  pula para uma parte do arquivo\nHome:  volta ao começo\n, .:  quadro a quadro\n+ −:  velocidade\nN, P:  próximo, anterior\nI:  imagem e filtros\nL:  lista\nS:  salva o quadro\nR:  repetição\nC:  legendas e áudio\nV:  liga ou desliga a legenda\nG, H:  legenda antes, depois (1 s com Shift)\nJ:  sincroniza a legenda com o som\nA:  faixa de áudio\nT:  sempre no topo"
         ),
     );
 }
 
 /// The menu of the right button and of "...".
-fn actions() -> [(usize, &'static str); 12] {
+fn actions() -> [(usize, &'static str); 13] {
     [
         (ADDRESS, t!("Открыть адрес…\tCtrl+U", "Open an address…\tCtrl+U", pt: "Abrir endereço…\tCtrl+U")),
         (FILTERS, t!("Изображение и фильтры\tI", "Picture and filters\tI", pt: "Imagem e filtros\tI")),
+        (CC, t!("Субтитры и звук\tC", "Subtitles and sound\tC", pt: "Legendas e áudio\tC")),
         (22, t!("Список\tL", "List\tL", pt: "Lista\tL")),
         (SCREEN, t!("Полный экран\tF", "Full screen\tF", pt: "Tela cheia\tF")),
         (TOP, t!("Поверх всех окон\tT", "Always on top\tT", pt: "Sempre no topo\tT")),
@@ -1197,6 +1171,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (SCREEN, "\u{E740}"),
                 (ADD, "\u{E710}"),
                 (FILTERS, "\u{E9E9}"),
+                (CC, "\u{E7F0}"),
                 (RESET, "\u{E7A7}"),
             ] {
                 button(h, id, icon, KIND_FLAT);
@@ -1204,18 +1179,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             button(h, 5, "\u{E768}", KIND_ACCENT);
             let rates = [(30, "0,5×"), (31, "0,75×"), (32, "1×"), (33, "1,25×"), (34, "1,5×"), (35, "2×")];
             menu_button(h, SPEED, "1×", KIND_FLAT, &rates);
-            menu_button(
-                h,
-                CC,
-                "\u{E7F0}",
-                KIND_FLAT,
-                &[
-                    (23, t!("Загрузить субтитры…", "Load subtitles…", pt: "Abrir legenda…")),
-                    (24, t!("Выключить субтитры", "Subtitles off", pt: "Desligar legenda")),
-                    (EARLIER, t!("Раньше на 0,1 с\tG", "0.1 s earlier\tG", pt: "Adiantar 0,1 s\tG")),
-                    (LATER, t!("Позже на 0,1 с\tH", "0.1 s later\tH", pt: "Atrasar 0,1 s\tH")),
-                ],
-            );
             menu_button(h, MORE, "\u{E712}", KIND_FLAT, &actions());
             MENU.set(popup(&actions()) as isize);
             let off = t!("Выкл.", "Off", pt: "Desligada");
@@ -1225,6 +1188,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 slider::create(h, TUNE + i);
             }
             list_box(h, PLAYLIST, 40, list_row);
+            tracks::create(h);
             load_settings(&kept(SETTINGS_FILE));
             match Video::new(video as isize, h as isize, false) {
                 Ok(v) => VIDEO.set(Some(Rc::new(v))),
@@ -1272,6 +1236,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             // of a file that is not the one asked for any more
             _ if player().is_none_or(|v| v.turn() != lp) => {}
             video::LOADED => loaded(h),
+            video::TRACKS if !LOADING.get() => tracks::more(h),
             video::ENDED => ended(h),
             video::FAILED => {
                 LOADING.set(false);
@@ -1351,6 +1316,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
             }
         }
+        tracks::HEARD => tracks::heard(h, wp as isize, lp),
+        tracks::TOLD => tracks::told(h),
         LENGTH => {
             if (wp >> 32) & 0xffff == LISTS.load(Relaxed) & 0xffff {
                 LENGTHS.with_borrow_mut(|l| {
@@ -1386,16 +1353,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
             }
             unsafe { DragFinish(drop) };
+            let (texts, films): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| crate::subs::is_subs(f));
+            if !films.is_empty() {
+                open_all(h, films);
+            }
             // subtitles go to the film that is playing
-            if let [one] = &files[..]
-                && one.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt"))
-            {
-                load_subs(one);
-            } else {
-                open_all(h, files);
+            for t in texts {
+                tracks::add(h, t);
             }
         }
         WM_DESTROY => {
+            tracks::stop_listening();
             remember_place();
             save_settings(h);
             drop(VIDEO.take());
@@ -1469,23 +1437,7 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
         21 | SCREEN => fullscreen(h, FULL.get().is_none()),
         22 => show_column(h, Column::List),
         FILTERS => show_column(h, Column::Filters),
-        23 => {
-            if let Some(p) = open_file(h, "*.srt|*.srt|") {
-                load_subs(&p);
-                if SUBS.with_borrow(Vec::is_empty) {
-                    info(
-                        h,
-                        t!("В файле нет субтитров", "No subtitles in that file", pt: "Não há legendas nesse arquivo"),
-                    );
-                }
-            }
-        }
-        24 => SUBS.set(vec![]),
-        id @ (EARLIER | LATER) => {
-            SUBS_LATE.set(SUBS_LATE.get() + if id == LATER { TICKS / 10 } else { -TICKS / 10 });
-            let s = format!("{:+.1} s", SUBS_LATE.get() as f32 / TICKS as f32);
-            note(&tf!("Субтитры {s}", "Subtitles {s}", pt: "Legenda {s}"));
-        }
+        CC => show_column(h, Column::Words),
         25 => fullscreen(h, false),
         id @ 30..=35 => set_rate(id - 30),
         FASTER => set_rate((RATE.get() + 1).min(RATES.len() - 1)),
@@ -1502,10 +1454,7 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
                 t!("Обычное окно", "No longer on top", pt: "Janela normal")
             });
         }
-        TRACK => match player().and_then(|v| v.next_track()) {
-            Some((n, all)) => note(&tf!("Дорожка {n} из {all}", "Track {n} of {all}", pt: "Faixa {n} de {all}")),
-            None => note(t!("Дорожка одна", "Only one sound track", pt: "Só há uma faixa de áudio")),
-        },
+        TRACK => tracks::next_sound(h),
         KEYS => keys(h),
         START => {
             JUMP.set(Some(0));
@@ -1535,9 +1484,10 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
         id @ (LOUDER | QUIETER) => {
             let list = item(PLAYLIST);
             // in the list these walk the files
+            let key = if id == LOUDER { VK_UP } else { VK_DOWN } as usize;
             if unsafe { GetFocus() } == list {
-                send(list, WM_KEYDOWN, if id == LOUDER { VK_UP } else { VK_DOWN } as usize, 0);
-            } else {
+                send(list, WM_KEYDOWN, key, 0);
+            } else if !tracks::walk(key) {
                 louder(h, if id == LOUDER { VOLUME_BY } else { -VOLUME_BY });
             }
         }
@@ -1567,11 +1517,12 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
             LOOK.set(Look { frames: FRAME_CHOICES[id - FRAMES], ..LOOK.get() });
             show_look(h, false);
         }
-        _ => {}
+        id => drop(tracks::command(h, id, (wp >> 16) as u32)),
     }
 }
 
-pub fn run(path: Option<PathBuf>) {
+/// `cine`: started by cine.exe, which has subtitles to offer.
+pub fn run(path: Option<PathBuf>, cine: bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -1580,6 +1531,9 @@ pub fn run(path: Option<PathBuf>) {
     let (cx, cy) = (size("width", 1100, 640), size("height", 660, 360));
     let h = window("wintools-player", t!("Плеер", "Player", pt: "Player"), cx, cy, proc, MAIN, 0);
     if let Some(p) = path {
+        if cine {
+            tracks::hear_cine(h, &p);
+        }
         open_all(h, vec![p]);
     }
     let mut keys = vec![
@@ -1600,6 +1554,10 @@ pub fn run(path: Option<PathBuf>) {
         (false, b'R' as u16, AFTER),
         (false, b'T' as u16, TOP),
         (false, b'A' as u16, TRACK),
+        (false, b'C' as u16, CC),
+        (false, b'V' as u16, tracks::SWITCH),
+        (false, b'J' as u16, tracks::LISTEN),
+        (false, VK_RETURN, tracks::PICK),
         (false, b'G' as u16, EARLIER),
         (false, b'H' as u16, LATER),
         (false, VK_LEFT, BACK),
@@ -1625,18 +1583,6 @@ pub fn run(path: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_subrip() {
-        let cues = srt(
-            "1\r\n00:00:01,500 --> 00:00:02,000\r\n<i>Привет</i>\r\n{\\an8}мир\r\n\r\nbroken\r\n\r\n2\r\n01:00:00.000 --> 01:00:01.000 X1:10\r\nb",
-        );
-        assert_eq!(
-            cues,
-            [(15 * TICKS / 10, 2 * TICKS, "Привет\r\nмир".to_string()), (3600 * TICKS, 3601 * TICKS, "b".to_string())]
-        );
-        assert!(srt("9999999999999999999:00:00,000 --> 1,0").is_empty());
-    }
 
     #[test]
     fn a_jump_stays_inside_the_file() {

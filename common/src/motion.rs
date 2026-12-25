@@ -133,6 +133,48 @@ impl Slide {
     }
 }
 
+/// A list under the wheel: it runs after the place it is sent to, the faster the further away. Unlike a `Slide`, it does not
+/// start anew at every notch, so a quick roll is one even movement.
+#[derive(Clone, Copy, Default)]
+pub struct Chase {
+    at: f32,
+    t: Option<Instant>,
+}
+impl Chase {
+    pub const NEW: Chase = Chase { at: 0.0, t: None };
+
+    pub fn to(&mut self, v: f32) -> f32 {
+        let new = Instant::now();
+        self.at = match self.t.replace(new) {
+            // after a rest the first step is a short one
+            Some(t) if enabled() => chased(self.at, v, (new - t).as_secs_f32().min(0.016) * 1000.0),
+            _ => v,
+        };
+        if self.at != v {
+            BUSY.set(true);
+        }
+        self.at
+    }
+}
+
+/// `ms` later on the way from `at` to `v`.
+fn chased(at: f32, v: f32, ms: f32) -> f32 {
+    let x = v + (at - v) * (-ms / 45.0).exp();
+    if (v - x).abs() < 0.5 { v } else { x }
+}
+
+#[test]
+fn a_chase_arrives_and_never_passes() {
+    let (mut at, mut n) = (0.0, 0);
+    while at != 900.0 {
+        let next = chased(at, 900.0, 5.6);
+        assert!(next > at && next <= 900.0);
+        (at, n) = (next, n + 1);
+    }
+    assert!((30..90).contains(&n), "{n} frames");
+    assert_eq!(chased(100.0, 0.0, 1e6), 0.0);
+}
+
 fn glide(key: i32, on: bool, up: f32, down: f32, first: f32, keep: bool) -> f32 {
     let (t, to) = (now(), if on { 1.0 } else { 0.0 });
     LEVELS.with_borrow_mut(|v| {

@@ -1,7 +1,10 @@
 //! Picture and sound of the player. Windows' media engine reads, decodes and keeps the time; a thread of ours takes its
 //! frames, enlarges them (NVIDIA's super resolution where the driver has it), makes the ones in between, applies the
 //! filters of `Look` and puts subtitles and notes on top. All on the graphics card; the window's thread only sets wishes.
-use crate::gui::{WM_APP, w};
+use crate::{
+    gui::{WM_APP, w},
+    subs::{self, Cue},
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -22,14 +25,16 @@ use windows::{
             Imaging::*,
         },
         Media::MediaFoundation::*,
-        System::Com::*,
+        System::Com::{StructuredStorage::PROPVARIANT, *},
     },
-    core::{BSTR, GUID, Interface, PCSTR, PCWSTR, Result, implement},
+    core::{BOOL, BSTR, GUID, HRESULT, Interface, PCSTR, PCWSTR, PWSTR, Ref, Result, implement},
 };
 use winrust_common::{motion, style};
 
 /// What the media engine tells: MF_MEDIA_ENGINE_EVENT in wp, in lp the file it is about (`Video::turn`).
 pub const EVENT: u32 = WM_APP + 2;
+/// More subtitles were found in the file.
+pub const TRACKS: usize = 0x2_0003;
 pub const LOADED: usize = MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as usize;
 pub const ENDED: usize = MF_MEDIA_ENGINE_EVENT_ENDED.0 as usize;
 pub const FAILED: usize = MF_MEDIA_ENGINE_EVENT_ERROR.0 as usize;
@@ -91,6 +96,8 @@ struct Want {
     foot: i32,
     file: u32,
     line: String,
+    /// How large the subtitles are, 1 = as usual.
+    size: f32,
     note: String,
     note_at: u64,
     note_since: u64,
@@ -129,6 +136,47 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
+/// The subtitles that lie in the file: Windows tells each when it is its turn, and again after a jump.
+#[implement(IMFTimedTextNotify)]
+struct Said(Arc<Mutex<Vec<Cue>>>, isize, Arc<AtomicU32>);
+impl IMFTimedTextNotify_Impl for Said_Impl {
+    fn TrackAdded(&self, _: u32) {
+        tell(self.1, TRACKS, self.2.load(Relaxed) as isize);
+    }
+    fn TrackRemoved(&self, _: u32) {}
+    fn TrackSelected(&self, _: u32, _: BOOL) {}
+    fn TrackReadyStateChanged(&self, _: u32) {}
+    fn Error(&self, _: MF_TIMED_TEXT_ERROR_CODE, _: HRESULT, _: u32) {}
+    fn Cue(&self, _: MF_TIMED_TEXT_CUE_EVENT, _: f64, cue: Ref<IMFTimedTextCue>) {
+        let Some(c) = cue.as_ref() else { return };
+        let ticks = |s: f64| (s * subs::TICKS as f64) as i64;
+        let (from, long) = unsafe { (ticks(c.GetStartTime()), ticks(c.GetDuration())) };
+        let lines = (0..unsafe { c.GetLineCount() }.min(20)).filter_map(|i| unsafe {
+            let p = c.GetLine(i).ok()?.GetText().ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as _));
+            s
+        });
+        let one = (from, from.saturating_add(long), lines.collect::<Vec<_>>().join("\r\n"));
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = all.partition_point(|c| c.0 < one.0);
+        if !one.2.trim().is_empty() && !all[at..].iter().take_while(|c| c.0 == one.0).any(|c| *c == one) {
+            all.insert(at, one);
+        }
+    }
+    fn Reset(&self) {}
+}
+
+/// A sound track, or subtitles that lie in the file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub id: u32,
+    pub lang: String,
+    pub name: String,
+    pub channels: u32,
+    pub on: bool,
+}
+
 fn tell(owner: isize, what: usize, more: isize) {
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(owner as _, EVENT, what, more) };
 }
@@ -141,6 +189,8 @@ pub struct Video {
     /// The file the engine has been given, and who may give it one.
     given: Arc<AtomicU32>,
     gate: Arc<Mutex<()>>,
+    texts: Option<IMFTimedText>,
+    said: Arc<Mutex<Vec<Cue>>>,
 }
 
 impl Video {
@@ -148,6 +198,7 @@ impl Video {
     pub fn new(picture: isize, owner: isize, soft: bool) -> Result<Video> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+            crate::dolby::register();
             let device = device(soft)?;
             let given = Arc::<AtomicU32>::default();
             let (mut token, mut manager) = (0, None);
@@ -165,7 +216,19 @@ impl Video {
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine: IMFMediaEngineEx = make.CreateInstance(0, &a)?.cast()?;
             engine.SetAutoPlay(true)?;
-            let shared = Arc::new(Shared { want: Mutex::default(), wake: Condvar::new(), vsr: AtomicBool::new(false) });
+            let said = Arc::<Mutex<Vec<Cue>>>::default();
+            let texts = engine.cast::<IMFGetService>().and_then(|g| g.GetService(&MF_MEDIA_ENGINE_TIMEDTEXT));
+            let texts: Option<IMFTimedText> = texts.ok();
+            if let Some(t) = &texts {
+                let notify: IMFTimedTextNotify = Said(said.clone(), owner, given.clone()).into();
+                t.RegisterNotifications(&notify)?;
+                t.SetInBandEnabled(true)?;
+            }
+            let shared = Arc::new(Shared {
+                want: Mutex::new(Want { size: 1.0, ..Default::default() }),
+                wake: Condvar::new(),
+                vsr: AtomicBool::new(false),
+            });
             let all = Agile((engine.clone(), device, shared.clone()));
             let thread = std::thread::Builder::new().name("picture".into()).spawn(move || {
                 let (engine, device, shared) = all.get();
@@ -174,7 +237,16 @@ impl Video {
                     tell(owner, LOST, 0);
                 }
             });
-            Ok(Video { engine, shared, thread: thread.ok(), opens: Arc::default(), given, gate: Arc::default() })
+            Ok(Video {
+                engine,
+                shared,
+                thread: thread.ok(),
+                opens: Arc::default(),
+                given,
+                gate: Arc::default(),
+                texts,
+                said,
+            })
         }
     }
 
@@ -187,6 +259,7 @@ impl Video {
     pub fn open(&self, p: &Path) {
         let n = self.opens.fetch_add(1, Relaxed) + 1;
         self.wish(|w| w.file = n);
+        self.said().clear();
         let (path, opens) = (w(&p.display().to_string()), self.opens.clone());
         let name = p.display().to_string();
         let web = crate::player::address(p).is_some();
@@ -279,28 +352,86 @@ impl Video {
     pub fn has_picture(&self) -> bool {
         unsafe { self.engine.HasVideo().as_bool() }
     }
-    /// Picks the next sound track; its number and how many there are, None with only one.
-    pub fn next_track(&self) -> Option<(usize, usize)> {
+    fn about(&self, stream: u32, what: &GUID) -> Option<PROPVARIANT> {
+        unsafe { self.engine.GetStreamAttribute(stream, what).ok() }
+    }
+
+    pub fn sounds(&self) -> Vec<Track> {
+        let word = |i, what| {
+            let v = self.about(i, what)?;
+            BSTR::try_from(&v).ok().map(|s| s.to_string())
+        };
+        let is_sound = |i: &u32| {
+            self.about(*i, &MF_MT_MAJOR_TYPE).is_some_and(|v| unsafe {
+                v.Anonymous.Anonymous.vt.0 == 72 /* VT_CLSID */ && *v.Anonymous.Anonymous.Anonymous.puuid == MFMediaType_Audio
+            })
+        };
+        let n = unsafe { self.engine.GetNumberOfStreams() }.unwrap_or(0);
+        let one = |i| Track {
+            id: i,
+            lang: word(i, &MF_SD_LANGUAGE).unwrap_or_default(),
+            name: word(i, &MF_SD_STREAM_NAME).unwrap_or_default(),
+            channels: self.about(i, &MF_MT_AUDIO_NUM_CHANNELS).and_then(|v| u32::try_from(&v).ok()).unwrap_or(0),
+            on: unsafe { self.engine.GetStreamSelection(i) }.is_ok_and(|b| b.as_bool()),
+        };
+        (0..n.min(64)).filter(is_sound).map(one).collect()
+    }
+
+    pub fn pick_sound(&self, id: u32) -> bool {
+        let all = self.sounds();
         unsafe {
-            let sound: Vec<u32> = (0..self.engine.GetNumberOfStreams().ok()?)
-                .filter(|&i| {
-                    self.engine
-                        .GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)
-                        .ok()
-                        .is_some_and(|v| v.Anonymous.Anonymous.vt.0 == 72 /* VT_CLSID */ && *v.Anonymous.Anonymous.Anonymous.puuid == MFMediaType_Audio)
-                })
-                .collect();
-            if sound.len() < 2 {
-                return None;
-            }
-            let on = |i: &u32| self.engine.GetStreamSelection(*i).is_ok_and(|b| b.as_bool());
-            let next = (sound.iter().position(on).unwrap_or(0) + 1) % sound.len();
-            for (n, &i) in sound.iter().enumerate() {
-                self.engine.SetStreamSelection(i, n == next).ok()?;
-            }
-            self.engine.ApplyStreamSelections().ok()?;
-            Some((next + 1, sound.len()))
+            all.iter().all(|t| self.engine.SetStreamSelection(t.id, t.id == id).is_ok())
+                && self.engine.ApplyStreamSelections().is_ok()
         }
+    }
+
+    /// The subtitles in the file.
+    pub fn texts(&self) -> Vec<Track> {
+        let word = |p: Result<PWSTR>| unsafe {
+            let Ok(p) = p else { return String::new() };
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as _));
+            s
+        };
+        let Some(all) = self.texts.as_ref().and_then(|t| unsafe { t.GetTracks().ok() }) else { return vec![] };
+        let n = unsafe { all.GetLength() }.min(200);
+        let track = |i| unsafe {
+            let t = all.GetTrack(i).ok().filter(|t| t.IsInBand().as_bool())?;
+            Some(Track {
+                id: t.GetId(),
+                lang: word(t.GetLanguage()),
+                name: word(t.GetLabel()),
+                channels: 0,
+                on: t.IsActive().as_bool(),
+            })
+        };
+        (0..n).filter_map(track).collect()
+    }
+
+    /// None: none of them.
+    pub fn pick_text(&self, id: Option<u32>) {
+        let Some(t) = &self.texts else { return };
+        let all = self.texts();
+        for one in all.iter().filter(|x| x.on && Some(x.id) != id) {
+            let _ = unsafe { t.SelectTrack(one.id, false) };
+        }
+        // one that is on already does not tell again what it has told
+        if !all.iter().any(|x| x.on && Some(x.id) == id) {
+            self.said().clear();
+        }
+        // even then: an earlier wish to switch it off may still be under way
+        if let Some(id) = id {
+            let _ = unsafe { t.SelectTrack(id, true) };
+        }
+    }
+
+    fn said(&self) -> MutexGuard<'_, Vec<Cue>> {
+        self.said.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the subtitles in the file say at a moment.
+    pub fn said_at(&self, at: i64) -> String {
+        subs::line_at(&self.said(), at)
     }
 
     pub fn look(&self, l: Look) {
@@ -309,6 +440,9 @@ impl Video {
     /// The canvas starts at the window's corner and may be larger than the window; the picture is fitted into `area`.
     pub fn place(&self, canvas: (i32, i32), area: [i32; 4], foot: i32) {
         self.wish(|w| (w.canvas, w.area, w.foot) = (canvas, area, foot));
+    }
+    pub fn subtitle_size(&self, size: f32) {
+        self.wish(|w| w.size = size);
     }
     pub fn subtitle(&self, line: &str) {
         if self.shared.lock().line != line {
@@ -320,7 +454,7 @@ impl Video {
         let now = motion::now();
         self.wish(|w| {
             // one that is still up changes its words without coming in again
-            if now.saturating_sub(w.note_at) > NOTE {
+            if now.saturating_sub(w.note_at) > stays(&w.note) {
                 w.note_since = now;
             }
             (w.note, w.note_at) = (s.to_string(), now);
@@ -360,8 +494,10 @@ impl Drop for Video {
     }
 }
 
-/// How long a note stays, ms.
-const NOTE: u64 = 1100;
+/// How long a note stays, ms: long enough to be read.
+fn stays(note: &str) -> u64 {
+    1100.max(note.chars().count() as u64 * 50)
+}
 
 fn device(soft: bool) -> Result<ID3D11Device> {
     let make = |kind, flags| unsafe {
@@ -864,7 +1000,8 @@ impl Screen {
                 1.0
             };
             let now = motion::now();
-            let note = now.saturating_sub(want.note_at) < NOTE + motion::OUT as u64 && !want.note.is_empty();
+            let note =
+                now.saturating_sub(want.note_at) < stays(&want.note) + motion::OUT as u64 && !want.note.is_empty();
             s.hover =
                 motion::step(s.hover, want.hover.is_some() as u8 as f32, dt.min(50.0), motion::TOUCH, motion::RELEASE);
             let moving = motion::BUSY.get() || note || s.hover > 0.0 && s.hover < 1.0;
@@ -1251,7 +1388,7 @@ impl Words {
         unsafe {
             target.BeginDraw();
             if !want.line.is_empty() {
-                let size = (rect[3] / 19.0).clamp(17.0 * one, 60.0 * one);
+                let size = (rect[3] / 19.0).clamp(17.0 * one, 60.0 * one) * want.size.clamp(0.5, 2.0);
                 let (l, _, cy) = self.lay(&want.line, size, 600, wide * 0.9)?;
                 let low = (rect[1] + rect[3]).min(foot) - size * 0.7;
                 let (x, y, edge) = (left + wide * 0.05, low - cy, size / 14.0);
@@ -1274,7 +1411,7 @@ impl Words {
             }
             if !want.note.is_empty() {
                 let come = motion::enter(motion::progress(want.note_since, 0.0, motion::QUICK));
-                let gone = now.saturating_sub(want.note_at) as f32 - NOTE as f32;
+                let gone = now.saturating_sub(want.note_at) as f32 - stays(&want.note) as f32;
                 let go = motion::leave((gone / motion::OUT).clamp(0.0, 1.0));
                 let up = if motion::enabled() { (1.0 - come + go) * 10.0 * one } else { 0.0 };
                 if go < 1.0 {

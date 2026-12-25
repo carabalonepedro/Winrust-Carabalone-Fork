@@ -3,6 +3,7 @@
 //! Rule: the state is never borrowed across a call that can send a message to this window.
 use crate::{
     cine_link::{Cut, EVENT, Key, Link, News, Pixels},
+    cine_side::{self as side, Entry, List},
     draw,
     gui::*,
     theme,
@@ -20,6 +21,9 @@ const SEARCH: usize = 10;
 const BACK: usize = 11;
 const ADDONS: usize = 12;
 const ADD: usize = 13;
+const SUBTITLES: usize = 18;
+/// The addon most people use for subtitles; it wants no account.
+const OPEN_SUBTITLES: &str = "https://opensubtitles-v3.strem.io/manifest.json";
 const RETRY: usize = 14;
 const STOP: usize = 15;
 const SEASON: usize = 16;
@@ -34,10 +38,15 @@ const TYPED: usize = 2; // timer: the typing has paused
 const BAR: i32 = 56; // the row of controls
 const FILM: i32 = 60; // the strip of the film that runs
 const EDGE: i32 = 32;
+const SIDE: i32 = 184; // the lists and genres left of the posters
 const CARD: (i32, i32) = (150, 225);
 const COVER: (i32, i32) = (220, 330);
 const LINE: i32 = 60;
 const HOVER: i32 = 5000; // keys of motion::hover
+const SIDE_HOVER: i32 = 4000;
+const NEW_WORDS: usize = 3; // titles whose words are drawn for the first time, by frame
+const AT_ONCE: usize = 24; // pictures that are asked for
+const PICTURES: usize = 48 << 20; // bytes of posters kept at hand
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 enum Page {
@@ -49,7 +58,11 @@ enum Page {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Want {
+    Lists,
+    /// The first titles: of a list, or found by a search.
     Shelf,
+    /// Those that come after the ones shown.
+    More,
     Meta,
     Streams,
     Addons,
@@ -59,7 +72,7 @@ enum Want {
 impl Want {
     fn page(self) -> Page {
         match self {
-            Want::Shelf => Page::Shelf,
+            Want::Lists | Want::Shelf | Want::More => Page::Shelf,
             Want::Addons => Page::Addons,
             _ => Page::Title,
         }
@@ -72,6 +85,7 @@ struct Title {
     kind: String,
     name: String,
     year: String,
+    rating: String,
     poster: String,
 }
 
@@ -114,12 +128,20 @@ struct Addon {
     about: String,
     ok: bool,
     streams: bool,
+    subs: bool,
 }
 
 enum Pic {
     Asked,
     None,
-    Here { bmp: HBITMAP, size: (i32, i32), since: u64 },
+    /// `seen`: when it was last drawn.
+    Here {
+        bmp: HBITMAP,
+        size: (i32, i32),
+        since: u64,
+        seen: u64,
+        opaque: bool,
+    },
 }
 impl Drop for Pic {
     fn drop(&mut self) {
@@ -144,8 +166,24 @@ struct State {
     page: Page,
     query: String,
     kind: usize,
-    /// What the addons put forward, kept for when the search is emptied.
-    front: Vec<Title>,
+    lists: Vec<List>,
+    /// The one that is looked through, and what it is narrowed to.
+    list: usize,
+    genre: String,
+    /// Titles it gave so far, and whether there are no more.
+    got: usize,
+    full: bool,
+    /// The next titles could not be had: not asked for again before this time.
+    pause: u64,
+    /// What was looked through already, by list and genre: the titles, `got`, `full`.
+    seen: HashMap<(String, String), (Vec<Title>, usize, bool)>,
+    side_scroll: i32,
+    side_slide: motion::Chase,
+    side_hot: Option<usize>,
+    /// The keyboard stands on the side.
+    side_at: Option<usize>,
+    /// The pointer is over the side: the wheel turns it.
+    over_side: bool,
     titles: Vec<Title>,
     /// Those of the chosen kind.
     shown: Vec<usize>,
@@ -162,10 +200,14 @@ struct State {
     /// The pointer is over the bin of the line it is on.
     bin: bool,
     scroll: i32,
-    slide: motion::Slide,
+    slide: motion::Chase,
     /// Where the pages below were left.
     left: Vec<(Page, usize, i32)>,
     pics: HashMap<Key, Pic>,
+    /// Titles whose words were drawn before: `common` keeps those, only new ones take time.
+    said: std::collections::HashSet<String>,
+    /// Pictures the last frame lacked.
+    lack: Vec<Key>,
     film: Option<Running>,
 }
 
@@ -179,12 +221,21 @@ fn string(v: &Value) -> String {
     v.as_str().unwrap_or_default().into()
 }
 
+/// "2026–2026" says no more than "2026"; "2026–" is a series that goes on.
+fn years(s: &str) -> String {
+    match s.split_once(['–', '-']) {
+        Some((a, b)) if a == b => a.into(),
+        _ => s.into(),
+    }
+}
+
 fn title(v: &Value) -> Title {
     Title {
         id: string(&v["id"]),
         kind: string(&v["kind"]),
         name: string(&v["name"]),
-        year: string(&v["year"]),
+        year: years(&string(&v["year"])),
+        rating: string(&v["rating"]),
         poster: string(&v["poster"]),
     }
 }
@@ -266,8 +317,126 @@ impl State {
 
     /// A page is entered: its list starts at the top.
     fn top(&mut self) {
-        (self.at, self.scroll, self.slide, self.hot) = (0, 0, motion::Slide::NEW, None);
+        (self.at, self.scroll, self.slide, self.hot) = (0, 0, motion::Chase::NEW, None);
         motion::forget(|k| k >= HOVER);
+    }
+
+    fn waits_shelf(&self) -> bool {
+        self.waits(Want::Lists) || self.waits(Want::Shelf)
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        side::entries(&self.lists, self.kind, self.list)
+    }
+
+    /// The open list, as it is asked for and remembered.
+    fn place(&self) -> Option<(String, String)> {
+        Some((self.lists.get(self.list)?.id.clone(), self.genre.clone()))
+    }
+
+    /// Shows the chosen list from its start.
+    fn browse(&mut self) {
+        self.wait.retain(|x| !matches!(x.1, Want::Shelf | Want::More));
+        self.pause = 0;
+        // the lists may come once another page is open
+        if self.page == Page::Shelf {
+            self.error = None;
+            self.top();
+        }
+        self.titles.clear();
+        self.shown.clear();
+        // no addon has a list of this kind
+        let Some(l) = self.lists.get(self.list).filter(|l| l.kind == self.kind) else { return };
+        if !l.genres.contains(&self.genre) {
+            self.genre = l.genres.first().filter(|_| l.must).cloned().unwrap_or_default();
+        }
+        let Some(place) = self.place() else { return };
+        (self.titles, self.got, self.full) = self.seen.get(&place).cloned().unwrap_or_default();
+        self.shown = (0..self.titles.len()).collect();
+        if self.titles.is_empty() {
+            self.ask(Want::Shelf, json!({ "do": "browse", "list": place.0, "genre": place.1, "skip": 0 }));
+        }
+    }
+
+    /// Whether the next titles are to be asked for, now that the end is near.
+    fn wants_more(&self) -> bool {
+        self.page == Page::Shelf
+            && self.query.is_empty()
+            && !self.titles.is_empty()
+            && !self.full
+            && !self.waits(Want::More)
+            && !self.waits_shelf()
+            && self.fault().is_none()
+            && motion::now() >= self.pause
+    }
+
+    /// An answer that is an error.
+    fn fail(&mut self, want: Want, e: String) {
+        match want {
+            // what is there stays; a later turn of the wheel tries again
+            Want::More => self.pause = motion::now() + 5000,
+            // the cover and the name are there all the same, and the sources may be too
+            Want::Meta if kind_of(&self.open.of.kind) == 0 => {}
+            // of a page that was left: asked again when it is come back to
+            _ if want.page() == self.page => self.error = Some(e),
+            _ => {}
+        }
+    }
+
+    /// The titles after those shown, once the end comes near.
+    fn more(&mut self) {
+        let Some(place) = self.place() else { return };
+        self.ask(Want::More, json!({ "do": "browse", "list": place.0, "genre": place.1, "skip": self.got }));
+    }
+
+    /// Titles of the open list have come.
+    fn take(&mut self, new: Vec<Title>) {
+        self.got += new.len();
+        let had = self.titles.len();
+        let mut known: std::collections::HashSet<_> = self.titles.iter().map(|t| t.id.clone()).collect();
+        self.titles.extend(new.into_iter().filter(|t| known.insert(t.id.clone())));
+        self.full = self.titles.len() == had;
+        self.shown = (0..self.titles.len()).collect();
+        if let Some(place) = self.place() {
+            self.seen.insert(place, (self.titles.clone(), self.got, self.full));
+        }
+    }
+
+    /// Asks for the pictures the frame lacked, a few at a time: what was only scrolled past is not asked for at all.
+    fn fetch(&mut self) {
+        let asked = self.pics.values().filter(|p| matches!(p, Pic::Asked)).count();
+        let lack = std::mem::take(&mut self.lack);
+        for key in lack.into_iter().take(AT_ONCE.saturating_sub(asked)) {
+            if let Some(l) = &mut self.link
+                && !self.pics.contains_key(&key)
+            {
+                l.picture(key.clone());
+                self.pics.insert(key, Pic::Asked);
+            }
+        }
+        let bytes = |s: (i32, i32)| (s.0 * s.1 * 4) as usize;
+        let mut here: Vec<_> = self
+            .pics
+            .iter()
+            .filter_map(|(k, p)| match p {
+                Pic::Here { size, seen, .. } => Some((*seen, bytes(*size), k)),
+                _ => None,
+            })
+            .collect();
+        let mut all: usize = here.iter().map(|x| x.1).sum();
+        if all > PICTURES {
+            here.sort_by_key(|x| x.0);
+            let recent = motion::now().saturating_sub(2000);
+            let mut old = vec![];
+            for (seen, n, k) in here {
+                if all <= PICTURES * 3 / 4 || seen > recent {
+                    break;
+                }
+                all -= n;
+                old.push(k.clone());
+            }
+            old.iter().for_each(|k| drop(self.pics.remove(k)));
+        }
     }
 
     fn go(&mut self, page: Page) {
@@ -285,18 +454,20 @@ impl State {
         self.ask(Want::Streams, json!({ "do": "streams", "kind": kind, "id": id }));
     }
 
-    /// The picture, if it is there; else it is asked for once.
+    /// The picture, if it is there; else `fetch` asks for it.
     fn picture(&mut self, address: &str, cut: Cut) -> Option<(HBITMAP, (i32, i32), f32)> {
         if address.is_empty() {
             return None;
         }
         let key = (address.to_string(), cut);
-        match self.pics.get(&key) {
-            Some(Pic::Here { bmp, size, since }) => Some((*bmp, *size, motion::progress(*since, 0.0, motion::MEDIUM))),
+        match self.pics.get_mut(&key) {
+            Some(Pic::Here { bmp, size, since, seen, .. }) => {
+                *seen = motion::now();
+                Some((*bmp, *size, motion::progress(*since, 0.0, motion::MEDIUM)))
+            }
             Some(_) => None,
             None => {
-                self.link.as_mut()?.picture(key.clone());
-                self.pics.insert(key, Pic::Asked);
+                self.lack.push(key);
                 None
             }
         }
@@ -305,13 +476,36 @@ impl State {
     fn learn(&mut self, want: Want, n: u64, v: Value) {
         let all = |v: &Value| v.as_array().cloned().unwrap_or_default();
         match want {
-            Want::Shelf => {
-                self.titles = all(&v).iter().map(title).collect();
+            Want::Lists => {
+                let list = |l: &Value| List {
+                    id: string(&l["id"]),
+                    kind: kind_of(&string(&l["kind"])),
+                    name: string(&l["name"]),
+                    addon: string(&l["addon"]),
+                    genres: all(&l["genres"]).iter().map(string).collect(),
+                    must: l["must"] == true,
+                };
+                let was = self.place().map(|p| p.0);
+                self.lists = all(&v).iter().map(list).collect();
+                self.side_at = None;
+                let same = self.lists.iter().position(|l| l.kind == self.kind && Some(&l.id) == was.as_ref());
+                let first = || self.lists.iter().position(|l| l.kind == self.kind);
+                self.list = same.or_else(first).unwrap_or(0);
                 if self.query.is_empty() {
-                    self.front = self.titles.clone();
+                    self.kind = self.lists.first().map_or(0, |_| self.lists[self.list].kind);
+                    self.browse();
                 }
-                self.sort_out();
-                self.tidy();
+            }
+            Want::More => self.take(all(&v).iter().map(title).collect()),
+            Want::Shelf => {
+                let new = all(&v).iter().map(title).collect();
+                if self.query.is_empty() {
+                    (self.titles, self.got) = (vec![], 0);
+                    self.take(new);
+                } else {
+                    self.titles = new;
+                    self.sort_out();
+                }
                 if self.page == Page::Shelf {
                     self.top();
                 }
@@ -319,9 +513,11 @@ impl State {
             Want::Meta => {
                 let o = &mut self.open;
                 let runtime = string(&v["runtime"]);
-                let genres: Vec<_> = all(&v["genres"]).iter().map(string).take(3).collect();
-                let year = string(&v["year"]);
-                o.facts = [year, runtime, genres.join(", ")]
+                let genres: Vec<_> =
+                    all(&v["genres"]).iter().map(|g| side::genre(&string(g)).to_string()).take(3).collect();
+                let (year, rating) = (years(&string(&v["year"])), string(&v["rating"]));
+                let rating = if rating.is_empty() { rating } else { format!("IMDb {rating}") };
+                o.facts = [year, runtime, rating, genres.join(", ")]
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
@@ -373,6 +569,7 @@ impl State {
                         about: string(&a["about"]).replace('\n', " "),
                         ok: a["ok"] == true,
                         streams: a["streams"] == true,
+                        subs: a["subs"] == true,
                     })
                     .collect::<Vec<_>>();
                 self.addons = a;
@@ -387,13 +584,9 @@ impl State {
 
     /// Lets go of pictures that belong to an earlier search or title.
     fn tidy(&mut self) {
-        let titles = self.titles.iter().chain(&self.front).chain(std::iter::once(&self.open.of));
-        let keep: std::collections::HashSet<&str> = titles.map(|t| t.poster.as_str()).collect();
         let (own, back, small) = (&self.open.of.poster, &self.open.back, px(CARD.0));
-        // of the others only the small ones
-        self.pics.retain(|k, _| {
-            k.0 == *own || k.0 == *back || keep.contains(k.0.as_str()) && matches!(k.1, Cut::Card(w, ..) if w == small)
-        });
+        // of the others only the small ones; `fetch` sees to it that they do not become too many
+        self.pics.retain(|k, _| k.0 == *own || k.0 == *back || matches!(k.1, Cut::Card(w, ..) if w == small));
     }
 }
 
@@ -404,11 +597,29 @@ fn area(s: &State, (cx, cy): (i32, i32), head: i32) -> RECT {
     let top = head + px(BAR);
     let bottom = cy - if s.film.is_some() { px(FILM) } else { 0 };
     match s.page {
-        Page::Shelf => RECT { left: 0, top, right: cx, bottom },
+        Page::Shelf => RECT { left: px(SIDE), top, right: cx, bottom },
         Page::Title => RECT { left: px(EDGE + COVER.0 + 28), top: top + px(LIST_Y), right: cx - px(EDGE - 12), bottom },
         Page::Addons => RECT { left: px(EDGE), top: top + px(52), right: cx - px(EDGE - 12), bottom },
     }
 }
+/// The lists left of the posters.
+fn side_area(a: &RECT) -> RECT {
+    RECT { left: px(EDGE - 12), right: px(SIDE + 8), ..*a }
+}
+
+/// Where the entries of the side stand, and how far it can be scrolled.
+fn side_places(s: &State, a: &RECT, scroll: i32) -> (Vec<(RECT, Entry)>, i32) {
+    let a = side_area(a);
+    let mut y = a.top + px(4) - scroll;
+    let mut all = vec![];
+    for e in s.entries() {
+        let bottom = y + px(e.high());
+        all.push((RECT { top: y, bottom: bottom - px(2), ..a }, e));
+        y = bottom;
+    }
+    (all, (y + scroll + px(8) - a.bottom).max(0))
+}
+
 /// Under the control row of a title: its name, facts, what it is about, and the row over the list.
 const LIST_Y: i32 = 236;
 
@@ -518,6 +729,30 @@ fn blend(dc: HDC, bmp: HBITMAP, (w, h): (i32, i32), to: &RECT, strength: f32) {
     }
 }
 
+/// A poster that is there in full. Only its corners let the page through: the rest is copied, which costs a tenth.
+fn solid(dc: HDC, bmp: HBITMAP, (w, h): (i32, i32), at: (i32, i32), corner: i32) {
+    let c = corner.clamp(0, w.min(h) / 2);
+    let f = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        let mem = CreateCompatibleDC(dc);
+        let old = SelectObject(mem, bmp);
+        BitBlt(dc, at.0, at.1 + c, w, h - 2 * c, mem, 0, c, SRCCOPY);
+        for y in [0, h - c] {
+            BitBlt(dc, at.0 + c, at.1 + y, w - 2 * c, c, mem, c, y, SRCCOPY);
+            for x in [0, w - c] {
+                AlphaBlend(dc, at.0 + x, at.1 + y, c, c, mem, x, y, c, c, f);
+            }
+        }
+        SelectObject(mem, old);
+        DeleteDC(mem);
+    }
+}
+
 fn bitmap(p: &Pixels) -> Option<HBITMAP> {
     let mut i: BITMAPINFO = unsafe { std::mem::zeroed() };
     i.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -539,29 +774,51 @@ const CUT: u32 = DT_LEFT | draw::ONE | DT_END_ELLIPSIS;
 /// A poster, or its place with the name on it.
 fn card(s: &mut State, dc: HDC, r: &RECT, t: &Title, radius: i32) {
     let p = pal();
-    let pic = s.picture(&t.poster, Cut::Card(r.right - r.left, r.bottom - r.top, draw::corner(radius) / 2));
+    let cut = Cut::Card(r.right - r.left, r.bottom - r.top, draw::corner(radius) / 2);
+    let pic = s.picture(&t.poster, cut);
+    let none = || t.poster.is_empty() || matches!(s.pics.get(&(t.poster.clone(), cut)), Some(Pic::None));
+    // a logo, say
+    let clear = matches!(s.pics.get(&(t.poster.clone(), cut)), Some(Pic::Here { opaque: false, .. }));
+    if clear {
+        draw::round(dc, r, draw::corner(radius), p.hover, None);
+    }
     if pic.is_none_or(|x| x.2 < 1.0) {
         draw::round(dc, r, draw::corner(radius), p.hover, None);
         let at =
             RECT { left: r.left + px(12), right: r.right - px(12), top: r.top + px(16), bottom: r.bottom - px(12) };
         draw::glyph(dc, "\u{E8B2}", *r, p.active, 40);
-        if pic.is_none() {
+        // only where none will come: text on several lines is slow to draw
+        if pic.is_none() && none() {
             draw::text(dc, &t.name, at, p.dim, &draw::ui(13, 600), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         }
     }
     if let Some((bmp, size, k)) = pic {
-        blend(dc, bmp, size, r, k);
+        if k < 1.0 || clear {
+            blend(dc, bmp, size, r, k);
+        } else {
+            solid(dc, bmp, size, (r.left, r.top), draw::corner(radius) / 2 + 1);
+        }
     }
 }
 
 fn shelf(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
     let p = pal();
+    let mut new = 0;
+    if s.said.len() > 500 {
+        // those in sight stay, or they would blink
+        let sight = |i: &usize| {
+            let r = place_of(Page::Shelf, a, *i, scroll);
+            r.bottom + px(60) >= a.top && r.top <= a.bottom
+        };
+        let ids = (0..s.shown.len()).filter(sight).map(|i| s.titles[s.shown[i]].id.clone());
+        s.said = ids.filter(|id| s.said.contains(id)).collect();
+    }
     for i in 0..s.shown.len() {
         let mut r = place_of(Page::Shelf, a, i, scroll);
         if r.bottom + px(60) < a.top || r.top > a.bottom {
             continue;
         }
-        let on = s.hot == Some(i) || s.keys && s.at == i;
+        let on = s.hot == Some(i) || s.keys && s.at == i && s.side_at.is_none();
         let up = motion::hover(HOVER + i as i32, on);
         let t = s.titles[s.shown[i]].clone();
         let words = RECT { top: r.bottom + px(8), bottom: r.bottom + px(28), ..r };
@@ -573,9 +830,82 @@ fn shelf(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
             draw::round(dc, &ring, draw::corner(13), crate::anim::mix(p.bg, p.accent, up), None);
         }
         card(s, dc, &r, &t, 10);
+        // a few new ones for each frame, or rows that come into view make it stutter
+        if !s.said.contains(&t.id) {
+            new += 1;
+            if new > NEW_WORDS {
+                motion::BUSY.set(true);
+                continue;
+            }
+            s.said.insert(t.id.clone());
+        }
         draw::text(dc, &t.name, words, p.text, &draw::ui(14, 600), CUT);
         let year = RECT { top: words.bottom, bottom: words.bottom + px(18), ..words };
-        draw::text(dc, &t.year, year, p.dim, &draw::ui(12, 400), CUT);
+        let facts = match (t.year.is_empty(), t.rating.is_empty()) {
+            (false, false) => format!("{}  ·  ★ {}", t.year, t.rating),
+            (true, false) => format!("★ {}", t.rating),
+            _ => t.year,
+        };
+        draw::text(dc, &facts, year, p.dim, &draw::ui(12, 400), CUT);
+    }
+    // the next rows, once it stands still
+    if scroll == s.scroll {
+        let cut = Cut::Card(px(CARD.0), px(CARD.1), draw::corner(10) / 2);
+        for i in 0..s.shown.len() {
+            let r = place_of(Page::Shelf, a, i, scroll);
+            if r.top > a.bottom && r.top < a.bottom + 2 * card_height() {
+                let poster = s.titles[s.shown[i]].poster.clone();
+                let key = (poster, cut);
+                if !key.0.is_empty() {
+                    s.picture(&key.0, cut); // marks it as in use, or notes that it lacks
+                }
+            }
+        }
+    }
+}
+
+/// Where the posters will stand, while the titles are on their way.
+fn waiting(dc: HDC, a: &RECT) {
+    for i in 0.. {
+        let r = place_of(Page::Shelf, a, i, 0);
+        if r.top > a.bottom {
+            return;
+        }
+        draw::round(dc, &r, draw::corner(10), pal().hover, None);
+        let line = RECT { top: r.bottom + px(12), bottom: r.bottom + px(22), right: r.left + px(100), ..r };
+        draw::round(dc, &line, draw::corner(4), pal().hover, None);
+    }
+}
+
+fn side_list(s: &mut State, dc: HDC, a: &RECT) {
+    let p = pal();
+    let max = side_places(s, a, 0).1;
+    s.side_scroll = s.side_scroll.clamp(0, max);
+    let scroll = s.side_slide.to(s.side_scroll as f32).round() as i32;
+    let open = s.query.is_empty();
+    for (i, (r, e)) in side_places(s, a, scroll).0.into_iter().enumerate() {
+        if r.bottom < a.top || r.top > a.bottom {
+            continue;
+        }
+        let words = RECT { left: r.left + px(12), right: r.right - px(8), ..r };
+        let (name, on) = match &e {
+            Entry::Head(name) => {
+                let at = RECT { top: r.top + px(8), ..words };
+                draw::text(dc, name, at, p.dim, &draw::ui(12, 600), CUT);
+                continue;
+            }
+            Entry::List(i) => (side::name(&s.lists, *i), *i == s.list),
+            Entry::Genre(g) => (side::genre(g).to_string(), *g == s.genre),
+        };
+        let on = on && open;
+        let up = motion::hover(SIDE_HOVER + i as i32, s.side_hot == Some(i));
+        let edge = (s.side_at == Some(i)).then_some(p.accent);
+        if on || up > 0.0 || edge.is_some() {
+            let back = if on { p.active } else { crate::anim::mix(p.bg, p.hover, up) };
+            draw::round(dc, &r, draw::corner(8), back, edge);
+        }
+        let ink = if on { p.text } else { crate::anim::mix(p.dim, p.text, up) };
+        draw::text(dc, &name, words, ink, &draw::ui(14, if on { 600 } else { 400 }), CUT);
     }
 }
 
@@ -587,6 +917,7 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
             let (icon, tag) = match (a.ok, a.streams) {
                 (false, _) => (theme::WARNING, t!("не отвечает", "no answer", pt: "não respondeu")),
                 (_, true) => ("\u{E768}", t!("где смотреть", "where to watch", pt: "diz onde assistir")),
+                _ if a.subs => ("\u{E7F0}", t!("субтитры", "subtitles", pt: "legendas")),
                 _ => ("\u{E8F1}", t!("каталог", "catalogue", pt: "catálogo")),
             };
             (icon, a.name.clone(), a.about.clone(), tag.into())
@@ -702,7 +1033,6 @@ fn nothing(s: &State) -> Option<(String, String)> {
         return None;
     }
     match s.page {
-        Page::Shelf if s.waits(Want::Shelf) => busy(t!("Загрузка…", "Loading…", pt: "Carregando…")),
         Page::Shelf if s.query.is_empty() => {
             busy(t!("Каталог пуст", "The catalogue is empty", pt: "O catálogo está vazio"))
         }
@@ -787,7 +1117,15 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
         let a = area(s, (r.right, r.bottom), head);
         let max = most(s, &a);
         s.scroll = s.scroll.clamp(0, max);
-        let scroll = s.slide.to(s.scroll as f32, motion::MEDIUM).round() as i32;
+        let scroll = s.slide.to(s.scroll as f32).round() as i32;
+        if s.page == Page::Shelf {
+            unsafe {
+                let was = SaveDC(dc);
+                IntersectClipRect(dc, 0, a.top, a.left + px(EDGE - 8), a.bottom);
+                side_list(s, dc, &a);
+                RestoreDC(dc, was);
+            }
+        }
         if s.page == Page::Title {
             about(s, dc, r.right, head + px(BAR));
         }
@@ -803,7 +1141,14 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
             let why = if busy { t!("Подождите…", "One moment…", pt: "Um momento…") } else { why };
             draw::text(dc, why, at, p.dim, &draw::ui(14, 400), CUT);
         }
-        if let Some((one, two)) = nothing(s) {
+        if s.page == Page::Shelf && s.count() == 0 && s.waits_shelf() && s.fault().is_none() {
+            unsafe {
+                let was = SaveDC(dc);
+                IntersectClipRect(dc, a.left, a.top, r.right, a.bottom);
+                waiting(dc, &a);
+                RestoreDC(dc, was);
+            }
+        } else if let Some((one, two)) = nothing(s) {
             let mid = if s.page == Page::Title { a.top + px(70) } else { (a.top + a.bottom) / 2 - px(20) };
             let at = RECT { left: a.left + px(20), right: a.right - px(20), top: mid - px(30), bottom: mid };
             draw::text(dc, &one, at, p.text, &draw::ui(17, 600), DT_CENTER | draw::ONE | DT_END_ELLIPSIS);
@@ -812,7 +1157,7 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
         } else {
             unsafe {
                 let was = SaveDC(dc);
-                IntersectClipRect(dc, 0, a.top, r.right, a.bottom);
+                IntersectClipRect(dc, if s.page == Page::Shelf { a.left } else { 0 }, a.top, r.right, a.bottom);
                 if s.page == Page::Shelf {
                     shelf(s, dc, &a, scroll)
                 } else {
@@ -827,6 +1172,16 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
         }
         if let Some(f) = &s.film {
             film(f, dc, RECT { top: r.bottom - px(FILM), ..r });
+        }
+        let view = a.bottom - a.top;
+        // far from where it is going: these are only passed by
+        if (scroll - s.scroll).abs() > view {
+            s.lack.clear();
+        }
+        s.fetch();
+        let near = s.scroll + 2 * view > max;
+        if near && s.wants_more() {
+            s.more();
         }
     });
     if motion::BUSY.get() {
@@ -872,11 +1227,16 @@ fn arrange(h: HWND) {
         )
     });
     let on = page == Page::Shelf;
-    for id in [SEARCH, ADDONS, KINDS, KINDS + 1, KINDS + 2] {
+    // most catalogues know films and series only
+    let other = with(|s| s.kind == 2 || s.lists.iter().any(|l| l.kind == 2) || s.found().is_some_and(|n| n[2] > 0));
+    show_if(item(h, KINDS + 2), on && other);
+    for id in [SEARCH, ADDONS, KINDS, KINDS + 1] {
         show_if(item(h, id), on);
     }
     show_if(item(h, BACK), !on);
     show_if(item(h, ADD), page == Page::Addons);
+    let lacks = with(|s| !s.waits(Want::Addons) && !s.addons.is_empty() && !s.addons.iter().any(|a| a.subs));
+    show_if(item(h, SUBTITLES), page == Page::Addons && lacks);
     show_if(item(h, SEASON), page == Page::Title && picks);
     show_if(item(h, PARTS), part);
     show_if(item(h, STOP), running);
@@ -890,14 +1250,16 @@ fn arrange(h: HWND) {
                 set_text(item(h, KINDS + i), &label);
             }
         }
-        let end = place_segments(h, KINDS, 3, px(EDGE), y);
+        let end = place_segments(h, KINDS, if other { 3 } else { 2 }, px(EDGE), y);
         let right = cx - px(EDGE) - wide(ADDONS);
         place(item(h, ADDONS), right, y, wide(ADDONS), px(34));
         place_field(item(h, SEARCH), end + px(14), y, (right - px(14) - end - px(14)).min(px(460)), px(34));
         pick_segment(h, KINDS, 3, kind);
     }
     place(item(h, BACK), px(EDGE - 12), y, wide(BACK), px(34));
-    place(item(h, ADD), cx - px(EDGE) - wide(ADD), y, wide(ADD), px(34));
+    let right = cx - px(EDGE) - wide(ADD);
+    place(item(h, ADD), right, y, wide(ADD), px(34));
+    place(item(h, SUBTITLES), right - px(10) - wide(SUBTITLES), y, wide(SUBTITLES), px(34));
     let row = theme::head(h) + px(BAR + LIST_Y - 46);
     place(item(h, SEASON), px(EDGE + COVER.0 + 28), row, px(190), px(300));
     place(item(h, PARTS), px(EDGE + COVER.0 + 28), row, px(118), px(34));
@@ -939,15 +1301,26 @@ fn load_shelf(h: HWND, again: bool) {
     }
     with(|s| {
         s.error = None;
-        let v = if s.query.is_empty() {
-            json!({ "do": "front", "again": again })
-        } else {
-            json!({ "do": "search", "text": s.query })
-        };
+        if again {
+            s.seen.clear();
+        }
+        s.side_at = None;
+        if again || s.lists.is_empty() {
+            // an answer still on its way would bring back the old
+            s.wait.retain(|x| !matches!(x.1, Want::Lists | Want::Shelf | Want::More));
+            s.ask(Want::Lists, json!({ "do": "lists", "again": again }));
+        }
+        if s.query.is_empty() {
+            if !s.waits(Want::Lists) {
+                s.browse();
+            }
+            return;
+        }
         s.titles.clear();
         s.shown.clear();
         s.top();
-        s.ask(Want::Shelf, v);
+        s.wait.retain(|x| x.1 != Want::More);
+        s.ask(Want::Shelf, json!({ "do": "search", "text": s.query }));
     });
     arrange(h);
 }
@@ -956,19 +1329,16 @@ fn search(h: HWND) {
     unsafe { KillTimer(h, TYPED) };
     let q = text(item(h, SEARCH)).trim().to_string();
     let kept = with(|s| {
-        if s.query == q {
-            return true;
-        }
+        let same = s.query == q;
         s.query = q;
-        // back at the start nothing needs to be asked
-        if s.query.is_empty() && !s.front.is_empty() {
-            s.wait.retain(|x| x.1 != Want::Shelf);
-            (s.titles, s.error) = (s.front.clone(), None);
-            s.sort_out();
-            s.top();
-            return true;
+        s.side_at = None;
+        // the search may have shown the other kind
+        if s.query.is_empty()
+            && let Some(l) = s.lists.get(s.list)
+        {
+            s.kind = l.kind;
         }
-        false
+        same
     });
     if kept { arrange(h) } else { load_shelf(h, false) }
 }
@@ -989,8 +1359,7 @@ fn back(h: HWND) {
         s.error = None;
         s.top();
         (s.page, s.at, s.scroll) = (page, at, scroll);
-        s.slide = motion::Slide::NEW;
-        page == Page::Shelf && s.titles.is_empty() && !s.waits(Want::Shelf)
+        page == Page::Shelf && (s.titles.is_empty() || s.lists.is_empty()) && !s.waits_shelf()
     });
     unsafe { SetFocus(h) };
     if gone {
@@ -1063,7 +1432,9 @@ fn remove(h: HWND, i: usize) {
 /// Another set of addons: what was put forward is not true any more.
 fn changed() {
     with(|s| {
-        s.front.clear();
+        s.wait.retain(|x| !matches!(x.1, Want::Lists | Want::Shelf | Want::More));
+        s.lists.clear();
+        s.seen.clear();
         s.titles.clear();
         s.shown.clear();
         s.left.retain(|l| l.0 == Page::Shelf);
@@ -1127,8 +1498,15 @@ fn hear(h: HWND) {
     for n in news {
         match n {
             News::Picture(key, p) => with(|s| {
-                let pic =
-                    p.as_ref().and_then(|p| Some(Pic::Here { bmp: bitmap(p)?, size: p.size, since: motion::now() }));
+                let pic = p.as_ref().and_then(|p| {
+                    Some(Pic::Here {
+                        bmp: bitmap(p)?,
+                        size: p.size,
+                        since: motion::now(),
+                        seen: motion::now(),
+                        opaque: p.opaque,
+                    })
+                });
                 // it may belong to a search that is over
                 if let Some(at) = s.pics.get_mut(&key) {
                     *at = pic.unwrap_or(Pic::None);
@@ -1146,11 +1524,7 @@ fn hear(h: HWND) {
                         s.learn(want, n, v);
                     }
                     Err(e) if want == Want::Play || want == Want::Addons && !s.addons.is_empty() => later.push(e),
-                    // the cover and the name are there all the same, and the sources may be too
-                    Err(_) if want == Want::Meta && kind_of(&s.open.of.kind) == 0 => {}
-                    // of a page that was left: asked again when it is come back to
-                    Err(e) if want.page() == s.page => s.error = Some(e),
-                    Err(_) => {}
+                    Err(e) => s.fail(want, e),
                 }
             }),
             News::Film(v) => with(|s| {
@@ -1190,6 +1564,12 @@ fn hear(h: HWND) {
     }
 }
 
+/// The entry of the side at this place.
+fn side_hit(s: &State, a: &RECT, at: (i32, i32)) -> Option<usize> {
+    let is = |(r, e): &(RECT, Entry)| draw::inside(r, at) && !matches!(e, Entry::Head(_));
+    side_places(s, a, s.side_scroll).0.iter().position(is).filter(|_| draw::inside(&side_area(a), at))
+}
+
 fn pointer(h: HWND, lp: LPARAM) {
     draw::track_leave(h);
     let at = draw::point(lp);
@@ -1198,7 +1578,10 @@ fn pointer(h: HWND, lp: LPARAM) {
         let a = here(h, s);
         let over =
             s.page == Page::Addons && hot.is_some_and(|i| draw::inside(&bin(&place_of(s.page, &a, i, s.scroll)), at));
-        let new = (hot, over) != (s.hot, s.bin) || s.keys && hot.is_some();
+        s.over_side = s.page == Page::Shelf && at.0 < a.left + px(EDGE - 8);
+        let side = if s.over_side { side_hit(s, &a, at) } else { None };
+        let new = (hot, over, side) != (s.hot, s.bin, s.side_hot) || s.keys && hot.is_some();
+        s.side_hot = side;
         (s.hot, s.bin) = (hot, over);
         if new {
             s.keys = false;
@@ -1210,9 +1593,74 @@ fn pointer(h: HWND, lp: LPARAM) {
     }
 }
 
+/// A list or a genre of the side is opened; a search is over with it.
+fn pick(h: HWND, i: usize) {
+    let picked = with(|s| {
+        match s.entries().get(i) {
+            Some(Entry::List(l)) => s.list = *l,
+            Some(Entry::Genre(g)) => s.genre = g.clone(),
+            _ => return false,
+        }
+        s.query.clear();
+        s.browse();
+        true
+    });
+    if picked {
+        // also what is typed and was not looked for yet
+        if !text(item(h, SEARCH)).is_empty() {
+            set_text(item(h, SEARCH), "");
+        }
+        unsafe { KillTimer(h, TYPED) };
+        arrange(h);
+    }
+}
+
+/// The keyboard on the side; false when the key is not for it.
+fn side_key(h: HWND, k: u16, held: bool) -> bool {
+    let n = with(|s| s.entries().len());
+    let Some(at) = with(|s| s.side_at.filter(|_| s.page == Page::Shelf && n > 0)) else { return false };
+    let step = |by: isize| {
+        with(|s| {
+            let all = s.entries();
+            let mut i = at as isize + by;
+            while i >= 0 && i < n as isize && matches!(all[i as usize], Entry::Head(_)) {
+                i += by;
+            }
+            if i >= 0 && i < n as isize {
+                s.side_at = Some(i as usize);
+            }
+            let a = here(h, s);
+            let (places, max) = side_places(s, &a, s.side_scroll);
+            if let Some((r, _)) = s.side_at.and_then(|i| places.get(i)) {
+                if r.top < a.top + px(40) {
+                    s.side_scroll -= a.top + px(40) - r.top;
+                } else if r.bottom > a.bottom {
+                    s.side_scroll += r.bottom + px(8) - a.bottom;
+                }
+                s.side_scroll = s.side_scroll.clamp(0, max);
+            }
+        })
+    };
+    match k {
+        VK_UP => step(-1),
+        VK_DOWN => step(1),
+        VK_RETURN | VK_SPACE if !held => pick(h, at),
+        VK_RIGHT | VK_ESCAPE => with(|s| s.side_at = None),
+        _ => {}
+    }
+    redraw(h);
+    true
+}
+
 fn scroll_by(h: HWND, by: i32) {
     with(|s| {
         let a = here(h, s);
+        if s.page == Page::Shelf && s.over_side {
+            let max = side_places(s, &a, 0).1;
+            s.side_scroll = (s.side_scroll + by).clamp(0, max);
+            s.side_hot = None;
+            return;
+        }
         s.scroll = (s.scroll + by).clamp(0, most(s, &a));
         s.hot = None;
     });
@@ -1220,6 +1668,22 @@ fn scroll_by(h: HWND, by: i32) {
 }
 
 fn key(h: HWND, k: u16, held: bool) {
+    if side_key(h, k, held) {
+        return;
+    }
+    // from the first column over to the lists
+    if k == VK_LEFT
+        && with(|s| {
+            let over = s.page == Page::Shelf && s.keys && s.at % cols(h, s) == 0;
+            let on = |e: &Entry| *e == Entry::Genre(s.genre.clone()) || *e == Entry::List(s.list);
+            if over {
+                s.side_at = s.entries().iter().rposition(on);
+            }
+            over && s.side_at.is_some()
+        })
+    {
+        return redraw(h);
+    }
     match k {
         VK_RETURN | VK_SPACE if held => {}
         VK_RETURN | VK_SPACE => {
@@ -1251,7 +1715,8 @@ fn key(h: HWND, k: u16, held: bool) {
 }
 
 fn cols(h: HWND, s: &State) -> usize {
-    if s.page == Page::Shelf { columns(client(h).0).0 as usize } else { 1 }
+    let a = here(h, s);
+    if s.page == Page::Shelf { columns(a.right - a.left).0 as usize } else { 1 }
 }
 
 thread_local!(static DRAG: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) }); // where the mark was taken
@@ -1265,6 +1730,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             for (id, label, kind) in [
                 (BACK, t!("\u{E72B}Назад", "\u{E72B}Back", pt: "\u{E72B}Voltar"), KIND_FLAT),
                 (ADDONS, t!("\u{EA86}Дополнения", "\u{EA86}Addons", pt: "\u{EA86}Complementos"), 0),
+                (
+                    SUBTITLES,
+                    t!("\u{E7F0}Субтитры OpenSubtitles", "\u{E7F0}OpenSubtitles subtitles", pt: "\u{E7F0}Legendas do OpenSubtitles"),
+                    0,
+                ),
                 (ADD, t!("\u{E710}Добавить", "\u{E710}Add", pt: "\u{E710}Adicionar"), KIND_ACCENT),
                 (RETRY, t!("Ещё раз", "Try again", pt: "Tentar de novo"), 0),
                 (STOP, "", 0),
@@ -1312,6 +1782,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 unsafe { SetCapture(h) };
                 return 0;
             }
+            let on_side = with(|s| {
+                s.side_at = None;
+                let a = here(h, s);
+                if s.page == Page::Shelf { side_hit(s, &a, at) } else { None }
+            });
+            if let Some(i) = on_side {
+                pick(h, i);
+                return 0;
+            }
             if let Some(i) = with(|s| hit(h, s, at)) {
                 let over = with(|s| {
                     s.at = i;
@@ -1331,7 +1810,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     let y = draw::point(lp).1 - held - t.top;
                     s.scroll = ((y as i64 * max as i64 / way as i64) as i32).clamp(0, max);
                     // under the hand it does not glide
-                    s.slide = motion::Slide::NEW;
+                    s.slide = motion::Chase::NEW;
                 });
                 redraw(h);
             }
@@ -1342,7 +1821,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         },
         WM_CAPTURECHANGED => DRAG.set(None),
         WM_MOUSELEAVE => {
-            with(|s| s.hot = None);
+            with(|s| (s.hot, s.side_hot) = (None, None));
             redraw(h);
         }
         WM_MOUSEWHEEL => scroll_by(h, -((wp >> 16) as i16 as i32) * px(150) / 120),
@@ -1396,6 +1875,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     unsafe { SetFocus(h) };
                     arrange(h);
                 }
+                (SUBTITLES, _) => {
+                    with(|s| s.ask(Want::Addons, json!({ "do": "add", "address": OPEN_SUBTITLES })));
+                    changed();
+                    arrange(h);
+                }
                 (ADD, _) => {
                     add(h);
                     unsafe { SetFocus(h) };
@@ -1414,6 +1898,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (k, _) if (KINDS..KINDS + 3).contains(&k) => {
                     with(|s| {
                         s.kind = k - KINDS;
+                        if s.query.is_empty() {
+                            s.list = side::alike(&s.lists, s.kind, s.list).unwrap_or(s.list);
+                            (s.side_scroll, s.side_at) = (0, None);
+                            return s.browse();
+                        }
                         s.shown = (0..s.titles.len()).filter(|&i| kind_of(&s.titles[i].kind) == s.kind).collect();
                         s.top();
                     });
@@ -1446,14 +1935,52 @@ mod tests {
     #[test]
     fn another_kind_is_shown_when_the_chosen_one_is_empty() {
         let mut s = State::default();
-        s.learn(Want::Shelf, 1, json!([film("a", "movie"), film("b", "series"), film("c", "movie")]));
-        assert_eq!((s.kind, s.shown.clone(), s.front.len()), (0, vec![0, 2], 3));
         s.query = "x".into();
+        s.learn(Want::Shelf, 1, json!([film("a", "movie"), film("b", "series"), film("c", "movie")]));
+        assert_eq!((s.kind, s.shown.clone()), (0, vec![0, 2]));
         s.learn(Want::Shelf, 2, json!([film("b", "series"), film("d", "tv")]));
-        assert_eq!((s.kind, s.shown.clone(), s.front.len()), (1, vec![0], 3));
+        assert_eq!((s.kind, s.shown.clone()), (1, vec![0]));
         s.learn(Want::Shelf, 3, json!([]));
         assert_eq!((s.kind, s.count()), (1, 0));
         assert!(nothing(&s).is_some());
+    }
+
+    #[test]
+    fn years_are_said_once() {
+        assert_eq!(
+            ["2026–2026", "2026–", "2008-2013", "", "1999"].map(years),
+            ["2026", "2026–", "2008-2013", "", "1999"]
+        );
+    }
+
+    #[test]
+    fn a_list_grows_until_nothing_new_comes() {
+        let mut s = State::default();
+        let list = |id: &str, kind: &str, must: bool| json!({ "id": id, "kind": kind, "name": id, "addon": "A", "genres": ["g", "h"], "must": must });
+        s.learn(Want::Lists, 1, json!([list("top", "movie", false), list("year", "movie", true)]));
+        assert_eq!(s.place(), Some(("top".into(), String::new())));
+        s.learn(Want::Shelf, 2, json!([film("a", "movie"), film("b", "movie")]));
+        s.learn(Want::More, 3, json!([film("b", "movie"), film("c", "movie")]));
+        assert_eq!((s.count(), s.got, s.full), (3, 4, false));
+        s.learn(Want::More, 4, json!([]));
+        assert!(s.full);
+        // the next ones fail: what is there stays, and they are not asked for at once
+        s.full = false;
+        assert!(s.wants_more());
+        s.fail(Want::More, "no net".into());
+        assert_eq!((s.wants_more(), s.count(), s.error.is_none()), (false, 3, true));
+        // no list of series: no films under that name
+        s.kind = 1;
+        s.browse();
+        assert_eq!((s.count(), s.wants_more()), (0, false));
+        s.kind = 0;
+        // another list, which wants a genre, and back: that one is remembered
+        s.list = 1;
+        s.browse();
+        assert_eq!((s.genre.as_str(), s.count()), ("g", 0));
+        (s.list, s.genre) = (0, String::new());
+        s.browse();
+        assert_eq!((s.count(), s.full), (3, true));
     }
 
     #[test]
@@ -1482,7 +2009,7 @@ mod tests {
         s.learn(Want::Meta, 1, json!({ "year": "2010", "runtime": "", "genres": ["Drama"], "parts": parts }));
         assert_eq!(
             (s.open.seasons.clone(), s.open.season, s.open.facts.as_str()),
-            (vec![0, 1, 2], 1, "2010  ·  Drama")
+            (vec![0, 1, 2], 1, "2010  ·  Драма")
         );
         let names = |s: &State| s.lines().iter().map(|&i| line(s, i).1).collect::<Vec<_>>();
         assert_eq!(names(&s), ["a", "b"]);
@@ -1516,7 +2043,14 @@ mod tests {
     fn what_is_chosen_is_scrolled_into_sight() {
         let mut s = State { page: Page::Addons, ..Default::default() };
         s.addons = (0..50)
-            .map(|_| Addon { id: String::new(), name: String::new(), about: String::new(), ok: true, streams: false })
+            .map(|_| Addon {
+                id: String::new(),
+                name: String::new(),
+                about: String::new(),
+                ok: true,
+                streams: false,
+                subs: false,
+            })
             .collect();
         let a = RECT { left: 0, top: 100, right: 500, bottom: 400 };
         for at in [0, 49, 20, 3] {

@@ -1935,6 +1935,7 @@ unsafe fn reload_icons() {
         }
         icons.clear();
     });
+    META.with_borrow_mut(|m| m.clear()); // it names the same icons
     fly::clear_icons();
     refresh_buttons();
 }
@@ -1956,6 +1957,13 @@ unsafe fn win_icon(w: HWND) -> HICON {
                 return ic;
             }
         }
+        if let Some(i) = wintools_index(&exe, w) {
+            let ic = EXE_ICONS
+                .with_borrow_mut(|m| *m.entry(format!("{exe},{i}")).or_insert_with(|| exe_icon(&exe, i, icon_px())));
+            if !ic.is_null() {
+                return ic;
+            }
+        }
         return own(w);
     }
     let ic = EXE_ICONS.with_borrow_mut(|m| {
@@ -1973,6 +1981,29 @@ const WINTOOLS: [&str; 9] = ["notepad", "calc", "regedit", "events", "devices", 
 /// One exe with a program per icon (Notepad's first): only the window knows which one it is.
 fn is_wintools(exe: &str) -> bool {
     exe.rsplit('\\').next() == Some("wintools.exe")
+}
+
+/// Which icon of wintools.exe belongs to this window of it.
+unsafe fn wintools_index(exe: &str, w: HWND) -> Option<i32> {
+    if !is_wintools(exe) {
+        return None;
+    }
+    let id = win_aumid(w).to_lowercase();
+    let tool = id.strip_prefix("winrust.")?;
+    WINTOOLS.iter().position(|&t| t == tool).map(|i| i as i32)
+}
+
+/// Icon number `i` of an exe, made for exactly this size: one of 32 px that DrawIconEx squeezes comes out jagged.
+unsafe fn exe_icon(exe: &str, i: i32, px: i32) -> HICON {
+    let mut path = [0u16; 260]; // MAX_PATH, as the function wants it
+    let name = wide(exe);
+    if name.len() > path.len() {
+        return null_mut();
+    }
+    path[..name.len()].copy_from_slice(&name);
+    let mut icon: HICON = null_mut();
+    let n = PrivateExtractIconsW(path.as_ptr(), i, px, px, &mut icon, null_mut(), 1, 0);
+    if n == 1 { icon } else { null_mut() }
 }
 
 /// The AppUserModelID wintools gives its windows, from a shortcut's (lower-case) target and arguments; the shortcuts carry none.

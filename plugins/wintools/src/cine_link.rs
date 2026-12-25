@@ -35,6 +35,8 @@ pub type Key = (String, Cut);
 pub struct Pixels {
     pub size: (i32, i32),
     pub px: Vec<u8>,
+    /// Nothing shows through it, its corners aside.
+    pub opaque: bool,
 }
 
 pub enum News {
@@ -185,6 +187,7 @@ fn pixels(file: &Path, cut: Cut) -> Result<Pixels> {
         let part = WICRect { X: x as i32, Y: y as i32, Width: cx as i32, Height: cy as i32 };
         bgra.CopyPixels(&part, cx * 4, &mut px)?;
     }
+    let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let (w, h) = (cx as i32, cy as i32);
     for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let k = strength(cut, i as i32 % w, i as i32 / w);
@@ -192,7 +195,7 @@ fn pixels(file: &Path, cut: Cut) -> Result<Pixels> {
             p.iter_mut().for_each(|c| *c = (*c as f32 * k).round() as u8);
         }
     }
-    Ok(Pixels { size: (w, h), px })
+    Ok(Pixels { size: (w, h), px, opaque })
 }
 
 /// How much of the picture is there at this place.

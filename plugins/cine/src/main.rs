@@ -35,6 +35,12 @@ fn keep_to_ourselves() {
     }
 }
 
+/// Opened by a double click: the window is another program, which lies next to this one once installed.
+fn window() -> bool {
+    let Ok(exe) = std::env::current_exe().map(|e| e.with_file_name("wintools.exe")) else { return false };
+    exe.is_file() && std::process::Command::new(exe).arg("cine").spawn().is_ok()
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -46,6 +52,9 @@ async fn main() {
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.is_empty() && window() {
+        return Ok(());
+    }
     if let ["tocar", magnet] = args[..] {
         return torrent(&Wish::magnet(magnet)?).await;
     }
@@ -90,7 +99,7 @@ async fn run() -> Result<()> {
             let n = n.parse::<usize>()?.checked_sub(1);
             match n.and_then(|n| all.get(n)).and_then(|s| s.1.play()).context("não há esse número na lista")? {
                 Play::Torrent(w) => torrent(&w).await?,
-                Play::Address(a) => player(&a).await?,
+                Play::Address(a) => player(&a, None).await?,
                 Play::Outside(a) => println!("Este abre no site do serviço: {a}"),
             }
         }
@@ -134,7 +143,7 @@ async fn show(e: &Engine, w: &Wish) -> Result<()> {
         }
     };
     tokio::select! {
-        r = player(&server.address) => r,
+        r = player(&server.address, None) => r,
         _ = watch => Ok(()),
     }
 }

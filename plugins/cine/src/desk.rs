@@ -5,6 +5,7 @@ use crate::{
     serve::Server,
     shelf::Shelf,
     torrent::{Engine, Wish},
+    words::{self, Words},
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -33,10 +34,16 @@ struct Line {
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "lowercase")]
 enum Ask {
-    /// `again`: addons that did not answer are asked once more.
-    Front {
+    /// What can be looked through. `again`: addons that did not answer are asked once more.
+    Lists {
         #[serde(default)]
         again: bool,
+    },
+    /// `list`: its id in the answer to `Lists`; an empty `genre` is all of them.
+    Browse {
+        list: String,
+        genre: String,
+        skip: usize,
     },
     Search {
         text: String,
@@ -71,10 +78,19 @@ enum Ask {
 
 type Showing = (oneshot::Sender<()>, JoinHandle<()>);
 
+/// The newest answer to `Streams`: its number, what was asked and what there is.
+#[derive(Default)]
+struct Told {
+    n: u64,
+    kind: String,
+    id: String,
+    all: Vec<Stream>,
+}
+
 struct Desk {
     home: PathBuf,
     shelf: Mutex<Option<Shelf>>,
-    streams: Now<(u64, Vec<Stream>)>,
+    streams: Now<Told>,
     /// One film at a time.
     film: Mutex<Option<Showing>>,
     playing: Now<bool>,
@@ -95,11 +111,12 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
         film: Mutex::default(),
         playing: Now::default(),
         engine: Mutex::default(),
-        pictures: Semaphore::new(8),
+        pictures: Semaphore::new(16),
         names: RandomState::new(),
         out,
     });
     old_pictures(&desk.home.join("capas"));
+    words::sweep(&desk.home.join("legendas"));
     let mut asked = JoinSet::new();
     let mut lines = input.lines();
     loop {
@@ -142,7 +159,7 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
 }
 
 fn short(m: &Meta) -> Value {
-    json!({ "id": m.id, "kind": m.kind, "name": m.name, "year": m.year, "poster": m.poster })
+    json!({ "id": m.id, "kind": m.kind, "name": m.name, "year": m.year, "rating": m.rating, "poster": m.poster })
 }
 
 impl Desk {
@@ -157,9 +174,22 @@ impl Desk {
 
     async fn answer(self: &Arc<Self>, n: u64, ask: Ask) -> Result<Value> {
         Ok(match ask {
-            Ask::Front { again } => {
+            Ask::Lists { again } => {
                 let s = self.shelf(again).await?;
-                found(s.front().await, &s)?
+                let all = s.lists().map(|(a, c)| {
+                    json!({ "id": self.list(a, c), "kind": c.kind, "name": c.name, "addon": a.manifest.name,
+                        "genres": c.genres().iter().filter(|g| g.len() < 80).take(200).collect::<Vec<_>>(), "must": c.needs_genre() })
+                });
+                let all: Vec<_> = all.collect();
+                if let (true, Some((_, why))) = (all.is_empty(), s.silent.first()) {
+                    bail!("{why}");
+                }
+                all.into()
+            }
+            Ask::Browse { list, genre, skip } => {
+                let s = self.shelf(false).await?;
+                let of = s.lists().find(|(a, c)| self.list(a, c) == list).context("esta lista não existe mais")?;
+                s.browse(of, &genre, skip).await?.iter().map(short).collect()
             }
             Ask::Search { text } => {
                 let s = self.shelf(false).await?;
@@ -189,21 +219,32 @@ impl Desk {
                 let v = json!({ "list": list.collect::<Vec<_>>(), "bad": bad });
                 // a slow answer to an earlier question does not take the place of the newest
                 let mut kept = self.streams.lock().unwrap();
-                if n > kept.0 {
-                    *kept = (n, all.into_iter().map(|x| x.1).collect());
+                if n > kept.n {
+                    *kept = Told { n, kind, id, all: all.into_iter().map(|x| x.1).collect() };
                 }
                 drop(kept);
                 v
             }
             Ask::Play { of, at, title } => {
-                let play = {
+                let of = {
                     let s = self.streams.lock().unwrap();
-                    if s.0 == of { s.1.get(at).and_then(Stream::play) } else { None }
+                    let stream = s.all.get(at).filter(|_| s.n == of);
+                    stream.and_then(|x| Some((x.play()?, x.clone(), s.kind.clone(), s.id.clone())))
                 };
-                match play.context("esta lista já mudou")? {
+                let (play, stream, kind, id) = of.context("esta lista já mudou")?;
+                match play {
                     Play::Outside(a) => json!({ "open": a }),
                     play => {
-                        self.show(play, title).await;
+                        let words = Words {
+                            shelf: self.shelf(false).await?,
+                            kind,
+                            id,
+                            name: stream.file_name().into(),
+                            own: stream.subtitles,
+                            film: None,
+                            dir: self.home.join("legendas"),
+                        };
+                        self.show(play, title, words).await;
                         Value::Null
                     }
                 }
@@ -237,11 +278,14 @@ impl Desk {
         format!("{:016x}", self.names.hash_one(base))
     }
 
+    fn list(&self, a: &crate::addon::Addon, c: &crate::addon::Catalog) -> String {
+        self.name(&format!("{}\n{}\n{}", a.base, c.kind, c.id))
+    }
+
     /// Those that answered, then those that did not.
     fn addons(&self, s: &Shelf) -> Value {
-        let has = |a: &crate::addon::Addon, what| a.manifest.types.iter().any(|t| a.knows(what, t, "tt1"));
         let good = s.addons.iter().map(|a| {
-            json!({ "id": self.name(&a.base), "name": a.manifest.name, "about": a.manifest.description, "ok": true, "streams": has(a, "stream") })
+            json!({ "id": self.name(&a.base), "name": a.manifest.name, "about": a.manifest.description, "ok": true, "streams": a.offers("stream"), "subs": a.offers("subtitles") })
         });
         // only the name of the site: the rest may be a key
         let site = |b: &str| url::Url::parse(b).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
@@ -290,7 +334,7 @@ impl Desk {
         }
     }
 
-    async fn show(self: &Arc<Self>, play: Play, title: String) {
+    async fn show(self: &Arc<Self>, play: Play, title: String, words: Words) {
         // held until the new one stands there: two asked for at once would otherwise clean up beside each other
         let mut f = self.film.lock().await;
         Self::end(&mut f).await;
@@ -298,7 +342,7 @@ impl Desk {
         let desk = self.clone();
         let done = tokio::spawn(async move {
             let r = tokio::select! {
-                r = desk.film(&play, &title) => r,
+                r = desk.film(&play, &title, words) => r,
                 // also when the desk itself is gone
                 _ = stopped => Ok(()),
             };
@@ -314,13 +358,13 @@ impl Desk {
         *f = Some((stop, done));
     }
 
-    async fn film(&self, play: &Play, title: &str) -> Result<()> {
+    async fn film(&self, play: &Play, title: &str, mut words: Words) -> Result<()> {
         let w: &Wish = match play {
             Play::Torrent(w) => w,
             Play::Address(a) => {
                 *self.playing.lock().unwrap() = true;
                 self.tell("playing", title, Value::Null);
-                return player(a).await;
+                return player(a, Some(words)).await;
             }
             Play::Outside(_) => bail!("este abre no navegador"),
         };
@@ -332,6 +376,8 @@ impl Desk {
             }
             Arc::new(e.as_ref().context("sem motor")?.open(w).await?)
         };
+        words.name = film.name.clone();
+        words.film = Some(film.clone());
         let server = Server::new(film.clone()).await?;
         *self.playing.lock().unwrap() = true;
         let watch = async {
@@ -347,7 +393,7 @@ impl Desk {
             }
         };
         tokio::select! {
-            r = player(&server.address) => r,
+            r = player(&server.address, Some(words)) => r,
             _ = watch => Ok(()),
         }
     }
@@ -372,20 +418,32 @@ fn old_pictures(dir: &Path) {
 }
 
 /// Our own player, which lies next to this program once installed; it ends with us.
-pub async fn player(address: &str) -> Result<()> {
+pub async fn player(address: &str, words: Option<Words>) -> Result<()> {
     let exe = match std::env::var_os("CINE_PLAYER") {
         Some(p) => p.into(),
         None => std::env::current_exe()?.with_file_name("wintools.exe"),
     };
     let mut c = tokio::process::Command::new(exe);
     // the address may carry the user's key: a command line can be read by anyone who lists the processes
+    let line = || if words.is_some() { Stdio::piped() } else { Stdio::null() };
     c.args(["player", "-"])
         .env("CINE_ADDRESS", address)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(line())
+        .stdout(line())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    c.spawn().context("o Player não abriu")?.wait().await?;
+    let mut c = c.spawn().context("o Player não abriu")?;
+    let ends = c.stdin.take().zip(c.stdout.take());
+    let talk = async {
+        if let (Some(w), Some((to, from))) = (words, ends) {
+            w.talk(to, from).await;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        r = c.wait() => r.map(drop)?,
+        _ = talk => {}
+    }
     Ok(())
 }
 
@@ -453,14 +511,20 @@ mod tests {
         let (from, to) = split(ours);
         let mut s = Screen(BufReader::new(from).lines(), to, 0);
 
-        assert_eq!(s.ask(json!({"do":"front"})).await["ok"], json!([]));
+        assert_eq!(s.ask(json!({"do":"lists"})).await["ok"], json!([]));
         assert!(s.ask(json!({"do":"add","address":"http://x.y/manifest.json"})).await["error"].is_string());
         let at = addon().await;
         let all = s.ask(json!({"do":"add","address":format!("{at}/k/manifest.json")})).await;
         assert_eq!((&all["ok"][0]["name"], &all["ok"][0]["streams"]), (&json!("Prova"), &json!(true)));
         assert!(!all.to_string().contains("/k"), "the address is not told");
 
-        for ask in [json!({"do":"front"}), json!({"do":"search","text":"u m"})] {
+        let lists = s.ask(json!({"do":"lists"})).await;
+        assert_eq!((&lists["ok"][0]["kind"], &lists["ok"][0]["must"]), (&json!("movie"), &json!(false)));
+        let of = lists["ok"][0]["id"].clone();
+        // this one has no pages: nothing comes after the first
+        assert_eq!(s.ask(json!({"do":"browse","list":of,"genre":"","skip":1})).await["ok"], json!([]));
+        assert!(s.ask(json!({"do":"browse","list":"x","genre":"","skip":0})).await["error"].is_string());
+        for ask in [json!({"do":"browse","list":of,"genre":"","skip":0}), json!({"do":"search","text":"u m"})] {
             assert_eq!(s.ask(ask).await["ok"][0]["name"], "Um");
         }
         assert_eq!(s.ask(json!({"do":"meta","kind":"movie","id":"tt1"})).await["ok"]["year"], "2010");

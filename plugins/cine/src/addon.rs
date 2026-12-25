@@ -83,9 +83,19 @@ struct Extra {
     name: String,
     #[serde(default, rename = "isRequired")]
     required: bool,
+    #[serde(default, deserialize_with = "list")]
+    options: Vec<String>,
 }
 
 impl Catalog {
+    /// What it can be narrowed to: mostly genres, years for some.
+    pub fn genres(&self) -> &[String] {
+        self.extra.iter().find(|e| e.name == "genre").map_or(&[], |e| &e.options)
+    }
+    /// It says nothing without one of them.
+    pub fn needs_genre(&self) -> bool {
+        !self.enough(&[])
+    }
     pub fn takes(&self, extra: &str) -> bool {
         self.extra.iter().any(|e| e.name == extra) || self.takes.iter().any(|e| e == extra)
     }
@@ -112,6 +122,8 @@ pub struct Meta {
     pub description: String,
     #[serde(default, deserialize_with = "text", rename = "releaseInfo")]
     pub year: String,
+    #[serde(default, deserialize_with = "text", rename = "imdbRating")]
+    pub rating: String,
     #[serde(default, deserialize_with = "text")]
     pub runtime: String,
     #[serde(default, deserialize_with = "list")]
@@ -153,6 +165,40 @@ pub struct Stream {
     sources: Vec<String>,
     #[serde(default, deserialize_with = "lenient", rename = "behaviorHints")]
     hints: Hints,
+    #[serde(default, deserialize_with = "list")]
+    pub subtitles: Vec<Text>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(from = "RawText")]
+pub struct Text {
+    pub url: String,
+    pub lang: String,
+    pub name: String,
+}
+
+/// The addons name them each in their own way.
+#[derive(Deserialize)]
+struct RawText {
+    #[serde(deserialize_with = "text")]
+    url: String,
+    #[serde(default, deserialize_with = "text")]
+    lang: String,
+    #[serde(default, deserialize_with = "text", rename = "movieReleaseName")]
+    release: String,
+    #[serde(default, deserialize_with = "text", rename = "subtitleFileName")]
+    file: String,
+    #[serde(default, deserialize_with = "text")]
+    title: String,
+    #[serde(default, deserialize_with = "text")]
+    label: String,
+}
+impl From<RawText> for Text {
+    fn from(r: RawText) -> Self {
+        let name = [r.title, r.label, r.release, r.file].into_iter().find(|n| !n.trim().is_empty()).unwrap_or_default();
+        let name = name.replace('\n', " ").chars().take(200).collect();
+        Text { url: r.url, lang: r.lang.chars().take(40).collect(), name }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -172,6 +218,9 @@ pub enum Play {
 }
 
 impl Stream {
+    pub fn file_name(&self) -> &str {
+        &self.hints.filename
+    }
     pub fn about(&self) -> &str {
         if self.title.is_empty() { &self.description } else { &self.title }
     }
@@ -281,6 +330,14 @@ impl Web {
         Ok(all)
     }
 
+    /// Subtitles: from the open internet too, or from where the addon that told of them is itself.
+    pub async fn text(&self, address: &str, addon: &str, most: usize) -> Result<Vec<u8>> {
+        let u = Url::parse(address).context("esta legenda não tem endereço")?;
+        let open = u.scheme() == "https" && matches!(u.host(), Some(Host::Domain(d)) if d != "localhost");
+        ensure!(open || Url::parse(addon).is_ok_and(|a| a.origin() == u.origin()), "endereço de legenda recusado");
+        self.bytes(address, most).await
+    }
+
     async fn bytes(&self, address: &str, most: usize) -> Result<Vec<u8>> {
         let mut r = self.0.get(address).send().await.map_err(|e| plain(&e, address))?;
         if !r.status().is_success() {
@@ -310,6 +367,14 @@ impl Web {
 
     pub async fn streams(&self, a: &Addon, kind: &str, id: &str) -> Result<Vec<Stream>> {
         self.part(a.address("stream", kind, id, &[]), "streams").await
+    }
+
+    /// `about` tells the file, by which some addons put the fitting ones first; others know no such question.
+    pub async fn texts(&self, a: &Addon, kind: &str, id: &str, about: &[(&str, &str)]) -> Result<Vec<Text>> {
+        match self.part(a.address("subtitles", kind, id, about), "subtitles").await {
+            Err(_) if !about.is_empty() => self.part(a.address("subtitles", kind, id, &[]), "subtitles").await,
+            r => r,
+        }
     }
 
     async fn part<T: Answer>(&self, address: String, name: &str) -> Result<T> {
@@ -353,10 +418,19 @@ impl Addon {
         })
     }
 
-    /// Its catalogs that answer to a search, or those to look through.
-    pub fn catalogs(&self, search: bool) -> impl Iterator<Item = &Catalog> {
-        let given: &[&str] = if search { &["search"] } else { &[] };
-        self.manifest.catalogs.iter().filter(move |c| c.enough(given) && (!search || c.takes("search")))
+    /// For any of its kinds.
+    pub fn offers(&self, what: &str) -> bool {
+        self.manifest.types.iter().any(|t| self.knows(what, t, "tt1"))
+    }
+
+    /// Its catalogs that answer to a search.
+    pub fn found_in(&self) -> impl Iterator<Item = &Catalog> {
+        self.manifest.catalogs.iter().filter(|c| c.enough(&["search"]) && c.takes("search"))
+    }
+
+    /// Those to look through.
+    pub fn lists(&self) -> impl Iterator<Item = &Catalog> {
+        self.manifest.catalogs.iter().filter(|c| c.enough(&[]) || c.enough(&["genre"]) && !c.genres().is_empty())
     }
 }
 
@@ -370,7 +444,8 @@ mod tests {
                 "resources":["meta",{"name":"stream","types":["movie"],"idPrefixes":["yt:"]},{"name":"subtitles"},7],
                 "catalogs":[{"type":"movie","id":"top","extra":[{"name":"search"},{"name":"skip"}]},
                             {"type":"movie","id":"find","extra":[{"name":"search","isRequired":true}]},
-                            {"type":"movie","id":"old","extraSupported":["genre"],"extraRequired":["genre"]},{"id":3}]}"#,
+                            {"type":"movie","id":"old","extraSupported":["genre"],"extraRequired":["genre"]},{"id":3},
+                            {"type":"movie","id":"year","extra":[{"name":"genre","isRequired":true,"options":["2026","2025"]}]}]}"#,
         );
         Addon { base: "https://x.y/chave".into(), manifest: manifest.unwrap() }
     }
@@ -382,8 +457,12 @@ mod tests {
         assert!(a.knows("meta", "series", "tt1") && !a.knows("meta", "series", "kitsu:1"));
         assert!(a.knows("stream", "movie", "yt:1") && !a.knows("stream", "movie", "tt1"));
         assert!(!a.knows("stream", "series", "yt:1") && a.knows("subtitles", "movie", "tt1"));
-        let ids = |s| a.catalogs(s).map(|c| c.id.as_str()).collect::<Vec<_>>();
-        assert_eq!((ids(true), ids(false)), (vec!["top", "find"], vec!["top"]));
+        let ids = |c: Vec<&Catalog>| c.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(a.found_in().collect()), ["top", "find"]);
+        // "old" wants a genre and names none
+        assert_eq!(ids(a.lists().collect()), ["top", "year"]);
+        let year = a.lists().nth(1).unwrap();
+        assert!(year.needs_genre() && year.genres() == ["2026", "2025"]);
     }
 
     #[test]
@@ -413,6 +492,17 @@ mod tests {
         assert_eq!((m[1].videos.len(), m[1].videos[0].season, m[1].videos[0].name.as_str()), (1, Some(1), "E"));
         assert!(<Vec<Meta> as Answer>::from(Value::Null).unwrap().is_empty());
         assert!(<Meta as Answer>::from(Value::Null).is_err());
+    }
+
+    #[test]
+    fn subtitles_are_read() {
+        let t: Vec<Text> = Answer::from(serde_json::json!([
+            {"id":1,"url":"https://a/1.srt","lang":"pob","movieReleaseName":"Um.1080p","subtitleFileName":"um.srt"},
+            {"lang":"eng"}, {"url":"https://a/2","lang":"eng","label":""}
+        ]))
+        .unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!((t[0].lang.as_str(), t[0].name.as_str(), t[1].name.as_str()), ("pob", "Um.1080p", ""));
     }
 
     #[test]

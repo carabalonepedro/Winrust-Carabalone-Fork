@@ -68,6 +68,12 @@ pub fn fill(dc: HDC, r: &RECT, colour: u32) {
 /// A rounded rectangle; `radius` is the corner's diameter, as RoundRect takes it.
 pub fn round(dc: HDC, r: &RECT, radius: i32, back: u32, border: Option<u32>) {
     unsafe {
+        // without an edge there is a way that does not open Direct2D for each box
+        if border.is_none_or(|c| c == back)
+            && winrust_common::text::round_box(dc, r.left, r.top, r.right, r.bottom, radius, back)
+        {
+            return;
+        }
         let (pen, brush) = (CreatePen(PS_SOLID, 1, border.unwrap_or(back)), CreateSolidBrush(back));
         let (op, ob) = (SelectObject(dc, pen), SelectObject(dc, brush));
         winrust_common::text::round_rect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
