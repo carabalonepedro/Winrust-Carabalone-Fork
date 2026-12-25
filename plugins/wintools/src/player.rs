@@ -301,7 +301,7 @@ fn percent(v: f32) -> i32 {
 fn open(h: HWND, p: PathBuf) {
     let Some(p) = whole(&p) else { return };
     let Some(v) = player() else { return wait(h, p) };
-    remember_place(false);
+    remember_place(false, false);
     v.rate(RATES[RATE.get()] as f64);
     v.volume(volume() as f64, MUTED.get());
     v.open(&p);
@@ -417,19 +417,51 @@ fn known_as(f: &Path) -> Option<String> {
     place_name(f, cine.as_deref(), &std::env::var("CINE_TITLE").unwrap_or_default())
 }
 
-fn remember_place(last: bool) {
-    let Some(name) = FILE.with_borrow(|f| f.as_deref().and_then(known_as)) else { return };
+/// The open film is the one Cine sent.
+fn from_cine() -> bool {
+    std::env::var("CINE_TITLE").is_ok_and(|t| t.starts_with("cine:"))
+        && std::env::var_os("CINE_ADDRESS")
+            .and_then(|a| whole(Path::new(&a)))
+            .is_some_and(|a| FILE.with_borrow(|f| f.as_ref() == Some(&a)))
+}
+
+/// `last`: the window goes, and no thread would get to it any more. `aside`: the film runs, so the disk is not waited for.
+fn remember_place(last: bool, aside: bool) {
     let (pos, len) = TIMES.get();
-    if len > 0 {
-        if name.starts_with("cine:") {
-            tracks::tell_place(pos / TICKS, len / TICKS, last);
-        }
+    if len <= 0 {
+        return;
+    }
+    if from_cine() {
+        tracks::tell_place(pos / TICKS, len / TICKS, last);
+    }
+    if let Some(name) = FILE.with_borrow(|f| f.as_deref().and_then(known_as)) {
         let at = Some(pos / TICKS).filter(|&p| worth(p, len / TICKS));
-        let old = kept(PLACES_FILE);
-        if at.is_some() || place_of(&old, &name).is_some() {
-            keep(PLACES_FILE, &with_place(&old, &name, at));
+        let new = move |old: &str| (at.is_some() || place_of(old, &name).is_some()).then(|| with_place(old, &name, at));
+        if aside {
+            std::thread::spawn(move || write_places(new));
+        } else {
+            write_places(new);
         }
     }
+}
+
+fn write_places(new: impl FnOnce(&str) -> Option<String>) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(new) = new(&kept(PLACES_FILE)) {
+        keep(PLACES_FILE, &new);
+    }
+}
+
+/// `text` without what the person number `n` of Cine left in the middle. Number 1 has none in the name.
+fn without_person(text: &str, n: u64) -> String {
+    let of = |f: &str| f.rsplit_once('@').and_then(|(_, n)| n.parse().ok()).unwrap_or(1);
+    let his = |l: &str| l.split_once('\t').is_some_and(|(_, f)| f.starts_with("cine:") && of(f) == n);
+    text.lines().filter(|l| !his(l)).map(|l| format!("{l}\n")).collect()
+}
+
+pub fn forget_person(n: u64) {
+    std::thread::spawn(move || write_places(|old| Some(without_person(old, n)).filter(|new| new != old)));
 }
 
 fn save_settings(h: HWND) {
@@ -1146,7 +1178,7 @@ fn tick(h: HWND) {
     // Cine may end this program at once
     if playing && pos >= 30 * TICKS && motion::now() - KEPT.get() > 15_000 {
         KEPT.set(motion::now());
-        remember_place(false);
+        remember_place(false, true);
     }
     let glyph = if playing { "\u{E769}" } else { "\u{E768}" };
     if text(item(5)) != glyph {
@@ -1252,7 +1284,7 @@ fn ended(h: HWND) {
     let Some(v) = player() else { return };
     let len = TIMES.get().1;
     // Cine hears of the end itself: from the start, where it goes now, nothing would say the film was seen
-    if len > 0 && FILE.with_borrow(|f| f.as_deref().and_then(known_as)).is_some_and(|n| n.starts_with("cine:")) {
+    if len > 0 && from_cine() {
         tracks::tell_place(len / TICKS, len / TICKS, false);
     }
     TIMES.set((0, len)); // seen: nothing to come back to
@@ -1613,7 +1645,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             tracks::stop_listening();
-            remember_place(true);
+            remember_place(true, false);
             save_settings(h);
             drop(VIDEO.take());
             unsafe { PostQuitMessage(0) }
@@ -1866,6 +1898,9 @@ mod tests {
         assert_eq!(place_name(b, Some(a), "cine:movie:tt1"), None);
         assert_eq!(place_name(a, Some(a), ""), None);
         assert_eq!(place_name(a, Some(a), "cine:a\nb"), None);
+        let all = "5\tcine:movie:tt1\n6\tcine:movie:tt1@2\n7\tC:\\a@2\n8\tcine:movie:tt1@12\n";
+        assert_eq!(without_person(all, 2), all.replace("6\tcine:movie:tt1@2\n", ""));
+        assert_eq!(without_person(all, 1), all.replace("5\tcine:movie:tt1\n", ""));
         assert_eq!(place_name(Path::new(r"C:\a.mkv"), None, "").as_deref(), Some(r"C:\a.mkv"));
     }
 

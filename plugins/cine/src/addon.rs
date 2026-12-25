@@ -456,10 +456,15 @@ impl Web {
     pub async fn film(&self, address: &str, file: &Path, mut tell: impl FnMut(u64, u64) -> Result<()>) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
         const SAME: u64 = 1 << 16;
+        const QUIET: Duration = Duration::from_secs(60);
         let ask = |from: u64| {
             let ask = self.outside.get(address).timeout(Duration::from_secs(7 * 24 * 3600));
             let ask = if from > 0 { ask.header("Range", format!("bytes={from}-")) } else { ask };
-            async move { ask.send().await.map_err(|e| plain(&e, address)) }
+            // one that lets us in and then says nothing would hold up all the others
+            async move {
+                let r = tokio::time::timeout(QUIET, ask.send()).await.context("a conexão parou")?;
+                r.map_err(|e| plain(&e, address))
+            }
         };
         let head = |r: &reqwest::Response, n: &str| {
             r.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase()
@@ -476,8 +481,7 @@ impl Web {
             let mut same = false;
             if r.status().as_u16() == 206 && head(&r, "content-range").starts_with(&format!("bytes {from}-")) {
                 while first.len() < SAME as usize {
-                    let part =
-                        tokio::time::timeout(Duration::from_secs(60), r.chunk()).await.context("a conexão parou")?;
+                    let part = tokio::time::timeout(QUIET, r.chunk()).await.context("a conexão parou")?;
                     let Some(part) = part.map_err(|e| plain(&e, address))? else { break };
                     first.extend_from_slice(&part);
                 }

@@ -156,21 +156,22 @@ const CINE: &str = "cine.exe";
 fn wt_end() {
     let cine = wt_dir().join(CINE);
     i18n::proc::kill_exe(&wt_dir().join("wintools.exe"));
-    unsafe {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
-        };
-        let name: Vec<u16> = "Local\\WinRustCineEnd\0".encode_utf16().collect();
-        let end = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
-        if !end.is_null() {
-            SetEvent(end);
-            CloseHandle(end);
-        }
-    }
+    let name: Vec<u16> = "Local\\WinRustCineEnd\0".encode_utf16().collect();
     for _ in 0..25 {
         if !i18n::proc::runs(&cine) {
             return;
+        }
+        // each time: it listens only once its window is gone
+        unsafe {
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
+            };
+            let end = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if !end.is_null() {
+                SetEvent(end);
+                CloseHandle(end);
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
@@ -277,6 +278,14 @@ pub(crate) fn wt_uninstall() -> Result<(), String> {
     wt_open_without();
     wt_end();
     tool_remove("wintools.exe", &wt_dir(), None);
+    // we run with other rights and delete nothing in the user's own folders: a link there could lead anywhere
+    let left = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"WinRust\cine")).filter(|d| d.exists());
+    if let Some(d) = left {
+        log(&tf!("Cine: фильмы, профили и доступ к Google Drive остались в {}. Папку можно удалить.",
+            "Cine: films, profiles and the access to Google Drive are still in {}. The folder can be deleted.",
+            pt: "Cine: os filmes, os perfis e o acesso ao Google Drive continuam em {}. A pasta pode ser apagada.",
+            d.display()));
+    }
     Ok(())
 }
 

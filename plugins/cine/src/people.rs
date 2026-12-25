@@ -119,6 +119,11 @@ impl People {
     fn change<T>(&self, f: impl FnOnce(&mut Book) -> Result<(T, bool)>) -> Result<T> {
         // held: two changes at once would lose one
         let _one = self.now.lock().unwrap();
+        // a film may still run under the engine of a window that was closed
+        let lock = self.file.with_extension("lock");
+        let lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(lock);
+        let lock = lock.context("não foi possível abrir os perfis")?;
+        lock.lock()?;
         let mut b = self.read()?;
         let (r, new) = f(&mut b)?;
         if new {
@@ -299,20 +304,23 @@ impl People {
                 like: Some(like.clone()),
                 when: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
             };
+            let mut first = false;
             if over(pos, len) {
                 let id = show.part.as_ref().map_or(&c.id, |x| &x.0);
-                p.seen.entry(key(&c.kind, &c.id)).or_default().insert(id.clone());
+                first = p.seen.entry(key(&c.kind, &c.id)).or_default().insert(id.clone());
                 (new.part, new.pos, new.len) = (show.next.clone(), 0, 0);
             }
             if !over(pos, len) || show.next.is_some() {
                 p.begun.insert(0, new);
                 p.begun.truncate(BEGUN);
             }
+            // the names at the end of the last one: it is off the list already
+            let gone = i.is_none() && over(pos, len) && show.next.is_none() && !first;
             let same = i == Some(0)
                 && was
                     .zip(p.begun.first())
                     .is_some_and(|(a, b)| a.part == b.part && a.pos == b.pos && a.card == b.card);
-            (!same, !same)
+            (!same && !gone, !same && !gone)
         })
     }
 }
@@ -389,6 +397,39 @@ mod tests {
         std::fs::write(home.join("perfis.json"), "{").unwrap();
         assert_eq!(p.now(), Some(1));
         assert!(home.join("perfis.ruim").is_file());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// A film that outlives its window writes down its place while another window is open.
+    #[test]
+    fn two_programs_lose_nothing_of_each_other() {
+        let home = home();
+        let all: Vec<_> = (0..4)
+            .map(|t| {
+                let p = People::new(&home);
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        assert!(
+                            p.at(Some(1), &show(&format!("tt{t}{i}"), 1, None), &Like::default(), 600, 1200).unwrap()
+                        );
+                    }
+                })
+            })
+            .collect();
+        all.into_iter().for_each(|t| t.join().unwrap());
+        let n = People::new(&home).own()["begun"].as_array().unwrap().len();
+        assert_eq!(n, 40.min(BEGUN));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_names_at_the_end_are_told_once() {
+        let home = home();
+        let p = People::new(&home);
+        let last = show("tt1", 9, None);
+        assert!(p.at(Some(1), &last, &Like::default(), 600, 1200).unwrap());
+        assert!(p.at(Some(1), &last, &Like::default(), 1190, 1200).unwrap());
+        assert!(!p.at(Some(1), &last, &Like::default(), 1195, 1200).unwrap(), "nothing new");
         std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -39,18 +39,23 @@ pub struct Shelf {
 /// Answers, and the addons that gave none.
 pub type Found<T> = (Vec<T>, Vec<String>);
 
-fn addresses(file: &Path) -> Vec<String> {
+/// An error when the list is there but cannot be read now: another one must not be written over it.
+fn addresses(file: &Path) -> Result<Vec<String>> {
+    use std::io::ErrorKind::*;
     match std::fs::read_to_string(file) {
-        Ok(s) => s.lines().filter_map(|l| base_of(l).ok()).collect(),
-        Err(_) => vec![CINEMETA.into(), SUBTITLES.into()],
+        Ok(s) => return Ok(s.lines().filter_map(|l| base_of(l).ok()).collect()),
+        Err(e) if e.kind() == NotFound => {}
+        Err(e) if e.kind() == InvalidData => std::fs::rename(file, file.with_extension("ruim"))?,
+        Err(e) => return Err(e).context("não foi possível ler a lista de complementos"),
     }
+    Ok(vec![CINEMETA.into(), SUBTITLES.into()])
 }
 
 impl Shelf {
     /// What an addon said of itself is remembered. One never seen before is waited for when there is no other, or when `patient`;
     /// else it is silent until `renew`.
     pub async fn open(file: PathBuf, patient: bool) -> Result<Self> {
-        let (web, all, mut known) = (Web::new()?, addresses(&file), known(&file));
+        let (web, all, mut known) = (Web::new()?, addresses(&file)?, known(&file));
         let new: Vec<_> = all.iter().filter(|b| !known.contains_key(*b)).cloned().collect();
         let mut why = HashMap::new();
         if patient || new.len() == all.len() {
@@ -81,7 +86,7 @@ impl Shelf {
 
     /// Every address of the list, in its order.
     pub fn all(&self) -> Vec<String> {
-        addresses(&self.file)
+        addresses(&self.file).unwrap_or_default()
     }
 
     /// An addon was asked anew what it is. Whether that changes anything.
@@ -115,7 +120,7 @@ impl Shelf {
     }
 
     fn remember(&self, mut known: HashMap<String, Value>) {
-        let all = self.all();
+        let Ok(all) = addresses(&self.file) else { return };
         known.retain(|b, _| all.contains(b));
         let new = self.file.with_extension(format!("{}.new", crate::serve::token()));
         let done = std::fs::write(&new, serde_json::to_vec(&known).unwrap_or_default());
@@ -137,10 +142,22 @@ impl Shelf {
         self.ill.lock().unwrap().get(base).cloned()
     }
 
+    /// `add` in one go.
     pub async fn add(&mut self, pasted: &str) -> Result<&Addon> {
+        let m = self.web.manifest(&self.is_new(pasted)?).await?;
+        self.enter(pasted, m)
+    }
+
+    /// Its address, when it is not in the list yet.
+    pub fn is_new(&self, pasted: &str) -> Result<String> {
         let base = base_of(pasted)?;
         ensure!(!self.addons.iter().any(|a| a.base == base), "este complemento já está na lista");
-        let m = self.web.manifest(&base).await?;
+        Ok(base)
+    }
+
+    /// `m`: what it says of itself.
+    pub fn enter(&mut self, pasted: &str, m: Value) -> Result<&Addon> {
+        let base = self.is_new(pasted)?;
         let a = Addon::new(&base, m.clone())?;
         // it would be there and know nothing
         ensure!(
@@ -148,7 +165,7 @@ impl Shelf {
             "{} precisa ser configurado antes: abra o site dele, configure e cole aqui o endereço que ele der",
             a.manifest.name
         );
-        let mut all = addresses(&self.file);
+        let mut all = addresses(&self.file)?;
         if !all.contains(&base) {
             all.push(base.clone());
         }
@@ -162,7 +179,7 @@ impl Shelf {
     }
 
     pub fn remove(&mut self, base: &str) -> Result<()> {
-        let mut all = addresses(&self.file);
+        let mut all = addresses(&self.file)?;
         all.retain(|b| b != base);
         self.save(&all)?;
         self.addons.retain(|a| a.base != base);
@@ -176,9 +193,15 @@ impl Shelf {
             std::fs::create_dir_all(d)?;
         }
         // whole or not at all
-        let new = self.file.with_extension("new");
-        std::fs::write(&new, all.iter().map(|b| format!("{b}\n")).collect::<String>())?;
-        Ok(std::fs::rename(new, &self.file)?)
+        let new = self.file.with_extension(format!("{}.new", crate::serve::token()));
+        let write = || {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&new)?;
+            f.write_all(all.iter().map(|b| format!("{b}\n")).collect::<String>().as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&new, &self.file)
+        };
+        Ok(write().inspect_err(|_| drop(std::fs::remove_file(&new)))?)
     }
 
     /// Titles by name, each once, those that fit best first. `tell`: all there are so far, whenever an addon answered.
@@ -429,6 +452,9 @@ fn fit(what: &str, name: &str) -> usize {
 }
 
 /// `got`: the answer of each catalog. Those that fit alike stand as their catalogs have them, one of each in turn.
+/// Nobody looks through more, and each answer of an addon sends them all anew.
+const FOUND: usize = 600;
+
 fn ranked(what: &str, got: &[Vec<Meta>]) -> Vec<Hit> {
     let what = bare(what);
     let mut all: Vec<_> = got
@@ -438,6 +464,7 @@ fn ranked(what: &str, got: &[Vec<Meta>]) -> Vec<Hit> {
         .map(|(at, c, m)| (fit(&what, &bare(&m.name)), at, c, m))
         .collect();
     all.sort_by_key(|x| (x.0, x.1, x.2));
+    all.truncate(FOUND);
     let group = |m: &Meta| if m.kind == "anime" { "series".to_string() } else { m.kind.clone() };
     let own = |m: &Meta| m.id.starts_with("tt");
     let (mut ids, mut works) = (HashSet::new(), HashMap::<_, usize>::new());
@@ -502,5 +529,15 @@ mod tests {
         let got =
             [vec![m("tt1", "movie", "Um", "2001"), m("tt2", "movie", "Um", "2001"), m("tt1", "movie", "Um", "2001")]];
         assert_eq!(ranked("um", &got).len(), 2);
+    }
+
+    /// The addresses may carry keys nobody has written down elsewhere.
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_written_over() {
+        let file = std::env::temp_dir().join(format!("cine-list-{}.txt", crate::serve::token()));
+        assert_eq!(addresses(&file).unwrap(), [CINEMETA, SUBTITLES], "there is none yet");
+        std::fs::create_dir(&file).unwrap();
+        assert!(addresses(&file).is_err());
+        std::fs::remove_dir(&file).unwrap();
     }
 }

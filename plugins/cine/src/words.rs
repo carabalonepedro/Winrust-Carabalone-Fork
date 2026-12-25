@@ -115,8 +115,9 @@ impl Words {
                     });
                 }
                 Some(v) = said.recv() => {
-                    to.write_all(format!("{v}\n").as_bytes()).await?;
-                    to.flush().await?;
+                    // a player that is closing hears nothing any more, but still says where it was
+                    let _ = to.write_all(format!("{v}\n").as_bytes()).await;
+                    let _ = to.flush().await;
                 }
                 Some(_) = jobs.join_next() => {}
             }

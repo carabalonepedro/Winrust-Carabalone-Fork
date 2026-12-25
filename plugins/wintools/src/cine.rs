@@ -502,8 +502,12 @@ impl State {
         (self.begun, self.mine) = (vec![], vec![]);
         self.top();
         self.ask(Want::Own, json!({ "do": "own" }));
-        // what is on its way will be shown when it comes
-        if !self.waits(Want::Lists) {
+        if self.lists.is_empty() {
+            // on its way, or it failed while somebody was being chosen
+            if !self.waits(Want::Lists) {
+                self.ask(Want::Lists, json!({ "do": "lists" }));
+            }
+        } else {
             self.kind = self.lists.get(self.list).map_or(0, |l| l.kind);
             self.browse();
         }
@@ -1947,7 +1951,7 @@ fn load_shelf(h: HWND, again: bool) {
             s.ask(Want::Lists, json!({ "do": "lists", "again": again }));
         }
         if s.query.is_empty() {
-            if s.own.is_some() || !s.waits(Want::Lists) {
+            if s.own.is_some() || !s.waits(Want::Lists) || !again && !s.lists.is_empty() {
                 s.home();
             }
             return;
@@ -2164,6 +2168,7 @@ fn edit_person(h: HWND, id: usize) {
             if !confirm(h, &sure) {
                 return;
             }
+            crate::player::forget_person(n);
             json!({ "do": "part", "who": n })
         }
     };

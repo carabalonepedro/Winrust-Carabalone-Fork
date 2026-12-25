@@ -605,10 +605,12 @@ impl Desk {
             }
             Ask::Addons => self.addons(&self.shelf(false).await?),
             Ask::Add { address } => {
-                self.shelf(false).await?;
+                // it may take its time to answer: the others are not held up
+                let shelf = self.shelf(false).await?;
+                let m = shelf.web.manifest(&shelf.is_new(&address)?).await?;
                 let mut s = self.shelf.lock().await;
                 let s = s.as_mut().context("sem complementos")?;
-                s.add(&address).await?;
+                s.enter(&address, m)?;
                 self.addons(s)
             }
             Ask::Remove { id } => {
