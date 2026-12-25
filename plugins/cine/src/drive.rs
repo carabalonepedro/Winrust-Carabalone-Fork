@@ -254,8 +254,7 @@ fn arrived(r: &Response) -> u64 {
 
 impl Drive {
     pub fn new(home: &Path) -> Self {
-        let web = Client::builder()
-            .user_agent("cine")
+        let web = crate::addon::client()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())

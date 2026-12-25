@@ -362,6 +362,17 @@ impl reqwest::dns::Resolve for Outside {
     }
 }
 
+/// Every connection of ours to the web starts from here.
+pub fn client() -> reqwest::ClientBuilder {
+    let c = reqwest::Client::builder().user_agent("cine");
+    // the ones of Android are only told to a program with Java inside, which this one is not
+    #[cfg(target_os = "android")]
+    let c = c.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|c| reqwest::Certificate::from_der(c).ok()),
+    );
+    c
+}
+
 #[derive(Clone)]
 pub struct Web {
     any: reqwest::Client,
@@ -372,8 +383,7 @@ pub struct Web {
 impl Web {
     pub fn new() -> Result<Self> {
         let c = || {
-            reqwest::Client::builder()
-                .user_agent("cine")
+            client()
                 .connect_timeout(Duration::from_secs(8))
                 .timeout(Duration::from_secs(20))
                 .referer(false) // the address may carry the user's key

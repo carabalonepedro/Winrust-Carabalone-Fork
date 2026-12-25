@@ -1,5 +1,6 @@
 //! What a screen asks for and is told, one JSON object per line each way. The screen on Windows and the one on the TV
-//! both speak it; neither ever sees an address that carries the user's key.
+//! both speak it. Neither ever sees an address that carries the user's key, but for that of the film where the screen
+//! plays it by itself, as on the TV.
 use crate::{
     addon::{Meta, Play, Stream},
     drive::Side,
@@ -94,6 +95,10 @@ enum Ask {
     /// The Drive is forgotten; what lies in it stays.
     Disconnect,
     Stop,
+    /// To the one that looks after the subtitles, from a screen that plays by itself: see `Desk::here`.
+    Player {
+        line: Value,
+    },
     Addons,
     Add {
         address: String,
@@ -135,6 +140,9 @@ pub(crate) struct Desk {
     /// One film at a time.
     film: Mutex<Option<Showing>>,
     playing: Now<bool>,
+    /// The screen plays by itself: there is no player of ours to start.
+    plays: bool,
+    player: Now<Option<mpsc::UnboundedSender<Value>>>,
     pub(crate) engine: Mutex<Option<Arc<Engine>>>,
     pub(crate) queue: Queue,
     /// A film is watched that is not here yet.
@@ -146,7 +154,13 @@ pub(crate) struct Desk {
 }
 
 /// Until the screen hangs up; a film that is being watched then still runs to its end.
-pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl AsyncWrite + Unpin) -> Result<()> {
+/// `plays`: the screen plays by itself, and a film ends with it.
+pub async fn run(
+    home: PathBuf,
+    plays: bool,
+    input: impl AsyncBufRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+) -> Result<()> {
     let (out, mut said) = mpsc::unbounded_channel::<Value>();
     let desk = Arc::new(Desk {
         queue: Queue::new(&home, out.clone()),
@@ -156,6 +170,8 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
         streams: Now::default(),
         film: Mutex::default(),
         playing: Now::default(),
+        plays,
+        player: Now::default(),
         engine: Mutex::default(),
         pictures: Semaphore::new(16),
         names: RandomState::new(),
@@ -203,7 +219,7 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
     asked.shutdown().await;
     let showing = desk.film.lock().await.take();
     if let Some((stop, done)) = showing {
-        if !*desk.playing.lock().unwrap() {
+        if plays || !*desk.playing.lock().unwrap() {
             let _ = stop.send(());
             let _ = done.await;
         } else {
@@ -467,6 +483,11 @@ impl Desk {
                 self.stop().await;
                 Value::Null
             }
+            Ask::Player { line } => {
+                let to = self.player.lock().unwrap().clone().context("não há filme aberto")?;
+                let _ = to.send(line);
+                Value::Null
+            }
             Ask::Addons => self.addons(&self.shelf(false).await?),
             Ask::Add { address } => {
                 self.shelf(false).await?;
@@ -562,6 +583,7 @@ impl Desk {
                 _ = stopped => Ok(()),
             };
             *desk.playing.lock().unwrap() = false;
+            *desk.player.lock().unwrap() = None;
             let engine = desk.engine.lock().await.clone();
             if let Some(e) = engine {
                 e.leave(Who::Watch).await;
@@ -575,13 +597,44 @@ impl Desk {
         *f = Some((stop, done));
     }
 
+    async fn play(&self, address: &str, title: &str, words: Words) -> Result<()> {
+        if self.plays { self.here(address, title, words).await } else { player(address, Some(words)).await }
+    }
+
+    /// The screen plays it until it says `stop`. What our own player would hear and say goes over the same line, each
+    /// under `player`.
+    async fn here(&self, address: &str, title: &str, words: Words) -> Result<()> {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (from, to) = tokio::io::split(theirs);
+        let (heard, mut say) = tokio::io::split(ours);
+        let mut heard = tokio::io::BufReader::new(heard).lines();
+        let (send, mut asked) = mpsc::unbounded_channel::<Value>();
+        *self.player.lock().unwrap() = Some(send);
+        let _ = self.out.send(json!({ "open": { "address": address, "title": title } }));
+        let hear = async {
+            while let Ok(Some(l)) = heard.next_line().await {
+                let v = serde_json::from_str::<Value>(&l).unwrap_or_default();
+                let _ = self.out.send(json!({ "player": v }));
+            }
+        };
+        let tell = async {
+            while let Some(v) = asked.recv().await {
+                if say.write_all(format!("{v}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::join!(words.talk(to, from), hear, tell);
+        std::future::pending().await
+    }
+
     async fn film(&self, play: &Play, title: &str, mut words: Words, mut job: Option<Job>) -> Result<()> {
         let w: &Wish = match play {
             Play::Torrent(w) => w,
             Play::Address(a) => {
                 *self.playing.lock().unwrap() = true;
                 self.tell("playing", title, Value::Null);
-                return player(a, Some(words)).await;
+                return self.play(a, title, words).await;
             }
             Play::Outside(_) => bail!("este abre no navegador"),
         };
@@ -608,7 +661,7 @@ impl Desk {
             }
         };
         tokio::select! {
-            r = player(&server.address, Some(words)) => r,
+            r = self.play(&server.address, title, words) => r,
             _ = watch => Ok(()),
         }
     }
@@ -694,6 +747,9 @@ mod tests {
                     "/k/stream/movie/tt1.json" => {
                         r#"{"streams":[{"name":"Loja","externalUrl":"https://loja/x"},{"url":"file:///c"}]}"#.into()
                     }
+                    "/k/stream/movie/tt3.json" => {
+                        r#"{"streams":[{"name":"Um","url":"https://x.y/chave/um.mp4"}]}"#.into()
+                    }
                     _ => String::new(),
                 };
                 let code = if r.is_empty() { "404 Not Found" } else { "200 OK" };
@@ -707,15 +763,30 @@ mod tests {
     struct Screen(Lines<BufReader<ReadHalf<DuplexStream>>>, WriteHalf<DuplexStream>, u64);
 
     impl Screen {
-        async fn ask(&mut self, mut v: Value) -> Value {
+        async fn say(&mut self, mut v: Value) {
             self.2 += 1;
             v["n"] = self.2.into();
             self.1.write_all(format!("nada\n{v}\n").as_bytes()).await.unwrap();
+        }
+
+        async fn until(&mut self, is: impl Fn(&Value) -> bool) -> Value {
+            let look = async {
+                loop {
+                    let r = serde_json::from_str(&self.0.next_line().await.unwrap().unwrap()).unwrap();
+                    if is(&r) {
+                        return r;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), look).await.expect("it was never said")
+        }
+
+        async fn ask(&mut self, v: Value) -> Value {
+            self.say(v).await;
             loop {
                 let r: Value = serde_json::from_str(&self.0.next_line().await.unwrap().unwrap()).unwrap();
-                // the state of the downloads comes unasked
-                if r["down"].is_null() {
-                    assert_eq!(r["n"], self.2);
+                // the state of the downloads and of the film comes unasked, and the answers to `say` are nobody's
+                if r["n"] == self.2 {
                     return r;
                 }
             }
@@ -729,7 +800,7 @@ mod tests {
         std::fs::write(home.join("complementos.txt"), "").unwrap();
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (from, to) = split(theirs);
-        let desk = tokio::spawn(run(home.clone(), BufReader::new(from), to));
+        let desk = tokio::spawn(run(home.clone(), true, BufReader::new(from), to));
         let (from, to) = split(ours);
         let mut s = Screen(BufReader::new(from).lines(), to, 0);
 
@@ -762,6 +833,18 @@ mod tests {
             assert!(s.ask(json!({"do":"picture","address":bad})).await["error"].is_string());
         }
         assert_eq!(s.ask(json!({"do":"stop"})).await["ok"], Value::Null);
+
+        // a film in a screen that plays by itself
+        assert!(s.ask(json!({"do":"player","line":{"want":0}})).await["error"].is_string(), "none is open");
+        let of = s.ask(json!({"do":"streams","kind":"movie","id":"tt3"})).await["n"].clone();
+        s.say(json!({"do":"play","of":of,"at":0,"title":"Um"})).await;
+        let open = s.until(|r| !r["open"].is_null()).await;
+        assert_eq!(open["open"], json!({"address":"https://x.y/chave/um.mp4","title":"Um"}));
+        s.until(|r| r["player"]["all"] == true).await;
+        s.say(json!({"do":"player","line":{"want":9}})).await;
+        assert!(s.until(|r| r["player"]["id"] == 9).await["player"]["error"].is_string(), "there is no such subtitle");
+        s.say(json!({"do":"stop"})).await;
+        s.until(|r| r["film"]["state"] == "ended").await;
         assert_eq!(s.ask(json!({"do":"remove","id":all["ok"][0]["id"]})).await["ok"], json!([]));
         assert!(s.ask(json!({"do":"remove","id":all["ok"][0]["id"]})).await["error"].is_string());
 

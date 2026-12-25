@@ -27,6 +27,13 @@ pub struct Wish {
 }
 
 impl Wish {
+    /// The engine's own connection to the web cannot check certificates on Android and would fall over: see
+    /// `addon::client`. The others and the DHT find people too.
+    fn trackers(&self) -> Vec<String> {
+        let can = |t: &&String| !cfg!(target_os = "android") || !t.to_ascii_lowercase().starts_with("https:");
+        self.trackers.iter().filter(can).cloned().collect()
+    }
+
     /// From a magnet link.
     pub fn magnet(s: &str) -> Result<Self> {
         let m = librqbit::Magnet::parse(s)?;
@@ -172,7 +179,7 @@ impl Engine {
             return Ok(l);
         }
         let mut magnet = format!("magnet:?xt=urn:btih:{}", w.hash);
-        for t in &w.trackers {
+        for t in &w.trackers() {
             magnet += "&tr=";
             magnet.extend(url::form_urlencoded::byte_serialize(t.as_bytes()));
         }
@@ -239,7 +246,7 @@ impl Engine {
                     only_files: Some(wanted.into_iter().collect()),
                     initial_peers: Some(l.seen_peers),
                     overwrite: true,
-                    trackers: Some(w.trackers.clone()),
+                    trackers: Some(w.trackers()),
                     output_folder: self.keep.as_ref().map(|_| self.dir.join(&w.hash).display().to_string()),
                     ..Default::default()
                 };

@@ -59,10 +59,10 @@ async fn run() -> Result<()> {
     if let ["tocar", magnet] = args[..] {
         return torrent(&Wish::magnet(magnet)?).await;
     }
-    if args == ["conversar"] {
+    if let ["conversar"] | ["conversar", "tv"] = args[..] {
         keep_to_ourselves();
         let (out, input) = (tokio::io::stdout(), tokio::io::BufReader::new(tokio::io::stdin()));
-        return desk::run(home()?, input, out).await;
+        return desk::run(home()?, args.len() > 1, input, out).await;
     }
     if !matches!(args.first(), Some(&("buscar" | "episodios" | "onde" | "tocar" | "complementos"))) {
         bail!(HELP);

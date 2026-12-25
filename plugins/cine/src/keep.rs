@@ -12,7 +12,7 @@ use std::{
 const DAYS: u64 = 5;
 /// All of them together.
 const MOST: u64 = 40 << 30;
-/// Films of other days do not fill the disk further than this ...
+/// Films of other days do not fill the disk further than this, or a tenth of a small one like that of the TV box ...
 const LEFT: u64 = 10 << 30;
 /// ... and the one that is watched no further than this.
 const LEAST: u64 = 1 << 30;
@@ -59,24 +59,36 @@ fn expired(mut all: Vec<Held>, now: u64, room: u64) -> Vec<String> {
     all.into_iter().map(|x| x.0).collect()
 }
 
+fn left(whole: u64) -> u64 {
+    LEFT.min(whole / 10)
+}
+
+/// What is free on the disk, and how large that is.
 #[cfg(windows)]
-fn free(dir: &Path) -> Option<u64> {
+fn space(dir: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut n = 0;
+    let (mut n, mut all) = (0, 0);
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
             name.as_ptr(),
             &mut n,
-            std::ptr::null_mut(),
+            &mut all,
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then_some(n)
+    (ok != 0).then_some((n, all))
 }
-#[cfg(not(windows))]
-fn free(_: &Path) -> Option<u64> {
-    None
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // these are as wide as the machine
+fn space(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(name.as_ptr(), &mut s) } == 0).then(|| {
+        let of = |blocks| blocks as u64 * s.f_frsize as u64;
+        (of(s.f_bavail), of(s.f_blocks))
+    })
 }
 
 /// What a file really takes: those that are still coming have holes.
@@ -90,6 +102,10 @@ fn size(file: &Path) -> u64 {
         if low != u32::MAX {
             return (high as u64) << 32 | low as u64;
         }
+    }
+    #[cfg(unix)]
+    if let Ok(m) = file.metadata() {
+        return std::os::unix::fs::MetadataExt::blocks(&m) * 512;
     }
     file.metadata().map_or(0, |m| m.len())
 }
@@ -230,12 +246,14 @@ impl Keep {
         if self.pinned(stays) {
             // it does not count among those that make way for one another
             let held: u64 = all.iter().map(|x| x.2).sum();
-            let room = free(&self.dir).map_or(MOST, |f| (f + held).saturating_sub(LEFT.saturating_add(need))).min(MOST);
+            let room = space(&self.dir)
+                .map_or(MOST, |(f, all)| (f + held).saturating_sub(left(all).saturating_add(need)))
+                .min(MOST);
             all.retain(|x| !open.contains(&x.0));
             return (expired(all, now(), room), false);
         }
         let held: u64 = all.iter().map(|x| x.2).sum();
-        let room = free(&self.dir).map_or(MOST, |f| (f + held).saturating_sub(LEFT)).min(MOST);
+        let room = space(&self.dir).map_or(MOST, |(f, all)| (f + held).saturating_sub(left(all))).min(MOST);
         let mine = all.iter().find(|x| x.0 == stays).map_or(0, |x| x.2).saturating_add(need);
         all.retain(|x| x.0 != stays && !open.contains(&x.0));
         (expired(all, now(), room.saturating_sub(mine)), mine > room)
@@ -262,7 +280,9 @@ impl Keep {
 
     /// `need` more bytes can come. What is downloaded for later leaves more of the disk alone.
     pub fn fits(&self, need: u64, later: bool) -> bool {
-        need == 0 || free(&self.dir).is_none_or(|f| f >= need.saturating_add(if later { LEFT } else { LEAST }))
+        need == 0
+            || space(&self.dir)
+                .is_none_or(|(f, all)| f >= need.saturating_add(if later { left(all) } else { LEAST.min(left(all)) }))
     }
 
     pub fn forget(&self, hash: &str) {
@@ -294,6 +314,11 @@ mod tests {
         assert_eq!(expired(all(), now, 0).len(), 4);
         // a clock that was set back throws nothing away
         assert_eq!(expired(all(), 0, 100), [""; 0]);
+    }
+
+    #[test]
+    fn a_small_disk_keeps_films_too() {
+        assert_eq!((left(1 << 40), left(10 << 30)), (LEFT, 1 << 30));
     }
 
     #[test]

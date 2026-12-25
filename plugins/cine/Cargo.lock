@@ -365,12 +365,14 @@ dependencies = [
  "anyhow",
  "aws-lc-rs",
  "base64",
+ "libc",
  "librqbit",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "url",
+ "webpki-root-certs",
  "windows-sys 0.61.2",
 ]
 

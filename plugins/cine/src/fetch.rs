@@ -366,7 +366,7 @@ mod tests {
 
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (from, to) = split(theirs);
-        let desk = tokio::spawn(run(home.clone(), BufReader::new(from), to));
+        let desk = tokio::spawn(run(home.clone(), false, BufReader::new(from), to));
         let (from, mut to) = split(ours);
         let mut lines = BufReader::new(from).lines();
         let mut n = 0;
@@ -454,7 +454,7 @@ mod tests {
         let open = || {
             let (ours, theirs) = tokio::io::duplex(1 << 16);
             let (from, to) = split(theirs);
-            (tokio::spawn(run(home.clone(), BufReader::new(from), to)), ours)
+            (tokio::spawn(run(home.clone(), false, BufReader::new(from), to)), ours)
         };
         let ends = async |t: tokio::task::JoinHandle<anyhow::Result<()>>| {
             tokio::time::timeout(Duration::from_secs(20), t).await.expect("it goes on").unwrap().unwrap()
