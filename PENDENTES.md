@@ -64,6 +64,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Links nos avisos:** um aviso só abre documento ou pasta deste PC, por lista do que pode abrir (antes era uma lista do que não podia).
 - **Cine:** vai no instalador, junto com os Acessórios (`wintools`), com atalho "WinRust Cine" no Iniciar; a instalação ainda não foi testada. **Falta:** guardar onde o filme parou, favoritos, testar com um complemento de verdade e o aplicativo da TV.
 - **Legendas e áudio no Player:** **Falta:** som DTS, legendas em imagem (PGS), adiantar a legenda que vem dentro do vídeo (o Windows só a entrega na hora; atrasar funciona), buscar na internet legenda para arquivo aberto fora do Cine e atraso do áudio. A sincronização foi conferida com dois filmes inteiros e 54 legendas; com pouca fala ela prefere não mexer.
+- **Barras do Player sobre a imagem:** testado só em área invisível, com mouse simulado. **Falta ver na tela:** a fluidez, e o gasto no notebook (no PC de mesa, mexendo o mouse sem parar, 7,0 % de um núcleo contra 4,7 % antes). Uma legenda arrastada junto com o filme no primeiro segundo pode não carregar.
 - **Playlists no Player:** itens que apontam para outro computador ficam de fora, a não ser que a playlist esteja no mesmo lugar. Só de olhar esses itens, o Windows tentaria entrar no servidor com o login do usuário.
 
 ### Depois da fork.11

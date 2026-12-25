@@ -100,6 +100,31 @@ float4 ps_between(V i) : SV_Target {
     return float4(lerp(a, b, w), 1);
 }
 
+// What the window's thread drew of a panel, over the picture. `top`: rows of shade above the drawing; `level`: the radius
+// of a card's corners, 0 = a shade that thickens downwards; `bright`, `contrast`, `sat`: the ground the panel was drawn on.
+// That ground becomes the glass; what differs from it a little lights the glass up, and what differs a lot covers it.
+float noise(float2 p);
+float4 ps_glass(V i) : SV_Target {
+    float2 size = 1 / px, p = i.uv * size;
+    float3 ground = float3(bright, contrast, sat), ui = ground;
+    if (p.y >= top) ui = A.Load(int3(p.x, p.y - top, 0)).rgb;
+    float dim, cut = 1;
+    if (level > 0) {
+        float2 q = abs(p - size / 2) - size / 2 + level;
+        cut = saturate(level + .5 - length(max(q, 0)) - min(max(q.x, q.y), 0));
+        dim = warm;
+    } else {
+        dim = warm * smoothstep(0, .62, i.uv.y);
+    }
+    float3 off = ui - ground;
+    float hi = max(ui.r, max(ui.g, ui.b)), lo = min(ui.r, min(ui.g, ui.b));
+    float3 ink = saturate(ui * (1 + .32 * saturate(1 - 4 * (hi - lo)))); // greys that read on a plain ground are too dark on a bright film
+    float solid = saturate(1.7 * max(abs(off.r), max(abs(off.g), abs(off.b))));
+    float through = (1 - dim) * (1 - solid);
+    float3 c = (dim * ground * .6 + max(off, 0) * 1.6 + (noise(i.p.xy) - .5) / 255) * (1 - solid) + ink * solid;
+    return float4(saturate(c), 1 - through) * cut * t;
+}
+
 float noise(float2 p) { return frac(52.9829189 * frac(dot(p + seed, float2(.06711056, .00583715)))); }
 float4 ps_final(V i) : SV_Target {
     float3 raw = A.Sample(S, i.uv).rgb, c = raw;

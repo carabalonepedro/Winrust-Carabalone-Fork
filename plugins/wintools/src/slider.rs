@@ -3,6 +3,7 @@
 //! `HOVER` (the pointer's x in the high word) and `AWAY` tell where the pointer is while nothing is dragged.
 use crate::{anim, draw, gui::*};
 use std::{cell::RefCell, collections::HashMap};
+use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::System::{LibraryLoader::GetModuleHandleW, SystemServices::MK_LBUTTON};
 use winrust_common::{motion, style::pal};
 
@@ -89,7 +90,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             STATES.with_borrow_mut(|m| m.remove(&(h as isize)));
         }
         WM_ERASEBKGND => return 1,
-        WM_PAINT => draw::paint(h, |dc, r| {
+        WM_PAINT | WM_PRINTCLIENT => {
+            let show = |dc: HDC, r: RECT| {
             let p = pal();
             draw::fill(dc, &r, p.bg);
             let mid = r.bottom / 2;
@@ -110,7 +112,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 bottom: mid - knob / 2 + knob - less,
             };
             draw::round(dc, &dot, (knob - 2 * less).min(draw::corner(8)), p.accent, None);
-        }),
+            };
+            if msg == WM_PAINT {
+                draw::paint(h, show);
+            } else {
+                let (right, bottom) = client(h);
+                show(wp as HDC, RECT { left: 0, top: 0, right, bottom });
+            }
+        }
         WM_LBUTTONDOWN => {
             unsafe { SetCapture(h) };
             put(at(draw::point(lp).0, client(h).0, knob), msg == WM_LBUTTONDOWN);

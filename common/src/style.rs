@@ -126,11 +126,27 @@ static LIGHT: AtomicBool = AtomicBool::new(false); // Windows' app mode, for Sty
 
 /// The current style as it is drawn. The file is read again at most once a second, so a program that missed the broadcast still follows.
 pub fn style() -> Style {
+    if darkened() { Style::Brasa } else { picked() }
+}
+
+fn picked() -> Style {
     match chosen() {
         Style::Auto if LIGHT.load(Relaxed) => Style::Zinco,
         Style::Auto => Style::Brasa,
         s => s,
     }
+}
+
+static DARK: AtomicBool = AtomicBool::new(false);
+
+/// This program is dark whatever the style: the player, where a light ground would outshine the film.
+pub fn stay_dark() {
+    DARK.store(true, Relaxed);
+}
+
+/// The style in use would be light and is not taken.
+fn darkened() -> bool {
+    DARK.load(Relaxed) && (picked().light() || own_colors().is_some_and(|c| c[0] != u32::MAX && luma(c[0]) > 90))
 }
 
 /// The style as it was picked: `Auto` stays `Auto`.
@@ -797,6 +813,10 @@ fn colors_text(c: &[u32; 7], sep: &str) -> String {
 
 /// The user's colours (one per `COLOR_NAMES`, u32::MAX = not set), None when none is set. Re-read once a second.
 pub fn custom_colors() -> Option<[u32; 7]> {
+    if darkened() { None } else { own_colors() }
+}
+
+fn own_colors() -> Option<[u32; 7]> {
     if let Some(look) = windows_looks::active() {
         return look.colors.iter().any(|&v| v != u32::MAX).then_some(look.colors);
     }

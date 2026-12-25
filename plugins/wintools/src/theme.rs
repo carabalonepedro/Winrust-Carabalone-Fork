@@ -622,31 +622,38 @@ fn title_glyph() -> &'static str {
     G[(ICON.load(std::sync::atomic::Ordering::Relaxed).max(1) - 1) % G.len()]
 }
 
-fn paint(h: HWND) {
-    let (own, floats) = (framed(h), flag(h, "wr-float") != 0);
-    let mut busy = false;
+/// What lies under the controls: the window's own part and the raised grounds. `r`: the whole client area.
+pub fn ground(h: HWND, dc: HDC, r: RECT) {
+    let p = pal();
+    let floats = flag(h, "wr-float") != 0;
     let app = WINDOWS.with_borrow(|m| m.get(&(h as isize)).and_then(|w| w.paint));
+    draw::fill(dc, &r, p.bg);
+    if floats {
+        draw::round(dc, &r, draw::corner(12), p.hover, Some(p.line));
+    }
+    if let Some(f) = app {
+        f(h, dc, r);
+    }
+    let focus = unsafe { GetFocus() } as isize;
+    WINDOWS.with_borrow(|m| {
+        for s in m.get(&(h as isize)).map_or(&[][..], |w| &w.surfaces) {
+            if unsafe { GetWindowLongPtrW(s.key as HWND, GWL_STYLE) } as u32 & WS_VISIBLE == 0 {
+                continue;
+            }
+            let edge = (s.edit && s.key == focus).then_some(p.accent);
+            draw::round(dc, &s.at, draw::corner(8), if floats { p.active } else { p.hover }, edge);
+            let at = RECT { left: s.at.left + px(12), right: s.at.left + px(30), ..s.at };
+            draw::glyph(dc, s.glyph, at, p.dim, 15);
+        }
+    });
+}
+
+fn paint(h: HWND) {
+    let own = framed(h);
+    let mut busy = false;
     draw::paint(h, |dc, r| {
         let (p, t) = (pal(), tok());
-        draw::fill(dc, &r, p.bg);
-        if floats {
-            draw::round(dc, &r, draw::corner(12), p.hover, Some(p.line));
-        }
-        if let Some(f) = app {
-            f(h, dc, r);
-        }
-        let focus = unsafe { GetFocus() } as isize;
-        WINDOWS.with_borrow(|m| {
-            for s in m.get(&(h as isize)).map_or(&[][..], |w| &w.surfaces) {
-                if unsafe { GetWindowLongPtrW(s.key as HWND, GWL_STYLE) } as u32 & WS_VISIBLE == 0 {
-                    continue;
-                }
-                let edge = (s.edit && s.key == focus).then_some(p.accent);
-                draw::round(dc, &s.at, draw::corner(8), if floats { p.active } else { p.hover }, edge);
-                let at = RECT { left: s.at.left + px(12), right: s.at.left + px(30), ..s.at };
-                draw::glyph(dc, s.glyph, at, p.dim, 15);
-            }
-        });
+        ground(h, dc, r);
         if own {
             let top = RECT { bottom: px(HEAD), ..r };
             draw::glyph(dc, title_glyph(), RECT { left: px(14), right: px(33), ..top }, t.badge, 17);

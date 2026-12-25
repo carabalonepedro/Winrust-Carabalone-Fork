@@ -40,7 +40,21 @@ fn kind(sub: GUID) -> MFT_REGISTER_TYPE_INFO {
 pub fn register() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
-        let missing: Vec<_> = DOLBY.iter().chain(&SILENT).filter(|s| !known(**s)).map(|s| kind(*s)).collect();
+        // asking Windows about one kind takes a tenth of a second: all at once
+        let missing: Vec<_> = std::thread::scope(|all| {
+            let asked: Vec<_> = DOLBY
+                .iter()
+                .chain(&SILENT)
+                .map(|&s| {
+                    let ask = move || {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        known(s)
+                    };
+                    (s, all.spawn(ask))
+                })
+                .collect();
+            asked.into_iter().filter_map(|(s, t)| (!t.join().unwrap_or(false)).then(|| kind(s))).collect()
+        });
         if !missing.is_empty() {
             let make: IClassFactory = Factory.into();
             let flags = MFT_ENUM_FLAG_SYNCMFT.0 as u32;

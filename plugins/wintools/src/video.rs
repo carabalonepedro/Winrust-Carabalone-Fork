@@ -18,7 +18,7 @@ use windows::{
         Foundation::{HWND, RECT, S_OK},
         Graphics::{
             Direct2D::{Common::*, *},
-            Direct3D::{Fxc::D3DCompile, *},
+            Direct3D::*,
             Direct3D11::*,
             DirectWrite::*,
             Dxgi::{Common::*, *},
@@ -27,7 +27,7 @@ use windows::{
         Media::MediaFoundation::*,
         System::Com::{StructuredStorage::PROPVARIANT, *},
     },
-    core::{BOOL, BSTR, GUID, HRESULT, Interface, PCSTR, PCWSTR, PWSTR, Ref, Result, implement},
+    core::{BOOL, BSTR, GUID, HRESULT, Interface, PCWSTR, PWSTR, Ref, Result, implement},
 };
 use winrust_common::{motion, style};
 
@@ -87,13 +87,27 @@ pub struct Look {
 }
 pub const TUNES: usize = 8;
 
+/// A panel over the picture, as the window's thread drew it: BGRA, on a plain ground of the colour `ground`.
+#[derive(Clone, Default)]
+pub struct Pane {
+    /// x, y, width and height on the canvas.
+    pub at: [i32; 4],
+    pub ground: u32,
+    pub px: Arc<Vec<u8>>,
+    /// Another number for another drawing.
+    pub turn: u32,
+}
+/// In `panes`: the bar at the bottom and the column at the side.
+pub const BAR: usize = 0;
+pub const SIDE: usize = 1;
+
 #[derive(Clone, Default)]
 struct Want {
     look: Look,
     canvas: (i32, i32),
-    area: [i32; 4],
-    /// Where the visible part of the canvas ends.
-    foot: i32,
+    panes: [Pane; 2],
+    /// Which of them are to be seen.
+    out: [bool; 2],
     file: u32,
     line: String,
     /// How large the subtitles are, 1 = as usual.
@@ -193,13 +207,31 @@ pub struct Video {
     said: Arc<Mutex<Vec<Cue>>>,
 }
 
-impl Video {
-    /// Draws into `picture`; `EVENT` goes to `owner`. `soft`: without the graphics card, which has failed.
-    pub fn new(picture: isize, owner: isize, soft: bool) -> Result<Video> {
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+/// The slow half of a `Video`, which any thread may make.
+pub struct Base(Agile<ID3D11Device>);
+
+/// `soft`: without the graphics card, which has failed.
+pub fn base(soft: bool) -> Result<Base> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // refused on the window's thread, which has its own way
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        std::thread::spawn(|| {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             crate::dolby::register();
-            let device = device(soft)?;
+        });
+        let device = device(soft)?;
+        // brings the engine's library in
+        let _: Result<IMFMediaEngineClassFactory> =
+            CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER);
+        Ok(Base(Agile(device)))
+    }
+}
+
+impl Video {
+    /// Draws into `picture`; `EVENT` goes to `owner`.
+    pub fn new(picture: isize, owner: isize, base: Base) -> Result<Video> {
+        unsafe {
+            let device = base.0.get();
             let given = Arc::<AtomicU32>::default();
             let (mut token, mut manager) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -268,6 +300,7 @@ impl Video {
         std::thread::spawn(move || unsafe {
             let (engine, name) = (engine.get(), BSTR::from(name));
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            crate::dolby::register(); // done, or waited for: the engine is about to look for decoders
             // the engine reads an address by itself
             let file = (!web).then(|| {
                 MFCreateFile(
@@ -437,9 +470,18 @@ impl Video {
     pub fn look(&self, l: Look) {
         self.wish(|w| w.look = l);
     }
-    /// The canvas starts at the window's corner and may be larger than the window; the picture is fitted into `area`.
-    pub fn place(&self, canvas: (i32, i32), area: [i32; 4], foot: i32) {
-        self.wish(|w| (w.canvas, w.area, w.foot) = (canvas, area, foot));
+    /// The size of the window; the picture is fitted into it.
+    pub fn place(&self, canvas: (i32, i32)) {
+        self.wish(|w| w.canvas = canvas);
+    }
+    pub fn pane(&self, which: usize, p: Pane) {
+        self.wish(|w| w.panes[which] = p);
+    }
+    /// The panels come and go by themselves.
+    pub fn show_panes(&self, out: [bool; 2]) {
+        if self.shared.lock().out != out {
+            self.wish(|w| w.out = out);
+        }
     }
     pub fn subtitle_size(&self, size: f32) {
         self.wish(|w| w.size = size);
@@ -528,6 +570,13 @@ fn device(soft: bool) -> Result<ID3D11Device> {
     Ok(d)
 }
 
+/// A pass of video.hlsl, as build.rs left it.
+macro_rules! compiled {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso")).as_slice()
+    };
+}
+
 struct Tex {
     tex: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
@@ -570,7 +619,9 @@ struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
-    ps: [ID3D11PixelShader; 8],
+    ps: [ID3D11PixelShader; 9],
+    /// For what is not the whole picture: colours already multiplied by their alpha.
+    over: ID3D11BlendState,
     consts: ID3D11Buffer,
     /// Only ever one: next to a second the driver takes the wish for super resolution and does nothing.
     scaler: Option<Scaler>,
@@ -586,6 +637,7 @@ const REST: usize = 4;
 const BETWEEN: usize = 5;
 const FINAL: usize = 6;
 const FIT: usize = 7;
+const GLASS: usize = 8;
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -593,14 +645,22 @@ impl Gpu {
     fn new(device: ID3D11Device) -> Result<Gpu> {
         unsafe {
             let ctx = device.GetImmediateContext()?;
-            let vs = compile("vs", "vs_5_0")?;
             let mut v = None;
-            device.CreateVertexShader(bytes(&vs), None, Some(&mut v))?;
+            device.CreateVertexShader(compiled!("vs"), None, Some(&mut v))?;
             let mut ps = Vec::new();
-            for name in ["copy", "ps_luma", "ps_flow", "ps_median", "ps_rest", "ps_between", "ps_final", "ps_fit"] {
-                let code = compile(name, "ps_5_0")?;
+            for code in [
+                compiled!("copy"),
+                compiled!("ps_luma"),
+                compiled!("ps_flow"),
+                compiled!("ps_median"),
+                compiled!("ps_rest"),
+                compiled!("ps_between"),
+                compiled!("ps_final"),
+                compiled!("ps_fit"),
+                compiled!("ps_glass"),
+            ] {
                 let mut p = None;
-                device.CreatePixelShader(bytes(&code), None, Some(&mut p))?;
+                device.CreatePixelShader(code, None, Some(&mut p))?;
                 ps.extend(p);
             }
             let desc = D3D11_BUFFER_DESC {
@@ -610,6 +670,19 @@ impl Gpu {
             };
             let mut consts = None;
             device.CreateBuffer(&desc, None, Some(&mut consts))?;
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut over = None;
+            device.CreateBlendState(&desc, Some(&mut over))?;
             let vendor = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?.VendorId;
             let none = windows::core::Error::empty;
             let g = Gpu {
@@ -617,6 +690,7 @@ impl Gpu {
                 ctx,
                 vs: v.ok_or_else(none)?,
                 ps: ps.try_into().map_err(|_| none())?,
+                over: over.ok_or_else(none)?,
                 consts: consts.ok_or_else(none)?,
                 scaler: None,
                 middle: None,
@@ -678,6 +752,7 @@ impl Gpu {
             self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
             self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.VSSetShader(&self.vs, None);
+            self.ctx.OMSetBlendState((shader == GLASS).then_some(&self.over), None, u32::MAX);
             self.ctx.PSSetShader(&self.ps[shader], None);
             self.ctx.PSSetShaderResources(0, Some(&from.map(|t| t.map(|t| t.view.clone()))));
             self.ctx.Draw(3, 0);
@@ -838,43 +913,12 @@ impl Gpu {
     }
 }
 
-fn compile(entry: &str, model: &str) -> Result<ID3DBlob> {
-    const CODE: &str = include_str!("video.hlsl");
-    let (entry, model) = (format!("{entry}\0"), format!("{model}\0"));
-    let (mut code, mut why) = (None, None);
-    let r = unsafe {
-        D3DCompile(
-            CODE.as_ptr().cast(),
-            CODE.len(),
-            None,
-            None,
-            None,
-            PCSTR(entry.as_ptr()),
-            PCSTR(model.as_ptr()),
-            0,
-            0,
-            &mut code,
-            Some(&mut why),
-        )
-    };
-    #[cfg(test)]
-    if let (Err(_), Some(why)) = (&r, &why) {
-        eprintln!("{entry}: {}", String::from_utf8_lossy(unsafe { bytes(why) }));
-    }
-    r?;
-    code.ok_or_else(windows::core::Error::empty)
-}
-
-unsafe fn bytes(b: &ID3DBlob) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast(), b.GetBufferSize()) }
-}
-
-/// The largest rectangle of this shape in the middle of `area`.
-fn fit(area: [i32; 4], shape: (u32, u32)) -> [f32; 4] {
-    let (cx, cy) = (area[2].max(1) as f32, area[3].max(1) as f32);
+/// The largest rectangle of this shape in the middle of the canvas.
+fn fit(canvas: (i32, i32), shape: (u32, u32)) -> [f32; 4] {
+    let (cx, cy) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
     let k = (cx / shape.0.max(1) as f32).min(cy / shape.1.max(1) as f32);
     let (x, y) = ((shape.0 as f32 * k).round().max(1.0), (shape.1 as f32 * k).round().max(1.0));
-    [area[0] as f32 + ((cx - x) / 2.0).round(), area[1] as f32 + ((cy - y) / 2.0).round(), x, y]
+    [((cx - x) / 2.0).round(), ((cy - y) / 2.0).round(), x, y]
 }
 
 /// Which moment between two frames is shown when the second came `gone` ago and they are `apart`: 0 = the first,
@@ -890,6 +934,15 @@ struct Frame {
     scaled: Option<Tex>,
     luma: Option<Tex>,
     pts: i64,
+}
+
+/// A panel on the card, and how much of it is to be seen.
+#[derive(Default)]
+struct Glass {
+    tex: Option<Tex>,
+    turn: u32,
+    slide: motion::Slide,
+    out: f32,
 }
 
 /// What stands on the window: the frames, where the picture is, the words over it.
@@ -908,7 +961,9 @@ struct Screen {
     paired: bool,
     came: Instant,
     apart: f32,
-    at: [motion::Slide; 4],
+    glass: [Glass; 2],
+    /// The lowest line for subtitles: they stand on the bar while it is there.
+    low: motion::Slide,
     hover: f32,
 }
 
@@ -929,7 +984,8 @@ impl Screen {
             paired: false,
             came: Instant::now(),
             apart: 0.0,
-            at: [motion::Slide::NEW; 4],
+            glass: Default::default(),
+            low: motion::Slide::NEW,
             hover: 0.0,
         })
     }
@@ -938,7 +994,7 @@ impl Screen {
         let mut s = Screen::new(Gpu::new(device)?)?;
         let (mut shown, mut scaled_for) = (-1.0f32, None::<(u32, u32, Vsr)>);
         let (mut asked, mut asked_at) = ((0, 0, Vsr::Off), Instant::now());
-        let mut before = Instant::now();
+        let (mut before, mut moved) = (Instant::now(), false);
         loop {
             let mut want = {
                 let mut w = shared.lock();
@@ -972,10 +1028,9 @@ impl Screen {
                 continue;
             }
             motion::BUSY.set(false);
-            let rect = s.glide(&want, new && s.have == 1);
-            // enlarged once for where the picture will stand; while it glides that is stretched
-            let goal = fit(want.area, s.shape);
-            let mut key = (goal[2] as u32, goal[3] as u32, want.look.vsr);
+            let rect = fit(want.canvas, s.shape);
+            let low = s.shine(&want);
+            let mut key = (rect[2] as u32, rect[3] as u32, want.look.vsr);
             if key != asked {
                 (asked, asked_at) = (key, Instant::now());
             }
@@ -1005,12 +1060,13 @@ impl Screen {
             s.hover =
                 motion::step(s.hover, want.hover.is_some() as u8 as f32, dt.min(50.0), motion::TOUCH, motion::RELEASE);
             let moving = motion::BUSY.get() || note || s.hover > 0.0 && s.hover < 1.0;
-            if new || rescale || want.fresh || moving || t != shown {
-                shown = t;
+            // and once more when all has arrived
+            if new || rescale || want.fresh || moving || moved || t != shown {
+                (shown, moved) = (t, moving);
                 if let Some(to) = want.shot.take() {
                     s.save(to, owner);
                 }
-                s.draw(h, &want, rect, t, now)?;
+                s.draw(h, &want, rect, low, t, now)?;
                 let start = Instant::now();
                 if let Some(c) = &s.chain {
                     let r = unsafe { c.Present(1, DXGI_PRESENT(0)) };
@@ -1114,20 +1170,53 @@ impl Screen {
         Ok(())
     }
 
-    /// Where the picture stands now, on its way to where it should.
-    fn glide(&mut self, want: &Want, first: bool) -> [f32; 4] {
-        let goal = fit(want.area, self.shape);
-        if first || want.canvas != self.canvas {
-            self.at = [motion::Slide::NEW; 4]; // a new window size or file: simply there
+    /// Moves the panels on their way in or out; returns the lowest line for subtitles.
+    fn shine(&mut self, want: &Want) -> f32 {
+        if want.canvas != self.canvas {
+            self.low = motion::Slide::NEW; // a new window size: simply there
         }
-        let mut r = goal;
-        for (r, at) in r.iter_mut().zip(&mut self.at) {
-            *r = at.to(*r, motion::MEDIUM);
+        for (g, &out) in self.glass.iter_mut().zip(&want.out) {
+            g.out = g.slide.to(out as u8 as f32, if out { motion::MEDIUM } else { motion::OUT });
         }
-        r
+        let low = if want.out[BAR] { want.panes[BAR].at[1] } else { want.canvas.1 };
+        self.low.to(low as f32, motion::MEDIUM)
     }
 
-    fn draw(&mut self, h: HWND, want: &Want, rect: [f32; 4], t: f32, now: u64) -> Result<()> {
+    /// The panels over the picture. They rise, or come from the side, by a little.
+    fn panes(&mut self, want: &Want, back: &ID3D11RenderTargetView) -> Result<()> {
+        let one = crate::gui::px(96) as f32 / 96.0;
+        for (i, (g, p)) in self.glass.iter_mut().zip(&want.panes).enumerate() {
+            let [x, y, cx, cy] = p.at;
+            if g.out <= 0.0 || cx <= 0 || cy <= 0 || p.px.len() != (cx * cy * 4) as usize {
+                continue;
+            }
+            let size = (cx as u32, cy as u32);
+            if g.turn != p.turn || g.tex.as_ref().is_none_or(|t| t.size != size) {
+                self.gpu.fit(&mut g.tex, size, BGRA, 1)?;
+                let Some(tex) = &g.tex else { continue };
+                unsafe { self.gpu.ctx.UpdateSubresource(&tex.tex, 0, None, p.px.as_ptr().cast(), size.0 * 4, 0) };
+                g.turn = p.turn;
+            }
+            let away = if motion::enabled() { ((1.0 - g.out) * 14.0 * one).round() } else { 0.0 };
+            let above = if i == BAR { (56.0 * one).round() } else { 0.0 };
+            let (cx, cy) = (cx as f32, cy as f32 + above);
+            let (dx, dy) = if i == BAR { (0.0, away) } else { (away, 0.0) };
+            let part = |s: u32| ((p.ground >> s) & 255) as f32 / 255.0;
+            let c = Consts {
+                px: [1.0 / cx, 1.0 / cy],
+                t: g.out,
+                level: if i == BAR { 0.0 } else { crate::draw::corner(12) as f32 / 2.0 + 0.01 },
+                top: above,
+                colour: [part(0), part(8), part(16), if i == BAR { 0.76 } else { 0.7 }],
+                ..Default::default()
+            };
+            let at = [x as f32 + dx, y as f32 - above + dy, cx, cy];
+            self.gpu.pass(GLASS, [g.tex.as_ref(), None, None, None], back, at, &c);
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, h: HWND, want: &Want, rect: [f32; 4], low: f32, t: f32, now: u64) -> Result<()> {
         let (cx, cy) = want.canvas;
         if cx <= 0 || cy <= 0 {
             return Ok(());
@@ -1150,8 +1239,8 @@ impl Screen {
                 self.gpu.device.CreateRenderTargetView(&tex, None, Some(&mut self.back))?;
                 self.words.on = self.words.target(&chain.GetBuffer(0)?).ok();
             }
-            let Some(back) = &self.back else { return Ok(()) };
-            self.gpu.ctx.ClearRenderTargetView(back, &[0.0, 0.0, 0.0, 1.0]);
+            let Some(back) = self.back.clone() else { return Ok(()) };
+            self.gpu.ctx.ClearRenderTargetView(&back, &[0.0, 0.0, 0.0, 1.0]);
             if self.have > 0 {
                 let [a, b] = &self.frames;
                 let mut from = if t <= 0.0 { &a.scaled } else { &b.scaled };
@@ -1166,13 +1255,14 @@ impl Screen {
                     self.gpu.pass(
                         FINAL,
                         [Some(from), None, None, None],
-                        back,
+                        &back,
                         rect,
                         &filters(&want.look, from.size, now),
                     );
                 }
             }
-            self.words.draw(want, rect, now, self.hover)?;
+            self.panes(want, &back)?;
+            self.words.draw(want, rect, low, now, self.hover)?;
         }
         Ok(())
     }
@@ -1379,10 +1469,9 @@ impl Words {
         }
     }
 
-    unsafe fn draw(&mut self, want: &Want, rect: [f32; 4], now: u64, hover: f32) -> Result<()> {
-        let foot = want.foot.min(want.canvas.1) as f32;
-        // of the picture's own part: the side column is not under the words
-        let (left, wide) = (want.area[0] as f32, want.area[2].max(1) as f32);
+    unsafe fn draw(&mut self, want: &Want, rect: [f32; 4], low: f32, now: u64, hover: f32) -> Result<()> {
+        // the words keep clear of the column
+        let wide = if want.out[SIDE] { want.panes[SIDE].at[0] } else { want.canvas.0 }.max(1) as f32;
         let one = crate::gui::px(96) as f32 / 96.0;
         let Some((target, ink)) = self.on.clone() else { return Ok(()) };
         unsafe {
@@ -1390,8 +1479,8 @@ impl Words {
             if !want.line.is_empty() {
                 let size = (rect[3] / 19.0).clamp(17.0 * one, 60.0 * one) * want.size.clamp(0.5, 2.0);
                 let (l, _, cy) = self.lay(&want.line, size, 600, wide * 0.9)?;
-                let low = (rect[1] + rect[3]).min(foot) - size * 0.7;
-                let (x, y, edge) = (left + wide * 0.05, low - cy, size / 14.0);
+                let low = (rect[1] + rect[3]).min(low) - size * 0.7;
+                let (x, y, edge) = (wide * 0.05, low - cy, size / 14.0);
                 ink.SetColor(&rgba(0, 0.9));
                 for (dx, dy) in [
                     (-1.0, 0.0),
@@ -1415,13 +1504,11 @@ impl Words {
                 let go = motion::leave((gone / motion::OUT).clamp(0.0, 1.0));
                 let up = if motion::enabled() { (1.0 - come + go) * 10.0 * one } else { 0.0 };
                 if go < 1.0 {
-                    target.SetTransform(&shift(left));
                     self.pill(&want.note, 17.0 * one, wide / 2.0, 22.0 * one - up, come * (1.0 - go), wide)?;
-                    target.SetTransform(&shift(0.0));
                 }
             }
             if let (Some((x, s)), true) = (&want.hover, hover > 0.0) {
-                let y = foot - 34.0 * one - 4.0 * one * motion::blade(hover);
+                let y = want.panes[BAR].at[1] as f32 - 34.0 * one - 4.0 * one * motion::blade(hover);
                 self.pill(s, 13.0 * one, *x as f32, y, hover, want.canvas.0 as f32)?;
             }
             target.EndDraw(None, None)
@@ -1434,9 +1521,6 @@ fn within(x: f32, half: f32, room: f32) -> f32 {
     if room >= half * 2.0 + 8.0 { x.clamp(half + 4.0, room - half - 4.0) } else { room / 2.0 }
 }
 
-fn shift(x: f32) -> windows_numerics::Matrix3x2 {
-    windows_numerics::Matrix3x2::translation(x, 0.0)
-}
 fn at(x: f32, y: f32) -> windows_numerics::Vector2 {
     windows_numerics::Vector2 { X: x, Y: y }
 }
@@ -1607,8 +1691,8 @@ mod tests {
 
     #[test]
     fn the_picture_keeps_its_shape() {
-        assert_eq!(fit([0, 0, 1920, 1080], (640, 480)), [240.0, 0.0, 1440.0, 1080.0]);
-        assert_eq!(fit([10, 20, 100, 100], (200, 100)), [10.0, 45.0, 100.0, 50.0]);
+        assert_eq!(fit((1920, 1080), (640, 480)), [240.0, 0.0, 1440.0, 1080.0]);
+        assert_eq!(fit((100, 100), (200, 100)), [0.0, 25.0, 100.0, 50.0]);
         assert_eq!(shape((720, 576), (16, 9)), (1024, 576));
         assert_eq!(shape((1920, 1088), (30, 17)), (1920, 1088));
     }

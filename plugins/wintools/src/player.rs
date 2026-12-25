@@ -1,6 +1,7 @@
 //! Audio and video through `video` (Windows' media engine, so whatever codecs Windows has). The playlist is the file's
 //! folder, or what was dropped / loaded from .m3u. The column at the side holds the playlist, the filters of the picture
-//! or the subtitles and sound tracks (`tracks`); in full screen it and the bar come with the mouse and leave with it.
+//! or the subtitles and sound tracks (`tracks`). Over a film it and the bar are glass (`glass`): they come with the mouse and
+//! leave soon after it.
 use crate::{
     draw::{self, ONE},
     gui::*,
@@ -10,7 +11,11 @@ use crate::{
 use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
+mod glass;
 mod tracks;
 
 use windows::{
@@ -54,10 +59,13 @@ thread_local! {
     static COLUMN: Cell<Column> = const { Cell::new(Column::List) };
     static LOOK: Cell<Look> = const { Cell::new(Look { vsr: Vsr::Off, frames: 1, tune: [0.0; video::TUNES] }) };
     static FULL: Cell<Option<RECT>> = const { Cell::new(None) }; // the window to come back to
-    static AWAKE: Cell<bool> = const { Cell::new(false) }; // the bar shows over the full screen
+    static AWAKE: Cell<bool> = const { Cell::new(false) }; // the bar shows over the film or the full screen
     static BAR_AT: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // how much of the bar is out, 0..1
     static SIDE_AT: Cell<motion::Slide> = const { Cell::new(motion::Slide::NEW) }; // ... and of the column
-    static PLACES: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the bar's top and the column's left, as laid out
+    static PLACES: Cell<Places> = const { Cell::new(Places { bar: 0, side: 0, top: 0, foot: 0 }) };
+    static REST: Cell<Column> = const { Cell::new(Column::List) }; // the column to come back to after a film
+    static MOVED: Cell<u64> = const { Cell::new(0) }; // when the pointer last moved
+    static AWAY: Cell<u64> = const { Cell::new(0) }; // when it left the window, 0 = it is here
     static MOUSE: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the pointer last was, on the screen
     static JUMP: Cell<Option<i64>> = const { Cell::new(None) }; // where the arrows lead, not gone to yet
     static CLICKED: Cell<bool> = const { Cell::new(false) }; // a click that may still become a double one
@@ -66,6 +74,10 @@ thread_local! {
     static LOADING: Cell<bool> = const { Cell::new(false) }; // the engine still answers for the file before
     static BACK_TO: Cell<Option<(f64, bool)>> = const { Cell::new(None) }; // after the device was lost: where, and paused
     static LOSSES: Cell<(u32, u64)> = const { Cell::new((0, 0)) }; // how many close together, when the last
+    static WAITING: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; // to be opened when the engine is there
+    static BROKEN: RefCell<Option<String>> = const { RefCell::new(None) }; // why there is no engine and will be none
+    static MAKER: RefCell<Option<std::thread::JoinHandle<()>>> = const { RefCell::new(None) }; // of MADE
+    static WOKEN: Cell<u64> = const { Cell::new(0) }; // when the bar was last called for
     static MENU: Cell<isize> = const { Cell::new(0) };
 }
 
@@ -76,6 +88,15 @@ enum Column {
     Filters,
     /// Subtitles and sound.
     Words,
+}
+
+/// As laid out: the bar's top, the column's left, top and end.
+#[derive(Clone, Copy)]
+struct Places {
+    bar: i32,
+    side: i32,
+    top: i32,
+    foot: i32,
 }
 
 /// What comes after the end of a file.
@@ -126,22 +147,29 @@ const TUNE: usize = 70; // the sliders, as in Look::tune
 /// 100 + n: to n tenths of the file.
 const TENTHS: usize = 100;
 const FRAME_CHOICES: [u8; 5] = [1, 2, 3, 4, video::EVERY];
-/// What the full screen hides while the mouse rests.
+/// What the full screen without a film hides while the mouse rests.
 const BAR_ITEMS: [usize; 11] = [SEEK, 3, 4, 5, 6, VOLUME, SPEED, CC, FILTERS, SCREEN, MUTE];
 const SIDE: i32 = 280;
 const BAR: i32 = 92;
 const LENGTH: u32 = WM_APP + 1;
+/// The engine can be made, or not (lp: the error).
+const BASE: u32 = WM_APP + 5;
 /// How far an arrow goes: in the file (with Shift), and on the volume slider.
 const JUMP_BY: i64 = 5 * TICKS;
 const JUMP_FAR: i64 = 30 * TICKS;
 const VOLUME_BY: i32 = slider::FULL / 20;
 // timers
 const TICK: usize = 1;
-const SLEEP: usize = 2; // hides the bar of the full screen
+const SLEEP: usize = 2; // hides the bar
 const LAND: usize = 3; // the arrows have stopped
 const SLIDE: usize = 4; // the bar or the column is on its way
 const CLICK: usize = 5; // it stayed a single click
-const SLEEP_MS: u32 = 3000;
+const GLASS: usize = 6; // the panels over the film have changed
+/// How long the bar stays after the last move; under the pointer or with a column open, longer.
+const SLEEP_MS: u32 = 1600;
+const LINGER_MS: u32 = 3500;
+/// ... and after the pointer has left the window.
+const AWAY_MS: u64 = 350;
 const LAND_MS: u32 = 120;
 const CLICK_MS: u32 = 250;
 // WM_APPCOMMAND, from winuser.h
@@ -151,6 +179,8 @@ const APPCOMMAND_MEDIA_STOP: u32 = 13;
 const APPCOMMAND_MEDIA_PLAY_PAUSE: u32 = 14;
 const APPCOMMAND_MEDIA_PLAY: u32 = 46;
 const APPCOMMAND_MEDIA_PAUSE: u32 = 47;
+/// What the thread that began with the window has made for `ready`.
+static MADE: Mutex<Option<windows::core::Result<video::Base>>> = Mutex::new(None);
 /// Counts the lists: a reader of an older one stops.
 static LISTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -252,6 +282,12 @@ fn note(s: &str) {
     }
 }
 
+/// Something the window itself draws has changed.
+fn refresh(h: HWND) {
+    redraw(h);
+    glass::ground(h, true);
+}
+
 fn volume() -> f32 {
     slider::get(ctl_h(2)) as f32 / slider::FULL as f32
 }
@@ -262,7 +298,7 @@ fn percent(v: f32) -> i32 {
 
 fn open(h: HWND, p: PathBuf) {
     let Some(p) = whole(&p) else { return };
-    let Some(v) = player() else { return };
+    let Some(v) = player() else { return wait(h, p) };
     remember_place();
     v.rate(RATES[RATE.get()] as f64);
     v.volume(volume() as f64, MUTED.get());
@@ -286,6 +322,18 @@ fn open(h: HWND, p: PathBuf) {
     FILE.set(Some(p.clone()));
     tracks::opened(h, &p);
     redraw(item(PLAYLIST));
+}
+
+fn waiting() -> bool {
+    WAITING.with_borrow(Option::is_some)
+}
+
+fn wait(h: HWND, p: PathBuf) {
+    if let Some(why) = BROKEN.with_borrow(Clone::clone) {
+        return info(h, &why);
+    }
+    set_text(h, &name_of(&p));
+    WAITING.set(Some(p));
 }
 
 /// An address says in the title that it is loading, until it plays or fails.
@@ -380,7 +428,7 @@ fn save_settings(h: HWND) {
         slider::get(ctl_h(2)),
         MUTED.get() as u8,
         at(&REPEATS),
-        COLUMN.get() as u8,
+        if glass::over() { REST.get() } else { COLUMN.get() } as u8,
         l.vsr as u8,
         l.frames,
         (r.right - r.left) * 96 / px(96),
@@ -460,7 +508,7 @@ fn show_look(h: HWND, sliders: bool) {
         }
     }
     show_active();
-    redraw(h);
+    refresh(h);
 }
 
 /// The buttons of the bar tell which column is open.
@@ -641,7 +689,7 @@ fn fullscreen(h: HWND, on: bool) {
             GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m);
             FULL.set(Some(r));
             AWAKE.set(true); // it is seen going away, so one knows it is there
-            SetTimer(h, SLEEP, SLEEP_MS, None);
+            SetTimer(h, SLEEP, rest(), None);
             theme::full_screen(h, true);
             SetWindowLongPtrW(h, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW as isize));
             let s = m.rcMonitor;
@@ -656,7 +704,9 @@ fn fullscreen(h: HWND, on: bool) {
             );
         } else if let Some(r) = FULL.take() {
             theme::full_screen(h, false);
-            KillTimer(h, SLEEP);
+            if !glass::over() {
+                KillTimer(h, SLEEP);
+            }
             SetWindowLongPtrW(h, GWL_STYLE, style | WS_OVERLAPPEDWINDOW as isize);
             SetWindowPos(
                 h,
@@ -673,42 +723,131 @@ fn fullscreen(h: HWND, on: bool) {
     layout(h);
 }
 
-/// Shows the bar over the full screen, until the mouse and the keys have rested for a while.
+fn rest() -> u32 {
+    if COLUMN.get() == Column::Hidden { SLEEP_MS } else { LINGER_MS }
+}
+
+/// Shows the bar, until the mouse and the keys have rested for a while.
 fn wake(h: HWND) {
-    if FULL.get().is_none() {
+    if FULL.get().is_none() && !glass::over() {
         return;
     }
-    unsafe { SetTimer(h, SLEEP, SLEEP_MS, None) };
+    unsafe { SetTimer(h, SLEEP, rest(), None) };
+    AWAY.set(0);
+    WOKEN.set(motion::now());
     if !AWAKE.replace(true) {
-        layout(h);
+        if glass::over() { glass::show(h) } else { layout(h) }
+    }
+}
+
+/// A drag, an open menu or a dialog holds the bar.
+fn held(h: HWND) -> bool {
+    unsafe {
+        let mut g: GUITHREADINFO = std::mem::zeroed();
+        g.cbSize = size_of::<GUITHREADINFO>() as u32;
+        let thread = GetWindowThreadProcessId(h, std::ptr::null_mut());
+        !GetCapture().is_null()
+            || IsWindowEnabled(h) == 0
+            || GetGUIThreadInfo(thread, &mut g) != 0 && g.flags & GUI_INMENUMODE != 0
+    }
+}
+
+/// The pointer, in the window's own coordinates, and whether it is over the window. None where it cannot be asked for.
+fn pointer(h: HWND) -> Option<((i32, i32), bool)> {
+    unsafe {
+        let mut at = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut at) == 0 {
+            return None;
+        }
+        let here = GetAncestor(WindowFromPoint(at), GA_ROOT) == h;
+        ScreenToClient(h, &mut at);
+        Some(((at.x, at.y), here))
+    }
+}
+
+/// The part of the window under a point.
+#[derive(PartialEq)]
+enum Part {
+    Picture,
+    Bar,
+    Side,
+}
+
+fn part((x, y): (i32, i32)) -> Part {
+    let p = PLACES.get();
+    if y >= p.bar {
+        Part::Bar
+    } else if COLUMN.get() != Column::Hidden && x >= p.side && y >= p.top && y < p.foot {
+        Part::Side
+    } else {
+        Part::Picture
     }
 }
 
 fn sleep(h: HWND) {
-    unsafe {
-        // not from under the pointer, a drag or an open menu, nor while filters are tried: the timer asks again
-        let mut at = POINT { x: 0, y: 0 };
-        let mut r: RECT = std::mem::zeroed();
-        GetWindowRect(h, &mut r);
-        let side = RECT { left: r.right - px(SIDE), ..r };
-        r.top = r.bottom - px(BAR);
-        let mut g: GUITHREADINFO = std::mem::zeroed();
-        g.cbSize = size_of::<GUITHREADINFO>() as u32;
-        let thread = GetWindowThreadProcessId(h, std::ptr::null_mut());
-        let menu = GetGUIThreadInfo(thread, &mut g) != 0 && g.flags & GUI_INMENUMODE != 0;
-        let seen = GetCursorPos(&mut at) != 0;
-        let over =
-            draw::inside(&r, (at.x, at.y)) || COLUMN.get() != Column::Hidden && draw::inside(&side, (at.x, at.y));
-        if menu || !GetCapture().is_null() || seen && over {
-            return;
-        }
-        KillTimer(h, SLEEP);
-        AWAKE.set(false);
-        layout(h);
-        if seen && GetAncestor(WindowFromPoint(at), GA_ROOT) == h {
-            SetCursor(std::ptr::null_mut());
-        }
+    // not from under a drag or an open menu, nor while filters are tried: the timer asks again
+    let at = pointer(h);
+    let on = at.filter(|a| a.1).map(|a| part(a.0));
+    let still = motion::now().saturating_sub(MOVED.get());
+    if held(h) || on == Some(Part::Side) || on == Some(Part::Bar) && still < LINGER_MS as u64 {
+        return;
     }
+    unsafe { KillTimer(h, SLEEP) };
+    AWAKE.set(false);
+    if glass::over() {
+        if let Some(v) = player() {
+            v.hover(None);
+        }
+        glass::show(h);
+        // the next move of the mouse brings only the bar
+        if COLUMN.replace(Column::Hidden) != Column::Hidden {
+            show_active();
+            layout(h);
+        }
+    } else {
+        layout(h);
+    }
+    if on.is_some() && at.is_some_and(|a| FULL.get().is_some() || a.0.1 >= theme::head(h)) {
+        unsafe { SetCursor(std::ptr::null_mut()) };
+    }
+}
+
+/// The pointer has gone to another window: the bar does not wait for the clock.
+fn look_away(h: HWND) {
+    if !glass::over() || !AWAKE.get() || COLUMN.get() != Column::Hidden || WOKEN.get() > MOVED.get() {
+        return AWAY.set(0);
+    }
+    match pointer(h) {
+        Some((_, false)) if !held(h) => match AWAY.get() {
+            0 => AWAY.set(motion::now()),
+            t if motion::now().saturating_sub(t) >= AWAY_MS => {
+                AWAY.set(0);
+                sleep(h);
+            }
+            _ => {}
+        },
+        _ => AWAY.set(0),
+    }
+}
+
+/// The panels lie over the film, or stand in the window when there is none.
+fn film(h: HWND, on: bool) {
+    if on != glass::over() {
+        if on {
+            REST.set(COLUMN.replace(Column::Hidden)); // a film starts with nothing over it but the bar
+        } else {
+            COLUMN.set(REST.get());
+        }
+        AWAKE.set(true);
+        if on || FULL.get().is_some() {
+            unsafe { SetTimer(h, SLEEP, rest(), None) };
+        } else {
+            unsafe { KillTimer(h, SLEEP) };
+        }
+        show_active();
+    }
+    glass::cover(on);
+    layout(h);
 }
 
 /// Windows also sends WM_MOUSEMOVE when only the windows under the pointer change: the place tells.
@@ -718,12 +857,22 @@ fn mouse_moved(h: HWND, from: HWND, lp: LPARAM) {
     unsafe { ClientToScreen(from, &mut p) };
     if MOUSE.replace((p.x, p.y)) != (p.x, p.y) {
         wake(h);
+        MOVED.set(motion::now()); // after WOKEN: it was the pointer that called
     }
 }
 
 unsafe extern "system" fn video_proc(v: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => mouse_moved(unsafe { GetParent(v) }, v, lp),
+        // the controls lie under the picture: the pointer goes through to them
+        WM_NCHITTEST if v == ctl_h(0) && glass::over() => unsafe {
+            let (x, y) = draw::point(lp);
+            let mut p = POINT { x, y };
+            ScreenToClient(GetParent(v), &mut p);
+            if AWAKE.get() && part((p.x, p.y)) != Part::Picture {
+                return HTTRANSPARENT as LRESULT;
+            }
+        },
         // the picture's thread draws here, nobody else
         WM_ERASEBKGND => return 1,
         WM_PAINT if v == ctl_h(0) => {
@@ -742,7 +891,6 @@ fn glide(at: &'static std::thread::LocalKey<Cell<motion::Slide>>, to: bool) -> f
     v
 }
 
-/// The bar and the column slide; the picture is told where it will stand and glides there itself.
 /// `place` for the bar. Windows would carry the old pixels along, and with neighbours that move over one another it now
 /// and then carries the neighbour's.
 fn put(c: HWND, x: i32, y: i32, cx: i32, cy: i32) {
@@ -750,25 +898,36 @@ fn put(c: HWND, x: i32, y: i32, cx: i32, cy: i32) {
     unsafe { SetWindowPos(c, std::ptr::null_mut(), x, y, cx.max(0), cy.max(0), flags) };
 }
 
+/// Without a film the bar and the column slide with their controls. Over one all stands where it belongs at once and the
+/// panels move as a drawing.
 fn layout(h: HWND) {
     let (cx, cy) = client(h);
     let full = FULL.get().is_some();
     let column = COLUMN.get();
+    let over = glass::over();
     motion::BUSY.set(false);
-    let out = if full {
+    let out = if full && !over {
         glide(&BAR_AT, AWAKE.get())
     } else {
         BAR_AT.set(motion::Slide::NEW);
         1.0
     };
-    let open = glide(&SIDE_AT, column != Column::Hidden && (!full || AWAKE.get()));
+    let open = if over {
+        SIDE_AT.set(motion::Slide::NEW);
+        (column != Column::Hidden) as u8 as f32
+    } else {
+        glide(&SIDE_AT, column != Column::Hidden && (!full || AWAKE.get()))
+    };
     if motion::BUSY.get() {
         motion::frame(h, SLIDE);
     }
-    let top = if full { 0 } else { theme::head(h) };
+    let head = if full { 0 } else { theme::head(h) };
     let bar = cy - (px(BAR) as f32 * out).round() as i32;
-    let side = cx - (px(SIDE) as f32 * open).round() as i32;
-    PLACES.set((bar, side));
+    // over the film the column is a card with some air around it
+    let air = if over { px(10) } else { 0 };
+    let side = cx - ((px(SIDE) + air) as f32 * open).round() as i32;
+    let (top, foot) = (head + air, bar);
+    PLACES.set(Places { bar, side, top, foot });
 
     for id in BAR_ITEMS {
         show_if(item(id), out > 0.0);
@@ -777,22 +936,18 @@ fn layout(h: HWND) {
     for id in [PLAYLIST, ADD] {
         show_if(item(id), list);
     }
-    place(item(PLAYLIST), side + px(8), top + px(50), px(SIDE - 10), bar - top - px(54));
+    place(item(PLAYLIST), side + px(8), top + px(50), px(SIDE - 10), foot - top - px(54));
     place(item(ADD), side + px(SIDE - 44), top + px(8), px(34), px(34));
-    lay_filters(h, filters, side + px(16), top, bar);
-    tracks::lay(h, open > 0.0 && column == Column::Words, side, top, bar);
+    lay_filters(h, filters, side + px(16), top, foot);
+    tracks::lay(h, open > 0.0 && column == Column::Words, side, top, foot);
 
-    let (canvas, room) = if full {
-        ((cx, cy), [0, 0, cx, cy])
+    if over {
+        put(ctl_h(0), 0, head, cx, cy - head);
+        if let Some(v) = player() {
+            v.place((cx, cy - head));
+        }
     } else {
-        let high = bar - top;
-        ((cx, high), [0, 0, cx - if column == Column::Hidden { 0 } else { px(SIDE) }, high])
-    };
-    for v in [ctl_h(0), item(DISC)] {
-        place(v, 0, top, side, bar - top);
-    }
-    if let Some(v) = player() {
-        v.place(canvas, room, bar - top);
+        place(item(DISC), 0, head, side, bar - head);
     }
 
     // the times stand at both ends of the slider
@@ -818,7 +973,17 @@ fn layout(h: HWND) {
         put(item(id), x, if id == VOLUME { y + px(7) } else { y }, px(n), if id == VOLUME { px(20) } else { high });
         x -= px(6);
     }
+    // the keys of a control that is gone would go nowhere
+    let on = unsafe { GetFocus() };
+    if !on.is_null() && unsafe { GetParent(on) } == h && unsafe { IsWindowVisible(h) != 0 && IsWindowVisible(on) == 0 }
+    {
+        unsafe { SetFocus(h) };
+    }
     redraw(h);
+    if over {
+        let column = RECT { left: side, top, right: side + px(SIDE), bottom: foot };
+        glass::place(h, RECT { left: 0, top: bar, right: cx, bottom: cy }, (open > 0.0).then_some(column));
+    }
 }
 
 /// From the top of the column: super resolution, frames, then a line for each slider.
@@ -845,13 +1010,14 @@ fn lay_filters(h: HWND, on: bool, x: i32, top: i32, bar: i32) {
     }
 }
 
-fn paint(h: HWND, dc: HDC, r: RECT) {
-    let (bar, side) = PLACES.get();
-    let top = theme::head(h);
-    let p = style::pal();
+fn paint(_: HWND, dc: HDC, r: RECT) {
+    let Places { bar, side, top, foot } = PLACES.get();
+    let (p, over) = (style::pal(), glass::over());
     if side < r.right {
         let x = side;
-        draw::fill(dc, &RECT { left: x, right: x + 1, top, bottom: bar }, p.line);
+        if !over {
+            draw::fill(dc, &RECT { left: x, right: x + 1, top, bottom: foot }, p.line);
+        }
         let line = |y: i32, high: i32| RECT {
             left: x + px(18),
             top: top + px(y),
@@ -878,13 +1044,13 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
             draw::text(dc, name, line(FRAMES_Y, 20), p.text, &f, DT_LEFT | ONE);
             for (i, v) in l.tune.iter().enumerate() {
                 let at = line(TUNE_Y + i as i32 * TUNE_H, TUNE_H - 1);
-                if at.bottom <= bar {
+                if at.bottom <= foot {
                     let ink = if *v == 0.0 { p.dim } else { p.text };
                     draw::text(dc, tune_name(i), at, ink, &f, DT_LEFT | ONE);
                 }
             }
         } else if COLUMN.get() == Column::Words {
-            tracks::paint(dc, x, top, bar);
+            tracks::paint(dc, x, top, foot);
         } else {
             head(t!("Список", "List", pt: "Lista"));
         }
@@ -893,7 +1059,9 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
         return;
     }
     // over the full screen the column stops at the bar
-    draw::fill(dc, &RECT { left: 0, top: bar, right: r.right, bottom: bar + 1 }, p.line);
+    if !over {
+        draw::fill(dc, &RECT { left: 0, top: bar, right: r.right, bottom: bar + 1 }, p.line);
+    }
     let (pos, len) = TIMES.get();
     let line = RECT { left: px(16), top: bar + px(9), right: r.right - px(16), bottom: bar + px(29) };
     let f = draw::ui(14, 400);
@@ -926,10 +1094,14 @@ pub fn clock(ticks: i64) -> String {
 
 fn show_time(h: HWND, pos: i64, len: i64) {
     if (pos / TICKS, len) != (TIMES.get().0 / TICKS, TIMES.get().1) {
-        let (bar, _) = PLACES.get();
+        let bar = PLACES.get().bar;
         // the two times; the slider between them paints itself
         let r = RECT { left: 0, top: bar + 1, right: client(h).0, bottom: bar + px(32) };
-        unsafe { InvalidateRect(h, &r, 0) };
+        if glass::over() {
+            glass::ground(h, false)
+        } else {
+            unsafe { InvalidateRect(h, &r, 0) };
+        }
     }
     TIMES.set((pos, len));
     if len > 0 && !DRAG.get() {
@@ -942,6 +1114,7 @@ fn position_and_duration(v: &Video) -> (i64, i64) {
 }
 
 fn tick(h: HWND) {
+    look_away(h);
     let Some(v) = player().filter(|_| !LOADING.get()) else { return };
     let (now, len) = position_and_duration(&v);
     let pos = JUMP.get().unwrap_or(now);
@@ -964,8 +1137,7 @@ fn loaded(h: HWND) {
     LOADING.set(false);
     READY.set(true);
     titled(h);
-    show_if(ctl_h(0), v.has_picture());
-    show_if(item(DISC), !v.has_picture());
+    film(h, v.has_picture());
     BUSY.set(false); // sound and picture ask for different things
     let name = FILE.with_borrow(|f| f.as_ref().map(|f| f.display().to_string())).unwrap_or_default();
     let len = v.length() as i64;
@@ -986,7 +1158,33 @@ fn loaded(h: HWND) {
         let at = clock(at * TICKS);
         note(&tf!("Продолжение с {at}", "Continuing at {at}", pt: "Continuando em {at}"));
     }
-    redraw(h);
+    refresh(h);
+}
+
+/// What the engine stands on was made by another thread: the engine, and the file that has been waiting.
+fn ready(h: HWND) {
+    let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(made) = made else { return };
+    match made.and_then(|b| Video::new(ctl_h(0) as isize, h as isize, b)) {
+        Ok(v) => VIDEO.set(Some(Rc::new(v))),
+        Err(e) => {
+            WAITING.take();
+            return broken(h, e.to_string());
+        }
+    }
+    show_look(h, false);
+    show_volume();
+    layout(h);
+    if let Some(p) = WAITING.take() {
+        open(h, p);
+        tracks::told(h);
+    }
+}
+
+/// Nothing can be played any more.
+fn broken(h: HWND, why: String) {
+    BROKEN.set(Some(why.clone()));
+    info(h, &why);
 }
 
 /// The graphics device is gone: another engine takes over at the same place, the third time without the card.
@@ -997,12 +1195,16 @@ fn lost(h: HWND) {
     let at = player().map(|v| (TIMES.get().0 as f64 / TICKS as f64, v.paused()));
     drop(VIDEO.take()); // before the next one: a window takes one swap chain
     if n > 3 {
+        film(h, false);
         let s = t!("Видеокарта не отвечает", "The graphics card does not answer", pt: "A placa de vídeo não responde");
-        return info(h, s);
+        return broken(h, s.to_string());
     }
-    match Video::new(ctl_h(0) as isize, h as isize, n > 2) {
+    match video::base(n > 2).and_then(|b| Video::new(ctl_h(0) as isize, h as isize, b)) {
         Ok(v) => VIDEO.set(Some(Rc::new(v))),
-        Err(e) => return info(h, &e.to_string()),
+        Err(e) => {
+            film(h, false);
+            return broken(h, e.to_string());
+        }
     }
     show_look(h, false);
     layout(h);
@@ -1189,11 +1391,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             list_box(h, PLAYLIST, 40, list_row);
             tracks::create(h);
+            glass::watch(h);
             load_settings(&kept(SETTINGS_FILE));
-            match Video::new(video as isize, h as isize, false) {
-                Ok(v) => VIDEO.set(Some(Rc::new(v))),
-                Err(e) => info(h, &e.to_string()),
-            }
+            // half a second of work: the window does not wait for it
+            let owner = h as isize;
+            let maker = std::thread::spawn(move || {
+                *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(video::base(false));
+                unsafe { PostMessageW(owner as HWND, BASE, 0, 0) };
+            });
+            MAKER.set(Some(maker));
             show_look(h, true);
             show_volume();
             unsafe {
@@ -1212,6 +1418,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         },
         WM_TIMER if wp == SLEEP => sleep(h),
         WM_TIMER if wp == SLIDE => layout(h),
+        WM_TIMER if wp == GLASS => glass::publish(h),
         WM_TIMER if wp == LAND => {
             unsafe { KillTimer(h, LAND) };
             if let (Some(to), Some(v)) = (JUMP.take(), player()) {
@@ -1282,7 +1489,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             return 1;
         }
         // the children ask here first
-        WM_SETCURSOR if FULL.get().is_some() && !AWAKE.get() => {
+        WM_SETCURSOR if (FULL.get().is_some() || glass::over()) && !AWAKE.get() && (lp & 0xffff) as u32 == HTCLIENT => {
             unsafe { SetCursor(std::ptr::null_mut()) };
             return 1;
         }
@@ -1318,6 +1525,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         tracks::HEARD => tracks::heard(h, wp as isize, lp),
         tracks::TOLD => tracks::told(h),
+        BASE => ready(h),
         LENGTH => {
             if (wp >> 32) & 0xffff == LISTS.load(Relaxed) & 0xffff {
                 LENGTHS.with_borrow_mut(|l| {
@@ -1363,6 +1571,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
         }
         WM_DESTROY => {
+            // the process should not end while the driver is being started
+            let from = motion::now();
+            while MAKER.with_borrow(|m| m.as_ref().is_some_and(|m| !m.is_finished())) && motion::now() - from < 2000 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             tracks::stop_listening();
             remember_place();
             save_settings(h);
@@ -1375,6 +1588,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 }
 
 fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
+    if AWAKE.get() && COLUMN.get() != Column::Hidden {
+        wake(h); // the column is in use
+    }
     match wp & 0xffff {
         // on the picture: STN_CLICKED, then perhaps STN_DBLCLK
         1 | DISC if lp != 0 => match wp >> 16 {
@@ -1397,7 +1613,10 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
             }
         }
         4 => step(h, -1),
-        5 => toggle(),
+        5 => {
+            toggle();
+            wake(h);
+        }
         6 => step(h, 1),
         PLAYLIST if (wp >> 16) as u32 == LBN_DBLCLK => {
             let i = send(item(PLAYLIST), LB_GETCURSEL, 0, 0);
@@ -1526,6 +1745,7 @@ pub fn run(path: Option<PathBuf>, cine: bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    style::stay_dark();
     let old = kept(SETTINGS_FILE);
     let size = |name: &str, or: i32, least: i32| setting(&old, name).map_or(or, |v| (v as i32).clamp(least, 8000));
     let (cx, cy) = (size("width", 1100, 640), size("height", 660, 360));

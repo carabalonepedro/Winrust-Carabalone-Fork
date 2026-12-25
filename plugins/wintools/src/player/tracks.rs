@@ -908,6 +908,9 @@ pub fn hear_cine(h: HWND, film: &Path) {
 }
 
 pub fn told(h: HWND) {
+    if waiting() {
+        return; // `ready` comes back: what is told is about a film that is not open yet
+    }
     let news = std::mem::take(&mut *INBOX.lock().unwrap_or_else(|e| e.into_inner()));
     let film = FILE.with_borrow(Clone::clone);
     let name = film.as_deref().map(name_of).unwrap_or_default();
