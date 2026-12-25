@@ -118,14 +118,15 @@ pub fn auto_on() -> bool {
     crate::machine::auto_purge_on()
 }
 
-/// Endless loop for a resident elevated program (topbar): every 10 s, while it is switched on, purges when `should_purge`,
-/// at most once a minute.
+/// Endless loop for a resident elevated program (topbar): every 10 s, while it is switched on and a game fills the screen,
+/// purges when `should_purge`, at most once a minute. At other times that cache is what makes programs and folders open
+/// at once.
 pub fn auto_loop() {
     let total = total_ram();
     let mut last: Option<std::time::Instant> = None;
     loop {
         thread::sleep(Duration::from_secs(10));
-        if !auto_on() || last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        if !auto_on() || last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) || !crate::eco::game_in_front() {
             continue;
         }
         if lists().is_some_and(|l| should_purge(l, total)) && purge_standby().is_ok() {

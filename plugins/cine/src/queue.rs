@@ -56,6 +56,10 @@ impl Like {
         Self { addon: addon.into(), group: s.group().into(), name: s.name.clone(), about: s.about().into(), hash }
     }
 
+    pub fn is_of(&self, addon: &str) -> bool {
+        self.addon == addon
+    }
+
     /// The offer that is most like it.
     pub fn find<'a>(&self, all: &'a [(String, Stream)]) -> Option<&'a Stream> {
         let same = |f: &dyn Fn(&Like) -> bool| {

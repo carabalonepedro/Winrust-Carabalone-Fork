@@ -1,9 +1,11 @@
 //! Background programs that keep a CPU busy give way to the one in use, by Windows' own efficiency mode (EcoQoS). Two modes:
-//! - the task manager's "Game" profile: efficiency mode and idle priority after one tick;
+//! - the task manager's "Game" profile, only while a game fills the screen: efficiency mode after one tick;
 //! - every day, a switch of its own on the Speed page: efficiency mode only, after a minute without a pause, and compilers,
 //!   virtual machines, browsers and calls are left alone.
 //!
 //! The program brought to the front, the mode switched off and a restarted bar all give a program back what it had.
+//! The priority is left as it is: Windows hands a low one down to whatever the program starts, and nobody would give it
+//! back to those.
 //! `Care::step` decides and calls nothing; the rest measures and carries out. topbar runs `auto_loop` on a thread.
 use std::{
     collections::{HashMap, HashSet},
@@ -12,9 +14,16 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HANDLE},
+    Foundation::{CloseHandle, FILETIME, HANDLE, HWND, RECT},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     System::{SystemInformation::GetSystemWindowsDirectoryW, Threading::*},
-    UI::WindowsAndMessaging::{FindWindowExW, GetForegroundWindow, GetWindowThreadProcessId},
+    UI::{
+        Shell::SHQueryUserNotificationState,
+        WindowsAndMessaging::{
+            FindWindowExW, GWL_STYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, IsZoomed, WS_CAPTION,
+        },
+    },
 };
 
 const TICK: Duration = Duration::from_secs(5);
@@ -43,6 +52,8 @@ const KEEP: &[&str] = &[
     "topbar.exe",
     "reshell.exe",
     "rs-shell.exe",
+    "rust-explorer.exe",
+    "rs-launcher.exe",
     "task manager.exe",
     "rtaskmgr-win32.exe",
     "discord.exe",
@@ -160,10 +171,8 @@ const KEEP_DAILY: &[&str] = &[
     "avpui",
     "mbamservice",
     // the rest of WinRust
-    "rust-explorer",
     "rust-settings",
     "rs",
-    "rs-launcher",
     "rs-du",
     "wintools",
     "cine",
@@ -181,6 +190,68 @@ const HELD: (&str, &str) = (r"HKCU\Software\WinRust", "EfficiencyHeld");
 /// The "Game" profile is on (the first line of what rtaskmgr keeps about it).
 pub fn game_on() -> bool {
     crate::machine::profile().is_some_and(|t| t.lines().next().map(str::trim) == Some("game"))
+}
+
+/// Something fills the screen that may be a game: not a film, a browser, a call or a tool of work, by their names.
+fn is_game(name: &str, fills: bool) -> bool {
+    const NOT: &[&str] = &[
+        "explorer.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe",
+        "lockapp.exe",
+        "snippingtool.exe",
+        "screenclippinghost.exe",
+        "sharex.exe",
+        "code.exe",
+        "powerpnt.exe",
+        "mstsc.exe",
+        "msrdc.exe",
+        "mpv.exe",
+        "mpc-hc.exe",
+        "mpc-hc64.exe",
+        "mpc-be64.exe",
+        "potplayermini64.exe",
+        "kodi.exe",
+        "stremio.exe",
+        TERMINAL,
+    ];
+    // Minecraft and other games are made with these
+    const MAY_BE: &[&str] = &["java.exe", "javaw.exe", "pythonw.exe"];
+    fills && !name.is_empty() && !NOT.contains(&name) && (MAY_BE.contains(&name) || !exempt(name, Mode::Daily))
+}
+
+/// Does `r` fill the monitor `m`? A maximized window does not, though its frame reaches past the edges.
+fn fills(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
+    let over = r.left < m.left && r.top < m.top; // the frame of a maximized one, also when Windows does not say so
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom && !(caption && (zoomed || over))
+}
+
+/// The window in front is a game and has the whole screen. Only then is it worth taking anything from the others: working on
+/// another monitor beside the game, the user waits for those.
+pub fn game_in_front() -> bool {
+    let w = unsafe { GetForegroundWindow() };
+    let whole = unsafe {
+        if w.is_null() || IsWindowVisible(w) == 0 || IsIconic(w) != 0 {
+            return false;
+        }
+        let mut state = 0;
+        // 3: Direct3D has the screen for itself
+        SHQueryUserNotificationState(&mut state) >= 0 && state == 3 || {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            let mut r: RECT = std::mem::zeroed();
+            GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
+                && GetWindowRect(w, &mut r) != 0
+                && fills(
+                    r,
+                    mi.rcMonitor,
+                    GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION,
+                    IsZoomed(w) != 0,
+                )
+        }
+    };
+    whole && is_game(&name_of(pid_of(w)), true)
 }
 
 /// The switch of the everyday mode (rtaskmgr's Speed page sets it).
@@ -248,7 +319,7 @@ struct Before {
     windows: bool,             // its exe is in the Windows folder
 }
 
-/// What a held process gets back. `prio` only when it was changed.
+/// What a held process gets back. `prio` only when it was changed, as bars before fork.45 did.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Held {
     prio: Option<u32>,
@@ -369,18 +440,18 @@ impl Care {
                 continue;
             }
             let Some(b) = (r.before)(p.key) else { continue };
-            if b.prio == 0 || b.prio == REALTIME_PRIORITY_CLASS {
+            // one that is idle gives way already
+            if matches!(b.prio, 0 | REALTIME_PRIORITY_CLASS | IDLE_PRIORITY_CLASS) {
                 continue;
             }
             let held = if r.mode == Mode::Game {
-                // high is how our own programs start, and they cannot end it while we hold them down
-                let prio = if b.prio == HIGH_PRIORITY_CLASS { NORMAL_PRIORITY_CLASS } else { b.prio };
-                Held { prio: Some(prio), power: b.power.unwrap_or_default() }
+                let Some(power) = b.power else { continue };
+                Held { prio: None, power }
             } else {
                 // not Windows itself, nor where the user or the program already chose
                 let free = |m: &(u32, u32)| m.0 & PROCESS_POWER_THROTTLING_EXECUTION_SPEED == 0;
                 let Some(power) = b.power.filter(free) else { continue };
-                if b.windows || b.prio == IDLE_PRIORITY_CLASS {
+                if b.windows {
                     continue;
                 }
                 Held { prio: None, power }
@@ -406,7 +477,7 @@ impl Care {
     }
 
     /// Carries out what was decided. What is given back leaves the list only afterwards, and what is to be held goes there
-    /// first: every day, what cannot be written down is not held.
+    /// first: what cannot be written down is not held.
     fn carry_out(&mut self, acts: Vec<Act>) {
         if acts.is_empty() {
             return;
@@ -425,7 +496,7 @@ impl Care {
         let saved = self.save();
         let count = self.held.len();
         for (k, h) in holds {
-            if !(saved || h.prio.is_some()) || !hold(k, h) {
+            if !saved || !hold(k, h) {
                 self.held.remove(&k);
             }
         }
@@ -471,8 +542,7 @@ fn load() -> Vec<(Key, Held, String)> {
 /// The bar is closing: `auto_loop` must not hold anything any more.
 static STOPPED: Mutex<bool> = Mutex::new(false);
 
-/// For the bar, when it closes: gives back everything on the list, and `auto_loop` ends. (What the Game profile held while
-/// the list could not be written is not on it.)
+/// For the bar, when it closes: gives back everything on the list, and `auto_loop` ends.
 pub fn stop() {
     let mut stopped = STOPPED.lock().unwrap_or_else(PoisonError::into_inner);
     *stopped = true;
@@ -545,12 +615,7 @@ fn efficient((control, state): (u32, u32)) -> (u32, u32) {
 }
 
 fn hold(k: Key, was: Held) -> bool {
-    with(k, |h| {
-        let eco = set_power(h, efficient(was.power));
-        let idle = was.prio.is_some() && unsafe { SetPriorityClass(h, IDLE_PRIORITY_CLASS) } != 0;
-        eco || idle
-    })
-    .unwrap_or(false)
+    with(k, |h| set_power(h, efficient(was.power))).unwrap_or(false)
 }
 
 /// Only what is still as we left it: the task manager may have been used meanwhile. False: Windows refused.
@@ -599,9 +664,12 @@ fn before(k: Key, windows: &str) -> Option<Before> {
 
 /// The program in use. A Store app's window belongs to ApplicationFrameHost; the app is the one that made what is in it.
 fn front_pid() -> u32 {
+    pid_of(unsafe { GetForegroundWindow() })
+}
+
+fn pid_of(w: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe {
-        let w = GetForegroundWindow();
         GetWindowThreadProcessId(w, &mut pid);
         if name_of(pid) == "applicationframehost.exe" {
             let class: Vec<u16> = "Windows.UI.Core.CoreWindow\0".encode_utf16().collect();
@@ -634,7 +702,7 @@ pub fn auto_loop() {
     let mut care = Care::resume(load());
     let mut tried = Instant::now();
     loop {
-        let mode = if game_on() {
+        let mode = if game_on() && game_in_front() {
             Mode::Game
         } else if daily_on() {
             Mode::Daily
@@ -682,6 +750,10 @@ pub fn auto_loop() {
                 continue;
             }
             thread::sleep(left.min(FRONT_TICK));
+            // out of the game: everyone gets everything back at once
+            if care.mode == Mode::Game && !game_in_front() {
+                break;
+            }
             let now = front_pid();
             if now != front {
                 front = now;
@@ -900,23 +972,45 @@ mod tests {
 
     #[test]
     fn the_game_profile_acts_at_once_and_wins() {
-        let idle = Held { prio: Some(NORMAL_PRIORITY_CLASS), power: (0, 0) };
         let mut pc = Pc::new(Mode::Game, "chrome.exe");
-        assert_eq!(pc.run(10), [Act::Hold(APP, idle)], "a browser too, and idle priority");
+        assert_eq!(pc.run(10), [Act::Hold(APP, ECO)], "a browser too; the priority stays");
         pc.mode = Mode::Daily;
-        assert_eq!(pc.run(5), [Act::Restore(APP, idle, "chrome.exe".into())], "out of the profile: what it had before");
+        assert_eq!(pc.run(5), [Act::Restore(APP, ECO, "chrome.exe".into())], "out of the profile: what it had before");
         assert_eq!(pc.run(300), [], "every day a browser is left alone");
 
         let mut pc = Pc::new(Mode::Daily, "app.exe");
         pc.run(65);
         pc.mode = Mode::Game;
         assert_eq!(pc.run(5), [back(ECO)], "given back before the other rule looks at it");
-        assert_eq!(pc.run(10), [Act::Hold(APP, idle)]);
+        assert_eq!(pc.run(10), [Act::Hold(APP, ECO)]);
 
         let mut pc = Pc::new(Mode::Game, "app.exe");
-        pc.before = Some(Before { prio: HIGH_PRIORITY_CLASS, ..PLAIN });
-        assert_eq!(pc.run(10), [Act::Hold(APP, idle)], "high goes back to normal");
+        pc.before = Some(Before { prio: IDLE_PRIORITY_CLASS, ..PLAIN });
+        assert_eq!(pc.run(10), [], "it gives way already");
         assert_eq!(Pc::new(Mode::Game, "discord.exe").run(60), []);
+    }
+
+    #[test]
+    fn only_a_game_that_fills_the_screen_counts() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let m = r(0, 0, 1920, 1080);
+        assert!(fills(m, m, false, false) && fills(r(0, 0, 1921, 1080), m, true, false));
+        assert!(!fills(r(-8, -8, 1928, 1088), m, true, true), "maximized");
+        assert!(!fills(r(-8, -8, 1928, 1088), m, true, false), "maximized, though Windows does not say so");
+        assert!(!fills(r(0, 0, 1920, 1032), m, false, false), "the bar is seen");
+        assert!(is_game("cs2.exe", true) && is_game("javaw.exe", true) && !is_game("cs2.exe", false));
+        for n in
+            ["chrome.exe", "rust-explorer.exe", "wintools.exe", "vlc.exe", "mpv.exe", "explorer.exe", "zoom.exe", ""]
+        {
+            assert!(!is_game(n, true), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_shell_is_never_held() {
+        for name in ["rust-explorer.exe", "rs-launcher.exe", "topbar.exe"] {
+            assert_eq!(Pc::new(Mode::Game, name).run(60), [], "{name}");
+        }
     }
 
     #[test]
@@ -947,6 +1041,9 @@ mod tests {
         assert!(windows_dir().ends_with("\\") && windows_dir().len() > 4);
     }
 
+    /// No window, and normal priority whatever the one of who runs the tests.
+    const HIDDEN: u32 = 0x0800_0000 | NORMAL_PRIORITY_CLASS;
+
     /// The real calls, on a program of our own that only waits.
     #[test]
     fn holds_and_gives_back_a_real_process() {
@@ -954,30 +1051,64 @@ mod tests {
         let mut child = std::process::Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
-            .creation_flags(0x0800_0000)
+            .creation_flags(HIDDEN)
             .spawn()
             .unwrap();
         let born = crate::usage::processes().iter().find(|p| p.pid == child.id()).unwrap().born;
         let k = (child.id(), born);
         let now = || with(k, |h| (unsafe { GetPriorityClass(h) }, power(h).unwrap())).unwrap();
         let was = now();
-        let held = Held { prio: Some(was.0), power: was.1 };
+        let held = Held { prio: None, power: was.1 };
         let seen = (before(k, &windows_dir()), hold(k, held), now());
         let given_back = restore(k, held);
         let after = now();
-        let daily = Held { prio: None, ..held };
-        hold(k, daily);
+        // a bar of before also took the priority: that is still given back
+        let old = Held { prio: Some(was.0), ..held };
+        hold(k, old);
+        with(k, |h| unsafe { SetPriorityClass(h, IDLE_PRIORITY_CLASS) });
+        let old_back = (restore(k, old), now());
+        hold(k, held);
         with(k, |h| unsafe { SetPriorityClass(h, IDLE_PRIORITY_CLASS) }); // what the task manager's efficiency mode does
-        restore(k, daily);
+        restore(k, held);
         let chosen = now();
         let stranger = with((k.0, born + 1), |_| ()).is_none();
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(seen.0.unwrap().windows, "ping is Windows' own");
-        assert_eq!((seen.1, seen.2), (true, (IDLE_PRIORITY_CLASS, efficient(was.1))));
+        assert_eq!((seen.1, seen.2), (true, (was.0, efficient(was.1))));
+        assert_eq!(old_back, (true, was));
         assert_eq!((given_back, after), (true, was));
         assert_eq!(chosen, (IDLE_PRIORITY_CLASS, efficient(was.1)), "the user's choice since then stays");
         assert!(stranger, "the same number with another creation time is not touched");
+    }
+
+    /// What a held program starts runs at full speed: nobody would give it that back.
+    #[test]
+    fn what_a_held_program_starts_is_not_held() {
+        use std::os::windows::process::CommandExt;
+        // waits for its input, and only then starts the other one
+        let mut parent = std::process::Command::new("cmd")
+            .raw_arg("/d /c set /p x= & ping -n 30 127.0.0.1 >nul")
+            .stdin(std::process::Stdio::piped())
+            .creation_flags(HIDDEN)
+            .spawn()
+            .unwrap();
+        let k = snapshot().iter().find(|p| p.key.0 == parent.id()).unwrap().key;
+        let was = before(k, "").unwrap();
+        let held = hold(k, Held { prio: None, power: was.power.unwrap() });
+        drop(parent.stdin.take());
+        let child = (0..200).find_map(|_| {
+            thread::sleep(Duration::from_millis(20));
+            snapshot().iter().find(|p| p.parent == k.0 && p.name == "ping.exe").map(|p| p.key)
+        });
+        let now = child.and_then(|c| before(c, ""));
+        if let Some(c) = child {
+            crate::proc::kill(c.0);
+        }
+        let _ = parent.kill();
+        parent.wait().unwrap();
+        assert!(held);
+        assert_eq!(now.map(|b| (b.prio, b.power)), Some((was.prio, was.power)));
     }
 
     /// What one look at all processes costs; prints, checks nothing: `cargo test ... cost -- --ignored --nocapture`.

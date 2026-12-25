@@ -341,14 +341,19 @@ pub fn is_of(address: &str, mut addons: impl Iterator<Item = impl AsRef<str>>) -
     addons.any(|a| Url::parse(a.as_ref()).is_ok_and(|a| a.host() == u.host()))
 }
 
-/// A name of the open internet may still lead into the local network: such an answer counts for nothing.
+/// A name of the open internet may still lead into the local network: such an answer counts for nothing. One of the local
+/// network by its name only gets here when `is_of` let it.
 struct Outside;
+
+fn may_lead(name: &str, to: std::net::IpAddr) -> bool {
+    is_public(to) || Url::parse(&format!("https://{name}")).is_ok_and(|u| !is_outside(&u))
+}
 
 impl reqwest::dns::Resolve for Outside {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
             let all = tokio::net::lookup_host((name.as_str(), 0)).await?;
-            let all: Vec<_> = all.filter(|a| is_public(a.ip())).collect();
+            let all: Vec<_> = all.filter(|a| may_lead(name.as_str(), a.ip())).collect();
             if all.is_empty() {
                 return Err("endereço da rede local".into());
             }
@@ -360,7 +365,7 @@ impl reqwest::dns::Resolve for Outside {
 #[derive(Clone)]
 pub struct Web {
     any: reqwest::Client,
-    /// Reaches nothing in the local network.
+    /// Not led into the local network by a name of the open internet.
     outside: reqwest::Client,
 }
 
@@ -423,20 +428,12 @@ impl Web {
         Ok(all)
     }
 
-    /// Downloads a film into `file`, from where it stops. `tell`: how much there is, and of how much. `home`: it is
-    /// on the computer of an addon, which may be one of the local network.
-    pub async fn film(
-        &self,
-        address: &str,
-        home: bool,
-        file: &Path,
-        mut tell: impl FnMut(u64, u64) -> Result<()>,
-    ) -> Result<()> {
+    /// Downloads a film into `file`, from where it stops. `tell`: how much there is, and of how much.
+    pub async fn film(&self, address: &str, file: &Path, mut tell: impl FnMut(u64, u64) -> Result<()>) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
         const SAME: u64 = 1 << 16;
-        let web = if home { &self.any } else { &self.outside };
         let ask = |from: u64| {
-            let ask = web.get(address).timeout(Duration::from_secs(7 * 24 * 3600));
+            let ask = self.outside.get(address).timeout(Duration::from_secs(7 * 24 * 3600));
             let ask = if from > 0 { ask.header("Range", format!("bytes={from}-")) } else { ask };
             async move { ask.send().await.map_err(|e| plain(&e, address)) }
         };
@@ -638,10 +635,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_name_does_not_lead_into_the_local_network() {
-        use reqwest::dns::Resolve;
-        assert!(Outside.resolve("localhost".parse().unwrap()).await.is_err());
+    #[test]
+    fn a_name_does_not_lead_into_the_local_network() {
+        let may = |name: &str, ip: &str| may_lead(name, ip.parse().unwrap());
+        assert!(may("x.y", "8.8.8.8") && may("localhost", "127.0.0.1") && may("tv.local", "192.168.0.7"));
+        assert!(!may("x.y", "127.0.0.1") && !may("x.y", "192.168.0.1") && !may("x.y", "::ffff:10.0.0.1"));
+        assert!(!may("", "127.0.0.1"));
     }
 
     #[test]

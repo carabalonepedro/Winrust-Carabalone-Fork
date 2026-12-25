@@ -36,6 +36,12 @@ fn best(texts: &[(usize, String)]) -> Option<&(usize, String)> {
     texts.iter().find(|t| ours(&t.1)).or(texts.first())
 }
 
+/// Where the addon is that offers it. Addons name themselves: of two with the same name neither is believed.
+fn maker<'a>(mut all: impl Iterator<Item = (&'a str, &'a str)>, is: impl Fn(&str) -> bool) -> Option<&'a str> {
+    let one = all.find(|a| is(a.0))?.1;
+    all.all(|a| !is(a.0)).then_some(one)
+}
+
 fn ending(name: &str) -> Option<String> {
     let e = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
     (e.len() <= 4 && e.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(e)
@@ -242,11 +248,12 @@ impl Desk {
                 let keep = e.keep().context("sem pasta")?;
                 let (mut at, mut had) = (Instant::now(), None);
                 let shelf = self.shelf(false).await?;
-                let from = shelf.addons.iter().map(|a| a.base.as_str());
-                let home = crate::addon::is_of(&a, from);
-                ensure!(home || crate::addon::is_open(&a), "endereço de filme recusado");
+                let named = shelf.addons.iter().map(|a| (a.manifest.name.as_str(), a.base.as_str()));
+                let from = maker(named, |n| job.like.is_of(n));
+                let ours = crate::addon::is_of(&a, from.into_iter());
+                ensure!(crate::addon::is_open(&a) || ours, "endereço de filme recusado");
                 let web = shelf.web;
-                web.film(&a, home, &part, |done, total| {
+                web.film(&a, &part, |done, total| {
                     let Some(before) = had else {
                         // of an unknown size, any more of it
                         let need = if total == 0 { 1 } else { total.saturating_sub(done) };
@@ -339,6 +346,14 @@ mod tests {
         at
     }
 
+    #[test]
+    fn an_addon_cannot_pass_for_another() {
+        let of = |all: &[(&'static str, &'static str)]| maker(all.iter().copied(), |n| n == "X");
+        assert_eq!(of(&[("Y", "http://192.168.0.5"), ("X", "https://x.y")]), Some("https://x.y"));
+        assert_eq!(of(&[("X", "http://192.168.0.5"), ("X", "https://x.y")]), None);
+        assert_eq!(of(&[]), None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_season_is_downloaded() {
         let dir = std::env::temp_dir().join(format!("cine-fetch-{}", crate::serve::token()));
@@ -411,11 +426,11 @@ mod tests {
         let web = crate::addon::Web::new().unwrap();
         // of another film
         std::fs::write(&file, trial::body("x", 400_000)).unwrap();
-        assert!(web.film(&at, true, &file, |_, _| Ok(())).await.is_err(), "the line breaks");
+        assert!(web.film(&at, &file, |_, _| Ok(())).await.is_err(), "the line breaks");
         assert!(std::fs::read(&file).unwrap() == trial::body("c", 300_000));
         for _ in 0..2 {
             // the second time all of it is there
-            web.film(&at, true, &file, |_, _| Ok(())).await.unwrap();
+            web.film(&at, &file, |_, _| Ok(())).await.unwrap();
             assert!(std::fs::read(&file).unwrap() == trial::body("c", 700_000));
         }
         std::fs::remove_file(file).unwrap();
