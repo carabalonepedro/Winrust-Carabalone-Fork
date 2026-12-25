@@ -422,7 +422,7 @@ impl Desk {
             Ask::Meta { kind, id } => {
                 let m = self.shelf(false).await?.meta(&kind, &id).await?;
                 let mut v = short(&m);
-                let parts: Vec<_> = m.videos.iter().map(|v| json!([v.id, v.season, v.episode, v.name])).collect();
+                let parts: Vec<_> = m.videos.iter().map(|v| json!([v.id, v.season, v.episode, v.name, v.thumbnail])).collect();
                 v["background"] = m.background.into();
                 v["about"] = m.description.into();
                 v["runtime"] = m.runtime.into();

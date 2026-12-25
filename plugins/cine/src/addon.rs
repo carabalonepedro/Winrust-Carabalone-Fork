@@ -143,6 +143,9 @@ pub struct Video {
     pub season: Option<u64>,
     #[serde(default, deserialize_with = "number")]
     pub episode: Option<u64>,
+    /// A picture of it.
+    #[serde(default, deserialize_with = "text")]
+    pub thumbnail: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
