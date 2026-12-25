@@ -7,6 +7,7 @@ pub mod desk;
 pub mod drive;
 mod fetch;
 pub mod keep;
+pub mod people;
 pub mod queue;
 pub mod serve;
 pub mod shelf;

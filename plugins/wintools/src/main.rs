@@ -5,6 +5,7 @@ mod anim;
 mod calc;
 mod cine;
 mod cine_link;
+mod cine_people;
 mod cine_side;
 mod devices;
 mod disks;

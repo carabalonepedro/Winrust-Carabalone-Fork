@@ -301,7 +301,7 @@ fn percent(v: f32) -> i32 {
 fn open(h: HWND, p: PathBuf) {
     let Some(p) = whole(&p) else { return };
     let Some(v) = player() else { return wait(h, p) };
-    remember_place();
+    remember_place(false);
     v.rate(RATES[RATE.get()] as f64);
     v.volume(volume() as f64, MUTED.get());
     v.open(&p);
@@ -417,10 +417,13 @@ fn known_as(f: &Path) -> Option<String> {
     place_name(f, cine.as_deref(), &std::env::var("CINE_TITLE").unwrap_or_default())
 }
 
-fn remember_place() {
+fn remember_place(last: bool) {
     let Some(name) = FILE.with_borrow(|f| f.as_deref().and_then(known_as)) else { return };
     let (pos, len) = TIMES.get();
     if len > 0 {
+        if name.starts_with("cine:") {
+            tracks::tell_place(pos / TICKS, len / TICKS, last);
+        }
         let at = Some(pos / TICKS).filter(|&p| worth(p, len / TICKS));
         let old = kept(PLACES_FILE);
         if at.is_some() || place_of(&old, &name).is_some() {
@@ -1141,9 +1144,9 @@ fn tick(h: HWND) {
     v.subtitle(&tracks::line(&v, pos));
     let playing = READY.get() && !v.paused();
     // Cine may end this program at once
-    if playing && pos >= 30 * TICKS && motion::now() - KEPT.get() > 30_000 {
+    if playing && pos >= 30 * TICKS && motion::now() - KEPT.get() > 15_000 {
         KEPT.set(motion::now());
-        remember_place();
+        remember_place(false);
     }
     let glyph = if playing { "\u{E769}" } else { "\u{E768}" };
     if text(item(5)) != glyph {
@@ -1247,7 +1250,12 @@ fn lost(h: HWND) {
 
 fn ended(h: HWND) {
     let Some(v) = player() else { return };
-    TIMES.set((0, TIMES.get().1)); // seen: nothing to come back to
+    let len = TIMES.get().1;
+    // Cine hears of the end itself: from the start, where it goes now, nothing would say the film was seen
+    if len > 0 && FILE.with_borrow(|f| f.as_deref().and_then(known_as)).is_some_and(|n| n.starts_with("cine:")) {
+        tracks::tell_place(len / TICKS, len / TICKS, false);
+    }
+    TIMES.set((0, len)); // seen: nothing to come back to
     match REPEAT.get() {
         Repeat::One => {
             v.seek(0.0, false);
@@ -1605,7 +1613,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             tracks::stop_listening();
-            remember_place();
+            remember_place(true);
             save_settings(h);
             drop(VIDEO.take());
             unsafe { PostQuitMessage(0) }

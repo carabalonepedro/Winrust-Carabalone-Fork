@@ -5,6 +5,7 @@ use crate::{
     addon::{Meta, Play, Stream},
     drive::Side,
     keep::Keep,
+    people::{Card, People, Show},
     queue::{Job, Like, Queue, stem},
     serve::Server,
     shelf::{Hit, Shelf},
@@ -67,6 +68,41 @@ enum Ask {
         title: String,
         #[serde(default)]
         work: Work,
+        /// Of whom watches it is kept how far they came.
+        #[serde(default)]
+        show: Show,
+    },
+    /// Who watches here, and who of them sits there now.
+    People,
+    Sit {
+        who: u64,
+    },
+    Join {
+        name: String,
+    },
+    Edit {
+        who: u64,
+        name: Option<String>,
+        colour: Option<u64>,
+    },
+    /// With all that is known about them.
+    Part {
+        who: u64,
+    },
+    /// What whoever sits there has begun, and their list.
+    Own,
+    /// What there was between them and a title.
+    Past {
+        kind: String,
+        id: String,
+    },
+    Want {
+        card: Card,
+        on: bool,
+    },
+    Leave {
+        kind: String,
+        id: String,
     },
     /// For good. `parts`: the episodes, all from offers like this one; none for a film.
     Download {
@@ -135,6 +171,7 @@ struct Told {
 
 pub(crate) struct Desk {
     pub(crate) home: PathBuf,
+    people: Arc<People>,
     shelf: Mutex<Option<Shelf>>,
     streams: Now<Told>,
     /// The number of the newest search.
@@ -167,6 +204,7 @@ pub async fn run(
     let desk = Arc::new(Desk {
         queue: Queue::new(&home, out.clone()),
         busy: watch::Sender::new(false),
+        people: Arc::new(People::new(&home)),
         home,
         shelf: Mutex::default(),
         streams: Now::default(),
@@ -326,13 +364,14 @@ fn hit(h: &Hit) -> Value {
     v
 }
 
-fn offer((addon, s): &(String, Stream)) -> Value {
+/// `last`: the one they saw it from.
+fn offer((addon, s): &(String, Stream), last: bool) -> Value {
     let how = match s.play() {
         Some(Play::Torrent(_)) => "torrent",
         Some(Play::Address(_)) => "address",
         _ => "outside",
     };
-    json!({ "addon": addon, "name": s.name, "about": s.about(), "how": how })
+    json!({ "addon": addon, "name": s.name, "about": s.about(), "how": how, "last": last })
 }
 
 impl Desk {
@@ -400,10 +439,14 @@ impl Desk {
                     }
                 }
                 let s = self.shelf(false).await?;
+                let like = self.people.like(&kind, &id);
                 let mut list = vec![];
                 // as they come: a place in the list stays what it is
                 let tell = |new: &[(String, Stream)]| {
-                    let told: Vec<_> = new.iter().map(offer).collect();
+                    // all of one addon: what is most like the last one is among them, or not there
+                    let last = like.as_ref().and_then(|l| l.find(new));
+                    let of = |x: &(String, Stream)| offer(x, last.is_some_and(|l| std::ptr::eq(l, &x.1)));
+                    let told: Vec<_> = new.iter().map(of).collect();
                     let mut kept = self.streams.lock().unwrap();
                     if kept.n == n {
                         kept.all.extend_from_slice(new);
@@ -415,7 +458,7 @@ impl Desk {
                 let (_, bad) = s.streams(&kind, &id, tell).await;
                 json!({ "list": list, "bad": bad })
             }
-            Ask::Play { of, at, title, work } => {
+            Ask::Play { of, at, title, work, show } => {
                 let of = {
                     let s = self.streams.lock().unwrap();
                     let stream = s.all.get(at).filter(|_| s.n == of);
@@ -439,7 +482,11 @@ impl Desk {
                             wish: if let Play::Torrent(w) = &play { Some(w.clone()) } else { None },
                             ..Default::default()
                         };
+                        let who = self.people.now();
                         let words = Words {
+                            who: who.filter(|&w| w > 1),
+                            from: self.people.place(who, &show),
+                            at: Some(self.follow(who, show, job.like.clone())),
                             shelf: self.shelf(false).await?,
                             kind,
                             id,
@@ -488,6 +535,33 @@ impl Desk {
                 n.into()
             }
             Ask::Downloads => self.queue.view(),
+            Ask::People => self.people.view()?,
+            Ask::Sit { who } => {
+                self.people.sit(who)?;
+                self.people.view()?
+            }
+            Ask::Join { name } => {
+                self.people.add(&name)?;
+                self.people.view()?
+            }
+            Ask::Edit { who, name, colour } => {
+                self.people.edit(who, name.as_deref(), colour)?;
+                self.people.view()?
+            }
+            Ask::Part { who } => {
+                self.people.part(who)?;
+                self.people.view()?
+            }
+            Ask::Own => self.people.own(),
+            Ask::Past { kind, id } => self.people.past(&kind, &id),
+            Ask::Want { card, on } => {
+                self.people.want(card, on)?;
+                self.people.own()
+            }
+            Ask::Leave { kind, id } => {
+                self.people.leave(&kind, &id)?;
+                self.people.own()
+            }
             Ask::Forget { job } => {
                 self.engine().await?;
                 self.queue.remove(job)?;
@@ -547,6 +621,16 @@ impl Desk {
                 self.addons(s)
             }
             Ask::Picture { address } => self.picture(&address).await?.display().to_string().into(),
+        })
+    }
+
+    /// Writes down where the player is.
+    fn follow(&self, who: Option<u64>, show: Show, like: Like) -> crate::words::At {
+        let (people, out) = (self.people.clone(), self.out.clone());
+        Arc::new(move |pos, len| {
+            if people.at(who, &show, &like, pos, len).unwrap_or(false) {
+                let _ = out.send(json!({ "own": true }));
+            }
         })
     }
 
@@ -685,7 +769,7 @@ impl Desk {
         let mut heard = tokio::io::BufReader::new(heard).lines();
         let (send, mut asked) = mpsc::unbounded_channel::<Value>();
         *self.player.lock().unwrap() = Some(send);
-        let _ = self.out.send(json!({ "open": { "address": address, "title": title } }));
+        let _ = self.out.send(json!({ "open": { "address": address, "title": title, "from": words.from } }));
         let hear = async {
             while let Ok(Some(l)) = heard.next_line().await {
                 let v = serde_json::from_str::<Value>(&l).unwrap_or_default();
@@ -772,7 +856,7 @@ pub async fn player(address: &str, words: Option<Words>) -> Result<()> {
     let line = || if words.is_some() { Stdio::piped() } else { Stdio::null() };
     c.args(["player", "-"])
         .env("CINE_ADDRESS", address)
-        .env("CINE_TITLE", words.as_ref().map_or(String::new(), |w| format!("cine:{}:{}", w.kind, w.id)))
+        .env("CINE_TITLE", words.as_ref().map_or(String::new(), known_as))
         .stdin(line())
         .stdout(line())
         .stderr(Stdio::null())
@@ -783,13 +867,23 @@ pub async fn player(address: &str, words: Option<Words>) -> Result<()> {
         if let (Some(w), Some((to, from))) = (words, ends) {
             w.talk(to, from).await;
         }
-        std::future::pending::<()>().await
     };
+    tokio::pin!(talk);
     tokio::select! {
-        r = c.wait() => r.map(drop)?,
-        _ = talk => {}
+        r = c.wait() => {
+            // the last it said is where it was left
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut talk).await;
+            r?;
+        }
+        _ = &mut talk => drop(c.wait().await?),
     }
     Ok(())
+}
+
+/// By what the player keeps the place.
+fn known_as(w: &Words) -> String {
+    let who = w.who.map(|n| format!("@{n}")).unwrap_or_default();
+    format!("cine:{}:{}{who}", w.kind, w.id)
 }
 
 #[cfg(test)]
@@ -914,7 +1008,10 @@ mod tests {
         assert_eq!(s.ask(json!({"do":"meta","kind":"movie","id":"tt1"})).await["ok"]["year"], "2010");
         assert!(s.ask(json!({"do":"meta","kind":"movie","id":"tt2"})).await["error"].is_string());
         let list = s.ask(json!({"do":"streams","kind":"movie","id":"tt1"})).await;
-        assert_eq!(list["ok"]["list"], json!([{"addon":"Prova","name":"Loja","about":"","how":"outside"}]));
+        assert_eq!(
+            list["ok"]["list"],
+            json!([{"addon":"Prova","name":"Loja","about":"","how":"outside","last":false}])
+        );
         let of = list["n"].clone();
         let open = s.ask(json!({"do":"play","of":of,"at":0,"title":"Um"})).await;
         assert_eq!(open["ok"]["open"], "https://loja/x");
@@ -928,14 +1025,29 @@ mod tests {
         // a film in a screen that plays by itself
         assert!(s.ask(json!({"do":"player","line":{"want":0}})).await["error"].is_string(), "none is open");
         let of = s.ask(json!({"do":"streams","kind":"movie","id":"tt3"})).await["n"].clone();
-        s.say(json!({"do":"play","of":of,"at":0,"title":"Um"})).await;
+        let card = json!({"kind":"movie","id":"tt3","name":"Um"});
+        s.say(json!({"do":"play","of":of,"at":0,"title":"Um","show":{"card":card}})).await;
         let open = s.until(|r| !r["open"].is_null()).await;
-        assert_eq!(open["open"], json!({"address":"https://x.y/chave/um.mp4","title":"Um"}));
+        assert_eq!(open["open"], json!({"address":"https://x.y/chave/um.mp4","title":"Um","from":0}));
         s.until(|r| r["player"]["all"] == true).await;
+        s.say(json!({"do":"player","line":{"at":700,"of":3000}})).await;
+        s.until(|r| r["own"] == true).await;
         s.say(json!({"do":"player","line":{"want":9}})).await;
         assert!(s.until(|r| r["player"]["id"] == 9).await["player"]["error"].is_string(), "there is no such subtitle");
         s.say(json!({"do":"stop"})).await;
         s.until(|r| r["film"]["state"] == "ended").await;
+        assert_eq!(s.ask(json!({"do":"own"})).await["ok"]["begun"][0]["pos"], 700);
+        let list = s.ask(json!({"do":"streams","kind":"movie","id":"tt3"})).await;
+        assert_eq!(list["ok"]["list"][0]["last"], true, "the one it was seen from");
+        s.say(json!({"do":"play","of":list["n"],"at":0,"title":"Um","show":{"card":card}})).await;
+        assert_eq!(s.until(|r| !r["open"].is_null()).await["open"]["from"], 700);
+        s.ask(json!({"do":"stop"})).await;
+        // somebody else
+        assert_eq!(s.ask(json!({"do":"join","name":"Ana"})).await["ok"]["now"], 1);
+        assert_eq!(s.ask(json!({"do":"sit","who":2})).await["ok"]["now"], 2);
+        assert_eq!(s.ask(json!({"do":"past","kind":"movie","id":"tt3"})).await["ok"]["pos"], 0);
+        assert_eq!(s.ask(json!({"do":"want","card":card,"on":true})).await["ok"]["mine"][0]["id"], "tt3");
+        assert_eq!(s.ask(json!({"do":"part","who":2})).await["ok"]["now"], 1);
         assert_eq!(s.ask(json!({"do":"remove","id":all["ok"][0]["id"]})).await["ok"], json!([]));
         assert!(s.ask(json!({"do":"remove","id":all["ok"][0]["id"]})).await["error"].is_string());
 

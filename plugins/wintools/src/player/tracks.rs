@@ -907,6 +907,17 @@ pub fn hear_cine(h: HWND, film: &Path) {
     });
 }
 
+/// Cine keeps how far each has come. `last`: this program ends, and no thread would get to it any more.
+pub fn tell_place(at: i64, of: i64, last: bool) {
+    let line = format!("{}\n", json!({ "at": at, "of": of }));
+    if !last {
+        with(|s| s.ask.as_ref().map(|a| a.send(line)));
+    } else if with(|s| s.ask.is_some()) {
+        let mut to = std::io::stdout().lock();
+        let _ = to.write_all(line.as_bytes()).and_then(|()| to.flush());
+    }
+}
+
 pub fn told(h: HWND) {
     if waiting() {
         return; // `ready` comes back: what is told is about a film that is not open yet

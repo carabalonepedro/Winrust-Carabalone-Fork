@@ -45,6 +45,8 @@ pub enum News {
     Part(u64, Value),
     /// The addons are others than they were.
     Shelf,
+    /// Somebody has come further in what they watch.
+    Own,
     Film(Value),
     /// The downloads, as they are now.
     Down(Value),
@@ -114,6 +116,7 @@ impl Link {
                     let n = match () {
                         _ if v["film"].is_object() => News::Film(v["film"].take()),
                         _ if v["shelf"] == true => News::Shelf,
+                        _ if v["own"] == true => News::Own,
                         _ => News::Down(v["down"].take()),
                     };
                     tell(&told, n);

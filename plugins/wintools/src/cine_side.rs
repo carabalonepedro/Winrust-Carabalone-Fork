@@ -17,6 +17,8 @@ pub struct List {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Entry {
     Head(&'static str),
+    /// What whoever sits there has begun, and their list.
+    Own(usize),
     /// By its number in the state.
     List(usize),
     /// Empty: all of them.
@@ -28,6 +30,15 @@ impl Entry {
         if matches!(self, Entry::Head(_)) { 38 } else { 32 }
     }
 }
+
+pub fn own(i: usize) -> &'static str {
+    match i {
+        BEGUN => t!("Продолжить просмотр", "Continue watching", pt: "Continuar assistindo"),
+        _ => t!("Мой список", "My list", pt: "Minha lista"),
+    }
+}
+pub const BEGUN: usize = 0;
+pub const MINE: usize = 1;
 
 /// The lists of `kind`, then the genres of the one that is open.
 pub fn entries(lists: &[List], kind: usize, open: usize) -> Vec<Entry> {

@@ -29,7 +29,15 @@ pub struct Words {
     pub name: String,
     pub film: Option<Arc<Film>>,
     pub dir: PathBuf,
+    /// Who watches, when that is not the first: the player keeps a place for each.
+    pub who: Option<u64>,
+    /// Where they left it, in seconds.
+    pub from: u64,
+    /// Hears where the player is, and how long the film: in seconds.
+    pub at: Option<At>,
 }
+
+pub type At = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 #[derive(Clone)]
 enum Place {
@@ -91,7 +99,11 @@ impl Words {
             tokio::select! {
                 l = asked.next_line() => {
                     let Some(l) = l? else { return Ok(()) };
-                    let Some(n) = serde_json::from_str::<Value>(&l).ok().and_then(|v| v["want"].as_u64()) else { continue };
+                    let v = serde_json::from_str::<Value>(&l).unwrap_or_default();
+                    if let (Some(tell), Some(at), Some(of)) = (&me.at, v["at"].as_u64(), v["of"].as_u64()) {
+                        tell(at, of);
+                    }
+                    let Some(n) = v["want"].as_u64() else { continue };
                     let place = all.lock().unwrap().get(n as usize).cloned();
                     let (me, out) = (me.clone(), out.clone());
                     jobs.spawn(async move {
@@ -194,7 +206,8 @@ mod tests {
         std::fs::write(dir.join("c.txt"), &at).unwrap();
         let shelf = Shelf::open(dir.join("c.txt"), true).await.unwrap();
         let (kind, id, name) = ("movie".into(), "tt1".into(), "Um.mkv".into());
-        let words = Words { shelf, kind, id, name, own: vec![], film: None, dir: dir.clone() };
+        let words =
+            Words { shelf, kind, id, name, own: vec![], film: None, dir: dir.clone(), who: None, from: 0, at: None };
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (from, to) = tokio::io::split(theirs);
         let job = tokio::spawn(words.talk(to, from));
