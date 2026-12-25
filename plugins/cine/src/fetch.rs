@@ -2,8 +2,9 @@
 use crate::{
     addon::Play,
     desk::Desk,
-    keep::Keep,
-    queue::{Job, library, put},
+    drive::library,
+    keep::{Full, Keep},
+    queue::{Job, put},
     torrent::{Engine, Film, Who},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -65,14 +66,20 @@ impl Desk {
         if let Some(e) = e.as_ref().filter(|e| Arc::strong_count(e) > 1) {
             return Ok(e.clone());
         }
-        if keep.is_some() {
-            self.queue.own()?;
-            if let Some(e) = e.take() {
-                e.stop().await;
-            }
+        if keep.is_some()
+            && let Some(e) = e.take()
+        {
+            e.stop().await;
         }
         if e.is_none() {
-            *e = Some(Arc::new(Engine::new(&self.home, keep).await?));
+            let ours = keep.is_some();
+            let new = Engine::new(&self.home, keep).await?;
+            // the queue is only ours along with the films: without them another window has both
+            if ours && let Err(why) = self.queue.own() {
+                new.stop().await;
+                return Err(why);
+            }
+            *e = Some(Arc::new(new));
         }
         e.clone().context("sem motor")
     }
@@ -137,8 +144,9 @@ impl Desk {
                 r = self.fetch(&job) => Some(r),
                 _ = busy.wait_for(|b| *b) => None,
                 _ = async {
-                    while self.queue.has(job.n) {
-                        let _ = turn.changed().await;
+                    // another window may take the Drive away, which is only seen by looking
+                    while self.queue.has(job.n) && library(&self.home) {
+                        let _ = tokio::time::timeout(TICK * 3, turn.changed()).await;
                     }
                 } => None,
             };
@@ -161,6 +169,8 @@ impl Desk {
                     files.iter().for_each(|f| drop(std::fs::remove_file(self.queue.ready().join(f))));
                 }
                 Some(Ok(End::Later | End::Whole(_))) => self.queue.rest(job.n, Some(String::new())),
+                // what is sent to the Drive makes room
+                Some(Err(e)) if e.is::<Full>() && self.queue.sends() => self.queue.rest(job.n, Some(String::new())),
                 Some(Err(e)) => self.queue.rest(job.n, Some(format!("{e:#}"))),
                 None => self.queue.rest(job.n, None),
             }
@@ -231,16 +241,24 @@ impl Desk {
                 let part = self.queue.part(job.n);
                 let keep = e.keep().context("sem pasta")?;
                 let (mut at, mut had) = (Instant::now(), None);
-                let web = self.shelf(false).await?.web;
-                web.film(&a, &part, |done, total| {
+                let shelf = self.shelf(false).await?;
+                let from = shelf.addons.iter().map(|a| a.base.as_str());
+                let home = crate::addon::is_of(&a, from);
+                ensure!(home || crate::addon::is_open(&a), "endereço de filme recusado");
+                let web = shelf.web;
+                web.film(&a, home, &part, |done, total| {
                     let Some(before) = had else {
-                        ensure!(keep.fits(total.saturating_sub(done), true), "não há espaço no disco para este filme");
+                        // of an unknown size, any more of it
+                        let need = if total == 0 { 1 } else { total.saturating_sub(done) };
+                        ensure!(keep.fits(need, true), Full);
                         had = Some(done);
                         self.queue.progress(job.n, done, total, 0.0);
                         return Ok(());
                     };
                     let past = at.elapsed();
                     if past >= TICK {
+                        // the size may be told wrong, or not at all
+                        ensure!(keep.fits(1, true), Full);
                         let speed = (done - before) as f64 / past.as_secs_f64() / 1048576.0;
                         self.queue.progress(job.n, done, total, speed);
                         (at, had) = (Instant::now(), Some(done));
@@ -354,7 +372,7 @@ mod tests {
         let get = json!({ "do": "download", "of": list["n"], "at": 1, "work": { "name": "Um", "year": "2020-" },
             "parts": [["tt1:1:1", 1, 1], ["tt1:1:2", 1, 2], ["tt1:1:3", 1, 3]] });
         assert!(ask(get.clone()).await["error"].is_string(), "no library");
-        std::fs::write(home.join("drive.json"), "{}").unwrap();
+        crate::drive::chosen(&home);
         assert_eq!(ask(get.clone()).await["ok"], 3);
         assert!(ask(get).await["error"].is_string(), "twice");
         let end = Instant::now() + Duration::from_secs(90);
@@ -377,6 +395,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(home.join("enviar")).unwrap().count(), 1, "nothing half is left");
         assert!(ask(json!({ "do": "forget", "job": 2 })).await["error"].is_null());
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 2);
+        // else it would stay to send them
+        std::fs::remove_file(home.join("drive.json")).unwrap();
         drop((lines, to));
         desk.await.unwrap().unwrap();
         seeder.stop().await;
@@ -391,11 +411,11 @@ mod tests {
         let web = crate::addon::Web::new().unwrap();
         // of another film
         std::fs::write(&file, trial::body("x", 400_000)).unwrap();
-        assert!(web.film(&at, &file, |_, _| Ok(())).await.is_err(), "the line breaks");
+        assert!(web.film(&at, true, &file, |_, _| Ok(())).await.is_err(), "the line breaks");
         assert!(std::fs::read(&file).unwrap() == trial::body("c", 300_000));
         for _ in 0..2 {
             // the second time all of it is there
-            web.film(&at, &file, |_, _| Ok(())).await.unwrap();
+            web.film(&at, true, &file, |_, _| Ok(())).await.unwrap();
             assert!(std::fs::read(&file).unwrap() == trial::body("c", 700_000));
         }
         std::fs::remove_file(file).unwrap();
@@ -407,7 +427,6 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         for (name, text) in [
             ("complementos.txt", ""),
-            ("drive.json", "{}"),
             (
                 "fila.json",
                 r#"[{"n":1,"kind":"movie","id":"tt1","title":"Um","stem":"Filmes/Um","state":"wait","wish":null,
@@ -416,6 +435,7 @@ mod tests {
         ] {
             std::fs::write(home.join(name), text).unwrap();
         }
+        crate::drive::chosen(&home);
         let open = || {
             let (ours, theirs) = tokio::io::duplex(1 << 16);
             let (from, to) = split(theirs);

@@ -152,14 +152,21 @@ fn wt_unlink() {
 const CINE: &str = "cine.exe";
 
 /// Ends the windows, then gives the helper a moment to end by itself: only so does it leave its films in order. The one
-/// that downloads without a window does so when asked for its turn.
+/// that downloads without a window listens for an event.
 fn wt_end() {
     let cine = wt_dir().join(CINE);
     i18n::proc::kill_exe(&wt_dir().join("wintools.exe"));
-    if let Some(d) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"WinRust\cine\filmes"))
-        && d.is_dir()
-    {
-        let _ = fs::write(d.join("vez"), "");
+    unsafe {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
+        };
+        let name: Vec<u16> = "Local\\WinRustCineEnd\0".encode_utf16().collect();
+        let end = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !end.is_null() {
+            SetEvent(end);
+            CloseHandle(end);
+        }
     }
     for _ in 0..25 {
         if !i18n::proc::runs(&cine) {

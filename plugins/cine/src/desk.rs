@@ -2,8 +2,9 @@
 //! both speak it; neither ever sees an address that carries the user's key.
 use crate::{
     addon::{Meta, Play, Stream},
+    drive::Side,
     keep::Keep,
-    queue::{Job, Like, Queue, library, stem},
+    queue::{Job, Like, Queue, stem},
     serve::Server,
     shelf::Shelf,
     torrent::{Engine, Who, Wish},
@@ -82,6 +83,16 @@ enum Ask {
     Again {
         job: u64,
     },
+    /// The credential of the program at Google: a file on this disk.
+    Key {
+        file: PathBuf,
+    },
+    /// The folder for these is to be picked in the browser, at the address of the answer.
+    Connect {
+        side: Side,
+    },
+    /// The Drive is forgotten; what lies in it stays.
+    Disconnect,
     Stop,
     Addons,
     Add {
@@ -161,6 +172,10 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
         let desk = desk.clone();
         async move { desk.fetch_all().await }
     });
+    let sending = tokio::spawn({
+        let desk = desk.clone();
+        async move { desk.send_all().await }
+    });
     let mut lines = input.lines();
     loop {
         tokio::select! {
@@ -216,7 +231,8 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
     }
     // a film may have held them up until now
     desk.queue.touch();
-    while mine && desk.queue.waits() && !Keep::asked_for(&desk.home) && desk.queue.still() < ALONE {
+    let end = End::new();
+    while mine && desk.queue.waits() && !Keep::asked_for(&desk.home) && !end.asked() && desk.queue.still() < ALONE {
         let at = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(300)).await;
         // the computer slept: that is not the time in which nothing came
@@ -224,12 +240,52 @@ pub async fn run(home: PathBuf, input: impl AsyncBufRead + Unpin, mut to: impl A
             desk.queue.touch();
         }
     }
+    sending.abort();
+    let _ = sending.await;
     fetching.abort();
     let _ = fetching.await;
     if let Some(e) = desk.engine.lock().await.take() {
         e.stop().await;
     }
     Ok(())
+}
+
+/// By this the installer, which runs with other rights and so writes nothing into the user's folders, tells the one
+/// without a window to end. The name is also in `src/install/tools.rs`.
+struct End(#[cfg(windows)] windows_sys::Win32::Foundation::HANDLE);
+
+// a handle may be used from any thread
+unsafe impl Send for End {}
+unsafe impl Sync for End {}
+
+impl End {
+    #[cfg(windows)]
+    fn new() -> Self {
+        let name: Vec<u16> = "Local\\WinRustCineEnd\0".encode_utf16().collect();
+        Self(unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) })
+    }
+    #[cfg(not(windows))]
+    fn new() -> Self {
+        Self()
+    }
+
+    #[cfg(windows)]
+    fn asked(&self) -> bool {
+        !self.0.is_null() && unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, 0) } == 0
+    }
+    #[cfg(not(windows))]
+    fn asked(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+impl Drop for End {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
 }
 
 /// Without a window, and nothing comes.
@@ -341,7 +397,7 @@ impl Desk {
                 }
             }
             Ask::Download { of, at, work, parts } => {
-                ensure!(library(&self.home), "conecte o Google Drive para baixar");
+                self.queue.drive.needs(if parts.is_empty() { Side::Films } else { Side::Series })?;
                 let of = {
                     let s = self.streams.lock().unwrap();
                     s.all.get(at).filter(|_| s.n == of).map(|x| (x.clone(), s.kind.clone(), s.id.clone()))
@@ -371,7 +427,7 @@ impl Desk {
                 ensure!(self.engine().await?.keeps(), "outra janela do Cine cuida dos downloads");
                 let n = self.queue.add(new)?;
                 self.pin().await;
-                ensure!(n > 0, "já está nos downloads");
+                ensure!(n > 0, "já está nos downloads ou no Drive");
                 n.into()
             }
             Ask::Downloads => self.queue.view(),
@@ -384,6 +440,27 @@ impl Desk {
             Ask::Again { job } => {
                 self.engine().await?;
                 self.queue.again(job)?;
+                Value::Null
+            }
+            Ask::Key { file } => {
+                self.queue.drive.key(&file)?;
+                self.queue.tell();
+                Value::Null
+            }
+            Ask::Connect { side } => {
+                let desk = Arc::downgrade(self);
+                let tell = move || {
+                    if let Some(d) = desk.upgrade() {
+                        d.queue.moved();
+                    }
+                };
+                let page = self.queue.drive.connect(side, tell).await?;
+                self.queue.tell();
+                json!({ "open": page })
+            }
+            Ask::Disconnect => {
+                self.queue.drive.leave()?;
+                self.queue.moved();
                 Value::Null
             }
             Ask::Stop => {
@@ -523,10 +600,7 @@ impl Desk {
                 self.tell("playing", title, json!({ "done": done, "total": film.len, "speed": speed }));
                 self.busy.send_replace(!all);
                 // seen to be whole: the library gets it too
-                if all
-                    && library(&self.home)
-                    && let Some(j) = job.take()
-                {
+                if all && let Some(j) = job.take_if(|j| self.queue.drive.needs(Side::of(&j.stem)).is_ok()) {
                     let _ = self.queue.add(vec![j]);
                     self.pin().await;
                 }

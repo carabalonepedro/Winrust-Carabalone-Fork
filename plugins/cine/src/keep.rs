@@ -107,6 +107,17 @@ fn within(dir: &Path) -> Vec<PathBuf> {
     all
 }
 
+#[derive(Debug)]
+pub struct Full;
+
+impl std::fmt::Display for Full {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("não há espaço no disco para este filme")
+    }
+}
+
+impl std::error::Error for Full {}
+
 impl Keep {
     /// None while another program has it.
     pub fn open(home: &Path) -> Option<Self> {

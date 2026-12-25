@@ -1,5 +1,5 @@
 //! One file of a torrent, readable from any place while it still downloads.
-use crate::keep::{Keep, SETTLE};
+use crate::keep::{Full, Keep, SETTLE};
 use anyhow::{Context, Result, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, DhtSessionConfig, ListOnlyResponse,
@@ -220,7 +220,7 @@ impl Engine {
                 k.only(&w.hash, &name);
             }
             *self.last.lock().unwrap() = Some((w.hash.clone(), l.torrent_bytes.to_vec()));
-            ensure!(k.fits(need, who == Who::Fetch), "não há espaço no disco para este filme");
+            ensure!(k.fits(need, who == Who::Fetch), Full);
             k.begin(&w.hash, old.is_none())?;
         }
         let torrent = match old {

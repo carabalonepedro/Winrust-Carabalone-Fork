@@ -2,6 +2,7 @@
 //! names the library knows them by, in `enviar`.
 use crate::{
     addon::{Play, Stream},
+    drive::{Drive, Side, library},
     torrent::Wish,
 };
 use anyhow::{Context, Result, ensure};
@@ -11,7 +12,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -21,6 +22,8 @@ use tokio::sync::{mpsc, watch};
 /// With longer and longer waits between them, half an hour in all: the line may be down.
 const TRIES: u32 = 8;
 const MANY: usize = 1000;
+/// Of those already in the Drive.
+const SHOWN: usize = 50;
 const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -31,6 +34,8 @@ pub enum State {
     Run,
     /// It lies in `enviar`.
     Done,
+    /// It lies in the Drive, and no longer here.
+    Sent,
     Bad,
 }
 
@@ -87,6 +92,12 @@ pub struct Job {
     /// The files in `enviar`.
     #[serde(default)]
     pub files: Vec<String>,
+    /// By which sending the first of them goes on, sealed.
+    #[serde(default)]
+    pub link: Option<String>,
+    /// Bytes of it that are there.
+    #[serde(skip)]
+    pub up: u64,
     #[serde(skip)]
     pub speed: f64,
     /// The most there was: past it, a failure is a new one.
@@ -127,11 +138,6 @@ pub fn stem(name: &str, year: &str, part: Option<(u64, u64)>, about: &str) -> St
     }
 }
 
-/// There is a library to keep films in: only then are they downloaded for good.
-pub fn library(home: &Path) -> bool {
-    home.join("drive.json").is_file()
-}
-
 /// An error when the file is there but cannot be read now: that is not an empty queue.
 fn read(home: &Path) -> Result<Vec<Job>> {
     let file = home.join("fila.json");
@@ -155,12 +161,13 @@ pub fn pins(home: &Path) -> Result<Vec<String>> {
 }
 
 fn pinned(all: &[Job]) -> Vec<String> {
-    let open = all.iter().filter(|j| j.state != State::Done);
+    let open = all.iter().filter(|j| !matches!(j.state, State::Done | State::Sent));
     open.filter_map(|j| j.wish.as_ref()).map(|w| w.hash.clone()).collect()
 }
 
 pub struct Queue {
     home: PathBuf,
+    pub drive: Arc<Drive>,
     /// None until this program is the one that has the films.
     jobs: Mutex<Option<Vec<Job>>>,
     /// Counts what was added, taken away or asked for again.
@@ -177,6 +184,7 @@ impl Queue {
         let turn = watch::Sender::new(0);
         Self {
             home: home.into(),
+            drive: Arc::new(Drive::new(home)),
             jobs: Mutex::default(),
             turn,
             moved: Mutex::new(Instant::now()),
@@ -213,7 +221,7 @@ impl Queue {
 
     /// Something is left to do, now or by the one who has it.
     pub fn waits(&self) -> bool {
-        let is = |all: &[Job]| all.iter().any(|j| matches!(j.state, State::Wait | State::Run));
+        let is = |all: &[Job]| all.iter().any(|j| matches!(j.state, State::Wait | State::Run) || self.can_go(j));
         library(&self.home)
             && self
                 .jobs
@@ -290,14 +298,7 @@ impl Queue {
         ensure!(gone.is_some(), "este download não existe mais");
         let _ = std::fs::remove_file(self.part(n));
         for f in gone.into_iter().flat_map(|j| j.files) {
-            let f = self.ready().join(f);
-            let _ = std::fs::remove_file(&f);
-            // the folders of its season, once empty
-            for d in f.ancestors().skip(1).take_while(|d| *d != self.ready()) {
-                if std::fs::remove_dir(d).is_err() {
-                    break;
-                }
-            }
+            self.away(&f);
         }
         Ok(())
     }
@@ -306,8 +307,13 @@ impl Queue {
     pub fn again(&self, n: u64) -> Result<()> {
         self.touch();
         self.change(|all| {
-            if let Some(j) = all.iter_mut().find(|j| j.n == n && matches!(j.state, State::Bad | State::Wait)) {
-                (j.state, j.tries, j.after) = (State::Wait, 0, None);
+            if let Some(j) =
+                all.iter_mut().find(|j| j.n == n && matches!(j.state, State::Bad | State::Wait | State::Done))
+            {
+                (j.tries, j.after) = (0, None);
+                if j.state == State::Bad {
+                    j.state = State::Wait;
+                }
                 j.error.clear();
             }
         })?;
@@ -315,9 +321,92 @@ impl Queue {
         Ok(())
     }
 
+    /// Something changed for those who wait.
+    pub fn moved(&self) {
+        self.touch();
+        self.turned();
+    }
+
     fn turned(&self) {
         self.turn.send_modify(|n| *n += 1);
         self.tell();
+    }
+
+    fn can_go(&self, j: &Job) -> bool {
+        j.state == State::Done && self.drive.ready(Side::of(&j.stem))
+    }
+
+    /// Some of what is here will make room soon.
+    pub fn sends(&self) -> bool {
+        self.jobs.lock().unwrap().iter().flatten().any(|j| self.can_go(j))
+    }
+
+    pub fn next_to_send(&self) -> Option<Job> {
+        let jobs = self.jobs.lock().unwrap();
+        let now = Instant::now();
+        jobs.iter().flatten().find(|j| self.can_go(j) && j.after.is_none_or(|t| t <= now)).cloned()
+    }
+
+    /// `link`: a new one, or that the old one is of no use.
+    pub fn sending(&self, n: u64, up: u64, link: Option<Option<String>>) -> Result<()> {
+        if let Some(l) = link {
+            self.change(|all| all.iter_mut().filter(|j| j.n == n).for_each(|j| j.link = l.clone()))?;
+        }
+        if let Some(j) = self.jobs.lock().unwrap().iter_mut().flatten().find(|j| j.n == n) {
+            if up > j.up {
+                self.touch();
+                j.tries = 0;
+                j.error.clear();
+            }
+            j.up = up;
+        }
+        self.tell();
+        Ok(())
+    }
+
+    /// The file is in the Drive: ours goes. With the last of them the job is done.
+    pub fn sent(&self, n: u64, file: Option<&String>) {
+        self.touch();
+        let r = self.change(|all| {
+            let Some(j) = all.iter_mut().find(|j| j.n == n) else { return };
+            j.files.retain(|f| Some(f) != file);
+            (j.link, j.up, j.tries, j.after) = (None, 0, 0, None);
+            j.error.clear();
+            if j.files.is_empty() {
+                j.state = State::Sent;
+            }
+            let old = all.iter().filter(|j| j.state == State::Sent).count().saturating_sub(SHOWN);
+            let mut i = 0;
+            all.retain(|j| {
+                i += (j.state == State::Sent) as usize;
+                j.state != State::Sent || i > old
+            });
+        });
+        // only once it is written down
+        if let (Ok(()), Some(f)) = (r, file) {
+            self.away(f);
+        }
+        self.tell();
+    }
+
+    /// Another time; the line may be down, or the Drive full.
+    pub fn unsent(&self, n: u64, why: String) {
+        if let Some(j) = self.jobs.lock().unwrap().iter_mut().flatten().find(|j| j.n == n) {
+            j.tries += 1;
+            (j.error, j.after) = (why, Some(Instant::now() + AGAIN * (1 << (j.tries - 1).min(5))));
+        }
+        self.tell();
+    }
+
+    /// Out of `enviar`, with the folders of its season once they are empty.
+    fn away(&self, f: &str) {
+        let f = self.ready().join(f);
+        let _ = std::fs::remove_file(&f);
+        for d in f.ancestors().skip(1).take_while(|d| *d != self.ready()) {
+            if std::fs::remove_dir(d).is_err() {
+                break;
+            }
+        }
     }
 
     pub fn has(&self, n: u64) -> bool {
@@ -362,6 +451,8 @@ impl Queue {
         let _ = self.change(|all| {
             if let Some(j) = all.iter_mut().find(|j| j.n == n) {
                 (j.state, j.files, j.done) = (State::Done, files, j.total);
+                (j.tries, j.after) = (0, None);
+                j.error.clear();
             }
         });
         self.tell();
@@ -402,9 +493,9 @@ impl Queue {
         let other = if theirs { read(&self.home).unwrap_or_default() } else { vec![] };
         let all = jobs.as_ref().unwrap_or(&other).iter().map(|j| {
             json!({ "n": j.n, "title": j.title, "state": j.state, "error": j.error, "done": j.done, "total": j.total,
-                "speed": j.speed })
+                "speed": j.speed, "up": j.up })
         });
-        json!({ "on": library(&self.home), "jobs": all.collect::<Vec<_>>() })
+        json!({ "on": library(&self.home), "drive": self.drive.view(), "jobs": all.collect::<Vec<_>>() })
     }
 
     pub fn tell(&self) {
@@ -480,7 +571,7 @@ mod tests {
         a.rest(1, Some("não".into()));
         assert_eq!(a.next().unwrap().n, 2);
         assert!(a.next().is_none() && !a.waits(), "no library");
-        std::fs::write(home.join("drive.json"), "{}").unwrap();
+        crate::drive::chosen(&home);
         assert!(a.waits());
         std::fs::create_dir_all(a.ready().join("Filmes")).unwrap();
         std::fs::write(home.join("f"), "x").unwrap();
@@ -489,7 +580,7 @@ mod tests {
         for _ in 0..TRIES - 1 {
             a.rest(1, Some("não".into()));
         }
-        assert!(!a.waits());
+        assert!(a.waits() && a.sends(), "one of them goes to the Drive");
         let b = q();
         assert_eq!(b.view()["jobs"][1]["state"], "bad");
         std::fs::write(b.part(1), "x").unwrap();

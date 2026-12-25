@@ -30,6 +30,11 @@ const SEASON: usize = 16;
 const PARTS: usize = 17;
 const ALL: usize = 19; // the whole season
 const DOWNS: usize = 24;
+// the Google Drive, on the page of the downloads
+const KEY: usize = 25;
+const FILMS: usize = 26;
+const SERIES: usize = 27;
+const LEAVE: usize = 28;
 const KINDS: usize = 20; // three segments
 const FIND: usize = 30; // keys only
 const RELOAD: usize = 31;
@@ -73,6 +78,8 @@ enum Want {
     /// Something new for the downloads.
     Get,
     Downs,
+    /// The credential or the folders of the Drive.
+    Drive,
 }
 
 impl Want {
@@ -149,6 +156,19 @@ struct Down {
     done: u64,
     total: u64,
     speed: f64,
+    /// Bytes that are in the Drive.
+    up: u64,
+}
+
+/// The library in the Google Drive: the names of its folders, and whether Google wants to be asked anew.
+#[derive(Default)]
+struct Drive {
+    key: bool,
+    films: Option<(String, bool)>,
+    series: Option<(String, bool)>,
+    /// The browser is open.
+    wait: bool,
+    error: String,
 }
 
 enum Pic {
@@ -210,6 +230,7 @@ struct State {
     open: Open,
     addons: Vec<Addon>,
     downs: Vec<Down>,
+    drive: Drive,
     /// There is a library to download for.
     library: bool,
     wait: Vec<(u64, Want)>,
@@ -372,6 +393,15 @@ impl State {
     /// The state of the downloads.
     fn take_downs(&mut self, v: &Value) {
         self.library = v["on"] == true;
+        let d = &v["drive"];
+        let of = |f: &Value| f.is_object().then(|| (string(&f["name"]), f["lost"] == true));
+        self.drive = Drive {
+            key: d["key"] == true,
+            films: of(&d["films"]),
+            series: of(&d["series"]),
+            wait: !d["wait"].is_null(),
+            error: string(&d["error"]),
+        };
         let all = v["jobs"].as_array().into_iter().flatten();
         let downs = all.map(|j| Down {
             n: j["n"].as_u64().unwrap_or(0),
@@ -381,6 +411,7 @@ impl State {
             done: j["done"].as_u64().unwrap_or(0),
             total: j["total"].as_u64().unwrap_or(0),
             speed: j["speed"].as_f64().unwrap_or(0.0),
+            up: j["up"].as_u64().unwrap_or(0),
         });
         self.downs = downs.collect();
         if self.page == Page::Downs {
@@ -656,7 +687,7 @@ impl State {
                 self.at = self.at.min(self.addons.len().saturating_sub(1));
             }
             Want::Downs => self.take_downs(&v),
-            Want::Play | Want::Get => {}
+            Want::Play | Want::Get | Want::Drive => {}
         }
     }
 
@@ -987,6 +1018,63 @@ fn side_list(s: &mut State, dc: HDC, a: &RECT) {
     }
 }
 
+/// How far it is: of what is downloaded, or of what is sent to the Drive.
+fn part_of(d: &Down) -> Option<(u64, u64)> {
+    let (n, sends) = match d.state.as_str() {
+        "sent" => return None,
+        "done" => (d.up, true),
+        _ => (d.done, false),
+    };
+    (d.total > 0 && !(sends && n == 0)).then_some((n, d.total))
+}
+
+/// The line over the downloads: what the Drive waits for, and else how all this goes.
+fn drive_says(s: &State) -> (String, bool) {
+    let d = &s.drive;
+    let lost = [&d.films, &d.series].into_iter().flatten().any(|f| f.1);
+    if d.wait {
+        (t!("Выберите папку в браузере…", "Pick the folder in the browser…", pt: "Escolha a pasta no navegador que abriu…").into(), false)
+    } else if !d.error.is_empty() {
+        (d.error.clone(), true)
+    } else if lost {
+        (
+            t!("Доступ к Google истёк: выберите одну из папок ещё раз.", "Google wants you to sign in again: pick one of the folders once more.",
+                pt: "O acesso ao Google venceu: escolha uma das pastas de novo.").into(),
+            true,
+        )
+    } else if !d.key && (d.films.is_some() || d.series.is_some()) {
+        (
+            t!("Google не принимает учётные данные: выберите файл (JSON) ещё раз.",
+                "Google does not take the credential any more: bring the file (JSON) once more.",
+                pt: "O Google não aceita mais a credencial: escolha o arquivo (JSON) de novo.")
+            .into(),
+            true,
+        )
+    } else if !d.key {
+        (
+            t!("Чтобы скачивать, подключите Google Диск файлом учётных данных (JSON) из Google Cloud.",
+                "To download, connect your Google Drive with the credential file (JSON) from the Google Cloud.",
+                pt: "Para baixar, conecte seu Google Drive com o arquivo de credencial (JSON) do Google Cloud.")
+            .into(),
+            false,
+        )
+    } else if d.films.is_none() && d.series.is_none() {
+        (
+            t!("Выберите, куда в Google Диске складывать фильмы и сериалы.", "Choose where in your Google Drive films and series go.",
+                pt: "Escolha onde guardar os filmes e as séries no seu Google Drive.").into(),
+            false,
+        )
+    } else {
+        (
+            t!("Файлы загружаются и отправляются в Диск по одному, даже когда это окно закрыто.",
+                "Downloads and goes to the Drive one after another, also when this window is closed.",
+                pt: "Baixa e envia ao Drive um de cada vez, mesmo com esta janela fechada.")
+            .into(),
+            false,
+        )
+    }
+}
+
 fn looking() -> &'static str {
     t!("Ищем, кто раздаёт…", "Looking for people who share it…", pt: "Procurando quem compartilha…")
 }
@@ -1011,11 +1099,24 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
         }
         Page::Downs => {
             let d = &s.downs[i];
-            let share =
-                if d.total > 0 && d.state != "done" { format!("{}%", d.done * 100 / d.total) } else { String::new() };
+            let share = part_of(d).map_or(String::new(), |(a, b)| format!("{}%", a.min(b) * 100 / b));
             let watched = s.film.as_ref().is_some_and(|f| f.state != "failed" && (f.total == 0 || f.done < f.total));
             let (icon, about) = match d.state.as_str() {
-                "done" => ("\u{E73E}", tf!("Загружено: {} МБ", "Downloaded: {} MB", pt: "Baixado: {} MB", d.total >> 20)),
+                "sent" => ("\u{E753}", t!("В вашем Google Диске", "In your Google Drive", pt: "No seu Google Drive").into()),
+                "done" if !d.error.is_empty() => {
+                    let soon = t!("скоро повторим", "will be tried again soon", pt: "vai tentar de novo sozinho");
+                    ("\u{E898}", format!("{}  ·  {soon}", d.error))
+                }
+                "done" if d.up > 0 => (
+                    "\u{E898}",
+                    tf!("Отправка в Диск: {} из {} МБ", "Sending to the Drive: {} of {} MB", pt: "Enviando ao Drive: {} de {} MB",
+                        d.up >> 20, (d.total >> 20).max(d.up >> 20)),
+                ),
+                "done" => (
+                    "\u{E73E}",
+                    t!("Загружено, ждёт отправки в Диск", "Downloaded, waits to be sent to the Drive",
+                        pt: "Baixado, aguardando o envio ao Drive").into(),
+                ),
                 "bad" => {
                     let again = t!("нажмите, чтобы повторить", "click to try again", pt: "clique para tentar de novo");
                     (theme::ERROR, format!("{}  ·  {again}", d.error))
@@ -1089,9 +1190,9 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
             let over = if s.page == Page::Title { p.accent } else { tok().bad };
             draw::glyph(dc, g, b, if s.bin && s.hot == Some(row) { over } else { p.dim }, 16);
         }
-        if let Some(d) = s.downs.get(i).filter(|d| s.page == Page::Downs && d.total > 0 && d.state != "done") {
+        if let Some((done, total)) = s.downs.get(i).filter(|_| s.page == Page::Downs).and_then(part_of) {
             let (left, wide) = (r.left + px(8), r.right - r.left - px(16));
-            let part = (wide as f64 * d.done.min(d.total) as f64 / d.total as f64) as i32;
+            let part = (wide as f64 * done.min(total) as f64 / total as f64) as i32;
             draw::fill(
                 dc,
                 &RECT { left, right: left + part, top: r.bottom - px(3), bottom: r.bottom - px(1) },
@@ -1275,12 +1376,8 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
         if s.page == Page::Downs {
             let at =
                 RECT { left: px(EDGE), top: head + px(BAR), right: r.right - px(EDGE), bottom: head + px(BAR + 44) };
-            let why = t!(
-                "Фильмы загружаются по одному, и когда это окно закрыто тоже.",
-                "Films are downloaded one after another, also when this window is closed.",
-                pt: "Baixa um de cada vez e continua mesmo com esta janela fechada."
-            );
-            draw::text(dc, why, at, p.dim, &draw::ui(14, 400), CUT);
+            let (why, bad) = drive_says(s);
+            draw::text(dc, &why, at, if bad { tok().bad } else { p.dim }, &draw::ui(14, 400), CUT);
         }
         if s.page == Page::Shelf && s.count() == 0 && s.waits_shelf() && s.fault().is_none() {
             unsafe {
@@ -1375,9 +1472,15 @@ fn arrange(h: HWND) {
         show_if(item(h, id), on);
     }
     let (library, left) =
-        with(|s| (s.library, s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run")).count()));
-    let downs = on && (library || with(|s| !s.downs.is_empty()));
-    show_if(item(h, DOWNS), downs);
+        with(|s| (s.library, s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run" | "done")).count()));
+    show_if(item(h, DOWNS), on);
+    let (key, folders) = with(|s| (s.drive.key, [s.drive.films.clone(), s.drive.series.clone()]));
+    let (here, any) = (page == Page::Downs, folders.iter().any(Option::is_some));
+    // a wrong one can be changed: as long as no folder hangs on it, or once Google refuses it
+    show_if(item(h, KEY), here && (!key || !any));
+    show_if(item(h, FILMS), here && key);
+    show_if(item(h, SERIES), here && key);
+    show_if(item(h, LEAVE), here && any);
     show_if(item(h, ALL), page == Page::Title && picks && library);
     show_if(item(h, BACK), !on);
     show_if(item(h, ADD), page == Page::Addons);
@@ -1399,7 +1502,7 @@ fn arrange(h: HWND) {
         let end = place_segments(h, KINDS, if other { 3 } else { 2 }, px(EDGE), y);
         let right = cx - px(EDGE) - wide(ADDONS);
         place(item(h, ADDONS), right, y, wide(ADDONS), px(34));
-        let right = if downs {
+        let right = {
             let name = "\u{E896}".to_string() + t!("Загрузки", "Downloads", pt: "Downloads");
             let label = if left > 0 { format!("{name}  {left}") } else { name };
             if text(item(h, DOWNS)) != label {
@@ -1408,13 +1511,43 @@ fn arrange(h: HWND) {
             let x = right - px(10) - wide(DOWNS);
             place(item(h, DOWNS), x, y, wide(DOWNS), px(34));
             x
-        } else {
-            right
         };
         place_field(item(h, SEARCH), end + px(14), y, (right - px(14) - end - px(14)).min(px(460)), px(34));
         pick_segment(h, KINDS, 3, kind);
     }
     place(item(h, BACK), px(EDGE - 12), y, wide(BACK), px(34));
+    if here {
+        let ask = [
+            t!("Папка для фильмов", "Folder for films", pt: "Pasta de filmes"),
+            t!("Папка для сериалов", "Folder for series", pt: "Pasta de séries"),
+        ];
+        for (id, f, ask) in [(FILMS, &folders[0], ask[0]), (SERIES, &folders[1], ask[1])] {
+            let label = match f {
+                // a long name would push the others off the window
+                Some((n, _)) => format!("\u{E8B7}{ask}: {}", n.chars().take(24).collect::<String>()),
+                None => format!("\u{E8B7}{ask}…"),
+            };
+            if text(item(h, id)) != label {
+                set_text(item(h, id), &label);
+            }
+        }
+        let label = if key {
+            t!("Другие учётные данные…", "Change credential…", pt: "Trocar credencial…")
+        } else {
+            t!("\u{E753}Подключить Google Диск", "\u{E753}Connect Google Drive", pt: "\u{E753}Conectar Google Drive")
+        };
+        if text(item(h, KEY)) != label {
+            set_text(item(h, KEY), label);
+        }
+        let mut right = cx - px(EDGE);
+        for (id, on) in [(LEAVE, any), (KEY, !key || !any), (SERIES, key), (FILMS, key)] {
+            if on {
+                right -= wide(id);
+                place(item(h, id), right, y, wide(id), px(34));
+                right -= px(10);
+            }
+        }
+    }
     let right = cx - px(EDGE) - wide(ADD);
     place(item(h, ADD), right, y, wide(ADD), px(34));
     place(item(h, SUBTITLES), right - px(10) - wide(SUBTITLES), y, wide(SUBTITLES), px(34));
@@ -1579,8 +1712,11 @@ fn choose(h: HWND, i: usize) {
         }
         Page::Addons => {}
         Page::Downs => with(|s| {
-            if let Some(n) =
-                s.downs.get(i).filter(|d| d.state == "bad" || d.state == "wait" && !d.error.is_empty()).map(|d| d.n)
+            if let Some(n) = s
+                .downs
+                .get(i)
+                .filter(|d| d.state == "bad" || matches!(d.state.as_str(), "wait" | "done") && !d.error.is_empty())
+                .map(|d| d.n)
             {
                 s.ask(Want::Get, json!({ "do": "again", "job": n }));
             }
@@ -1598,10 +1734,13 @@ fn end_of(h: HWND, i: usize) {
 }
 
 fn forget(h: HWND, i: usize) {
-    let Some((n, name)) = with(|s| s.downs.get(i).map(|d| (d.n, d.title.clone()))) else { return };
+    let Some((n, name, there)) = with(|s| s.downs.get(i).map(|d| (d.n, d.title.clone(), d.state == "sent"))) else {
+        return;
+    };
     let sure = tf!("Убрать «{}» из загрузок? Файл будет удалён.", "Take “{}” off the downloads? Its file is deleted.",
         pt: "Tirar “{}” dos downloads? O arquivo será apagado.", name);
-    if confirm(h, &sure) {
+    // what is in the Drive only leaves this list
+    if there || confirm(h, &sure) {
         with(|s| s.ask(Want::Get, json!({ "do": "forget", "job": n })));
     }
 }
@@ -1713,7 +1852,7 @@ fn hear(h: HWND) {
                 let want = s.wait.remove(i).1;
                 match got {
                     Ok(v) => {
-                        if want == Want::Play {
+                        if matches!(want, Want::Play | Want::Drive) {
                             open = v["open"].as_str().map(String::from);
                         }
                         seasons |= want == Want::Meta;
@@ -1721,7 +1860,8 @@ fn hear(h: HWND) {
                         s.learn(want, n, v);
                     }
                     Err(e)
-                        if matches!(want, Want::Play | Want::Get) || want == Want::Addons && !s.addons.is_empty() =>
+                        if matches!(want, Want::Play | Want::Get | Want::Drive)
+                            || want == Want::Addons && !s.addons.is_empty() =>
                     {
                         later.push(e)
                     }
@@ -1943,6 +2083,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     0,
                 ),
                 (DOWNS, t!("\u{E896}Загрузки", "\u{E896}Downloads", pt: "\u{E896}Downloads"), 0),
+                (KEY, "", 0),
+                (FILMS, "", 0),
+                (SERIES, "", 0),
+                (LEAVE, t!("Отключить", "Disconnect", pt: "Desconectar"), 0),
                 (ALL, t!("\u{E896}Скачать сезон", "\u{E896}Download season", pt: "\u{E896}Baixar temporada"), 0),
                 (ADD, t!("\u{E710}Добавить", "\u{E710}Add", pt: "\u{E710}Adicionar"), KIND_ACCENT),
                 (RETRY, t!("Ещё раз", "Try again", pt: "Tentar de novo"), 0),
@@ -2078,6 +2222,31 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     retry(h);
                 }
                 (DOWNS, _) => open_downs(h),
+                (KEY, _) => {
+                    if let Some(f) = open_file(
+                        h,
+                        t!("Учётные данные (*.json)|*.json|", "Credential (*.json)|*.json|", pt: "Credencial (*.json)|*.json|"),
+                    ) {
+                        with(|s| s.ask(Want::Drive, json!({ "do": "key", "file": f })));
+                    }
+                    unsafe { SetFocus(h) };
+                }
+                (k @ (FILMS | SERIES), _) => {
+                    let side = if k == FILMS { "films" } else { "series" };
+                    with(|s| s.ask(Want::Drive, json!({ "do": "connect", "side": side })));
+                    unsafe { SetFocus(h) };
+                }
+                (LEAVE, _) => {
+                    let sure = t!(
+                        "Отключить Google Диск? Файлы в нём останутся, но загрузки остановятся.",
+                        "Disconnect the Google Drive? The files in it stay, but downloads stop.",
+                        pt: "Desconectar o Google Drive? Os arquivos que estão lá ficam, mas os downloads param."
+                    );
+                    if confirm(h, sure) {
+                        with(|s| s.ask(Want::Drive, json!({ "do": "disconnect" })));
+                    }
+                    unsafe { SetFocus(h) };
+                }
                 (ALL, _) => {
                     with(|s| {
                         let Some(&i) = s.lines().first() else { return };

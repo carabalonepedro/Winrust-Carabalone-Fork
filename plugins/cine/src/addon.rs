@@ -298,28 +298,94 @@ fn plain(e: &reqwest::Error, address: &str) -> anyhow::Error {
     }
 }
 
+/// Not one of the local network.
+fn is_public(i: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match i.to_canonical() {
+        IpAddr::V4(i) => {
+            let shared = i.octets()[0] == 100 && i.octets()[1] & 0xC0 == 64;
+            !(i.is_private()
+                || i.is_loopback()
+                || i.is_link_local()
+                || i.is_unspecified()
+                || i.is_broadcast()
+                || shared)
+        }
+        IpAddr::V6(i) => !(i.is_loopback() || i.is_unspecified() || i.is_unique_local() || i.is_unicast_link_local()),
+    }
+}
+
+fn is_outside(u: &Url) -> bool {
+    let open = match u.host() {
+        Some(Host::Domain(d)) => {
+            let d = d.trim_end_matches('.');
+            let inside = [".localhost", ".local", ".lan", ".home.arpa", ".internal"];
+            d.contains('.') && !inside.iter().any(|e| d.ends_with(e))
+        }
+        Some(Host::Ipv4(i)) => is_public(i.into()),
+        Some(Host::Ipv6(i)) => is_public(i.into()),
+        None => false,
+    };
+    open && matches!(u.scheme(), "http" | "https")
+}
+
+/// A film may come from the open internet, by its name at least; an addon must not make us ask around in the local
+/// network.
+pub fn is_open(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|u| is_outside(&u))
+}
+
+/// And it may come from the computer an addon is on.
+pub fn is_of(address: &str, mut addons: impl Iterator<Item = impl AsRef<str>>) -> bool {
+    let Some(u) = Url::parse(address).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else { return false };
+    addons.any(|a| Url::parse(a.as_ref()).is_ok_and(|a| a.host() == u.host()))
+}
+
+/// A name of the open internet may still lead into the local network: such an answer counts for nothing.
+struct Outside;
+
+impl reqwest::dns::Resolve for Outside {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let all = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let all: Vec<_> = all.filter(|a| is_public(a.ip())).collect();
+            if all.is_empty() {
+                return Err("endereço da rede local".into());
+            }
+            Ok(Box::new(all.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 #[derive(Clone)]
-pub struct Web(reqwest::Client);
+pub struct Web {
+    any: reqwest::Client,
+    /// Reaches nothing in the local network.
+    outside: reqwest::Client,
+}
 
 impl Web {
     pub fn new() -> Result<Self> {
-        let c = reqwest::Client::builder()
-            .user_agent("cine")
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(20))
-            .referer(false) // the address may carry the user's key
-            .redirect(reqwest::redirect::Policy::custom(|a| {
-                let safe = |u: &Url| u.scheme() == "https";
-                // nor from the open internet into the local network
-                let moved = a.previous().last().is_some_and(|u| u.host() != a.url().host());
-                let inside = !matches!(a.url().host(), Some(Host::Domain(d)) if d != "localhost");
-                if moved && inside || a.previous().len() > 5 || a.previous().iter().any(safe) && !safe(a.url()) {
-                    return a.stop();
-                }
-                a.follow()
-            }))
-            .build()?;
-        Ok(Self(c))
+        let c = || {
+            reqwest::Client::builder()
+                .user_agent("cine")
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(20))
+                .referer(false) // the address may carry the user's key
+                .redirect(reqwest::redirect::Policy::custom(|a| {
+                    let safe = |u: &Url| u.scheme() == "https";
+                    // nor from the open internet into the local network
+                    let moved = a.previous().last().is_some_and(|u| u.host() != a.url().host());
+                    if moved && !is_outside(a.url())
+                        || a.previous().len() > 5
+                        || a.previous().iter().any(safe) && !safe(a.url())
+                    {
+                        return a.stop();
+                    }
+                    a.follow()
+                }))
+        };
+        Ok(Self { any: c().build()?, outside: c().dns_resolver(std::sync::Arc::new(Outside)).build()? })
     }
 
     async fn json(&self, address: &str) -> Result<Value> {
@@ -345,7 +411,7 @@ impl Web {
     }
 
     async fn bytes(&self, address: &str, most: usize) -> Result<Vec<u8>> {
-        let mut r = self.0.get(address).send().await.map_err(|e| plain(&e, address))?;
+        let mut r = self.any.get(address).send().await.map_err(|e| plain(&e, address))?;
         if !r.status().is_success() {
             bail!("o endereço respondeu {}", r.status().as_u16());
         }
@@ -357,12 +423,20 @@ impl Web {
         Ok(all)
     }
 
-    /// Downloads a film into `file`, from where it stops. `tell`: how much there is, and of how much.
-    pub async fn film(&self, address: &str, file: &Path, mut tell: impl FnMut(u64, u64) -> Result<()>) -> Result<()> {
+    /// Downloads a film into `file`, from where it stops. `tell`: how much there is, and of how much. `home`: it is
+    /// on the computer of an addon, which may be one of the local network.
+    pub async fn film(
+        &self,
+        address: &str,
+        home: bool,
+        file: &Path,
+        mut tell: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
         const SAME: u64 = 1 << 16;
+        let web = if home { &self.any } else { &self.outside };
         let ask = |from: u64| {
-            let ask = self.0.get(address).timeout(Duration::from_secs(7 * 24 * 3600));
+            let ask = web.get(address).timeout(Duration::from_secs(7 * 24 * 3600));
             let ask = if from > 0 { ask.header("Range", format!("bytes={from}-")) } else { ask };
             async move { ask.send().await.map_err(|e| plain(&e, address)) }
         };
@@ -418,6 +492,7 @@ impl Web {
         loop {
             let part = tokio::time::timeout(Duration::from_secs(60), r.chunk()).await.context("a conexão parou")?;
             let Some(part) = part.map_err(|e| plain(&e, address))? else { break };
+            ensure!(total == 0 || had + part.len() as u64 <= total, "o endereço mandou mais do que disse");
             to.write_all(&part)?;
             had += part.len() as u64;
             tell(had, total)?;
@@ -538,6 +613,35 @@ mod tests {
         assert_eq!(ids(a.lists().collect()), ["top", "year"]);
         let year = a.lists().nth(1).unwrap();
         assert!(year.needs_genre() && year.genres() == ["2026", "2025"]);
+    }
+
+    #[test]
+    fn films_do_not_come_from_the_local_network() {
+        let home = ["http://192.168.0.5:7000/k", "https://a.b/k"];
+        let may = |a: &str| is_open(a) || is_of(a, home.iter());
+        for a in ["https://x.y/a.mkv", "http://x.y:8080/a", "http://8.8.8.8/a", "http://192.168.0.5:9/a"] {
+            assert!(may(a), "{a}");
+        }
+        for a in [
+            "http://192.168.0.1/",
+            "http://localhost/",
+            "http://roteador/",
+            "http://127.0.0.1:80/",
+            "http://[::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://169.254.169.254/x",
+            "http://tv.local/",
+            "file:///c:/x",
+            "x",
+        ] {
+            assert!(!may(a), "{a}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_does_not_lead_into_the_local_network() {
+        use reqwest::dns::Resolve;
+        assert!(Outside.resolve("localhost".parse().unwrap()).await.is_err());
     }
 
     #[test]
