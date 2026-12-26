@@ -15,6 +15,11 @@ done
 export ANDROID_NDK_ROOT="$ANDROID_NDK"
 # the workspace links the C library in, for Windows; on Android a program without the one of the system finds no names
 export RUSTFLAGS="-C target-feature=-crt-static"
+# only here: from 1.1.3 on it brings parking_lot 0.13, whose futex_time64 makes Android 9 kill a program of 32 bits;
+# Windows keeps the newer one, which mends a race
+cp Cargo.lock target/Cargo.lock.kept
+trap 'cp target/Cargo.lock.kept Cargo.lock' EXIT
+cargo update -p leaky-bucket --precise 1.1.2
 cargo build --release --target armv7-linux-androideabi --target i686-linux-android
 [ -z "$1" ] && exit
 for t in armv7-linux-androideabi:armeabi-v7a i686-linux-android:x86; do

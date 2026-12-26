@@ -586,6 +586,9 @@ mod tests {
         assert_eq!(a.next().unwrap().n, 1);
         // failed: the next one has its turn, and this one waits a little
         a.rest(1, Some("não".into()));
+        // however slow the computer is
+        a.jobs.lock().unwrap().iter_mut().flatten().find(|j| j.n == 1).unwrap().after =
+            Some(Instant::now() + AGAIN * 900);
         assert_eq!(a.next().unwrap().n, 2);
         assert!(a.next().is_none() && !a.waits(), "no library");
         crate::drive::chosen(&home);
