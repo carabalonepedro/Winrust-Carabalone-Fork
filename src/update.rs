@@ -100,24 +100,31 @@ fn only_the_official_leftovers_go() {
 }
 
 /// Our own file is copied to Program Files and runs as administrator from there, but the folder it was opened from is the
-/// user's: nobody may swap it while we run. The copy in Program Files needs none of that, and holding it would stop the
-/// next update.
-pub(crate) fn hold_self() {
-    static HELD: std::sync::OnceLock<Option<fs::File>> = std::sync::OnceLock::new();
+/// user's: it is held from the start, and where that fails there is no copy. None: we are the copy in Program Files, which
+/// is safe there, and holding it would stop the next update.
+pub(crate) fn hold_self() -> &'static Option<Result<PathBuf, String>> {
+    static HELD: std::sync::OnceLock<Option<Result<PathBuf, String>>> = std::sync::OnceLock::new();
     HELD.get_or_init(|| {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        let me = env::current_exe().ok().filter(|e| !e.starts_with(program_files()))?;
-        fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(me).ok()
-    });
+        if env::current_exe().is_ok_and(|e| e.starts_with(program_files())) {
+            return None;
+        }
+        Some(winrust_common::updater::hold_running().map(|(file, path)| {
+            std::mem::forget(file); // until we end
+            path
+        }))
+    })
 }
 
 fn register() -> Result<(), String> {
-    let me = env::current_exe().map_err(|e| e.to_string())?;
     fs::create_dir_all(home()).map_err(|e| e.to_string())?;
-    let same = me.canonicalize().ok().zip(self_exe().canonicalize().ok()).is_some_and(|(a, b)| a == b);
-    if !same {
-        put(&me, &self_exe())?;
+    match hold_self() {
+        Some(me) => put(me.as_ref().map_err(Clone::clone)?, &self_exe())?,
+        None => {
+            let me = env::current_exe().map_err(|e| e.to_string())?;
+            if !me.canonicalize().ok().zip(self_exe().canonicalize().ok()).is_some_and(|(a, b)| a == b) {
+                put(&me, &self_exe())?;
+            }
+        }
     }
     let exe = self_exe().display().to_string();
     let ver = winrust_common::updater::fork_version();

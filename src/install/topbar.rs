@@ -27,10 +27,9 @@ pub(crate) fn set_od_hidden(v: bool) -> Result<(), String> {
 /// Our block in a profile, as a regular expression.
 const BLOCK: &str = r"(?s)# >>> topbar >>>.*?# <<< topbar <<<\r?\n?";
 
-pub(crate) fn ps_strip() -> String {
+fn ps_strip() -> String {
     format!(
-        r"{} $t=[string]$(if(Test-Path $p){{Get-Content $p -Raw}}); $t=[regex]::Replace($t,'{BLOCK}','');",
-        profile_path()
+        r"$p=$PROFILE; $t=[string]$(if(Test-Path $p){{Get-Content $p -Raw}}); $t=[regex]::Replace($t,'{BLOCK}','');"
     )
 }
 pub(crate) const PS_BLOCK: &str = include_str!("profile.ps1");
@@ -48,16 +47,26 @@ pub(crate) fn profile_uninstall() -> Result<(), String> {
         "{} if($t.Trim()){{Set-Content $p $t -Encoding utf8}}elseif(Test-Path $p){{Remove-Item $p}}",
         ps_strip()
     ))?;
-    // Older versions wrote the block for PowerShell 7 too. Its own pwsh.exe is not started for this: as administrator it
-    // would look into the user's folder of modules.
+    // older versions wrote the block for PowerShell 7 too
     profile_run(&format!(
-        r"{} $p=Join-Path (Split-Path (Split-Path $p)) 'PowerShell\Microsoft.PowerShell_profile.ps1'; if(Test-Path $p){{ $t=[IO.File]::ReadAllText($p); $n=[regex]::Replace($t,'{BLOCK}',''); if($n -ne $t){{ if($n.Trim()){{[IO.File]::WriteAllText($p,$n)}}else{{Remove-Item $p}} }} }}",
-        profile_path()
+        r"$p=Join-Path (Split-Path (Split-Path $PROFILE)) 'PowerShell\Microsoft.PowerShell_profile.ps1'; if(Test-Path $p){{ $t=[IO.File]::ReadAllText($p); $n=[regex]::Replace($t,'{BLOCK}',''); if($n -ne $t){{ if($n.Trim()){{[IO.File]::WriteAllText($p,$n)}}else{{Remove-Item $p}} }} }}"
     ))
 }
 
+/// As the desktop user, never as administrator: the profile is in the user's folder, where a link could lead the write into
+/// Windows' own. The script is read from the bar's folder, which only an administrator can change.
 fn profile_run(script: &str) -> Result<(), String> {
-    run("powershell", &["-NoProfile", "-Command", script])
+    let file = bar_dir().join("profile-setup.ps1");
+    fs::create_dir_all(bar_dir())
+        .and_then(|_| fs::write(&file, format!("$ErrorActionPreference='Stop'\n{script}\n")))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let r = winrust_common::launch::user_wait(
+        &i18n::proc::system_exe("powershell"),
+        &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &file.to_string_lossy()],
+        60_000,
+    );
+    let _ = fs::remove_file(&file);
+    r
 }
 
 pub(crate) fn bar_install() -> Result<(), String> {

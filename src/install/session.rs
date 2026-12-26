@@ -227,8 +227,6 @@ pub(crate) fn task_user() -> String {
     }
 }
 
-/// PowerShell: `$p` = this shell's CurrentUserCurrentHost profile of the target user (Documents may be redirected: the
-/// User Shell Folders value of that user's hive says where).
 /// Logon task (Limited) for the signed-in user: unlike a HKCU Run value it cannot land in an MSIX package's private registry copy.
 /// It starts `delay` seconds after the sign-in: the bar comes up first, undisturbed.
 pub(crate) fn logon_task(name: &str, exe: &Path, delay: u32) -> bool {
@@ -238,13 +236,4 @@ pub(crate) fn logon_task(name: &str, exe: &Path, delay: u32) -> bool {
         exe.display()
     );
     ps(&task).is_ok()
-}
-
-pub(crate) fn profile_path() -> String {
-    match env::var(i18n::reg::SID_ENV).ok().filter(|s| i18n::reg::valid_sid(s)) {
-        Some(sid) => format!(
-            r"$h=(Get-ItemProperty 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}').ProfileImagePath; $d=(Get-ItemProperty 'Registry::HKEY_USERS\{sid}\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders').Personal; $d=[Environment]::ExpandEnvironmentVariables($d.Replace('%USERPROFILE%',$h)); $p=Join-Path $d ($(if($PSVersionTable.PSEdition -eq 'Core'){{'PowerShell'}}else{{'WindowsPowerShell'}}) + '\Microsoft.PowerShell_profile.ps1');"
-        ),
-        None => "$p=$PROFILE;".into(),
-    }
 }

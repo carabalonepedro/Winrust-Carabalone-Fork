@@ -202,6 +202,32 @@ fn real_path(f: &File) -> Result<PathBuf, String> {
     }
 }
 
+/// Our own exe, held so that nobody can swap it, and where it really is. Refused when the file of that name is no longer the
+/// one that runs: a running exe may be renamed, and another put in its place before we got hold of it.
+pub fn hold_running() -> Result<(File, PathBuf), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT},
+        System::{LibraryLoader::GetModuleHandleW, ProcessStatus::K32GetMappedFileNameW, Threading::GetCurrentProcess},
+    };
+    let f = hold(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+    let path = real_path(&f)?;
+    let (mut file, mut image) = (vec![0u16; 32768], vec![0u16; 32768]);
+    let len = file.len() as u32;
+    let (a, b) = unsafe {
+        let own = GetModuleHandleW(std::ptr::null());
+        (
+            GetFinalPathNameByHandleW(f.as_raw_handle(), file.as_mut_ptr(), len, VOLUME_NAME_NT) as usize,
+            K32GetMappedFileNameW(GetCurrentProcess(), own, image.as_mut_ptr(), len) as usize,
+        )
+    };
+    let text = |v: &[u16], n: usize| String::from_utf16_lossy(&v[..n.min(v.len())]).to_lowercase();
+    if a == 0 || text(&file, a) != text(&image, b) {
+        return Err(format!("{}: not the file that runs", path.display()));
+    }
+    Ok((f, path))
+}
+
 fn sha256_of(f: &mut File) -> Result<String, String> {
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -505,6 +531,29 @@ fn launch_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_exe_that_runs_is_held() {
+        let me = std::env::current_exe().unwrap();
+        if std::env::var_os("WR_SWAPPED").is_some() {
+            // the copy started below: somebody renames it while it runs and puts another file there
+            std::fs::rename(&me, me.with_extension("old")).unwrap();
+            std::fs::write(&me, "another").unwrap();
+            assert!(hold_running().unwrap_err().ends_with("not the file that runs"));
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("wr-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let copy = d.join("copy.exe");
+        std::fs::copy(&me, &copy).unwrap();
+        let o = Command::new(&copy).arg("only_the_exe_that_runs_is_held").env("WR_SWAPPED", "1").output().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        let (held, path) = hold_running().unwrap();
+        assert_eq!(path.file_name(), me.file_name());
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        drop(held);
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {

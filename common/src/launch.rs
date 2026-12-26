@@ -136,6 +136,43 @@ fn elevated() -> bool {
 /// when it is missing): the token a program started from the desktop gets. Needs an elevated caller (CreateProcessWithTokenW
 /// wants SeImpersonatePrivilege). `hidden`: a console helper, without its window. False when nothing was started.
 fn as_session_user(cmdline: &str, hidden: bool) -> bool {
+    let p = session_process(cmdline, hidden);
+    if let Some(h) = p {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+    }
+    p.is_some()
+}
+
+/// Runs a console program out of sight as the desktop user and waits up to `ms` for it. An elevated caller uses it for what
+/// it does in the user's own folders: a link there leads no further than the user could go anyway.
+pub fn user_wait(exe: &Path, args: &[&str], ms: u32) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+    };
+    let name = exe.display();
+    let mut cmdline = quoted_arg(&exe.to_string_lossy());
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quoted_arg(arg));
+    }
+    let h = session_process(&cmdline, true).ok_or_else(|| format!("{name}: no user process to start it from"))?;
+    let mut code = 1;
+    let ended = unsafe {
+        let ended = WaitForSingleObject(h, ms) == 0;
+        GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        ended
+    };
+    match (ended, code) {
+        (true, 0) => Ok(()),
+        (true, c) => Err(format!("{name}: exit code {c}")),
+        _ => Err(format!("{name}: > {} s", ms / 1000)),
+    }
+}
+
+/// The started process: the caller closes the handle.
+fn session_process(cmdline: &str, hidden: bool) -> Option<windows_sys::Win32::Foundation::HANDLE> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{
@@ -160,7 +197,7 @@ fn as_session_user(cmdline: &str, hidden: bool) -> bool {
         // the donors in this session, sihost first
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap as isize == -1 {
-            return false;
+            return None;
         }
         let mut pe: PROCESSENTRY32W = std::mem::zeroed();
         pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -227,12 +264,11 @@ fn as_session_user(cmdline: &str, hidden: bool) -> bool {
             ) != 0;
             CloseHandle(prim);
             if ok {
-                CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
-                return true;
+                return Some(pi.hProcess);
             }
         }
-        false
+        None
     }
 }
 
