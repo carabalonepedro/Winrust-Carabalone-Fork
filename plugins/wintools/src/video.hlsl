@@ -2,7 +2,7 @@
 Texture2D A : register(t0);
 Texture2D B : register(t1);
 Texture2D<float2> F : register(t2);
-Texture2D<float> R : register(t3);
+Texture2D<float4> R : register(t3);
 SamplerState S : register(s0);
 cbuffer C : register(b0) {
     float2 px; float t; float level;      // one texel of the source, moment between the frames, mip
@@ -80,24 +80,56 @@ float2 ps_median(V i) : SV_Target {
     }
     return best;
 }
-float ps_rest(V i) : SV_Target {
-    float2 v = F.SampleLevel(S, i.uv, 0);
-    return abs(A.SampleLevel(S, i.uv - v * .5, 1).r - B.SampleLevel(S, i.uv + v * .5, 1).r);
+// r: how badly the motion found explains the two frames. g: a drawing that stands still, such as words or a channel's
+// mark. b: whether something moves here; its mips tell how much of the surroundings does. `px`: a texel of the brightness.
+float4 ps_rest(V i) : SV_Target {
+    float2 v = F.SampleLevel(S, i.uv, 0), still = 0;
+    float rest = abs(A.SampleLevel(S, i.uv - v * .5, 1).r - B.SampleLevel(S, i.uv + v * .5, 1).r);
+    [unroll] for (int y = -3; y <= 3; y++) [unroll] for (int x = -3; x <= 3; x++) {
+        float2 p = i.uv + float2(x, y) * px, r = p + float2(px.x, 0), d = p + float2(0, px.y);
+        float a = A.SampleLevel(S, p, 0).r, ar = A.SampleLevel(S, r, 0).r, ad = A.SampleLevel(S, d, 0).r;
+        float b = B.SampleLevel(S, p, 0).r, br = B.SampleLevel(S, r, 0).r, bd = B.SampleLevel(S, d, 0).r;
+        float2 off = abs(a - b) + abs(float2(ar - br, ad - bd));
+        still += max(abs(float2(ar - a, ad - a)) - .1, 0) * step(off, .06);
+    }
+    // edges both ways: along a single one, motion cannot be seen
+    return float4(rest, smoothstep(.15, .5, min(still.x, still.y)), length(v / px) > .75, 0);
+}
+// How sure it is that this very point belongs to such a drawing. Only where the film moves around it: a small thing that
+// flies past over a ground at rest would be lost otherwise.
+float held(float2 uv) {
+    float on = smoothstep(.01, .06, R.SampleLevel(S, uv, 2).g) * smoothstep(.08, .2, R.SampleLevel(S, uv, 5).b);
+    float3 d = abs(A.SampleLevel(S, uv, 0).rgb - B.SampleLevel(S, uv, 0).rgb);
+    return on * (1 - smoothstep(.03, .09, max(d.r, max(d.g, d.b))));
 }
 float4 ps_between(V i) : SV_Target {
     float4 still = t < .5 ? A.Sample(S, i.uv) : B.Sample(S, i.uv);
-    if (R.SampleLevel(S, .5, last) > .07) return still; // another scene: nothing moved from one to the other
-    static const float2 near[5] = { {0,0}, {1.5,0}, {-1.5,0}, {0,1.5}, {0,-1.5} };
-    float3 a = 0, b = 0; float least = 1e9;
-    [loop] for (int k = 0; k < 5; k++) {
-        float2 v = F.SampleLevel(S, i.uv + near[k] * px, 0);
-        float3 x = A.SampleLevel(S, i.uv - v * t, 0).rgb, y = B.SampleLevel(S, i.uv + v * (1 - t), 0).rgb;
-        float d = dot(abs(x - y), 1) + (k > 0 ? .03 : 0);
-        if (d < least) { least = d; a = x; b = y; }
+    if (R.SampleLevel(S, .5, last).r > .07) return still; // another scene: nothing moved from one to the other
+    static const float2 near[21] = { {0,0}, {1.5,0}, {-1.5,0}, {0,1.5}, {0,-1.5},
+        {10,0}, {-10,0}, {0,10}, {0,-10}, {7,7}, {-7,7}, {7,-7}, {-7,-7},
+        {26,0}, {-26,0}, {0,26}, {0,-26}, {18,18}, {-18,18}, {18,-18}, {-18,-18} };
+    // Close to a drawing that stands still the motion found is a mixture of its own and the film's: it is looked for
+    // further away too, and what belongs to the drawing does not come along.
+    bool mark = R.SampleLevel(S, i.uv, 4).g > .004 && R.SampleLevel(S, i.uv, 5).b > .08;
+    float3 a = 0, b = 0; float least = 1e9, w = t;
+    [loop] for (int k = 0; k < (mark ? 21 : 5); k++) {
+        float2 v = F.SampleLevel(S, i.uv + near[k] * px, 0), from = i.uv - v * t, to = i.uv + v * (1 - t);
+        float3 x = A.SampleLevel(S, from, 0).rgb, y = B.SampleLevel(S, to, 0).rgb;
+        float d = dot(abs(x - y), 1) + (k > 0 ? .03 : 0), ha = 0, hb = 0;
+        [branch] if (mark) {
+            ha = held(from); hb = held(to);
+            d = lerp(d, .3, max(ha, hb)) + min(ha, hb) * 3;
+        }
+        if (d < least) {
+            least = d; a = x; b = y;
+            // the ends disagree (something was covered or came out): the nearer frame alone, not a ghost of both
+            w = lerp(t, t < .5 ? 0 : 1, smoothstep(.25, .7, d));
+            w = lerp(lerp(w, 1, ha * (1 - hb)), 0, hb * (1 - ha));
+        }
     }
-    // the ends disagree (something was covered or came out): the nearer frame alone, not a ghost of both
-    float w = lerp(t, t < .5 ? 0 : 1, smoothstep(.25, .7, least));
-    return float4(lerp(a, b, w), 1);
+    float3 c = lerp(a, b, w);
+    [branch] if (mark) c = lerp(c, lerp(A.SampleLevel(S, i.uv, 0).rgb, B.SampleLevel(S, i.uv, 0).rgb, t), held(i.uv));
+    return float4(c, 1);
 }
 
 // What the window's thread drew of a panel, over the picture. `top`: rows of shade above the drawing; `level`: the radius

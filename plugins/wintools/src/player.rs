@@ -159,7 +159,8 @@ const BASE: u32 = WM_APP + 5;
 /// How far an arrow goes: in the file (with Shift), and on the volume slider.
 const JUMP_BY: i64 = 5 * TICKS;
 const JUMP_FAR: i64 = 30 * TICKS;
-const VOLUME_BY: i32 = slider::FULL / 20;
+/// The slider's middle is 100 %, its end 200 %: this is 5 %.
+const VOLUME_BY: i32 = slider::FULL / 40;
 // timers
 const TICK: usize = 1;
 const SLEEP: usize = 2; // hides the bar
@@ -290,8 +291,15 @@ fn refresh(h: HWND) {
     glass::ground(h, true);
 }
 
+/// 1 = as loud as the file is.
 fn volume() -> f32 {
-    slider::get(ctl_h(2)) as f32 / slider::FULL as f32
+    volume_at(slider::get(ctl_h(2)))
+}
+
+fn volume_at(at: i32) -> f32 {
+    // the middle holds, as with the filters
+    let at = if (at - slider::FULL / 2).abs() < slider::FULL / 64 { slider::FULL / 2 } else { at };
+    at as f32 * 2.0 / slider::FULL as f32
 }
 
 fn percent(v: f32) -> i32 {
@@ -476,7 +484,7 @@ fn save_settings(h: HWND) {
     let at = |all: &[Repeat]| all.iter().position(|&x| x == REPEAT.get()).unwrap_or(0);
     let mut s = format!(
         "volume={}\nmuted={}\nrepeat={}\ncolumn={}\nvsr={}\nframes={}\nwidth={}\nheight={}\n",
-        slider::get(ctl_h(2)),
+        percent(volume()) * 100,
         MUTED.get() as u8,
         at(&REPEATS),
         if glass::over() { REST.get() } else { COLUMN.get() } as u8,
@@ -499,7 +507,7 @@ fn setting(text: &str, name: &str) -> Option<f32> {
 
 fn load_settings(text: &str) {
     let get = |name: &str, or: f32| setting(text, name).unwrap_or(or);
-    slider::set(ctl_h(2), get("volume", slider::FULL as f32 * 0.8) as i32);
+    slider::set(ctl_h(2), (get("volume", 8000.0) / 20_000.0 * slider::FULL as f32) as i32);
     MUTED.set(get("muted", 0.0) != 0.0);
     REPEAT.set(REPEATS[(get("repeat", 0.0).max(0.0) as usize).min(REPEATS.len() - 1)]);
     COLUMN.set(
@@ -1398,9 +1406,9 @@ fn keys(h: HWND) {
     info(
         h,
         t!(
-            "Пробел или щелчок:  пауза\nF, F11, двойной щелчок:  полный экран\n← →:  5 секунд (с Shift 30)\n↑ ↓, колесо:  громкость\nM:  без звука\n0…9:  к части файла\nHome:  в начало\n, .:  по кадрам\n+ −:  скорость\nN, P:  следующий, предыдущий\nI:  изображение и фильтры\nL:  список\nS:  сохранить кадр\nR:  повтор\nC:  субтитры и звук\nV:  вкл./выкл. субтитры\nG, H:  субтитры раньше, позже (с Shift 1 с)\nJ:  подогнать субтитры по звуку\nA:  звуковая дорожка\nT:  поверх всех окон",
-            "Space or click:  pause\nF, F11, double click:  full screen\n← →:  5 seconds (30 with Shift)\n↑ ↓, wheel:  volume\nM:  mute\n0…9:  to a part of the file\nHome:  to the start\n, .:  frame by frame\n+ −:  speed\nN, P:  next, previous\nI:  picture and filters\nL:  list\nS:  save the frame\nR:  repeat\nC:  subtitles and sound\nV:  subtitles on, off\nG, H:  subtitles earlier, later (1 s with Shift)\nJ:  match the subtitles to the sound\nA:  sound track\nT:  always on top",
-            pt: "Espaço ou clique:  pausa\nF, F11, clique duplo:  tela cheia\n← →:  5 segundos (30 com Shift)\n↑ ↓, roda do mouse:  volume\nM:  sem som\n0…9:  pula para uma parte do arquivo\nHome:  volta ao começo\n, .:  quadro a quadro\n+ −:  velocidade\nN, P:  próximo, anterior\nI:  imagem e filtros\nL:  lista\nS:  salva o quadro\nR:  repetição\nC:  legendas e áudio\nV:  liga ou desliga a legenda\nG, H:  legenda antes, depois (1 s com Shift)\nJ:  sincroniza a legenda com o som\nA:  faixa de áudio\nT:  sempre no topo"
+            "Пробел или щелчок:  пауза\nF, F11, двойной щелчок:  полный экран\n← →:  5 секунд (с Shift 30)\n↑ ↓, колесо:  громкость (до 200 %)\nM:  без звука\n0…9:  к части файла\nHome:  в начало\n, .:  по кадрам\n+ −:  скорость\nN, P:  следующий, предыдущий\nI:  изображение и фильтры\nL:  список\nS:  сохранить кадр\nR:  повтор\nC:  субтитры и звук\nV:  вкл./выкл. субтитры\nG, H:  субтитры раньше, позже (с Shift 1 с)\nJ:  подогнать субтитры по звуку\nA:  звуковая дорожка\nT:  поверх всех окон",
+            "Space or click:  pause\nF, F11, double click:  full screen\n← →:  5 seconds (30 with Shift)\n↑ ↓, wheel:  volume (up to 200%)\nM:  mute\n0…9:  to a part of the file\nHome:  to the start\n, .:  frame by frame\n+ −:  speed\nN, P:  next, previous\nI:  picture and filters\nL:  list\nS:  save the frame\nR:  repeat\nC:  subtitles and sound\nV:  subtitles on, off\nG, H:  subtitles earlier, later (1 s with Shift)\nJ:  match the subtitles to the sound\nA:  sound track\nT:  always on top",
+            pt: "Espaço ou clique:  pausa\nF, F11, clique duplo:  tela cheia\n← →:  5 segundos (30 com Shift)\n↑ ↓, roda do mouse:  volume (até 200%)\nM:  sem som\n0…9:  pula para uma parte do arquivo\nHome:  volta ao começo\n, .:  quadro a quadro\n+ −:  velocidade\nN, P:  próximo, anterior\nI:  imagem e filtros\nL:  lista\nS:  salva o quadro\nR:  repetição\nC:  legendas e áudio\nV:  liga ou desliga a legenda\nG, H:  legenda antes, depois (1 s com Shift)\nJ:  sincroniza a legenda com o som\nA:  faixa de áudio\nT:  sempre no topo"
         ),
     );
 }
@@ -1432,6 +1440,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             show_if(video, false);
             theme::own_paint(h, paint);
             let (seek, vol) = (slider::create(h, SEEK), slider::create(h, VOLUME));
+            slider::mark(vol);
             CTL.set([video, seek, vol].map(|h| h as isize));
             button(h, 3, t!("\u{E8B7}Открыть", "\u{E8B7}Open", pt: "\u{E8B7}Abrir"), 0);
             for (id, icon) in [
@@ -1912,6 +1921,8 @@ mod tests {
             }
         }
         assert_eq!(from_slider(4, slider::FULL / 2 + 100), 0.0); // the middle holds
+        let at = [0, slider::FULL / 4, slider::FULL / 2 - 90, slider::FULL / 2 + VOLUME_BY, slider::FULL];
+        assert_eq!(at.map(|a| percent(volume_at(a))), [0, 50, 100, 105, 200]);
         assert_eq!(setting("a=1\nvolume=0.5\n", "volume"), Some(0.5));
         let f = [PathBuf::from("a"), PathBuf::from("b")];
         assert_eq!(other(&f, &f[0], 7), Some(f[1].clone()));

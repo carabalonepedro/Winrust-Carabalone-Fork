@@ -13,6 +13,7 @@ mod dolby;
 mod draw;
 mod events;
 mod gui;
+mod loud;
 mod notepad;
 mod notify;
 mod player;

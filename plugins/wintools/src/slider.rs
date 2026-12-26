@@ -17,13 +17,15 @@ const GLIDE: usize = 1;
 struct State {
     pos: i32,
     hot: bool,
+    /// The middle is a place of its own and is marked.
+    middle: bool,
     slide: motion::Slide,
 }
 thread_local! {
     static STATES: RefCell<HashMap<isize, State>> = RefCell::default();
 }
 fn state<T>(h: HWND, f: impl FnOnce(&mut State) -> T) -> T {
-    let new = || State { pos: 0, hot: false, slide: motion::Slide::NEW };
+    let new = || State { pos: 0, hot: false, middle: false, slide: motion::Slide::NEW };
     STATES.with_borrow_mut(|m| f(m.entry(h as isize).or_insert_with(new)))
 }
 const GET: u32 = WM_USER;
@@ -42,6 +44,11 @@ pub fn create(parent: HWND, id: usize) -> HWND {
         RegisterClassW(&wc);
     }
     ctl(parent, "wr-slider", "", WS_TABSTOP, 0, id)
+}
+
+/// Marks the middle.
+pub fn mark(h: HWND) {
+    state(h, |s| s.middle = true);
 }
 
 pub fn get(h: HWND) -> i32 {
@@ -101,6 +108,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 motion::frame(h, GLIDE);
             }
             let x = ((r.right - knob) as f32 * at / FULL as f32) as i32;
+            if state(h, |s| s.middle) {
+                let at = r.right / 2;
+                draw::fill(dc, &RECT { left: at - 1, top: mid - px(6), right: at + 1, bottom: mid + px(6) }, p.dim);
+            }
             let bar = RECT { left: 0, top: mid - px(2), right: r.right, bottom: mid + px(2) };
             draw::gauge(dc, bar, (x + knob / 2) as f32 / r.right.max(1) as f32);
             // smaller at rest, whole under the pointer

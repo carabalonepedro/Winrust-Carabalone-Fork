@@ -205,6 +205,7 @@ pub struct Video {
     gate: Arc<Mutex<()>>,
     texts: Option<IMFTimedText>,
     said: Arc<Mutex<Vec<Cue>>>,
+    boost: crate::loud::Boost,
 }
 
 /// The slow half of a `Video`, which any thread may make.
@@ -248,6 +249,8 @@ impl Video {
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine: IMFMediaEngineEx = make.CreateInstance(0, &a)?.cast()?;
             engine.SetAutoPlay(true)?;
+            let boost = crate::loud::Boost::new();
+            let _ = engine.InsertAudioEffect(&boost.effect(), true); // the film plays without it too
             let said = Arc::<Mutex<Vec<Cue>>>::default();
             let texts = engine.cast::<IMFGetService>().and_then(|g| g.GetService(&MF_MEDIA_ENGINE_TIMEDTEXT));
             let texts: Option<IMFTimedText> = texts.ok();
@@ -278,6 +281,7 @@ impl Video {
                 gate: Arc::default(),
                 texts,
                 said,
+                boost,
             })
         }
     }
@@ -376,7 +380,9 @@ impl Video {
             let _ = self.engine.SetPlaybackRate(r);
         }
     }
+    /// Above 1 the sound is made louder than it is in the file.
     pub fn volume(&self, v: f64, muted: bool) {
+        self.boost.set(crate::loud::factor(v));
         unsafe {
             let _ = self.engine.SetVolume(v.clamp(0.0, 1.0));
             let _ = self.engine.SetMuted(muted);
@@ -864,7 +870,7 @@ impl Gpu {
                 flow.steps.push((new()?, new()?));
             }
             let s = size(1);
-            flow.rest = Some(self.tex(s, DXGI_FORMAT_R16_FLOAT, s.0.max(s.1).ilog2() + 1)?);
+            flow.rest = Some(self.tex(s, DXGI_FORMAT_R16G16B16A16_FLOAT, s.0.max(s.1).ilog2() + 1)?);
         }
         let mut before: Option<&Tex> = None;
         for ((raw, clean), level) in flow.steps.iter().zip((1..=coarsest).rev()) {
@@ -875,7 +881,8 @@ impl Gpu {
             before = Some(clean);
         }
         if let Some(rest) = &flow.rest {
-            self.fill(REST, [Some(a), Some(b), before, None], rest, &Consts::default());
+            let c = Consts { px: [1.0 / a.size.0 as f32, 1.0 / a.size.1 as f32], ..Default::default() };
+            self.fill(REST, [Some(a), Some(b), before, None], rest, &c);
             unsafe { self.ctx.GenerateMips(&rest.view) };
         }
         Ok(())
@@ -1585,6 +1592,88 @@ mod tests {
         g.between(&a, &c, &flow, 0.25, &mid);
         assert!(far(&g.read(&mid).unwrap(), &g.read(&a).unwrap()) < 0.5);
         let _ = g.scale(&a, &mid, Vsr::Off);
+    }
+
+    /// A film that moves by `x0` between black bars, under words and a mark that lie in the picture and stand still.
+    fn film(x0: i32) -> impl Fn(i32, i32) -> [u8; 3] {
+        move |x, y| {
+            if !(90..630).contains(&y) {
+                return [0; 3];
+            }
+            // strokes of letters, white with a black edge
+            let words = |x: i32, y: i32| {
+                let (u, v) = (x - 400, y - 560);
+                (0..480).contains(&u) && (0..36).contains(&v) && (u % 24 < 5 || (u % 24 < 16 && (v % 16 < 5)))
+            };
+            if words(x, y) || ((1100..1160).contains(&x) && (130..160).contains(&y) && (x / 6 + y / 6) % 3 > 0) {
+                return [240; 3];
+            }
+            if (-2..=2).any(|d| words(x + d, y) || words(x, y + d)) {
+                return [8; 3];
+            }
+            let (u, v) = ((x - x0) as f32, y as f32);
+            let a = (u * 0.043).sin() * (v * 0.031).cos() + (u * 0.017 + v * 0.023).sin() + (u * 0.11 - v * 0.07).sin();
+            [(120.0 + 30.0 * a) as u8, (110.0 + 25.0 * a) as u8, (100.0 + 35.0 * (u * 0.029).cos()) as u8]
+        }
+    }
+
+    #[test]
+    fn what_stands_still_in_a_moving_film_stays() {
+        let g = Gpu::new(device(false).unwrap()).unwrap();
+        let size = (1280, 720);
+        for by in [6, 16, 40] {
+            let (a, b, truth) = (upload(&g, size, film(0)), upload(&g, size, film(by)), upload(&g, size, film(by / 2)));
+            let (mut la, mut lb, mut flow) = (None, None, Flow::default());
+            g.luma(&a, &mut la).unwrap();
+            g.luma(&b, &mut lb).unwrap();
+            g.motion(la.as_ref().unwrap(), lb.as_ref().unwrap(), &mut flow).unwrap();
+            let mid = g.tex(size, BGRA, 1).unwrap();
+            g.between(&a, &b, &flow, 0.5, &mid);
+            let (made, truth, old) = (g.read(&mid).unwrap(), g.read(&truth).unwrap(), g.read(&a).unwrap());
+            let part = |p: &[u8], [x0, y0, x1, y1]: [usize; 4]| -> Vec<u8> {
+                (y0..y1).flat_map(|y| p[(y * 1280 + x0) * 4..(y * 1280 + x1) * 4].to_vec()).collect()
+            };
+            for (name, at) in [
+                ("bar", [0, 70, 1280, 90]),
+                ("words", [396, 556, 884, 600]),
+                ("mark", [1100, 130, 1160, 160]),
+                ("film", [100, 200, 1000, 500]),
+            ] {
+                let (m, t, o) = (part(&made, at), part(&truth, at), part(&old, at));
+                let (made, old) = (far(&m, &t), far(&o, &t));
+                println!("{by} {name}: made {made:.2}, repeated {old:.2}");
+                assert!(made <= old * 0.8, "{by} {name}");
+            }
+        }
+    }
+
+    /// The opposite of a mark on a moving film: a small ball over a drawn ground that stands still.
+    #[test]
+    fn a_small_thing_that_flies_past_is_not_lost() {
+        let g = Gpu::new(device(false).unwrap()).unwrap();
+        let ball = |x0: i32| {
+            move |x: i32, y: i32| {
+                if (x - x0).pow(2) + (y - 300).pow(2) < 14 * 14 {
+                    return [30, 60, 250];
+                }
+                if (x / 9 + y / 7) % 4 == 0 { [170; 3] } else { [70 + (x % 40) as u8, 80, 90] }
+            }
+        };
+        let size = (1280, 720);
+        let (a, b, truth) = (upload(&g, size, ball(600)), upload(&g, size, ball(624)), upload(&g, size, ball(612)));
+        let (mut la, mut lb, mut flow) = (None, None, Flow::default());
+        g.luma(&a, &mut la).unwrap();
+        g.luma(&b, &mut lb).unwrap();
+        g.motion(la.as_ref().unwrap(), lb.as_ref().unwrap(), &mut flow).unwrap();
+        let mid = g.tex(size, BGRA, 1).unwrap();
+        g.between(&a, &b, &flow, 0.5, &mid);
+        let near = |t: &Tex| -> Vec<u8> {
+            let p = g.read(t).unwrap();
+            (280..320).flat_map(|y| p[(y * 1280 + 580) * 4..(y * 1280 + 645) * 4].to_vec()).collect()
+        };
+        let (made, still) = (far(&near(&mid), &near(&truth)), far(&near(&a), &near(&truth)));
+        println!("ball: made {made:.2}, repeated {still:.2}");
+        assert!(made < still * 0.8);
     }
 
     #[test]
