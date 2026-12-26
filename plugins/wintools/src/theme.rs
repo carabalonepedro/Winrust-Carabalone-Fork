@@ -616,9 +616,11 @@ pub fn status(dc: HDC, r: RECT, left: &str, right: &[&str]) {
 
 /// The picture of this tool in its own title.
 fn title_glyph() -> &'static str {
-    // in the order of main's TOOLS, the icon resources 1..
-    const G: [&str; 9] =
-        ["\u{E8A5}", "\u{E8EF}", "\u{E7B8}", "\u{E8FD}", "\u{E950}", "\u{EDA2}", "\u{E768}", "\u{EA8F}", "\u{E8B2}"];
+    // by icon resource, 1..: main's TOOLS, Cine and the window that offers the tools
+    const G: [&str; 10] = [
+        "\u{E8A5}", "\u{E8EF}", "\u{E7B8}", "\u{E8FD}", "\u{E950}", "\u{EDA2}", "\u{E768}", "\u{EA8F}", "\u{E8B2}",
+        "\u{E71D}",
+    ];
     G[(ICON.load(std::sync::atomic::Ordering::Relaxed).max(1) - 1) % G.len()]
 }
 

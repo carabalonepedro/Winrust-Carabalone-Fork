@@ -14,6 +14,11 @@ pub(crate) fn prog_dir() -> PathBuf {
     program_files().join("rs-search")
 }
 
+/// Also without its program (an antivirus may have taken it): Windows' own search is still off then.
+pub(crate) fn search_installed() -> bool {
+    prog_dir().join("rs.exe").is_file() || journal_there("rust-search")
+}
+
 /// What this plugin changed in the system (journal.rs). An install by an older launcher is read from STATE: the Windows
 /// defaults where it saved nothing.
 pub(crate) fn journal() -> Result<Journal, String> {
@@ -95,6 +100,6 @@ pub(crate) fn uninstall() -> Result<(), String> {
     }
     // run the unpacked copy: an exe cannot delete itself, so the installed one would leave its folder behind
     let files = with_payload(&["rs.exe"], |src| run(src.join("rs.exe").to_str().unwrap(), &["--uninstall"]));
-    let _ = fs::remove_dir_all(prog_dir());
+    drop_dir(&prog_dir());
     files
 }

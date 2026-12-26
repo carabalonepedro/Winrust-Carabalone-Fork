@@ -38,8 +38,8 @@ fn keep_to_ourselves() {
 
 /// Opened by a double click: the window is another program, which lies next to this one once installed.
 fn window() -> bool {
-    let Ok(exe) = std::env::current_exe().map(|e| e.with_file_name("wintools.exe")) else { return false };
-    exe.is_file() && std::process::Command::new(exe).arg("cine").spawn().is_ok()
+    let Ok(exe) = std::env::current_exe().map(|e| e.with_file_name("winrust-cine.exe")) else { return false };
+    exe.is_file() && std::process::Command::new(exe).spawn().is_ok()
 }
 
 #[tokio::main]

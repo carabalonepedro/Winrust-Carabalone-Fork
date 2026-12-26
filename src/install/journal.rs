@@ -17,10 +17,19 @@ pub(crate) fn reg_get(key: &str, name: &str) -> Option<(String, String)> {
     Some((ty.to_string(), d))
 }
 
+/// `plugin` still owes Windows something, whatever is left of its files.
+pub(crate) fn journal_there(plugin: &str) -> bool {
+    journal_file(plugin).is_file()
+}
+
+fn journal_file(plugin: &str) -> PathBuf {
+    program_files().join(r"WinRust\journal").join(format!("{plugin}.txt"))
+}
+
 impl Journal {
     /// Opens `plugin`'s journal. A missing one starts with `legacy()`: what a launcher from before the journal changed.
     pub(crate) fn open(plugin: &str, legacy: impl FnOnce() -> Vec<Entry>) -> Result<Journal, String> {
-        let j = Journal(program_files().join(r"WinRust\journal").join(format!("{plugin}.txt")));
+        let j = Journal(journal_file(plugin));
         match fs::metadata(&j.0) {
             Ok(_) => {
                 j.entries()?;

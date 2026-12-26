@@ -24,6 +24,7 @@ OUT = {
     'dispositivos': ['plugins/wintools/icons/devices.ico'],
     'discos': ['plugins/wintools/icons/disks.ico'],
     'reprodutor': ['plugins/wintools/icons/player.ico'],
+    'acessorios': ['plugins/wintools/icons/hub.ico'],
     'cine': ['plugins/wintools/icons/cine.ico'],
     'avisos': ['plugins/wintools/icons/notify.ico'],
 }

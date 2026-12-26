@@ -53,6 +53,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 - **Tailscale:** medidor na barra, com estado, dispositivos e botão de conectar (`tailscale.rs`). A barra mantém a conexão que o serviço espera, então ele conecta sem depender do ícone dele. Desligar em Configurações, Barra.
 - **Claude na barra:** sem login, ou com ele vencido, o medidor mostra "entrar" e a aba tem o botão que abre o login do Claude Code no navegador.
 - **Antivírus:** o instalador tem uma ajuda que copia as pastas para a lista de exclusões. Criar a exclusão continua sendo com o usuário: o antivírus não aceita isso de outro programa.
+- **Revisão do instalador (26/12):** corrigida e com testes nas partes que dá para testar sem instalar. **Falta ver num PC de verdade:** atualizar por cima da fork.46, remover Barra e Explorador juntos, encerrar a sessão durante o "Testar" e responder ao pedido de administrador com outra conta. **Fica como está:** ao remover tudo por Aplicativos instalados, o `WinRust.exe` que faz a remoção sobra em `Program Files\WinRust`, porque um programa aberto não apaga a si mesmo.
 - **Explorador:** parar o mouse numa unidade da barra lateral mostra usado, total e livre.
 - **Falta ver na tela:** um início do Windows de verdade com tudo isso, o login do Claude no notebook, a ajuda do antivírus no instalador e a dica da unidade.
 - **Falta ver na tela:** abrir um `.bat` e o Gerenciador de Dispositivos pela barra instalada.
@@ -62,7 +63,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Depois da fork.12
 - **Links nos avisos:** um aviso só abre documento ou pasta deste PC, por lista do que pode abrir (antes era uma lista do que não podia).
-- **Cine:** vai no instalador, junto com os Acessórios (`wintools`), com atalho "WinRust Cine" no Iniciar; a instalação ainda não foi testada. **Falta:** o aplicativo da TV e os mesmos perfis nos dois aparelhos.
+- **Cine:** é um módulo próprio do instalador, desmarcado por padrão, com atalho "WinRust Cine" no Iniciar; a instalação ainda não foi testada. **Falta:** o aplicativo da TV e os mesmos perfis nos dois aparelhos.
 - **Cine na TV (motor pronto, sem tela):** o mesmo núcleo compila para a caixa (Android de 32 bits, 5 MB) com `plugins/cine/android.sh`. O aplicativo inicia `libcine.so conversar tv` com `HOME` na pasta dele e fala as mesmas linhas da janela do Windows; ao tocar, recebe o endereço em `open` e as legendas em `player`. Conferido no emulador de Android TV com um torrent público de verdade. **Falta:** a tela, medir na caixa, um arquivo de mais de 4 GB e baixar pela TV (ainda não há onde guardar a chave do Google lá).
 - **Legendas e áudio no Player:** **Falta:** som DTS, legendas em imagem (PGS), adiantar a legenda que vem dentro do vídeo (o Windows só a entrega na hora; atrasar funciona), buscar na internet legenda para arquivo aberto fora do Cine e atraso do áudio. A sincronização foi conferida com dois filmes inteiros e 54 legendas; com pouca fala ela prefere não mexer.
 - **Volume até 200% no Player (`loud.rs`, fork.46):** passou pelo motor do Windows com WAV e com MP4 em 5.1, mas sem som. **Falta ouvir** um filme acima de 100%, também em Dolby. A mudança acima de 100% deve demorar cerca de meio segundo, porque esse som é preparado antes.
@@ -184,7 +185,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Widget "Limites do Claude"
 - **Visto na tela:** funciona. O visual novo falta ver na tela.
-- **Feito:** a chave em Configurações da barra > Widgets mostra `Claude 5h 12% · 7d 49%` com o login do Claude Code. Consulta a cada 5 min e nunca renova o token.
+- **Feito:** a chave em Configurações da barra > Widgets mostra `Claude 5h 12% · 7d 49%` com o login do Claude Code. Consulta a cada 3 min, ao abrir o painel e quando uma janela renova; respeita o pedido de pausa do serviço (429) e nunca renova o token. O ChatGPT tem o mesmo, pelo Codex. **Falta:** ver na tela com o login de verdade dos dois.
 - **Limite:** o endereço de uso (`/api/oauth/usage`) não é documentado e pode mudar.
 
 ### Barra com admin gravando em `%LOCALAPPDATA%\WinRust`

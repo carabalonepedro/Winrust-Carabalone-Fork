@@ -865,7 +865,7 @@ fn old_pictures(dir: &Path) {
 pub async fn player(address: &str, words: Option<Words>) -> Result<()> {
     let exe = match std::env::var_os("CINE_PLAYER") {
         Some(p) => p.into(),
-        None => std::env::current_exe()?.with_file_name("wintools.exe"),
+        None => std::env::current_exe()?.with_file_name("winrust-cine.exe"),
     };
     let mut c = tokio::process::Command::new(exe);
     // the address may carry the user's key: a command line can be read by anyone who lists the processes

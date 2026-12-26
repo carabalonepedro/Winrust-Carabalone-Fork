@@ -74,9 +74,16 @@ pub(crate) fn db_dir() -> PathBuf {
 
 /// Copies `exe` out of the payload into `dir` (an update: the running copy is killed first) and adds the Start Menu shortcut `lnk`.
 pub(crate) fn tool_install(exe: &str, dir: &Path, lnk: Option<&str>) -> Result<(), String> {
+    tool_replace(exe, dir, lnk, |dst| {
+        i18n::proc::kill_exe(dst);
+    })
+}
+
+/// The same; `end` ends the running copies that may be ended. The others keep the old file until they close.
+fn tool_replace(exe: &str, dir: &Path, lnk: Option<&str>, end: impl Fn(&Path)) -> Result<(), String> {
     with_payload(&[exe], |d| {
         let dst = dir.join(exe);
-        i18n::proc::kill_exe(&dst);
+        end(&dst);
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         put(&d.join(exe), &dst)?;
         if let Some(n) = lnk {
@@ -96,7 +103,17 @@ pub(crate) fn tool_remove(exe: &str, dir: &Path, lnk: Option<&str>) {
         let _ = fs::remove_file(start_lnk(n));
     }
     i18n::proc::kill_exe(&dir.join(exe));
+    drop_dir(dir);
+}
+
+/// Deletes one of our own folders; what is still held after the retries is told.
+pub(crate) fn drop_dir(dir: &Path) {
     soft(&dir.display().to_string(), retry(|| fs::remove_dir_all(dir)));
+}
+
+/// The same for one file.
+pub(crate) fn drop_file(file: &Path) {
+    soft(&file.display().to_string(), retry(|| fs::remove_file(file)));
 }
 
 pub(crate) fn wt_dir() -> PathBuf {
@@ -104,7 +121,7 @@ pub(crate) fn wt_dir() -> PathBuf {
 }
 
 /// (Russian name, English name, tool); the position + 1 is the icon in wintools.exe.
-const WT_LINKS: [(&str, &str, &str); 9] = [
+const WT_LINKS: [(&str, &str, &str); 8] = [
     ("Блокнот WinRust", "WinRust Notepad", "notepad"),
     ("Калькулятор WinRust", "WinRust Calculator", "calc"),
     ("Редактор реестра WinRust", "WinRust Registry Editor", "regedit"),
@@ -113,7 +130,6 @@ const WT_LINKS: [(&str, &str, &str); 9] = [
     ("Управление дисками WinRust", "WinRust Disk Management", "disks"),
     ("Плеер WinRust", "WinRust Player", "player"),
     ("Уведомления WinRust", "WinRust Notifications", "notify"),
-    ("Кино WinRust", "WinRust Cine", "cine"),
 ];
 
 /// Windows' programs that older installs redirected to wintools (IFEO); undone on install and uninstall.
@@ -148,17 +164,64 @@ fn wt_unlink() {
     }
 }
 
-/// The helper behind the "cine" tool; it runs while that window or its film is open, and until its downloads are done.
-const CINE: &str = "cine.exe";
+/// A tool's shortcut in the language of now, icon number `i` of its exe.
+fn tool_link((ru, en): (&str, &str), exe: &Path, args: &str, i: usize) {
+    // WScript.Shell cannot save a Cyrillic file name: save the English one, then rename
+    let made = start_lnk(en);
+    let script = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Arguments='{args}'; $s.IconLocation='{},{i}'; $s.Save()",
+        made.display(),
+        exe.display(),
+        exe.display()
+    );
+    soft(
+        en,
+        run("powershell", &["-NoProfile", "-Command", &script])
+            .and_then(|_| fs::rename(&made, start_lnk(t!(ru, en))).map_err(|e| e.to_string())),
+    );
+}
 
-/// Ends the windows, then gives the helper a moment to end by itself: only so does it leave its films in order. The one
+pub(crate) fn cn_dir() -> PathBuf {
+    program_files().join("winrust-cine")
+}
+
+const CN_LINK: (&str, &str) = ("Кино WinRust", "WinRust Cine");
+const CINE: &str = "winrust-cine.exe";
+/// What finds, downloads and hands over the films; it runs while Cine or a film is open, and until its downloads are done.
+const ENGINE: &str = "cine.exe";
+
+/// Cine as it came until fork.46: inside wintools, for everyone.
+fn cn_old() -> PathBuf {
+    wt_dir().join(ENGINE)
+}
+
+/// Where Cine keeps the user's things. None: it is not known whose computer this is.
+fn cn_data() -> Option<PathBuf> {
+    let s = init().ok()?;
+    let local = if s.other {
+        // another account answered Windows' question for an administrator: its own folder says nothing
+        let key = format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{}", s.sid);
+        let home = reg_str(&key, "ProfileImagePath")?;
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        PathBuf::from(home.replace("%SystemDrive%", &drive)).join(r"AppData\Local")
+    } else {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    };
+    Some(local.join(r"WinRust\cine"))
+}
+
+/// The old one counts only if it was ever opened (or nobody can tell): an update then brings the new one, and nobody else
+/// gets it.
+pub(crate) fn cn_installed() -> bool {
+    cn_dir().join(CINE).is_file() || (cn_old().is_file() && cn_data().is_none_or(|d| d.exists()))
+}
+
+/// Once its windows are gone, gives the engine a moment to end by itself: only so does it leave its films in order. The one
 /// that downloads without a window listens for an event.
-fn wt_end() {
-    let cine = wt_dir().join(CINE);
-    i18n::proc::kill_exe(&wt_dir().join("wintools.exe"));
+fn cn_end(engine: &Path) {
     let name: Vec<u16> = "Local\\WinRustCineEnd\0".encode_utf16().collect();
     for _ in 0..25 {
-        if !i18n::proc::runs(&cine) {
+        if !i18n::proc::runs(engine) {
             return;
         }
         // each time: it listens only once its window is gone
@@ -175,35 +238,85 @@ fn wt_end() {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    i18n::proc::kill_exe(&cine);
+    i18n::proc::kill_exe(engine);
+}
+
+fn cn_unlink() {
+    let _ = fs::remove_file(start_lnk(CN_LINK.0));
+    let _ = fs::remove_file(start_lnk(CN_LINK.1));
+}
+
+/// Takes the Cine of before out of wintools.
+fn cn_remove_old() -> Result<(), String> {
+    if !cn_old().exists() {
+        return Ok(());
+    }
+    if i18n::proc::runs(&cn_old()) {
+        // its windows were wintools', as a Notepad with a text not saved yet may be: only they are ended
+        i18n::proc::kill_exe_with(&wt_dir().join("wintools.exe"), |a| matches!(a, "cine" | "player -"));
+        cn_end(&cn_old());
+    }
+    retry(|| fs::remove_file(cn_old()))
+}
+
+pub(crate) fn cn_install() -> Result<(), String> {
+    i18n::proc::kill_exe(&cn_dir().join(CINE));
+    cn_end(&cn_dir().join(ENGINE));
+    tool_install(ENGINE, &cn_dir(), None)?;
+    tool_install(CINE, &cn_dir(), None)?;
+    soft("Cine", cn_remove_old()); // last: when an antivirus stops the new one, the next update still knows it was wanted
+    cn_unlink(); // the language may have changed since the last install
+    tool_link(CN_LINK, &cn_dir().join(CINE), "", 0);
+    Ok(())
+}
+
+pub(crate) fn cn_uninstall() -> Result<(), String> {
+    cn_unlink();
+    i18n::proc::kill_exe(&cn_dir().join(CINE));
+    cn_end(&cn_dir().join(ENGINE));
+    soft("Cine", cn_remove_old());
+    if cn_dir().exists() {
+        tool_remove(CINE, &cn_dir(), None);
+    }
+    // we run with other rights and delete nothing in the user's own folders: a link there could lead anywhere
+    if let Some(d) = cn_data().filter(|d| d.exists()) {
+        log(&tf!("Cine: фильмы, профили и доступ к Google Drive остались в {}. Папку можно удалить.",
+            "Cine: films, profiles and the access to Google Drive are still in {}. The folder can be deleted.",
+            pt: "Cine: os filmes, os perfis e o acesso ao Google Drive continuam em {}. A pasta pode ser apagada.",
+            d.display()));
+    }
+    Ok(())
+}
+
+/// The Cine that lived in wintools becomes one of its own, if that has not happened yet.
+fn cn_move() {
+    if cn_old().exists() {
+        let new = cn_dir().join(CINE).is_file();
+        let done = if new { cn_remove_old() } else { cn_install() };
+        if !new && done.is_ok() {
+            soft("version", i18n::modules::set_version("cine", Some(i18n::updater::fork_version())));
+        }
+        soft("Cine", done);
+    }
 }
 
 /// Shortcuts, then Windows' own programs are redirected to ours.
 pub(crate) fn wt_install() -> Result<(), String> {
-    wt_end();
-    // without it only Cine does not work, and says so: the rest is not held up by an antivirus that dislikes torrents
-    let cine = tool_install(CINE, &wt_dir(), None);
-    if cine.is_err() {
-        let _ = fs::remove_file(wt_dir().join(CINE)); // one of before would not understand the wintools of now
+    // Cine left this program: whoever used it gets it as one of its own, for the others it goes
+    if cn_installed() {
+        cn_move();
+    } else {
+        soft("Cine", cn_remove_old());
+        cn_unlink();
     }
-    soft("Cine", cine);
-    tool_install("wintools.exe", &wt_dir(), None)?;
+    // a Notepad stays open: it may hold a text that was not saved
+    tool_replace("wintools.exe", &wt_dir(), None, |exe| {
+        i18n::proc::kill_exe_with(exe, |a| a.split(' ').next() != Some("notepad"))
+    })?;
     wt_unlink(); // the language may have changed since the last install
     let exe = wt_dir().join("wintools.exe");
     for (i, (ru, en, tool)) in WT_LINKS.into_iter().enumerate() {
-        // WScript.Shell cannot save a Cyrillic file name: save the English one, then rename
-        let made = start_lnk(en);
-        let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Arguments='{tool}'; $s.IconLocation='{},{i}'; $s.Save()",
-            made.display(),
-            exe.display(),
-            exe.display()
-        );
-        soft(
-            en,
-            run("powershell", &["-NoProfile", "-Command", &script])
-                .and_then(|_| fs::rename(&made, start_lnk(t!(ru, en))).map_err(|e| e.to_string())),
-        );
+        tool_link((ru, en), &exe, tool, i);
     }
     soft("Open with", wt_open_with());
     // Windows' own programs are no longer redirected to these (an IFEO "Debugger", which antivirus flags as a
@@ -272,20 +385,47 @@ fn wt_open_without() {
     let _ = run("reg", &["delete", r"HKLM\SOFTWARE\WinRust\wintools", "/f"]);
 }
 
+/// A WinRust Notepad holds a text that was not saved: its tabs carry the mark that draws their dot.
+fn wt_unsaved() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetPropW, GetWindowThreadProcessId,
+    };
+    unsafe extern "system" fn tab(h: HWND, found: LPARAM) -> i32 {
+        unsafe {
+            let dirty = !GetPropW(h, wide("wr-dirty").as_ptr()).is_null();
+            *(found as *mut bool) |= dirty;
+            !dirty as i32
+        }
+    }
+    unsafe extern "system" fn top(h: HWND, found: LPARAM) -> i32 {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, &mut pid);
+            if i18n::proc::exe_path(pid).is_some_and(|p| p.to_lowercase().ends_with(r"\wintools.exe")) {
+                EnumChildWindows(h, Some(tab), found);
+            }
+        }
+        1
+    }
+    let mut found = false;
+    unsafe { EnumWindows(Some(top), &mut found as *mut bool as LPARAM) };
+    found
+}
+
 pub(crate) fn wt_uninstall() -> Result<(), String> {
+    if wt_unsaved() {
+        return Err(t!("в Блокноте WinRust есть несохранённый текст: сохраните его и повторите", "WinRust Notepad has a text that was not saved: save it and try again", pt: "o Bloco de Notas do WinRust tem um texto não salvo: salve e tente de novo", es: "el Bloc de notas de WinRust tiene un texto sin guardar: guárdalo y vuelve a intentarlo").into());
+    }
     wt_restore()?; // first: with the exe gone, Notepad and the rest would not start at all
     wt_unlink();
     wt_open_without();
-    wt_end();
-    tool_remove("wintools.exe", &wt_dir(), None);
-    // we run with other rights and delete nothing in the user's own folders: a link there could lead anywhere
-    let left = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"WinRust\cine")).filter(|d| d.exists());
-    if let Some(d) = left {
-        log(&tf!("Cine: фильмы, профили и доступ к Google Drive остались в {}. Папку можно удалить.",
-            "Cine: films, profiles and the access to Google Drive are still in {}. The folder can be deleted.",
-            pt: "Cine: os filmes, os perfis e o acesso ao Google Drive continuam em {}. A pasta pode ser apagada.",
-            d.display()));
+    if cn_installed() {
+        cn_move(); // only wintools was to go
+    } else {
+        soft("Cine", cn_remove_old());
+        cn_unlink();
     }
+    tool_remove("wintools.exe", &wt_dir(), None);
     Ok(())
 }
 

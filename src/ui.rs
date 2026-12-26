@@ -141,7 +141,7 @@ pub(crate) const N_EXTRA: usize = {
     }
     n
 };
-const ROW_H: f32 = 40.0;
+const ROW_H: f32 = 38.0;
 const LIST_TOP: f32 = 110.0; // the programs page's first row
 const EXTRA_SEC_Y: f32 = LIST_TOP + N_READY as f32 * ROW_H + 6.0;
 const EXTRA_TOP: f32 = EXTRA_SEC_Y + 30.0;
@@ -324,8 +324,19 @@ fn av_word() -> &'static str {
 /// What an antivirus has to be told about. No program can do it for the user (an antivirus that let it would be no use),
 /// and an installer that tries looks like malware, so the folders are only copied.
 fn av_folders() -> Vec<String> {
-    let all =
-        [bar_dir(), rx_dir(), prog_dir(), tm_dir(), st_dir(), wz_dir(), pv_dir(), db_dir(), wt_dir(), files_dir()];
+    let all = [
+        bar_dir(),
+        rx_dir(),
+        prog_dir(),
+        tm_dir(),
+        st_dir(),
+        wz_dir(),
+        pv_dir(),
+        db_dir(),
+        wt_dir(),
+        files_dir(),
+        cn_dir(),
+    ];
     let here: Vec<_> = all.iter().filter(|d| d.is_dir()).collect();
     let pick = if here.is_empty() { all.iter().collect() } else { here };
     let mut v: Vec<String> = pick.into_iter().map(|d| d.display().to_string()).collect();
@@ -724,7 +735,12 @@ unsafe fn page_of(ui: &Ui, page: u8, hwnd: HWND) {
             let express = if adds.is_empty() {
                 t!("Всё рекомендуемое уже стоит: установленные компоненты обновятся из этой версии, настройки сохранятся.", "Everything recommended is already there: the installed components are updated from this version, settings are kept.", ja: "推奨コンポーネントはすべてインストール済みです。インストール済みのものをこのバージョンで更新し、設定は保持されます。", pt: "Tudo o que é recomendado já está aqui. Os programas instalados são atualizados e as configurações ficam.", zh: "推荐的组件都已安装：将用此版本更新已安装的组件，设置会保留。", es: "Ya está todo lo recomendado: los componentes instalados se actualizan desde esta versión y la configuración se conserva.", de: "Alles Empfohlene ist bereits vorhanden: Die installierten Komponenten werden mit dieser Version aktualisiert, die Einstellungen bleiben erhalten.", fr: "Tout ce qui est recommandé est déjà installé : les composants seront mis à jour avec cette version, sans modifier vos réglages.", tr: "Önerilenlerin hepsi zaten yüklü: bileşenler bu sürümden güncellenecek, ayarların korunacak.", tw: "所有建議的元件均已安裝：將使用此版本更新已安裝的元件，並保留設定。").to_string()
             } else {
-                tf!("Установит: {}. Проводник и очистка Windows не трогаются, ничего не удаляется.", "Installs {}. Explorer and the Windows clean-up are left alone, nothing is removed.", ja: "インストールするもの: {}。エクスプローラーと Windows のクリーンアップには触れず、何も削除しません。", pt: "{}. O Explorador do Windows continua e nada é removido.", zh: "将安装：{}。不动资源管理器和 Windows 清理，也不会删除任何东西。", es: "Instala {}. No toca el Explorador ni la limpieza de Windows, y no quita nada.", de: "Installiert {}. Der Explorer und die Windows-Bereinigung bleiben unangetastet, nichts wird entfernt.", fr: "Installe {}. L’Explorateur et le nettoyage de Windows restent inchangés ; rien n’est supprimé.", tr: "{} yüklenir. Explorer ve Windows temizliği olduğu gibi kalır; hiçbir şey kaldırılmaz.", tw: "將安裝：{}。不會變更檔案總管與 Windows 清理項目，也不會移除任何內容。", names(&adds))
+                let what = names(&adds);
+                if n_inst > 0 {
+                    tf!("Установит: {what}. Уже установленное обновится, ничего не удаляется.", "Installs {what}. What is already there is updated, nothing is removed.", pt: "{what}. O que já está instalado é atualizado e nada é removido.", es: "Instala {what}. Lo ya instalado se actualiza y no se quita nada.")
+                } else {
+                    tf!("Установит: {}. Проводник и очистка Windows не трогаются, ничего не удаляется.", "Installs {}. Explorer and the Windows clean-up are left alone, nothing is removed.", ja: "インストールするもの: {}。エクスプローラーと Windows のクリーンアップには触れず、何も削除しません。", pt: "{}. O Explorador do Windows continua e nada é removido.", zh: "将安装：{}。不动资源管理器和 Windows 清理，也不会删除任何东西。", es: "Instala {}. No toca el Explorador ni la limpieza de Windows, y no quita nada.", de: "Installiert {}. Der Explorer und die Windows-Bereinigung bleiben unangetastet, nichts wird entfernt.", fr: "Installe {}. L’Explorateur et le nettoyage de Windows restent inchangés ; rien n’est supprimé.", tr: "{} yüklenir. Explorer ve Windows temizliği olduğu gibi kalır; hiçbir şey kaldırılmaz.", tw: "將安裝：{}。不會變更檔案總管與 Windows 清理項目，也不會移除任何內容。", what)
+                }
             };
             let cards = [
                 (t!("Экспресс (рекомендуется)", "Express (recommended)", ja: "高速 (推奨)", pt: "Recomendada", zh: "快速（推荐）", es: "Rápida (recomendada)", de: "Express (empfohlen)", fr: "Express (recommandé)", tr: "Hızlı (önerilen)", tw: "快速（建議）", ko: "빠른 설치(권장)"), express),
@@ -781,7 +797,7 @@ unsafe fn page_of(ui: &Ui, page: u8, hwnd: HWND) {
                 ),
                 (
                     true,
-                    t!("Точка восстановления создаётся, если включена защита системы", "A restore point is made if System Protection is on", ja: "システムの保護が有効なら復元ポイントを作成します", pt: "O Windows cria um ponto de restauração antes, se a Proteção do Sistema estiver ligada", zh: "如果已开启系统保护，将创建还原点", es: "Se crea un punto de restauración si la Protección del sistema está activada", de: "Ein Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist", fr: "Un point de restauration sera créé si la protection du système est activée", tr: "Sistem Koruması açıksa geri yükleme noktası oluşturulur", tw: "如果已開啟系統保護，將會建立還原點", ko: "시스템 보호가 켜져 있으면 복원 지점을 만듭니다."),
+                    t!("Перед изменениями создаётся точка восстановления; если защита системы выключена, она будет включена", "A restore point is made first; System Protection is turned on if it is off", ja: "先に復元ポイントを作成します。システムの保護が無効なら有効にします", pt: "Um ponto de restauração é criado antes; se a Proteção do Sistema estiver desligada, ela é ligada", zh: "会先创建还原点；如果系统保护已关闭，将会开启", es: "Primero se crea un punto de restauración; si la Protección del sistema está desactivada, se activa", de: "Zuerst wird ein Wiederherstellungspunkt erstellt; ist der Systemschutz aus, wird er eingeschaltet", fr: "Un point de restauration est créé d’abord ; si la protection du système est désactivée, elle est activée", tr: "Önce geri yükleme noktası oluşturulur; Sistem Koruması kapalıysa açılır", tw: "會先建立還原點；如果系統保護已關閉，將會開啟", ko: "먼저 복원 지점을 만듭니다. 시스템 보호가 꺼져 있으면 켭니다."),
                 ),
             ];
             for (k, (ok, text)) in checks.iter().enumerate() {
@@ -1220,6 +1236,7 @@ pub(crate) fn start(hwnd: HWND, which: usize, job: impl FnOnce() -> Result<Strin
     JOB.store(which, Relaxed);
     BUSY.store(true, Relaxed);
     REMOVING_ALL.set(which == PLUGINS.len());
+    checkpoint_again();
     RESULTS.lock().unwrap().clear();
     MSG.lock().unwrap().0.clear();
     HOVER.set(None);
@@ -1270,36 +1287,32 @@ pub(crate) unsafe fn finished(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
-/// The button's job: removes what was unticked, installs what was ticked, nothing else. With no change it updates the
-/// installed components from this installer (not the extras: purge would run again). A failed step does not stop the
-/// others; the failures are listed at the end. `h` = window to repaint between steps.
-pub(crate) fn apply(h: isize) -> Result<String, String> {
-    let (rm, add) = diff();
-    let update = rm.is_empty() && add.is_empty();
-    let steps: Vec<(usize, bool)> = if update {
-        ready().filter(|&i| INSTALLED[i].load(Relaxed)).map(|i| (i, true)).collect()
-    } else {
-        // removals in reverse install order: rust-explorer before topbar, else rs-shell restarts the bar or starts an Explorer that never becomes the shell (#324)
-        rm.iter().rev().map(|&i| (i, false)).chain(add.iter().map(|&i| (i, true))).collect()
-    };
-    apply_steps(h, steps, update)
+/// The button's job: removes what was unticked, installs what was ticked. With no change, and always with `renew`, the
+/// installed components (the extras too) are updated from this installer. A failed step does not stop the others; the
+/// failures are listed at the end. `h` = window to repaint between steps.
+pub(crate) fn apply(h: isize, renew: bool) -> Result<String, String> {
+    let rows: Vec<_> = rows().collect();
+    apply_steps(h, crate::selection::steps(&rows, |i| INSTALLED[i].load(Relaxed), |i| SELECTED[i].load(Relaxed), renew))
 }
 
-fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<String, String> {
+fn apply_steps(h: isize, steps: Vec<(usize, bool)>) -> Result<String, String> {
     *STEPS.lock().unwrap() = steps.clone();
-    let (mut added, mut removed, mut failed, mut warned) = (Vec::new(), Vec::new(), Vec::new(), false);
+    let (mut added, mut updated, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut failed, mut warned) = (Vec::new(), false);
     for (i, install) in steps {
         JOB.store(i, Relaxed);
         unsafe { InvalidateRect(h as HWND, null(), 0) };
+        let was = INSTALLED[i].load(Relaxed);
         let r = if install { install_plugin(i) } else { uninstall_plugin(i) };
         match r {
             Ok(_) => {
                 warned |= !WARN.lock().unwrap().is_empty(); // each step clears the list first
-                if install {
-                    added.push(label(PLUGINS[i].name))
-                } else {
-                    removed.push(label(PLUGINS[i].name))
-                }
+                let list = match (install, was) {
+                    (true, false) => &mut added,
+                    (true, true) => &mut updated,
+                    _ => &mut removed,
+                };
+                list.push(label(PLUGINS[i].name));
                 RESULTS.lock().unwrap().push((i, install, None));
             }
             Err(e) => {
@@ -1312,7 +1325,10 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
     STEPS.lock().unwrap().clear();
     let mut done = vec![];
     if !added.is_empty() {
-        done.push(format!("{} {}", if update { t!("Обновлено:", "Updated:", ja: "更新:", pt: "Atualizados:", zh: "已更新：", es: "Actualizado:", de: "Aktualisiert:", fr: "Mis à jour :", tr: "Güncellendi:", tw: "已更新：") } else { t!("Установлено:", "Installed:", ja: "インストール:", pt: "Instalados:", zh: "已安装：", es: "Instalado:", de: "Installiert:", fr: "Installé :", tr: "Yüklendi:", tw: "已安裝：") }, added.join(", ")));
+        done.push(format!("{} {}", t!("Установлено:", "Installed:", ja: "インストール:", pt: "Instalados:", zh: "已安装：", es: "Instalado:", de: "Installiert:", fr: "Installé :", tr: "Yüklendi:", tw: "已安裝："), added.join(", ")));
+    }
+    if !updated.is_empty() {
+        done.push(format!("{} {}", t!("Обновлено:", "Updated:", ja: "更新:", pt: "Atualizados:", zh: "已更新：", es: "Actualizado:", de: "Aktualisiert:", fr: "Mis à jour :", tr: "Güncellendi:", tw: "已更新："), updated.join(", ")));
     }
     if !removed.is_empty() {
         done.push(format!("{} {}", t!("Удалено:", "Removed:", ja: "削除:", pt: "Removidos:", zh: "已移除：", es: "Quitado:", de: "Entfernt:", fr: "Supprimé :", tr: "Kaldırıldı:", tw: "已移除："), removed.join(", ")));
@@ -1362,7 +1378,7 @@ pub(crate) unsafe fn close_dialog(hwnd: HWND, run: bool) {
         Act::Rollback => start(hwnd, PLUGINS.len(), rollback),
         Act::InstallAll => {
             let h = hwnd as isize;
-            start(hwnd, STARTING, move || apply(h))
+            start(hwnd, STARTING, move || apply(h, false))
         }
     }
 }
@@ -1421,10 +1437,10 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             repaint();
         }
         (0, ID_MAIN) if INSTALL_MODE.get() == ID_SAFE => {
-            let (indices, update) = safe_steps();
+            let (indices, _) = safe_steps();
             let steps = indices.into_iter().map(|i| (i, true)).collect();
             let h = hwnd as isize;
-            start(hwnd, STARTING, move || apply_steps(h, steps, update));
+            start(hwnd, STARTING, move || apply_steps(h, steps));
         }
         (0, ID_MAIN) => {
             // Express: the recommended set on top of what is there, no questions (nothing is removed or replaced beyond
@@ -1433,7 +1449,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
                 SELECTED[i].store(express_pick(PLUGINS[i].name, PLUGINS[i].bulk, INSTALLED[i].load(Relaxed)), Relaxed);
             }
             let h = hwnd as isize;
-            start(hwnd, STARTING, move || apply(h));
+            start(hwnd, STARTING, move || apply(h, true));
         }
         (0, ID_TRY) => {
             // its own process: the trial outlives this window and always puts the taskbar back
@@ -1498,7 +1514,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
                 text.push_str(&format!("\n\n{}: {}", label(PLUGINS[i].name), PLUGINS[i].warn()));
             }
             if !add.is_empty() {
-                text.push_str(t!("\n\nБез точки восстановления компоненты, меняющие Windows, не ставятся: включите защиту системы.", "\n\nComponents that change Windows are not installed without a restore point: turn on System Protection first.", pt: "\n\nComponentes que alteram o Windows não são instalados sem um ponto de restauração: ative antes a Proteção do Sistema."));
+                text.push_str(t!("\n\nСначала создаётся точка восстановления; если защита системы выключена, она будет включена. Без точки компоненты, меняющие Windows, не ставятся.", "\n\nA restore point is made first, and System Protection is turned on if it is off. Without a point, components that change Windows are not installed.", pt: "\n\nAntes é criado um ponto de restauração; se a Proteção do Sistema estiver desligada, ela é ligada. Sem o ponto, componentes que alteram o Windows não são instalados."));
             }
             let (title, ok, danger) = if add.is_empty() {
                 (t!("Удалить выбранное?", "Remove the selected?", ja: "選択したものを削除しますか?", pt: "Remover os selecionados?", zh: "移除所选项目？", es: "¿Quitar lo seleccionado?", de: "Auswahl entfernen?", fr: "Supprimer les éléments sélectionnés ?", tr: "Seçilenler kaldırılsın mı?", tw: "要移除選取的項目嗎？"), t!("Удалить", "Remove", ja: "削除", pt: "Remover", zh: "移除", es: "Quitar", de: "Entfernen", fr: "Supprimer", tr: "Kaldır", tw: "移除"), true)
@@ -1862,7 +1878,8 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         WM_TIMER if wp == FRAME => {
             InvalidateRect(hwnd, null(), 0); // something is still moving
         }
-        WM_CLOSE if BUSY.load(Relaxed) => {} // closing mid-install would leave the system half-changed
+        WM_QUERYENDSESSION if BUSY.load(Relaxed) => return 0, // the same: Windows asks the user
+        WM_CLOSE if BUSY.load(Relaxed) => {}                  // closing mid-install would leave the system half-changed
         WM_DESTROY => {
             LANG_OPEN.with(|o| {
                 if let Some(h) = o.take() {

@@ -5,7 +5,9 @@ fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=icons");
     println!("cargo:rerun-if-changed=src/video.hlsl");
-    embed_resource::compile("app.rc", embed_resource::NONE).manifest_required().unwrap();
+    println!("cargo:rerun-if-changed=cine.rc");
+    embed_resource::compile_for("app.rc", ["wintools"], embed_resource::NONE).manifest_required().unwrap();
+    embed_resource::compile_for("cine.rc", ["winrust-cine"], embed_resource::NONE).manifest_required().unwrap();
     shaders();
 }
 

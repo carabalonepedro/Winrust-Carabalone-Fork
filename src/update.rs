@@ -47,6 +47,7 @@ fn leftovers() {
         (rx_dir(), &["rust-explorer", "rs-shell"]),
         (files_dir(), &["rs-files"]),
         (wt_dir(), &["wintools", "cine"]),
+        (cn_dir(), &["winrust-cine", "cine"]),
         (wz_dir(), &["wiztree"]),
         (pv_dir(), &["photoview"]),
         (st_dir(), &["rust-settings"]),
@@ -54,6 +55,15 @@ fn leftovers() {
         (program_files().join("purge"), &["purge"]),
         (home(), &["winrust"]),
     ];
+    // an installer that was ended half-way leaves its unpacked programs
+    for e in fs::read_dir(program_files()).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if let Some(pid) = n.strip_prefix("plugin-launcher-tmp-").and_then(|p| p.parse().ok())
+            && winrust_common::proc::exe_path(pid).is_none()
+        {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
     for (dir, names) in dirs {
         let mut any = false;
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -87,6 +97,19 @@ fn only_the_official_leftovers_go() {
             && !leftover("other.exe.old", &["topbar"])
             && !leftover("topbar.txt", &["topbar"])
     );
+}
+
+/// Our own file is copied to Program Files and runs as administrator from there, but the folder it was opened from is the
+/// user's: nobody may swap it while we run. The copy in Program Files needs none of that, and holding it would stop the
+/// next update.
+pub(crate) fn hold_self() {
+    static HELD: std::sync::OnceLock<Option<fs::File>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let me = env::current_exe().ok().filter(|e| !e.starts_with(program_files()))?;
+        fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(me).ok()
+    });
 }
 
 fn register() -> Result<(), String> {

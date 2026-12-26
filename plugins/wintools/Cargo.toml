@@ -3,6 +3,16 @@ name = "wintools"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+default-run = "wintools"
+
+[[bin]]
+name = "wintools"
+path = "src/main.rs"
+
+# Cine is installed on its own: its window and its player in an exe of their own, out of the same files
+[[bin]]
+name = "winrust-cine"
+path = "src/cine_main.rs"
 
 [dependencies]
 winrust-common = { path = "../../common", features = ["text"] }

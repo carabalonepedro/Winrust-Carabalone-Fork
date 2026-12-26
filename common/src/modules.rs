@@ -132,6 +132,18 @@ pub const LIST: &[Module] = &[
         ),
     },
     Module {
+        name: "cine",
+        exe: r"winrust-cine\winrust-cine.exe",
+        extra: true,
+        warn: Tr(
+            "Cine — отдельная программа: каталог фильмов и загрузки через торренты. Антивирус может на неё ругаться. В Windows ничего не меняется.",
+            "Cine is a program of its own: a film catalogue with torrent downloads. An antivirus may complain about it. Nothing in Windows changes.",
+            "Cine は独立したプログラムです: 映画カタログとトレントのダウンロード。ウイルス対策ソフトが警告する場合があります。Windows は変更しません。",
+            "O Cine é um programa à parte: catálogo de filmes com downloads por torrent. O antivírus pode reclamar dele. Nada muda no Windows.",
+            "Cine 是独立的程序：影片目录和种子下载。杀毒软件可能会报警。不更改 Windows。",
+        ),
+    },
+    Module {
         name: "wintools",
         exe: r"wintools\wintools.exe",
         extra: true,
@@ -277,6 +289,7 @@ pub fn label(name: &str) -> &'static str {
         "wiztree" => {
             t!("Карта диска", "Disk Map", ja: "ディスク マップ", pt: "Mapa do Disco", zh: "磁盘地图", es: "Mapa del disco", de: "Datenträgerkarte", fr: "Carte du disque", tr: "Disk haritası", tw: "磁碟地圖", ko: "디스크 지도")
         }
+        "cine" => "Cine",
         "wintools" => {
             t!("Стандартные", "Accessories", ja: "アクセサリ", pt: "Acessórios", zh: "附件", es: "Accesorios", de: "Zubehör", fr: "Accessoires", tr: "Donatılar", tw: "附屬應用程式", ko: "보조프로그램")
         }
@@ -314,8 +327,11 @@ pub fn what(name: &str) -> &'static str {
         "wiztree" => {
             t!("Показывает, что занимает место", "Shows what takes up space", pt: "Mostra o que ocupa espaço", es: "Muestra qué ocupa espacio")
         }
+        "cine" => {
+            t!("Каталог фильмов и сериалов", "Catalogue of films and series", pt: "Catálogo de filmes e séries", es: "Catálogo de películas y series")
+        }
         "wintools" => {
-            t!("Блокнот, калькулятор и ещё семь", "Notepad, Calculator and seven more", pt: "Bloco de Notas, Calculadora e mais sete", es: "Bloc de notas, Calculadora y siete más")
+            t!("Блокнот, калькулятор и ещё шесть", "Notepad, Calculator and six more", pt: "Bloco de Notas, Calculadora e mais seis", es: "Bloc de notas, Calculadora y seis más")
         }
         "debloat" => {
             t!("Отключает рекламу и телеметрию. Обратимо", "Turns off ads and telemetry. Can be undone", pt: "Desliga anúncios e telemetria. Dá para desfazer", es: "Apaga anuncios y telemetría. Se puede deshacer")

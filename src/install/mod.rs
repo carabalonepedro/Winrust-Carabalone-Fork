@@ -3,6 +3,7 @@
 use crate::*;
 mod explorer;
 mod journal;
+mod restore;
 mod search;
 mod session;
 mod taskmgr;
@@ -35,13 +36,13 @@ pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     }
     let o = r.map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
-        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+        Ok(i18n::proc::said(&o.stdout))
     } else {
         Err(format!(
             "{prog} {}: {}{}",
             owned.join(" "),
-            String::from_utf8_lossy(&o.stdout).trim(),
-            String::from_utf8_lossy(&o.stderr).trim()
+            i18n::proc::said(&o.stdout).trim(),
+            i18n::proc::said(&o.stderr).trim()
         ))
     }
 }
@@ -141,23 +142,30 @@ pub(crate) fn program_files() -> PathBuf {
     PathBuf::from(env::var("ProgramFiles").unwrap_or(r"C:\Program Files".into()))
 }
 
-/// A restore point made now, or one from the last 24 h (Windows makes at most one per day and only warns when it skips).
-/// Checked in the list of points: Checkpoint-Computer alone does not prove there is one to go back to.
+/// A new restore point, turning System Protection on if that is what it takes; see the script.
 pub(crate) fn checkpoint() -> Result<(), String> {
-    const PS: &str = "$ErrorActionPreference='Stop'; Checkpoint-Computer -Description 'WinRust' -RestorePointType MODIFY_SETTINGS -WarningAction SilentlyContinue; \
-        $t=(Get-Date).AddHours(-24); \
-        if(-not @(Get-ComputerRestorePoint | Where-Object { $_.ConvertToDateTime($_.CreationTime) -gt $t })){ throw 'no restore point from the last 24 hours' }";
-    static DONE: AtomicBool = AtomicBool::new(false); // one for the whole run, not one per component
-    if DONE.load(Relaxed) {
-        return Ok(());
+    let mut made = POINT.lock().unwrap();
+    if let Some(r) = &*made {
+        return r.clone();
     }
     // a stuck System Restore must not hold the installer for ever (#331); powershell is left to finish on its own
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-NonInteractive", "-Command", PS])));
-    rx.recv_timeout(std::time::Duration::from_secs(120))
-        .unwrap_or_else(|_| Err("Checkpoint-Computer: > 120 s".into()))?;
-    DONE.store(true, Relaxed);
-    Ok(())
+    std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-NonInteractive", "-Command", restore::PS])));
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .unwrap_or_else(|_| Err("Checkpoint-Computer: > 120 s".into()))
+        .map_err(|e| restore::only_why(&e, restore::PS));
+    *made = Some(r.clone());
+    r
+}
+
+/// How the restore point went: one for the whole job, not one per component (also a failed one, that may have cost two
+/// minutes).
+static POINT: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+
+/// A new job of the window: what failed before is tried again, a point that was made will do.
+pub(crate) fn checkpoint_again() {
+    POINT.lock().unwrap().take_if(|r| r.is_err());
 }
 
 // Shared by the window and the command line, so both do exactly the same thing.
@@ -184,6 +192,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
             &tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", p.name),
         );
         if was {
+            wake(p.name);
             return Err(e);
         }
         let rollback = match uninst() {
@@ -228,8 +237,9 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用", es: "la desinstalación no está disponible", de: "Deinstallation nicht verfügbar", fr: "la désinstallation n’est pas disponible", tr: "gerikaldırma'n mümkün değil", tw: "解除安裝功能無法使用"))?;
     WARN.lock().unwrap().clear();
     init_soft();
-    uninst().inspect_err(|e| log_bad(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", es: "{}: ERROR al desinstalar {e}", de: "{}: FEHLER bei der Deinstallation {e}", fr: "{} : ERREUR de désinstallation {e}", tr: "{}: kaldırma HATASI {e}", tw: "{}：解除安裝錯誤 {e}", p.name)))?;
-    registration_sync();
+    let done = uninst().inspect_err(|e| log_bad(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", es: "{}: ERROR al desinstalar {e}", de: "{}: FEHLER bei der Deinstallation {e}", fr: "{} : ERREUR de désinstallation {e}", tr: "{}: kaldırma HATASI {e}", tw: "{}：解除安裝錯誤 {e}", p.name)));
+    registration_sync(); // also after an error: the program itself may be gone
+    done?;
     let w = WARN.lock().unwrap().clone();
     log(&format!(
         "{}: {}",
@@ -256,7 +266,14 @@ pub(crate) fn rollback() -> Result<String, String> {
         .iter()
         .rev()
         .filter(|p| (p.installed)())
-        .filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name))))
+        .filter_map(|p| {
+            let e = p.actions?.1().err().map(|e| format!("{}: {e}", p.name));
+            match &e {
+                Some(e) => log_bad(&format!("rollback: {e}")),
+                None => log(&format!("rollback: {}", p.name)),
+            }
+            e
+        })
         .collect();
     registration_sync(); // nothing left: the installer copy goes too
     let warnings = WARN.lock().unwrap().join(" | ");

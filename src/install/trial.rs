@@ -6,6 +6,23 @@ fn title() -> &'static str {
     t!("WinRust: пробный режим", "WinRust trial", ja: "WinRust: 試用", pt: "WinRust: teste", zh: "WinRust 试用", es: "Prueba de WinRust", de: "WinRust-Test", fr: "Essai WinRust", tr: "WinRust deneme sürümü", tw: "WinRust 試用")
 }
 
+const ONCE: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce";
+const ONCE_ARGS: [(&str, &str); 2] = [("WinRustTrial1", "--restore"), ("WinRustTrial2", "--accent-restore")];
+
+/// A sign-out or a power cut ends the trial without its end: the next sign-in then puts the taskbar and the colour back.
+fn keep_a_way_back(bar: &Path) {
+    for (name, arg) in ONCE_ARGS {
+        let line = format!("\"{}\" {arg}", bar.display());
+        let _ = run("reg", &["add", ONCE, "/v", name, "/t", "REG_SZ", "/d", &line, "/f"]);
+    }
+}
+
+fn forget_the_way_back() {
+    for (name, _) in ONCE_ARGS {
+        let _ = run("reg", &["delete", ONCE, "/v", name, "/f"]);
+    }
+}
+
 pub(crate) fn trial(minutes: u64) -> Result<String, String> {
     if bar_dir().join("topbar.exe").is_file() || !winrust_common::proc::pids("topbar.exe").is_empty() {
         return Err(t!("topbar уже установлен: пробный режим не нужен", "topbar is already installed: no trial needed", ja: "topbar は既にインストール済みです: 試用は不要です", pt: "o topbar já está instalado: não precisa de teste", zh: "topbar 已安装：无需试用", es: "topbar ya está instalado: no hace falta la prueba", de: "topbar ist bereits installiert: Kein Test nötig", fr: "topbar est déjà installé : aucun essai n’est nécessaire", tr: "topbar zaten yüklü: denemeye gerek yok", tw: "topbar 已安裝：無須試用").into());
@@ -13,7 +30,10 @@ pub(crate) fn trial(minutes: u64) -> Result<String, String> {
     // the folder of with_payload: under Program Files, so a user process cannot swap the exe while it runs
     with_payload(&["topbar.exe"], |d| {
         let bar = d.join("topbar.exe");
+        let _ = init(); // whose settings these are
+        keep_a_way_back(&bar);
         if !winrust_common::launch::program(&bar.to_string_lossy()) {
+            forget_the_way_back();
             return Err(t!("не удалось запустить topbar", "could not start topbar", ja: "topbar を起動できませんでした", pt: "não foi possível iniciar o topbar", zh: "无法启动 topbar", es: "no se pudo iniciar topbar", de: "topbar konnte nicht gestartet werden", fr: "impossible de démarrer topbar", tr: "topbar başlatılamadı", tw: "無法啟動 topbar").into());
         }
         log(&format!("trial: {minutes} min"));
@@ -42,9 +62,14 @@ pub(crate) fn trial(minutes: u64) -> Result<String, String> {
                 MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
             )
         };
+        forget_the_way_back();
+        // installed for good while the box was open: that bar stays
+        if bar_dir().join("topbar.exe").is_file() {
+            return Ok(String::new());
+        }
         let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
         accent_restore(&bar);
-        run(&bar.to_string_lossy(), &["--restore"])?; // the killed bar cannot put the taskbar back itself
+        bar_restore(&bar)?; // the killed bar cannot put the taskbar back itself
         log("trial: ended");
         Ok(t!("Пробный режим закончен, всё как было", "Trial ended, everything is as it was", ja: "試用を終了しました。すべて元どおりです", pt: "Teste encerrado, tudo está como antes", zh: "试用已结束，一切恢复原样", es: "Prueba terminada, todo está como antes", de: "Testmodus beendet, alles ist wieder wie vorher", fr: "L’essai est terminé, tout est revenu à l’état initial", tr: "Deneme bitti; her şey eski hâlinde", tw: "試用已結束，一切已恢復原狀").into())
     })

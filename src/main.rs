@@ -107,7 +107,7 @@ const PLUGINS: &[Plugin] = &[
             "Pesquisa rápida de arquivos no NTFS (Alt+Espaço). Substitui a Pesquisa do Windows: o serviço WSearch é desativado e o SearchHost é bloqueado.",
             "基于 NTFS 的快速文件搜索（Alt+Space）。取代 Windows 搜索：停用 WSearch 服务并拦截 SearchHost。",
         ),
-        installed: || prog_dir().join("rs.exe").is_file(),
+        installed: search_installed,
         actions: Some((install, uninstall)),
         settings: false,
         bulk: true,
@@ -211,13 +211,27 @@ const PLUGINS: &[Plugin] = &[
         bulk: false, // an extra: never part of "express" or "install everything"
     },
     Plugin {
+        name: "cine",
+        desc: Tr(
+            "Каталог фильмов и сериалов со своим проигрывателем и библиотекой на Google Диске: ярлык «Кино WinRust» в меню Пуск. Отдельная программа, ставится только по желанию.",
+            "A catalogue of films and series with its own player and a library on Google Drive: the 'WinRust Cine' Start menu shortcut. A program of its own, installed only on request.",
+            "独自のプレーヤーと Google ドライブのライブラリを備えた映画・シリーズのカタログ: スタート メニューの「WinRust Cine」ショートカットです。独立したプログラムで、希望した場合のみインストールされます。",
+            "Catálogo de filmes e séries com player próprio e biblioteca no Google Drive: atalho 'WinRust Cine' no menu Iniciar. É um programa à parte, instalado só se você pedir.",
+            "影片和剧集目录，自带播放器，可使用 Google 云端硬盘片库：开始菜单中的「WinRust Cine」快捷方式。独立程序，仅在您要求时安装。",
+        ),
+        installed: cn_installed,
+        actions: Some((cn_install, cn_uninstall)),
+        settings: false,
+        bulk: false, // never with the rest
+    },
+    Plugin {
         name: "wintools",
         desc: Tr(
-            "Свои Блокнот, Калькулятор, редактор реестра, Просмотр событий, Диспетчер устройств, Управление дисками, плеер, каталог фильмов и уведомления: ярлыки «WinRust …» в меню Пуск.",
-            "Own Notepad, Calculator, Registry Editor, Event Viewer, Device Manager, Disk Management, media player, film catalogue and notifications: 'WinRust ...' Start menu shortcuts.",
-            "独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、メディア プレーヤー、映画カタログ、通知: スタート メニューの「WinRust …」ショートカットです。",
-            "Bloco de Notas, Calculadora, Editor do Registro, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco, player, catálogo de filmes e notificações próprios: atalhos 'WinRust ...' no menu Iniciar.",
-            "自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、媒体播放器、影片目录和通知：开始菜单中的「WinRust …」快捷方式。",
+            "Свои Блокнот, Калькулятор, редактор реестра, Просмотр событий, Диспетчер устройств, Управление дисками, плеер и уведомления: ярлыки «WinRust …» в меню Пуск.",
+            "Own Notepad, Calculator, Registry Editor, Event Viewer, Device Manager, Disk Management, media player and notifications: 'WinRust ...' Start menu shortcuts.",
+            "独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、メディア プレーヤー、通知: スタート メニューの「WinRust …」ショートカットです。",
+            "Bloco de Notas, Calculadora, Editor do Registro, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco, player e notificações próprios: atalhos 'WinRust ...' no menu Iniciar.",
+            "自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、媒体播放器和通知：开始菜单中的「WinRust …」快捷方式。",
         ),
         installed: || wt_dir().join("wintools.exe").is_file(),
         actions: Some((wt_install, wt_uninstall)),
@@ -255,6 +269,7 @@ thread_local! { static SETTINGS: Cell<Option<usize>> = const { Cell::new(None) }
 thread_local! { static HOVER: Cell<Option<usize>> = const { Cell::new(None) }; }
 
 fn main() {
+    update::hold_self();
     let args: Vec<String> = env::args().skip(1).collect();
     if !args.is_empty() {
         std::process::exit(cli(&args));
@@ -335,8 +350,19 @@ mod tests {
             assert_eq!((p.name, p.bulk), (m.name, !m.extra));
             assert!(!p.warn().is_empty() && !modules::what(p.name).is_empty() && modules::label(p.name) != "WinRust");
         }
-        let dirs =
-            [prog_dir(), tm_dir(), bar_dir(), rx_dir(), wz_dir(), pv_dir(), st_dir(), files_dir(), wt_dir(), db_dir()];
+        let dirs = [
+            prog_dir(),
+            tm_dir(),
+            bar_dir(),
+            rx_dir(),
+            wz_dir(),
+            pv_dir(),
+            st_dir(),
+            files_dir(),
+            cn_dir(),
+            wt_dir(),
+            db_dir(),
+        ];
         for (d, m) in dirs.iter().zip(modules::LIST) {
             assert_eq!(program_files().join(m.exe).parent(), Some(d.as_path()), "{}", m.name);
         }

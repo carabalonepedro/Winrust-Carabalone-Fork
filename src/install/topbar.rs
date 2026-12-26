@@ -23,19 +23,20 @@ pub(crate) fn set_od_hidden(v: bool) -> Result<(), String> {
 }
 
 // PowerShell profile block (profile.ps1 next to this file: zoxide, grep->rg, ll->eza, cat->bat) that lives exactly as long as topbar is installed.
-// Written to Windows PowerShell 5.1 and, if installed, pwsh 7 (each has its own $PROFILE).
 // The profile is the signed-in user's (session.rs), also when UAC was answered with another administrator.
+/// Our block in a profile, as a regular expression.
+const BLOCK: &str = r"(?s)# >>> topbar >>>.*?# <<< topbar <<<\r?\n?";
+
 pub(crate) fn ps_strip() -> String {
     format!(
-        r"{} $t=[string]$(if(Test-Path $p){{Get-Content $p -Raw}}); $t=[regex]::Replace($t,'(?s)# >>> topbar >>>.*?# <<< topbar <<<\r?\n?','');",
+        r"{} $t=[string]$(if(Test-Path $p){{Get-Content $p -Raw}}); $t=[regex]::Replace($t,'{BLOCK}','');",
         profile_path()
     )
 }
 pub(crate) const PS_BLOCK: &str = include_str!("profile.ps1");
-pub(crate) const SHELLS: [&str; 2] = ["powershell", "pwsh"];
 
 pub(crate) fn profile_install() -> Result<(), String> {
-    shells_run(&format!(
+    profile_run(&format!(
         "{}$b=@'\n{PS_BLOCK}'@; New-Item -Force -ItemType Directory (Split-Path $p) | Out-Null; Set-Content $p ($t.TrimEnd() + [Environment]::NewLine + $b) -Encoding utf8",
         ps_strip()
     ))
@@ -43,17 +44,20 @@ pub(crate) fn profile_install() -> Result<(), String> {
 
 pub(crate) fn profile_uninstall() -> Result<(), String> {
     // delete the file if nothing but our block was in it
-    shells_run(&format!(
+    profile_run(&format!(
         "{} if($t.Trim()){{Set-Content $p $t -Encoding utf8}}elseif(Test-Path $p){{Remove-Item $p}}",
         ps_strip()
+    ))?;
+    // Older versions wrote the block for PowerShell 7 too. Its own pwsh.exe is not started for this: as administrator it
+    // would look into the user's folder of modules.
+    profile_run(&format!(
+        r"{} $p=Join-Path (Split-Path (Split-Path $p)) 'PowerShell\Microsoft.PowerShell_profile.ps1'; if(Test-Path $p){{ $t=[IO.File]::ReadAllText($p); $n=[regex]::Replace($t,'{BLOCK}',''); if($n -ne $t){{ if($n.Trim()){{[IO.File]::WriteAllText($p,$n)}}else{{Remove-Item $p}} }} }}",
+        profile_path()
     ))
 }
 
-/// Runs `script` in every shell. Only the first (always present) can fail the call: a missing pwsh is not an error.
-pub(crate) fn shells_run(script: &str) -> Result<(), String> {
-    let r = run(SHELLS[0], &["-NoProfile", "-Command", script]);
-    let _ = run(SHELLS[1], &["-NoProfile", "-Command", script]);
-    r
+fn profile_run(script: &str) -> Result<(), String> {
+    run("powershell", &["-NoProfile", "-Command", script])
 }
 
 pub(crate) fn bar_install() -> Result<(), String> {
@@ -87,7 +91,7 @@ pub(crate) fn bar_install() -> Result<(), String> {
             t!("До нового вида", "Before the new look", pt: "Antes do novo visual", es: "Antes del nuevo aspecto"),
         ); // once per PC
         if !rx_dir().join("rust-explorer.exe").is_file() {
-            run(dst.to_str().unwrap(), &["--restore"])?; // clean state in case a killed instance left the taskbar hidden
+            bar_restore(&dst)?; // clean state in case a killed instance left the taskbar hidden
         }
         // The bar runs elevated (a task with the highest run level starts it at logon without a UAC prompt): that lets it close
         // elevated windows and click elevated apps' tray icons. It starts everything else through explorer, i.e. unelevated.
@@ -123,6 +127,34 @@ pub(crate) fn bar_install() -> Result<(), String> {
     })
 }
 
+/// A failed update may have ended what the desktop is made of, and nothing would start it before the next sign-in: whatever
+/// is still there and does not run is started again.
+pub(crate) fn wake(name: &str) {
+    if !matches!(name, "topbar" | "rust-explorer" | "rust-search") {
+        return;
+    }
+    if name == "rust-search" {
+        // the servers, one a drive: their tasks start at boot only
+        let _ = run("powershell", &["-NoProfile", "-Command", "Get-ScheduledTask 'rs-search*' | Start-ScheduledTask"]);
+    }
+    let all = [
+        (bar_dir().join("topbar.exe"), "topbar", ""),
+        (bar_dir().join("reshell.exe"), "reshell", ""),
+        (prog_dir().join("rs-launcher.exe"), "rs-launcher", ""),
+        (rx_dir().join("rs-shell.exe"), "rs-overlay", "--overlay"), // last: it wants the bar on the screen
+    ];
+    for (exe, task, args) in all {
+        if !exe.is_file() || i18n::proc::runs(&exe) || run("schtasks", &["/run", "/tn", task]).is_ok() {
+            continue;
+        }
+        if args.is_empty() {
+            let _ = winrust_common::launch::program(&exe.to_string_lossy());
+        } else {
+            let _ = winrust_common::launch::executable_args(&exe, &[args]);
+        }
+    }
+}
+
 /// Windows' accent colour from before the bar, put back by the bar's own exe (already ended as a bar). As the desktop user:
 /// the colours and the file that keeps them are theirs, whoever answered the administrator prompt. An older bar does not know
 /// the switch and would start as a bar, so only an exe that has the file's name in it is asked.
@@ -131,16 +163,32 @@ pub(crate) fn accent_restore(bar: &std::path::Path) {
     if !fs::read(bar).is_ok_and(|b| b.windows(name.len()).any(|w| w == name)) {
         return;
     }
-    if winrust_common::launch::executable_args(bar, &["--accent-restore"]) {
-        // its exe is about to be deleted
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        for _ in 0..20 {
-            if winrust_common::proc::pids("topbar.exe").is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
+    as_user(bar, "--accent-restore");
+}
+
+/// The taskbar of Windows as it was before the bar. What it was is noted in the user's own folder: with another account's
+/// administrator rights only the user finds it.
+pub(crate) fn bar_restore(bar: &std::path::Path) -> Result<(), String> {
+    if init().is_ok_and(|s| s.other) && as_user(bar, "--restore") {
+        return Ok(());
     }
+    run(&bar.to_string_lossy(), &["--restore"])
+}
+
+/// Runs the bar's exe (already ended as a bar) as the desktop user and waits a few seconds for it: the exe is about to be
+/// deleted.
+fn as_user(bar: &std::path::Path, arg: &str) -> bool {
+    if !winrust_common::launch::executable_args(bar, &[arg]) {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    for _ in 0..20 {
+        if !i18n::proc::runs(bar) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    true
 }
 
 pub(crate) fn bar_uninstall() -> Result<(), String> {
@@ -150,13 +198,15 @@ pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = run("schtasks", &["/delete", "/tn", "reshell", "/f"]);
     let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
     let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
-    let _ = profile_uninstall();
-    accent_restore(&bar_dir().join("topbar.exe"));
-    let r = run(bar_dir().join("topbar.exe").to_str().unwrap(), &["--restore"]); // a killed bar cannot restore the taskbar itself
+    soft("PowerShell", profile_uninstall());
+    let bar = bar_dir().join("topbar.exe");
+    accent_restore(&bar);
+    // a killed bar cannot restore the taskbar itself; one that never got here hid nothing
+    let r = if bar.is_file() { bar_restore(&bar) } else { Ok(()) };
     if !rx_dir().join("rust-explorer.exe").is_file() {
         winrust_common::settings::ensure_explorer_shell(); // with rust-explorer still there, rs-shell keeps the session
     }
-    let _ = fs::remove_dir_all(bar_dir());
+    drop_dir(&bar_dir());
     cleaner_release(tm_dir().join("rtaskmgr-win32.exe").is_file());
     r
 }

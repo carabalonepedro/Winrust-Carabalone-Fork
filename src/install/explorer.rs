@@ -496,7 +496,8 @@ pub(crate) fn rx_install() -> Result<(), String> {
             )?;
         }
         // on by default, but an update keeps the user's choice: turning it off in the gear menu must survive a reinstall
-        if first_setup || winrust_common::reg::get_dword(RX_SWITCH, "ReplaceExplorer").is_none() {
+        if first_setup || winrust_common::reg::get_dword(&i18n::reg::user_path(RX_SWITCH), "ReplaceExplorer").is_none()
+        {
             run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
         }
         if first_setup || has_snapshot {
@@ -559,6 +560,6 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     if has_snapshot {
         remove_snapshot?;
     }
-    let _ = fs::remove_dir_all(rx_dir());
+    drop_dir(&rx_dir());
     Ok(())
 }

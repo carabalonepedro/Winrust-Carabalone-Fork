@@ -238,6 +238,10 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                     }
                 }
             }
+            // the Explorer replacement cannot do without the bar
+            if let Some((other, false)) = names.iter().find_map(|n| modules::linked(n, false)) {
+                idx.extend(plugin_index(other).filter(|&i| (PLUGINS[i].installed)()));
+            }
             // backwards, and no further after a failure: topbar must stay while rust-explorer still needs it
             idx.sort_unstable();
             idx.dedup();

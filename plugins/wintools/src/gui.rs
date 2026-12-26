@@ -138,10 +138,9 @@ fn name_window(h: HWND) {
         },
         core::GUID,
     };
-    let Some(tool) = ICON.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1).and_then(|i| crate::TOOLS.get(i))
-    else {
-        return;
-    };
+    // none of the tools: the window that offers them
+    let tool = ICON.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1).and_then(|i| crate::TOOLS.get(i));
+    let tool = tool.unwrap_or(&"wintools");
     // PKEY_AppUserModel_ID
     const KEY: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
     unsafe {

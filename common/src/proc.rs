@@ -112,6 +112,29 @@ pub fn kill_exe(path: &std::path::Path) -> usize {
     hits.len()
 }
 
+/// The same, only for those whose arguments `whose` accepts; one that cannot be read is left alone.
+pub fn kill_exe_with(path: &std::path::Path, whose: impl Fn(&str) -> bool) {
+    let args = |p: u32| cmdline(p).map(|c| after_exe(&c).to_string());
+    of_exe(path).into_iter().filter(|&p| args(p).is_some_and(|a| whose(&a))).for_each(kill);
+}
+
+/// The arguments of a command line, without the program itself.
+fn after_exe(line: &str) -> &str {
+    let l = line.trim();
+    let rest = match l.strip_prefix('"') {
+        Some(r) => r.split_once('"').map_or("", |r| r.1),
+        None => l.split_once(' ').map_or("", |r| r.1),
+    };
+    rest.trim()
+}
+
+#[test]
+fn a_command_line_without_its_program() {
+    assert_eq!(after_exe(r#""C:\Program Files\a\a.exe" player - "#), "player -");
+    assert_eq!(after_exe("a.exe  cine"), "cine");
+    assert_eq!((after_exe("a.exe"), after_exe(r#""a b.exe""#)), ("", ""));
+}
+
 /// Some process was started from the exe at `path`.
 pub fn runs(path: &std::path::Path) -> bool {
     !of_exe(path).is_empty()
@@ -123,38 +146,61 @@ fn of_exe(path: &std::path::Path) -> Vec<u32> {
     pids(&name).into_iter().filter(|&p| exe_path(p).is_some_and(|e| e.to_lowercase() == want)).collect()
 }
 
-/// Copies `src` over an exe that was running a moment ago. Its process ends some time after it was told to, and an antivirus
-/// may be reading the file: the copy is tried for a few seconds, then the old file is renamed out of the way (Windows allows
-/// that even while it runs) and goes at the next start of Windows.
+/// Copies `src` over an exe that was running a moment ago. The new file is written next to it first, so a full disk or a
+/// lost power never leaves a cut one. The old process ends some time after it was told to, and an antivirus may be reading
+/// the file: taking its place is tried for a few seconds, then the old file is renamed out of the way (Windows allows that
+/// even while it runs) and goes at the next start of Windows.
 pub fn copy_over(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    let new = dst.with_extension("exe.new");
     let aside = dst.with_extension(format!("exe.old{}", std::process::id()));
     let mut moved = false;
+    let mut last = Ok(());
+    let mut written = false;
     for n in 0..40 {
-        match std::fs::copy(src, dst) {
-            Ok(_) => {
-                if moved && std::fs::remove_file(&aside).is_err() {
-                    let w: Vec<u16> =
-                        std::os::windows::ffi::OsStrExt::encode_wide(aside.as_os_str()).chain([0]).collect();
-                    unsafe { MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
-                }
-                return Ok(());
-            }
-            // 32: in use, 5: refused (an exe that runs)
-            Err(e) if !matches!(e.raw_os_error(), Some(32 | 5)) || n == 39 => {
-                if moved {
-                    let _ = std::fs::rename(&aside, dst);
-                }
-                return Err(e);
-            }
-            Err(_) => {}
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if n >= 10 && !moved {
+        if n > 10 && !moved {
             moved = std::fs::rename(dst, &aside).is_ok();
         }
+        last = if written { Ok(()) } else { write_through(src, &new) };
+        written = last.is_ok();
+        last = last.and_then(|_| std::fs::rename(&new, dst));
+        match &last {
+            Ok(()) => break,
+            Err(e) if !matches!(e.raw_os_error(), Some(32 | 5)) => break, // 32: in use, 5: refused (an exe that runs)
+            Err(_) => {}
+        }
     }
-    unreachable!()
+    if last.is_err() {
+        let _ = std::fs::remove_file(&new);
+        if moved {
+            let _ = std::fs::rename(&aside, dst);
+        }
+    } else if moved && std::fs::remove_file(&aside).is_err() {
+        let w: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(aside.as_os_str()).chain([0]).collect();
+        unsafe { MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+    }
+    last
+}
+
+/// A copy that is on the disk when this returns, not only in Windows' memory.
+fn write_through(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::copy(src, dst)?;
+    std::fs::OpenOptions::new().write(true).open(dst)?.sync_all()
+}
+
+/// What a console program printed. Ours write UTF-8; Windows' own (reg, sc, schtasks) the console's old code page, where
+/// "Jo\u{e3}o" is no valid UTF-8.
+pub fn said(out: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+    if let Ok(s) = std::str::from_utf8(out) {
+        return s.to_string();
+    }
+    let mut w = vec![0u16; out.len()]; // never more units than bytes
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, out.as_ptr(), out.len() as i32, w.as_mut_ptr(), w.len() as i32) };
+    String::from_utf16_lossy(&w[..n.max(0) as usize])
 }
 
 /// Pids of the processes with this exe name (case-insensitive, e.g. `explorer.exe`).
@@ -254,7 +300,10 @@ pub fn elevated() -> bool {
 pub fn start_shell_explorer() -> std::io::Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
     crate::settings::end_app_runtime(); // every hand-back goes through here
-    if elevated() {
+    // an elevated caller may be another administrator's: the desktop has to come back as the user's own
+    if elevated() && crate::launch::program(r"C:\Windows\explorer.exe") {
+        Ok(())
+    } else if elevated() {
         Command::new(system_exe("runas"))
             .args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"])
             .creation_flags(0x0800_0000)
@@ -282,6 +331,27 @@ pub fn system_exe(name: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn windows_programs_keep_their_accents() {
+        assert_eq!(super::said("João ok".as_bytes()), "João ok");
+        let o = std::process::Command::new(super::system_exe("cmd")).args(["/c", "echo C:\\João"]).output().unwrap();
+        assert_eq!(super::said(&o.stdout).trim(), "C:\\João");
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_the_old_program_whole() {
+        let d = std::env::temp_dir().join(format!("wr-copy-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("a.exe");
+        std::fs::write(&exe, "old").unwrap();
+        assert!(super::copy_over(&d.join("missing"), &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        std::fs::write(d.join("b"), "new").unwrap();
+        super::copy_over(&d.join("b"), &exe).unwrap();
+        assert_eq!((std::fs::read(&exe).unwrap(), d.join("a.exe.new").exists()), (b"new".to_vec(), false));
+        let _ = std::fs::remove_dir_all(d);
+    }
     #[test]
     fn windows_programs_are_named_by_their_full_path() {
         for n in ["reg", "sc.exe", "schtasks", "taskkill", "powershell", "runas", "shutdown.exe"] {

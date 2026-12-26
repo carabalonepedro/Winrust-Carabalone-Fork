@@ -462,12 +462,14 @@ fn write_places(new: impl FnOnce(&str) -> Option<String>) {
 }
 
 /// `text` without what the person number `n` of Cine left in the middle. Number 1 has none in the name.
+#[allow(dead_code)] // of Cine alone
 fn without_person(text: &str, n: u64) -> String {
     let of = |f: &str| f.rsplit_once('@').and_then(|(_, n)| n.parse().ok()).unwrap_or(1);
     let his = |l: &str| l.split_once('\t').is_some_and(|(_, f)| f.starts_with("cine:") && of(f) == n);
     text.lines().filter(|l| !his(l)).map(|l| format!("{l}\n")).collect()
 }
 
+#[allow(dead_code)] // of Cine alone
 pub fn forget_person(n: u64) {
     std::thread::spawn(move || write_places(|old| Some(without_person(old, n)).filter(|new| new != old)));
 }

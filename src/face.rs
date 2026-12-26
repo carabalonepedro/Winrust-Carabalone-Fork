@@ -14,6 +14,7 @@ fn ico(name: &str) -> &'static [u8] {
         "rust-settings" => include_bytes!("../plugins/rust-settings/app.ico"),
         "photoview" => include_bytes!("../plugins/photoview/app.ico"),
         "wiztree" => include_bytes!("../plugins/wiztree/app.ico"),
+        "cine" => include_bytes!("../plugins/wintools/icons/cine.ico"),
         "wintools" => include_bytes!("../plugins/wintools/icons/notepad.ico"),
         "debloat" => include_bytes!("../plugins/debloat/app.ico"),
         _ => include_bytes!("../app.ico"),

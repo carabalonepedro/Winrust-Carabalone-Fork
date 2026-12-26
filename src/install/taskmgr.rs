@@ -77,7 +77,7 @@ pub(crate) fn tm_uninstall() -> Result<(), String> {
     // an earlier version's redirect first: with the exe gone, taskmgr.exe would not start at all
     drop_redirect()?;
     let _ = run("taskkill", &["/f", "/im", "rtaskmgr-win32.exe"]);
-    let _ = fs::remove_file(tm_dir().join("rtaskmgr-win32.exe"));
+    drop_file(&exe);
     cleaner_release(bar_dir().join("topbar.exe").is_file());
     Ok(())
 }
