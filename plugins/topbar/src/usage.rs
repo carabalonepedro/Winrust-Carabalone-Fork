@@ -736,6 +736,24 @@ pub(crate) fn argb(c: u32) -> u32 {
     0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255)
 }
 
+/// The colour of a limit of which `used` (0..1) is gone: green up to half, yellow at three quarters, red from 95 % on, and
+/// everything between them on the way.
+pub(crate) fn heat(used: f32) -> u32 {
+    let t = tok();
+    let (a, b, k) = heat_at(used);
+    let c = [t.good, t.warn, t.bad];
+    mix(c[a], c[b], k)
+}
+
+/// Between which two of green, yellow and red, and how far.
+fn heat_at(used: f32) -> (usize, usize, f32) {
+    if used < 0.75 {
+        (0, 1, ((used - 0.5) / 0.25).clamp(0.0, 1.0))
+    } else {
+        (1, 2, ((used - 0.75) / 0.2).clamp(0.0, 1.0))
+    }
+}
+
 /// One arc: `from` and `len` in turns, clockwise from the top.
 unsafe fn arc(g: *mut GpGraphics, (cx, cy): (f32, f32), rad: f32, width: f32, from: f32, len: f32, color: u32) {
     if len <= 0.0 {
@@ -1019,8 +1037,8 @@ unsafe fn ai_tab(
         let l = motion::level(700_000 + i as i32, hot == Some(i as u8));
         let width = (thick + 4.0 * l) * s;
         arc(g, c, rad * s, width, 0.0, 1.0, t.track);
-        let v = ENDS.with_borrow_mut(|e| e[i].to(w.used.unwrap_or(0.0) as f32 / 100.0, motion::LONG)) * grow;
-        arc(g, c, rad * s, width, 0.0, v.min(1.0), mix(t.chart[i], p.bg, 0.55 * quiet * (1.0 - l)));
+        let v = ENDS.with_borrow_mut(|e| e[i].to(w.used.unwrap_or(0.0) as f32 / 100.0, motion::LONG));
+        arc(g, c, rad * s, width, 0.0, (v * grow).min(1.0), mix(heat(v), p.bg, 0.55 * quiet * (1.0 - l)));
         // the tick: how much of the time is gone
         if let Some(q) = passed(w) {
             let a = q as f32 * std::f32::consts::TAU;
@@ -1041,7 +1059,8 @@ unsafe fn ai_tab(
             let d = fly::weekday_initials()[d];
             tf!("обновится {d}, {h}", "renews {d}, {h}", pt: "renova {d}, {h}", es: "se renueva {d}, {h}", de: "neu {d}, {h}", fr: "renouvelé {d}, {h}")
         });
-        row(dc, i, hot == Some(i as u8), t.chart[i], &w.name, &when, &pct(w.used));
+        let dot = w.used.map_or(t.track, |u| heat(u as f32 / 100.0));
+        row(dc, i, hot == Some(i as u8), dot, &w.name, &when, &pct(w.used));
     }
     let i = hot.map_or_else(|| wins.iter().position(|w| w.used.is_some()).unwrap_or(0), |h| h as usize);
     if let Some(w) = wins.get(i.min(wins.len().saturating_sub(1))) {
@@ -1268,6 +1287,15 @@ mod tests {
         assert_eq!(remainder(10.0, 11.0, 4.0), [6.0, 0.0]);
         assert_eq!(left_out(vec![p("a", 4.0), p("b", 1.0), p("c", 2.0)], &[p("a", 4.0)]), Some((2, p("c", 2.0))));
         assert_eq!(left_out(vec![p("a", 4.0)], &[p("a", 4.0)]), None);
+    }
+
+    #[test]
+    fn a_limit_warms_up_as_it_goes() {
+        assert_eq!([0.0, 0.5].map(heat_at), [(0, 1, 0.0); 2]);
+        assert_eq!(heat_at(0.75), (1, 2, 0.0), "yellow");
+        assert_eq!([0.96, 1.0, 1.2].map(heat_at), [(1, 2, 1.0); 3], "red");
+        assert!(heat_at(0.6).2 > 0.0 && heat_at(0.6).2 < heat_at(0.7).2);
+        assert!(heat_at(0.8).2 < heat_at(0.9).2);
     }
 
     #[test]

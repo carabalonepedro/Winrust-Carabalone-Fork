@@ -273,7 +273,9 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
         let full = g.note.is_none() && g.pct.is_some_and(|v| v >= 90);
         let ink = if full { bad() } else { mix(mix(p.dim, p.text, 0.35), p.text, lit) };
         let share = glide(g.key, g.pct.unwrap_or(0) as f32 / 100.0);
-        usage::gauge(dc, rc.left + sc(PAD) + sc(9), (pt + pb) / 2, share, mix(p.bg, p.text, 0.22), ink);
+        // an AI's limit has its colour all the way, not only at the end
+        let ring = if matches!(tab(g.key), 2 | 4) { usage::heat(share) } else { ink };
+        usage::gauge(dc, rc.left + sc(PAD) + sc(9), (pt + pb) / 2, share, mix(p.bg, p.text, 0.22), ring);
         SelectObject(dc, if full { f_bold } else { f_txt });
         text(dc, s, RECT { left: rc.left + sc(PAD + RING), ..rc }, ink, DT_LEFT);
     }
