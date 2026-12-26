@@ -118,7 +118,7 @@ impl Slide {
     }
 
     pub fn to(&mut self, v: f32, len: f32) -> f32 {
-        let at = |s: &Slide| s.from + (s.to - s.from) * blade(progress(s.t0, 0.0, len));
+        let at = |s: &Slide| slid(s.from, s.to, blade(progress(s.t0, 0.0, len)));
         if !self.set {
             *self = Slide { from: v, to: v, t0: 0, set: true };
         }
@@ -131,6 +131,22 @@ impl Slide {
         }
         x
     }
+
+    /// `to`, but a step shorter than `least` is simply taken: nobody sees it move, and gliding there repaints the window at
+    /// every refresh of the screen.
+    pub fn to_far(&mut self, v: f32, len: f32, least: f32) -> f32 {
+        let still = progress(self.t0, 0.0, len) >= 1.0;
+        if self.set && still && (v - self.to).abs() < least {
+            *self = Slide { from: v, to: v, t0: 0, set: true };
+        }
+        self.to(v, len)
+    }
+}
+
+/// `k` (0..1) of the way. The end is `to` itself: `from + (to - from)` may round to its neighbour, and a glide that never
+/// quite arrives asks for frames for ever.
+fn slid(from: f32, to: f32, k: f32) -> f32 {
+    if k >= 1.0 { to } else { from + (to - from) * k }
 }
 
 /// A list under the wheel: it runs after the place it is sent to, the faster the further away. Unlike a `Slide`, it does not
@@ -275,6 +291,28 @@ mod tests {
         assert_eq!(step(0.0, 1.0, 45.0, 90.0, 160.0), 0.5);
         assert_eq!(step(0.9, 1.0, 45.0, 90.0, 160.0), 1.0);
         assert_eq!(step(1.0, 0.0, 80.0, 90.0, 160.0), 0.5);
+    }
+
+    #[test]
+    fn a_slide_arrives_from_any_percent_to_any_other() {
+        for (a, b) in (0..=100).flat_map(|a| (0..=100).map(move |b| (a as f32 / 100.0, b as f32 / 100.0))) {
+            assert_eq!(slid(a, b, blade(1.0)), b);
+        }
+    }
+
+    #[test]
+    fn a_short_step_is_taken_a_long_one_glides() {
+        if !enabled() {
+            return;
+        }
+        let mut s = Slide::NEW;
+        assert_eq!(s.to_far(0.50, LONG, 0.03), 0.50);
+        BUSY.set(false);
+        assert_eq!(s.to_far(0.51, LONG, 0.03), 0.51);
+        assert!(!BUSY.get());
+        assert!(s.to_far(0.90, LONG, 0.03) < 0.90);
+        assert!(BUSY.take());
+        assert!(s.to_far(0.91, LONG, 0.03) < 0.90); // on its way already: it goes on from where it is
     }
 
     #[test]

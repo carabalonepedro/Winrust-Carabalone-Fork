@@ -134,6 +134,9 @@ pub unsafe fn draw_text(
     let len = if n < 0 { (0..).take_while(|&i| unsafe { *s.add(i) } != 0).count() } else { n as usize };
     let text = unsafe { std::slice::from_raw_parts(s, len) };
     let sys = unsafe { &mut *rc };
+    if text.is_empty() && flags & DT_CALCRECT == 0 {
+        return 0; // Direct2D would be opened and closed for nothing
+    }
     // a text drawn before is there as a picture: every window draws the same words again at each step of a movement
     if !text.is_empty()
         && flags & DT_SINGLELINE != 0

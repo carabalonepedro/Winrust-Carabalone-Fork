@@ -284,12 +284,13 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
     }
 }
 
-/// The ring goes to its new value instead of jumping.
+/// The ring goes to its new value instead of jumping. Memory in use goes up and down a percent all day: on so small a ring
+/// that is half a pixel, not worth some sixty pictures of the whole bar.
 fn glide(key: i32, v: f32) -> f32 {
     thread_local! { static AT: Cell<[motion::Slide; 5]> = const { Cell::new([motion::Slide::NEW; 5]) }; }
     let mut a = AT.get();
     let i = (GAUGE_MEM - key).clamp(0, 4) as usize;
-    let x = a[i].to(v, motion::LONG);
+    let x = a[i].to_far(v, motion::LONG, 0.03);
     AT.set(a);
     x
 }
