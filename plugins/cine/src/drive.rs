@@ -1,5 +1,6 @@
 //! The library in the user's Google Drive: one folder for films and one for series, picked by them, and nothing else is
-//! seen (`drive.file`). What is told to nobody lies sealed for this user of Windows.
+//! seen (`drive.file`). What is told to nobody lies sealed for this user of Windows. On the TV the box's own account signs
+//! in: the screen brings the folders and, each hour, what Google takes (`Drive::grant`), and that is not written down.
 use crate::desk::Desk;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -14,7 +15,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinHandle,
 };
 use url::Url;
@@ -26,6 +27,9 @@ const PIECE: usize = if cfg!(test) { 256 << 10 } else { 8 << 20 };
 const NO_LINE: &str = "sem conexão com o Google Drive";
 /// To choose in the browser.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
+/// For the screen to bring a new access, and how long one is used: Google gives an hour, some of which may be over.
+const BRING: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+const BROUGHT: Duration = Duration::from_secs(50 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,7 +53,8 @@ impl Side {
 struct Folder {
     id: String,
     name: String,
-    /// Sealed.
+    /// Sealed. Empty when the screen brings the access.
+    #[serde(default)]
     token: String,
     /// Google does not take the token any more: the user has to sign in again.
     #[serde(default)]
@@ -70,6 +75,29 @@ impl Saved {
     fn all(&mut self) -> impl Iterator<Item = &mut Folder> {
         self.films.iter_mut().chain(self.series.iter_mut())
     }
+}
+
+/// A folder the screen knows of.
+#[derive(Deserialize)]
+pub struct Picked {
+    id: String,
+    name: String,
+}
+
+/// What the screen brings. Without a `token`: why there is none.
+#[derive(Deserialize)]
+pub struct Grant {
+    token: Option<String>,
+    films: Option<Picked>,
+    series: Option<Picked>,
+    /// The user has just asked for it; else it only goes on with what there was.
+    #[serde(default)]
+    new: bool,
+    /// The user has to sign in again.
+    #[serde(default)]
+    lost: bool,
+    #[serde(default)]
+    error: String,
 }
 
 /// Of the program at Google, brought in by the user.
@@ -131,6 +159,9 @@ pub struct Drive {
     web: Option<Client>,
     google: Google,
     live: Mutex<Live>,
+    /// Counts what the screen brought.
+    brought: watch::Sender<u64>,
+    out: mpsc::UnboundedSender<Value>,
 }
 
 // ---- secrets ----
@@ -157,7 +188,12 @@ fn seal(open: bool, all: &[u8]) -> Result<Vec<u8>> {
         Ok(all)
     }
 }
-#[cfg(not(windows))]
+/// The folder of the app is closed to all others there.
+#[cfg(target_os = "android")]
+fn seal(_: bool, all: &[u8]) -> Result<Vec<u8>> {
+    Ok(all.into())
+}
+#[cfg(not(any(windows, target_os = "android")))]
 fn seal(_: bool, _: &[u8]) -> Result<Vec<u8>> {
     bail!("ainda não há onde guardar a chave neste sistema")
 }
@@ -253,13 +289,20 @@ fn arrived(r: &Response) -> u64 {
 }
 
 impl Drive {
-    pub fn new(home: &Path) -> Self {
+    pub fn new(home: &Path, out: mpsc::UnboundedSender<Value>) -> Self {
         let web = crate::addon::client()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build();
-        Self { home: home.into(), web: web.ok(), google: Google::new(), live: Mutex::default() }
+        Self {
+            home: home.into(),
+            web: web.ok(),
+            google: Google::new(),
+            live: Mutex::default(),
+            brought: watch::Sender::new(0),
+            out,
+        }
     }
 
     fn web(&self) -> Result<&Client> {
@@ -337,6 +380,61 @@ impl Drive {
     fn refuse(&self) -> &'static str {
         self.live.lock().unwrap().refused = true;
         "a credencial do Google não serve mais; traga outra em Downloads"
+    }
+
+    /// The folders and the access the screen has got.
+    pub fn grant(&self, g: Grant) -> Result<()> {
+        let r = self.take(g);
+        // also those who wait for one that did not come
+        self.brought.send_modify(|n| *n += 1);
+        r
+    }
+
+    fn take(&self, g: Grant) -> Result<()> {
+        let mut l = self.live.lock().unwrap();
+        // forgotten in the meantime
+        if !g.new && !library(&self.home) {
+            return Ok(());
+        }
+        l.error = g.error;
+        let Some(token) = g.token else {
+            l.access.remove("");
+            if g.lost {
+                change(&self.home, |s| s.all().for_each(|f| f.lost = true))?;
+            }
+            return Ok(());
+        };
+        let of = |p: Picked| Folder { id: p.id, name: p.name, token: String::new(), lost: false };
+        change(&self.home, |s| *s = Saved { films: g.films.map(of), series: g.series.map(of) })?;
+        l.dirs.clear();
+        l.access.insert(String::new(), (token, Instant::now() + BROUGHT));
+        Ok(())
+    }
+
+    /// Asks the screen for the access when there is none any more. The folders may be others afterwards.
+    async fn bring(&self, side: Side) -> Result<(String, Folder)> {
+        let mut news = self.brought.subscribe();
+        for again in [false, true] {
+            let f = read(&self.home)?.side(side).cloned();
+            let f = f.with_context(|| format!("escolha a pasta de {}", side.name()))?;
+            ensure!(!f.lost, Lost);
+            {
+                let l = self.live.lock().unwrap();
+                if let Some((a, till)) = l.access.get("")
+                    && *till > Instant::now()
+                {
+                    return Ok((a.clone(), f));
+                }
+                if again && !l.error.is_empty() {
+                    bail!("{}", l.error);
+                }
+            }
+            if !again {
+                self.out.send(json!({ "grant": true })).ok().context(NO_LINE)?;
+                let _ = tokio::time::timeout(BRING, news.changed()).await;
+            }
+        }
+        bail!(NO_LINE)
     }
 
     /// Forgets the folders. Google is not asked to take the leave back: that would also shut out the TV app, which is
@@ -542,6 +640,9 @@ impl Drive {
         let f = read(&self.home)?.side(side).cloned();
         let f = f.with_context(|| format!("escolha a pasta de {}", side.name()))?;
         ensure!(!f.lost, Lost);
+        if f.token.is_empty() {
+            return self.bring(side).await;
+        }
         if let Some((a, till)) = self.live.lock().unwrap().access.get(&f.token)
             && *till > Instant::now()
         {
@@ -865,6 +966,8 @@ impl Desk {
                 Ok(()) => self.queue.sent(job.n, Some(name)),
                 Err(e) => self.queue.unsent(job.n, format!("{e:#}")),
             }
+            // the film it pointed to may go now
+            self.pin().await;
         }
     }
 }
@@ -1049,7 +1152,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("cine-drive-{}", crate::serve::token()));
         std::fs::create_dir_all(&home).unwrap();
         let (base, there) = google().await;
-        let mut d = Drive::new(&home);
+        let mut d = Drive::new(&home, mpsc::unbounded_channel().0);
         d.google = Google::at(&base);
         let d = Arc::new(d);
         let quiet = || ();
@@ -1177,6 +1280,63 @@ mod tests {
         assert!(!d.ready(Side::Series));
         d.leave().unwrap();
         assert!(!library(&home) && d.view()["key"] == true);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_screen_brings_the_access() {
+        let home = std::env::temp_dir().join(format!("cine-grant-{}", crate::serve::token()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (base, there) = google().await;
+        there.lock().unwrap().good = "a".into();
+        let (out, mut asked) = mpsc::unbounded_channel();
+        let mut d = Drive::new(&home, out);
+        d.google = Google::at(&base);
+        let d = Arc::new(d);
+        let grant = |v: Value| d.grant(serde_json::from_value(v).unwrap()).unwrap();
+        let films = |id: &str| json!({ "id": id, "name": "Filmes" });
+        grant(json!({ "token": "a", "films": films("F") }));
+        assert!(!library(&home), "it was not asked for");
+        grant(json!({ "token": "a", "films": films("F"), "new": true }));
+        assert!(d.ready(Side::Films) && !d.ready(Side::Series) && d.view()["films"]["name"] == "Filmes");
+        std::fs::write(home.join("f"), "um").unwrap();
+        let tell = |_, _| Ok(());
+        d.send("Filmes/Um.mkv", &home.join("f"), None, tell).await.unwrap();
+        assert!(asked.try_recv().is_err(), "the first one is still good");
+        assert!(!std::fs::read_to_string(home.join("drive.json")).unwrap().contains("\"a\""));
+
+        // it has run out: the screen is asked, and may know of another folder by now
+        there.lock().unwrap().good = "b".into();
+        let sent = tokio::spawn({
+            let (d, f) = (d.clone(), home.join("f"));
+            async move { d.send("Filmes/Dois.mkv", &f, None, |_, _| Ok(())).await }
+        });
+        assert_eq!(asked.recv().await.unwrap(), json!({ "grant": true }));
+        grant(json!({ "token": "b", "films": films("F") }));
+        sent.await.unwrap().unwrap();
+        assert_eq!(there.lock().unwrap().files.len(), 2);
+
+        // there is none just now, then nobody answers, and at last the user has to sign in again
+        for (say, why) in [
+            (Some(json!({ "error": "sem internet" })), "sem internet"),
+            (None, "sem internet"),
+            (Some(json!({ "lost": true })), "venceu"),
+        ] {
+            d.live.lock().unwrap().access.clear();
+            let sent = tokio::spawn({
+                let (d, f) = (d.clone(), home.join("f"));
+                async move { d.send("Filmes/Tres.mkv", &f, None, |_, _| Ok(())).await }
+            });
+            asked.recv().await.unwrap();
+            if let Some(v) = say {
+                grant(v);
+            }
+            assert!(sent.await.unwrap().unwrap_err().to_string().contains(why));
+        }
+        assert!(!d.ready(Side::Films) && d.view()["films"]["lost"] == true);
+        d.leave().unwrap();
+        grant(json!({ "token": "b", "films": films("F") }));
+        assert!(!library(&home), "it was taken away");
         std::fs::remove_dir_all(home).unwrap();
     }
 }

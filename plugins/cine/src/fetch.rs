@@ -276,8 +276,9 @@ impl Desk {
                 let path = url::Url::parse(&a).map(|u| u.path().to_string()).unwrap_or_default();
                 let end = ending(&path).filter(|e| crate::torrent::is_video(&format!("x.{e}"))).unwrap_or("mkv".into());
                 let to = format!("{}.{end}", job.stem);
-                put(&part, &ready, &to)?;
-                let _ = std::fs::remove_file(part);
+                let whole = ready.join(&to);
+                std::fs::create_dir_all(whole.parent().unwrap_or(&ready))?;
+                std::fs::rename(part, whole)?;
                 Ok(End::Done(vec![to]))
             }
             Play::Outside(_) => bail!("este só abre no site do serviço"),

@@ -3,7 +3,7 @@
 //! plays it by itself, as on the TV.
 use crate::{
     addon::{Meta, Play, Stream},
-    drive::Side,
+    drive::{Grant, Side},
     keep::Keep,
     people::{Card, People, Show},
     queue::{Job, Like, Queue, stem},
@@ -128,6 +128,8 @@ enum Ask {
     Connect {
         side: Side,
     },
+    /// The TV: the folders and the access, for which `grant` may ask.
+    Grant(Grant),
     /// The Drive is forgotten; what lies in it stays.
     Disconnect,
     Stop,
@@ -422,7 +424,8 @@ impl Desk {
             Ask::Meta { kind, id } => {
                 let m = self.shelf(false).await?.meta(&kind, &id).await?;
                 let mut v = short(&m);
-                let parts: Vec<_> = m.videos.iter().map(|v| json!([v.id, v.season, v.episode, v.name, v.thumbnail])).collect();
+                let parts: Vec<_> =
+                    m.videos.iter().map(|v| json!([v.id, v.season, v.episode, v.name, v.thumbnail])).collect();
                 v["background"] = m.background.into();
                 v["about"] = m.description.into();
                 v["runtime"] = m.runtime.into();
@@ -589,7 +592,18 @@ impl Desk {
                 self.queue.tell();
                 json!({ "open": page })
             }
+            Ask::Grant(g) => {
+                self.queue.drive.grant(g)?;
+                self.queue.moved();
+                Value::Null
+            }
             Ask::Disconnect => {
+                // the screen of the TV has no list to take them out of, and they would fill the card
+                if self.plays {
+                    self.engine().await?;
+                    self.queue.clear()?;
+                    self.pin().await;
+                }
                 self.queue.drive.leave()?;
                 self.queue.moved();
                 Value::Null

@@ -165,7 +165,9 @@ pub fn pins(home: &Path) -> Result<Vec<String>> {
 }
 
 fn pinned(all: &[Job]) -> Vec<String> {
-    let open = all.iter().filter(|j| !matches!(j.state, State::Done | State::Sent));
+    // what lies ready may be no more than a pointer to it
+    let gone = |s| s == State::Sent || s == State::Done && !cfg!(target_os = "android");
+    let open = all.iter().filter(|j| !gone(j.state));
     open.filter_map(|j| j.wish.as_ref()).map(|w| w.hash.clone()).collect()
 }
 
@@ -188,7 +190,7 @@ impl Queue {
         let turn = watch::Sender::new(0);
         Self {
             home: home.into(),
-            drive: Arc::new(Drive::new(home)),
+            drive: Arc::new(Drive::new(home, out.clone())),
             jobs: Mutex::default(),
             turn,
             moved: Mutex::new(Instant::now()),
@@ -305,6 +307,12 @@ impl Queue {
             self.away(&f);
         }
         Ok(())
+    }
+
+    /// Nothing is to be sent any more: all that waits goes.
+    pub fn clear(&self) -> Result<()> {
+        let all = self.change(|all| all.iter().filter(|j| j.state != State::Sent).map(|j| j.n).collect::<Vec<_>>())?;
+        all.into_iter().try_for_each(|n| self.remove(n))
     }
 
     /// Now, also one that would wait a while.
@@ -482,13 +490,14 @@ impl Queue {
         self.tell();
     }
 
+    /// On the TV it is with the films, as these lie on the card.
     pub fn ready(&self) -> PathBuf {
-        self.home.join("enviar")
+        self.home.join(if cfg!(target_os = "android") { "filmes/enviar" } else { "enviar" })
     }
 
     /// What is there so far of one that comes from a direct address.
     pub fn part(&self, n: u64) -> PathBuf {
-        self.home.join("enviar").join(format!("{n}.parte"))
+        self.ready().join(format!("{n}.parte"))
     }
 
     pub fn view(&self) -> Value {
@@ -507,11 +516,15 @@ impl Queue {
     }
 }
 
-/// A whole file takes its place in `ready`: as a second name of the same file where the disk can do that.
+/// A whole file takes its place in `ready`: as a second name of the same file where the disk can do that. Android lets no
+/// app do so, and a copy would not fit there: it is pointed to, and `pinned` keeps it.
 pub fn put(from: &Path, ready: &Path, to: &str) -> Result<()> {
     let to = ready.join(to);
     std::fs::create_dir_all(to.parent().unwrap_or(ready))?;
     let _ = std::fs::remove_file(&to);
+    #[cfg(target_os = "android")]
+    std::os::unix::fs::symlink(from, &to)?;
+    #[cfg(not(target_os = "android"))]
     if std::fs::hard_link(from, &to).is_err() {
         // half of it must not look like the whole
         let new = to.with_extension("copia");
@@ -619,6 +632,8 @@ mod tests {
         b.remove(2).unwrap();
         assert!(!a.ready().join("Filmes").exists() && home.join("f").exists());
         assert!(b.remove(2).is_err());
+        b.clear().unwrap();
+        assert!(b.view()["jobs"].as_array().unwrap().is_empty() && pins(&home).unwrap().is_empty());
         std::fs::write(home.join("fila.json"), "[{").unwrap();
         assert!(read(&home).unwrap().is_empty() && home.join("fila.ruim").exists());
         std::fs::create_dir(home.join("fila.json")).unwrap();
