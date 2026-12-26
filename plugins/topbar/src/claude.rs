@@ -7,12 +7,16 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
     },
 };
 
-const EVERY_MS: u64 = 5 * 60 * 1000;
+const EVERY_MS: u64 = 3 * 60 * 1000;
+const FRESH_MS: u64 = 60 * 1000; // opening the panel asks again when the numbers are older
 const RETRY_MS: u64 = 60 * 1000; // after a failure (offline)
+const HOLD_MS: u64 = 2 * 60 * 1000; // after "too many questions", doubled each time in a row
+const HOLD_MAX_MS: u64 = 16 * 60 * 1000;
+const PATIENCE_MS: u64 = 30 * 1000; // for an answer
 const WAIT_MS: u64 = 5 * 1000; // nobody signed in: only the file is looked at, so the numbers come right after a sign-in
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
@@ -21,6 +25,9 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 static WHY: Mutex<Option<Why>> = Mutex::new(None); // what stopped the last look
 static HERE: AtomicBool = AtomicBool::new(true); // Claude Code found; looked for only while nobody is signed in
 static BUSY: AtomicBool = AtomicBool::new(false);
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static HOLD: AtomicU64 = AtomicU64::new(0); // not before this, not even for the panel: the service said to wait
+static AS_OF: AtomicI64 = AtomicI64::new(0); // when the numbers were true, seconds since 1970
 
 /// Why there are no new numbers.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -28,6 +35,7 @@ pub(crate) enum Why {
     Out,     // nobody is signed in to Claude Code here
     Old,     // the login is past its time, or no longer taken
     Offline, // no answer
+    Busy,    // asked too often: the service wants a pause
 }
 
 #[derive(Debug, PartialEq, Clone, Default)]
@@ -37,6 +45,8 @@ pub(crate) struct Usage {
     pub five_reset: Option<i64>, // when each starts again, seconds since 1970
     pub weekly_reset: Option<i64>,
     pub model: Option<Model>, // the week's own limit of one model, on the plans that have one
+    /// How long the two windows are, in seconds, None for one the plan does not have. Not told: 5 hours and a week.
+    pub lens: Option<[Option<i64>; 2]>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -55,13 +65,17 @@ impl Usage {
 
 /// The last answer, with a window that has started again since then back at 0.
 pub(crate) fn usage() -> Option<Usage> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-    LAST.lock().unwrap().clone().map(|u| renewed(u, now))
+    LAST.lock().unwrap().clone().map(|u| renewed(u, crate::usage::utc_now()))
 }
 
 /// What is in the way of the numbers; None when the last look worked, or before the first.
 pub(crate) fn why() -> Option<Why> {
     *WHY.lock().unwrap()
+}
+
+/// When the numbers were true.
+pub(crate) fn as_of() -> i64 {
+    AS_OF.load(Relaxed)
 }
 
 /// Claude Code on this PC: its own installation, npm's, or the copy the Claude desktop app keeps for itself.
@@ -117,7 +131,7 @@ pub(crate) fn sign_in() {
     });
 }
 
-fn renewed(mut u: Usage, now: i64) -> Usage {
+pub(crate) fn renewed(mut u: Usage, now: i64) -> Usage {
     if u.five_reset.is_some_and(|r| r <= now) {
         (u.five_hour, u.five_reset) = (None, None);
     }
@@ -148,19 +162,32 @@ pub(crate) fn tick(now_ms: u64) {
         return;
     }
     std::thread::spawn(move || {
+        ASKED.store(now_ms, Relaxed);
         let got = fetch();
-        if matches!(got, Err(Why::Out | Why::Old)) {
+        let why = got.as_ref().err().map(|e| e.0);
+        if matches!(why, Some(Why::Out | Why::Old)) {
             HERE.store(cli().is_some(), Relaxed);
         }
-        *WHY.lock().unwrap() = got.as_ref().err().copied();
+        static HELD: AtomicU64 = AtomicU64::new(0); // times in a row
+        let held = if why == Some(Why::Busy) { HELD.fetch_add(1, Relaxed) } else { HELD.swap(0, Relaxed) };
+        *WHY.lock().unwrap() = why;
         let wait = match got {
             Ok(u) => {
+                let now = crate::usage::utc_now();
+                AS_OF.store(now, Relaxed);
+                let wait = until_next(&u, now);
                 *LAST.lock().unwrap() = Some(u);
-                EVERY_MS
+                wait
             }
-            Err(Why::Old) if token().is_err() => WAIT_MS, // past its time: the last numbers stay, Claude Code renews it
-            Err(Why::Offline) => RETRY_MS,
-            Err(w) => {
+            // past its time: the last numbers stay, Claude Code renews it
+            Err(No(Why::Old, _)) if token().is_err() => WAIT_MS,
+            Err(No(Why::Offline, _)) => RETRY_MS,
+            Err(No(Why::Busy, told)) => {
+                let wait = pause(held, told);
+                HOLD.store(now_ms + wait, Relaxed);
+                wait
+            }
+            Err(No(w, _)) => {
                 *LAST.lock().unwrap() = None; // signed out, or refused: the old numbers are nobody's now
                 if w == Why::Out { WAIT_MS } else { RETRY_MS } // a refused login is not asked again and again
             }
@@ -170,12 +197,36 @@ pub(crate) fn tick(now_ms: u64) {
     });
 }
 
+/// The panel opened on these numbers: what is older than a minute is asked for again.
+pub(crate) fn look(now_ms: u64) {
+    if now_ms > ASKED.load(Relaxed) + FRESH_MS && now_ms >= HOLD.load(Relaxed) {
+        NEXT.store(0, Relaxed);
+    }
+}
+
+/// The usual pause, or up to a few seconds after a window starts again.
+fn until_next(u: &Usage, now: i64) -> u64 {
+    let resets = [u.five_reset, u.weekly_reset].into_iter().flatten().filter(|r| *r > now);
+    resets.map(|r| (r - now + 5) as u64 * 1000).fold(EVERY_MS, u64::min)
+}
+
+/// How long to leave the service alone after `before` refusals in a row; `told`: what it asked for, in ms.
+fn pause(before: u64, told: u64) -> u64 {
+    (HOLD_MS << before.min(3)).max(told).min(HOLD_MAX_MS)
+}
+
 /// "Claude 5h 12% · 7d 49% · Fable 3%" for the tooltip; a limit with no number is left out.
-pub(crate) fn label(u: &Usage) -> String {
+pub(crate) fn label(name: &str, u: &Usage) -> String {
     let part = |name: &str, v: Option<f64>| v.map(|p| format!("{name} {}%", p.round() as i64));
+    let long = |k: usize, usual: &str| match u.lens.and_then(|l| l[k]) {
+        Some(s) if s >= 86_400 => format!("{}d", s / 86_400),
+        Some(s) => format!("{}h", (s / 3600).max(1)),
+        None => usual.into(),
+    };
     let model = u.model.as_ref().and_then(|m| part(&m.name, Some(m.used)));
-    let parts: Vec<String> = [part("5h", u.five_hour), part("7d", u.weekly), model].into_iter().flatten().collect();
-    if parts.is_empty() { "Claude —".into() } else { format!("Claude {}", parts.join(" · ")) }
+    let parts = [part(&long(0, "5h"), u.five_hour), part(&long(1, "7d"), u.weekly), model];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    if parts.is_empty() { format!("{name} —") } else { format!("{name} {}", parts.join(" · ")) }
 }
 
 /// Claude Code's config folder: CLAUDE_CONFIG_DIR when set, else `.claude` in the profile.
@@ -209,34 +260,68 @@ fn login(file: &str, now: u64) -> Result<String, Why> {
     Ok(t)
 }
 
-fn fetch() -> Result<Usage, Why> {
-    let token = token()?;
-    ask(&token).unwrap_or(Err(Why::Offline))
+/// Why not, and for how long the service asked to be left alone (ms, 0: it did not say).
+struct No(Why, u64);
+
+fn fetch() -> Result<Usage, No> {
+    let token = token().map_err(|w| No(w, 0))?;
+    ask(&token).unwrap_or(Err(No(Why::Offline, 0)))
 }
 
 /// None: no answer that makes sense.
-fn ask(token: &str) -> Option<Result<Usage, Why>> {
+fn ask(token: &str) -> Option<Result<Usage, No>> {
     use windows::{
         Foundation::Uri,
-        Web::Http::{Headers::HttpCredentialsHeaderValue, HttpClient},
+        Web::Http::{
+            Filters::{HttpBaseProtocolFilter, HttpCacheReadBehavior, HttpCacheWriteBehavior},
+            Headers::HttpCredentialsHeaderValue,
+            HttpClient,
+        },
     };
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
-    let client = HttpClient::new().ok()?;
+    // an answer kept from before would be shown as the numbers of now
+    let filter = HttpBaseProtocolFilter::new().ok()?;
+    let cache = filter.CacheControl().ok()?;
+    cache.SetReadBehavior(HttpCacheReadBehavior::NoCache).ok()?;
+    cache.SetWriteBehavior(HttpCacheWriteBehavior::NoCache).ok()?;
+    let client = HttpClient::Create(&filter).ok()?;
     let h = client.DefaultRequestHeaders().ok()?;
     h.SetAuthorization(&HttpCredentialsHeaderValue::CreateFromSchemeWithToken(&"Bearer".into(), &token.into()).ok()?)
         .ok()?;
     h.TryAppendWithoutValidation(&"anthropic-beta".into(), &"oauth-2025-04-20".into()).ok()?;
     h.TryAppendWithoutValidation(&"User-Agent".into(), &"winrust-topbar".into()).ok()?;
-    let r = client.GetAsync(&Uri::CreateUri(&URL.into()).ok()?).ok()?.join().ok()?;
-    if matches!(r.StatusCode().ok()?.0, 401 | 403) {
-        return Some(Err(Why::Old));
+    // a connection that died while the computer slept may never answer
+    macro_rules! wait {
+        ($op:expr) => {{
+            let op = $op;
+            let mut left = PATIENCE_MS / 50;
+            while op.Status().ok()?.0 == 0 {
+                if left == 0 {
+                    let _ = op.Cancel();
+                    return None;
+                }
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            op.GetResults().ok()?
+        }};
+    }
+    let r = wait!(client.GetAsync(&Uri::CreateUri(&URL.into()).ok()?).ok()?);
+    match r.StatusCode().ok()?.0 {
+        401 | 403 => return Some(Err(No(Why::Old, 0))),
+        429 => {
+            let told = r.Headers().and_then(|h| h.Lookup(&"Retry-After".into())).ok();
+            let told = told.and_then(|t| t.to_string().trim().parse::<u64>().ok()).unwrap_or(0);
+            return Some(Err(No(Why::Busy, told.saturating_mul(1000))));
+        }
+        _ => {}
     }
     if !r.IsSuccessStatusCode().ok()? {
         return None;
     }
-    parse(&r.Content().ok()?.ReadAsStringAsync().ok()?.join().ok()?.to_string()).map(Ok)
+    parse(&wait!(r.Content().ok()?.ReadAsStringAsync().ok()?).to_string()).map(Ok)
 }
 
 /// The limits out of the answer: `five_hour` and `seven_day`, each null or `{ "utilization": 49.0, ... }`, and the week of
@@ -273,6 +358,7 @@ pub(crate) fn parse(json: &str) -> Option<Usage> {
         })
     });
     Some(Usage {
+        lens: None,
         model,
         five_hour: five.map(|f| f.0),
         weekly: week.map(|w| w.0),
@@ -298,18 +384,29 @@ mod tests {
         // the week has started again since the answer
         assert_eq!(renewed(u.clone(), 20_809 * 86_400).weekly, Some(0.0));
         assert_eq!(renewed(u.clone(), 20_800 * 86_400), u);
-        assert_eq!(label(&u), "Claude 7d 49%");
+        assert_eq!(label("Claude", &u), "Claude 7d 49%");
         let u = parse(r#"{"five_hour":{"utilization":12.2},"seven_day":{"utilization":49}}"#).unwrap();
-        assert_eq!(label(&u), "Claude 5h 12% · 7d 49%");
+        assert_eq!(label("Claude", &u), "Claude 5h 12% · 7d 49%");
         assert_eq!(u.most(), Some(49.0));
-        assert_eq!(label(&Usage::default()), "Claude —");
+        assert_eq!(label("Claude", &Usage::default()), "Claude —");
         assert!(parse("not json").is_none());
         let u = parse(r#"{"five_hour":null,"seven_day":{"utilization":62},"limits":[{"kind":"weekly_all","percent":62,"scope":null},
             {"kind":"weekly_scoped","percent":71,"resets_at":"2026-12-21T07:00:00+00:00","scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}}]}"#).unwrap();
         assert_eq!(u.model, Some(Model { name: "Fable".into(), used: 71.0, reset: moment("2026-12-21T07:00:00Z") }));
-        assert_eq!(label(&u), "Claude 7d 62% · Fable 71%");
+        assert_eq!(label("Claude", &u), "Claude 7d 62% · Fable 71%");
         assert_eq!(u.most(), Some(71.0));
         assert_eq!(renewed(u, 20_809 * 86_400).model.unwrap().used, 0.0);
+    }
+
+    #[test]
+    fn asks_again_when_it_is_worth_it() {
+        let u = |five: i64| Usage { five_reset: Some(five), weekly_reset: Some(1_000_000), ..Default::default() };
+        assert_eq!(until_next(&u(100_000), 1000), EVERY_MS);
+        assert_eq!(until_next(&u(1060), 1000), 65_000, "right after a window starts again");
+        assert_eq!(until_next(&u(900), 1000), EVERY_MS);
+        // refused: longer each time, or as long as it says, never for ever
+        assert_eq!([0, 1, 2, 3, 9].map(|n| pause(n, 0) / 60_000), [2, 4, 8, 16, 16]);
+        assert_eq!((pause(0, 300_000), pause(0, u64::MAX)), (300_000, HOLD_MAX_MS));
     }
 
     #[test]
@@ -325,6 +422,6 @@ mod tests {
     #[test]
     #[ignore]
     fn reads_the_live_usage() {
-        println!("{:?}", fetch().map(|u| label(&u)));
+        println!("{:?}", fetch().map(|u| label("Claude", &u)).map_err(|e| e.0));
     }
 }

@@ -21,7 +21,7 @@ static OWN: Mutex<Vec<Gauge>> = Mutex::new(Vec::new()); // the built-in ones, le
 /// A built-in one: a ring and a number, and the usage panel behind it.
 #[derive(Clone, PartialEq)]
 struct Gauge {
-    key: i32, // GAUGE_MEM, GAUGE_CPU, the one between (Claude) or GAUGE_TS
+    key: i32, // GAUGE_MEM, GAUGE_CPU, the one between (Claude), GAUGE_GPT or GAUGE_TS
     name: &'static str,
     pct: Option<i32>,
     note: Option<String>, // said in place of the percentage
@@ -72,16 +72,11 @@ fn own() -> Vec<Gauge> {
     }
     if crate::opt(Opt::ClaudeWidget) != 0 {
         crate::claude::tick(unsafe { now_ms() });
-        use crate::claude::{Why, usage, why};
-        let (pct, note) = match (usage(), why()) {
-            (Some(u), _) => (u.most().map(|p| p.round() as i32), None),
-            (None, Some(Why::Out | Why::Old)) => (
-                Some(0),
-                Some(t!("войти", "sign in", pt: "entrar", es: "entrar", de: "anmelden", fr: "connexion").to_string()),
-            ),
-            _ => (None, None), // not asked yet, or offline
-        };
-        v.push(Gauge { key: GAUGE_MEM - 1, name: "Claude", pct, note });
+        v.push(limits(GAUGE_MEM - 1, "Claude", crate::claude::usage(), crate::claude::why()));
+    }
+    if crate::opt(Opt::ChatGptWidget) != 0 {
+        crate::chatgpt::tick(unsafe { now_ms() });
+        v.push(limits(GAUGE_GPT, "ChatGPT", crate::chatgpt::usage(), crate::chatgpt::why()));
     }
     tailscale::start(); // the switch may have come on since
     if tailscale::wanted()
@@ -96,6 +91,19 @@ fn own() -> Vec<Gauge> {
         v.push(Gauge { key: GAUGE_TS, name: "Tailscale", pct: Some(pct), note: Some(tailscale::short(&n)) });
     }
     v
+}
+
+fn limits(key: i32, name: &'static str, u: Option<crate::claude::Usage>, why: Option<crate::claude::Why>) -> Gauge {
+    use crate::claude::Why;
+    let (pct, note) = match (u, why) {
+        (Some(u), _) => (u.most().map(|p| p.round() as i32), None),
+        (None, Some(Why::Out | Why::Old)) => (
+            Some(0),
+            Some(t!("войти", "sign in", pt: "entrar", es: "entrar", de: "anmelden", fr: "connexion").to_string()),
+        ),
+        _ => (None, None), // not asked yet, or offline
+    };
+    Gauge { key, name, pct, note }
 }
 
 fn texts() -> Vec<String> {
@@ -219,6 +227,7 @@ pub(crate) fn tab(key: i32) -> u8 {
         GAUGE_MEM => 0,
         GAUGE_CPU => 1,
         GAUGE_TS => 3,
+        GAUGE_GPT => 4,
         _ => 2,
     }
 }
@@ -228,7 +237,13 @@ pub(crate) fn tip(key: i32) -> String {
         GAUGE_TS => tailscale::tip(),
         GAUGE_MEM => t!("Память: что её занимает", "Memory: see what uses it", pt: "Memória: veja quem está usando", es: "Memoria: qué la usa", de: "Speicher: was ihn belegt", fr: "Mémoire : ce qui l’utilise").into(),
         GAUGE_CPU => t!("Процессор: что его занимает", "Processor: see what uses it", pt: "Processador: veja quem está usando", es: "Procesador: qué lo usa", de: "Prozessor: was ihn belegt", fr: "Processeur : ce qui l’utilise").into(),
-        _ => crate::claude::usage().map_or_else(|| "Claude".into(), |u| crate::claude::label(&u)),
+        _ => {
+            let gpt = key == GAUGE_GPT;
+            let name = if gpt { "ChatGPT" } else { "Claude" };
+            let u = if gpt { crate::chatgpt::usage() } else { crate::claude::usage() };
+            let old = usage::stale(gpt).map_or(String::new(), |s| format!("\n{s}"));
+            u.map_or_else(|| name.into(), |u| crate::claude::label(name, &u) + &old)
+        }
     }
 }
 
@@ -269,9 +284,9 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
 
 /// The ring goes to its new value instead of jumping.
 fn glide(key: i32, v: f32) -> f32 {
-    thread_local! { static AT: Cell<[motion::Slide; 4]> = const { Cell::new([motion::Slide::NEW; 4]) }; }
+    thread_local! { static AT: Cell<[motion::Slide; 5]> = const { Cell::new([motion::Slide::NEW; 5]) }; }
     let mut a = AT.get();
-    let i = (GAUGE_MEM - key).clamp(0, 3) as usize;
+    let i = (GAUGE_MEM - key).clamp(0, 4) as usize;
     let x = a[i].to(v, motion::LONG);
     AT.set(a);
     x

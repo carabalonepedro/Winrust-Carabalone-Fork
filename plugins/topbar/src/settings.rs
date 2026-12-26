@@ -440,6 +440,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     crate::widgets::poll();
                 }))
                 .hint(t!("с входом Claude Code", "with Claude Code's sign-in", pt: "com o login do Claude Code", es: "con el inicio de sesión de Claude Code")),
+                toggle(t!("Лимиты ChatGPT", "ChatGPT limits", pt: "Limites do ChatGPT", es: "Límites de ChatGPT"), crate::opt(Opt::ChatGptWidget) != 0, tb(|| {
+                    flip(Opt::ChatGptWidget);
+                    crate::widgets::poll();
+                }))
+                .hint(t!("с входом Codex", "with Codex's sign-in", pt: "com o login do Codex", es: "con el inicio de sesión de Codex")),
                 toggle("Tailscale", crate::tailscale::wanted(), tb(|| {
                     flip(Opt::NoTailscale);
                     crate::widgets::poll();
@@ -624,13 +629,14 @@ unsafe fn rows_text() -> String {
     };
     let on = |o: Opt| crate::opt(o) != 0;
     let mut out = format!(
-        "P\t{side}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "P\t{side}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         st::bar_size(),
         st::align_left() as u8,
         st::start_left() as u8,
         on(Opt::CpuWidget) as u8,
         on(Opt::MemWidget) as u8,
-        on(Opt::ClaudeWidget) as u8
+        on(Opt::ClaudeWidget) as u8,
+        on(Opt::ChatGptWidget) as u8
     );
     let clean = |s: &str| s.replace(['\t', '\n', '\x1f'], " ");
     for s in [0, 1, 2, 3, 4, 5, 7] {

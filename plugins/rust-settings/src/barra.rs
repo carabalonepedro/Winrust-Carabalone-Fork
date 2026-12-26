@@ -29,7 +29,7 @@ pub struct BarRow {
 thread_local! {
     static KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; // the bar gives it to this window; it goes back with every click
     static ANSWER: RefCell<Option<String>> = const { RefCell::new(None) };
-    static LOOK: std::cell::Cell<[u8; 7]> = const { std::cell::Cell::new([0, 1, 0, 0, 1, 1, 1]) }; // edge, size, icons left, Start left, CPU, memory, Claude
+    static LOOK: std::cell::Cell<[u8; 8]> = const { std::cell::Cell::new([0, 1, 0, 0, 1, 1, 1, 0]) }; // edge, size, icons left, Start left, CPU, memory, Claude, ChatGPT
 }
 
 /// The bar's hidden window. Any program can make a window of that name, so only one of the bar's own program counts: it
@@ -401,7 +401,7 @@ pub fn act(sec: u8, row: u16, chip: i32, sure: bool) {
 pub unsafe fn picture(dc: HDC, r: RECT, k: u8, t: &Theme, a: &App, p: &dyn Fn(i32) -> i32) {
     unsafe {
         let [body, _, icon, _, strong, icon_s] = a.fonts;
-        let [edge, size, left, start_left, cpu, mem, claude] = LOOK.get();
+        let [edge, size, left, start_left, cpu, mem, claude, chatgpt] = LOOK.get();
         let b = winrust_common::style::bar_pal();
         let tok = winrust_common::style::tok();
         let top = r.top - p(ROW_H * k as i32);
@@ -467,6 +467,7 @@ pub unsafe fn picture(dc: HDC, r: RECT, k: u8, t: &Theme, a: &App, p: &dyn Fn(i3
                 (cpu, "CPU", 12),
                 (mem, t!("Память", "Memory", pt: "Memória", es: "Memoria"), 41),
                 (claude, "Claude", 38),
+                (chatgpt, "ChatGPT", 25),
             ] {
                 if on == 0 {
                     continue;

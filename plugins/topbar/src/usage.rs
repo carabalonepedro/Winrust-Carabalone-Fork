@@ -1,5 +1,5 @@
 //! The usage panel: what takes the memory and the processor, as a ring whose slices answer to the pointer, and how much of
-//! Claude's limits is gone. It opens from the gauges on the bar. Everything here is read only while the panel is open, on its
+//! Claude's and ChatGPT's limits is gone. It opens from the gauges on the bar. Everything here is read only while the panel is open, on its
 //! own thread, with one call to Windows per look (no process is opened to be measured).
 use super::*;
 use std::{
@@ -12,10 +12,10 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Hit {
-    Tab(u8),  // 0 memory, 1 processor, 2 Claude, 3 Tailscale
-    Part(u8), // a slice and its row: 0..3 programs, 4 the others; on Claude's tab 0 the 5 hours, 1 the week, 2 one model's week; on Tailscale's a device
+    Tab(u8),  // 0 memory, 1 processor, 2 Claude, 3 Tailscale, 4 ChatGPT
+    Part(u8), // a slice and its row: 0..3 programs, 4 the others; on Claude's and ChatGPT's tab a window of theirs; on Tailscale's a device
     Open,     // the task manager
-    Link,     // Tailscale: connect or disconnect; Claude: sign in
+    Link,     // Tailscale: connect or disconnect; Claude and ChatGPT: sign in
 }
 
 pub(crate) const SIZE: (i32, i32) = (440, 608);
@@ -281,8 +281,18 @@ fn fresh() {
     motion::forget(|k| (700_000..700_200).contains(&k));
 }
 
+/// The open tab's limits are asked for again if they are not of just now.
+fn look() {
+    match TAB.get() {
+        2 => crate::claude::look(motion::now()),
+        4 => crate::chatgpt::look(motion::now()),
+        _ => {}
+    }
+}
+
 pub(crate) fn opened(hw: HWND) {
     fresh();
+    look();
     MARK.set((motion::Slide::NEW, motion::Slide::NEW));
     HELD.store(false, Relaxed);
     *SNAP.lock().unwrap() = None;
@@ -366,23 +376,39 @@ fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
     RECT { left: sc(l), top: sc(t), right: sc(rr), bottom: sc(b) }
 }
 
+/// (tab, name, left edge, width), left to right.
 fn tabs() -> Vec<(u8, &'static str, i32, i32)> {
+    let here = |o: Opt, id: u8| opt(o) != 0 || TAB.get() == id;
     let mut v = vec![
-        (0, t!("Память", "Memory", pt: "Memória", es: "Memoria", de: "Speicher", fr: "Mémoire"), 20, 88),
-        (
-            1,
-            t!("Процессор", "Processor", pt: "Processador", es: "Procesador", de: "Prozessor", fr: "Processeur"),
-            112,
-            104,
-        ),
+        (0, t!("Память", "Memory", pt: "Memória", es: "Memoria", de: "Speicher", fr: "Mémoire"), 88),
+        (1, t!("Процессор", "Processor", pt: "Processador", es: "Procesador", de: "Prozessor", fr: "Processeur"), 104),
     ];
-    if opt(Opt::ClaudeWidget) != 0 || TAB.get() == 2 {
-        v.push((2, "Claude", 220, 76));
+    if here(Opt::ClaudeWidget, 2) {
+        v.push((2, "Claude", 76));
+    }
+    if here(Opt::ChatGptWidget, 4) {
+        v.push((4, "ChatGPT", 84));
     }
     if crate::tailscale::wanted() || fly::PREVIEW.load(Relaxed) {
-        v.push((3, "Tailscale", if v.len() > 2 { 300 } else { 220 }, 100));
+        v.push((3, "Tailscale", 100));
     }
-    v
+    in_a_row(v)
+}
+
+/// From 20 to 420 at most: when the names do not fit with their usual air, each gives up the same.
+fn in_a_row(v: Vec<(u8, &'static str, i32)>) -> Vec<(u8, &'static str, i32, i32)> {
+    const GAP: i32 = 4;
+    let n = v.len() as i32;
+    let over = v.iter().map(|t| t.2 + GAP).sum::<i32>() - GAP - 400;
+    let less = if over > 0 { (over + n - 1) / n } else { 0 };
+    let mut x = 20;
+    v.into_iter()
+        .map(|(id, name, w)| {
+            let at = x;
+            x += w - less + GAP;
+            (id, name, at, w - less)
+        })
+        .collect()
 }
 
 /// The tab before or after the open one, for the arrow keys.
@@ -392,16 +418,122 @@ pub(crate) fn beside(back: bool) -> u8 {
     ids[if back { i.saturating_sub(1) } else { (i + 1).min(ids.len() - 1) }]
 }
 
-fn parts() -> usize {
-    if TAB.get() == 2 { claude_rings().len() } else { shares().len() }
+/// The open tab shows the limits of an AI's plan.
+fn ai() -> bool {
+    matches!(TAB.get(), 2 | 4)
 }
 
-/// Claude's rings from the outside in: radius and width. Three when a model has a limit of its own.
-fn claude_rings() -> &'static [(f32, f32)] {
-    if crate::claude::usage().is_some_and(|u| u.model.is_some()) {
-        &[(107.0, 14.0), (87.0, 14.0), (67.0, 14.0)]
-    } else {
-        &[(104.0, 18.0), (76.0, 18.0)]
+fn gpt() -> bool {
+    TAB.get() == 4
+}
+
+fn ai_usage(gpt: bool) -> Option<crate::claude::Usage> {
+    if gpt { crate::chatgpt::usage() } else { crate::claude::usage() }
+}
+
+fn ai_why(gpt: bool) -> Option<crate::claude::Why> {
+    if gpt { crate::chatgpt::why() } else { crate::claude::why() }
+}
+
+/// The texts speak of Claude Code and Claude; on the other tab, of Codex and ChatGPT.
+fn named(s: &str, gpt: bool) -> String {
+    if gpt { s.replace("Claude Code", "Codex").replace("Claude", "ChatGPT") } else { s.into() }
+}
+
+/// Numbers that are not of now: since when, and why. None while all is well.
+pub(crate) fn stale(gpt: bool) -> Option<String> {
+    use crate::claude::Why;
+    ai_usage(gpt)?;
+    let at = if gpt { crate::chatgpt::as_of() } else { crate::claude::as_of() };
+    let (_, h) = local(at, zone());
+    let s = match ai_why(gpt)? {
+        Why::Out | Why::Old => {
+            tf!("Данные на {h}. Откройте Claude Code: вход устарел.", "As of {h}. Open Claude Code: its login expired.", pt: "Números das {h}. O login venceu: abra o Claude Code.", es: "Datos de las {h}. La sesión caducó: abre Claude Code.", de: "Stand {h}. Anmeldung abgelaufen: Claude Code öffnen.", fr: "Chiffres de {h}. Connexion expirée : ouvrez Claude Code.")
+        }
+        Why::Offline => {
+            tf!("Данные на {h}. Сейчас нет ответа.", "As of {h}. No answer right now.", pt: "Números das {h}. Sem resposta agora.", es: "Datos de las {h}. Sin respuesta ahora.", de: "Stand {h}. Gerade keine Antwort.", fr: "Chiffres de {h}. Pas de réponse pour l’instant.")
+        }
+        Why::Busy => {
+            tf!("Данные на {h}. Claude просит подождать.", "As of {h}. Claude asks to wait a little.", pt: "Números das {h}. O Claude pediu para esperar.", es: "Datos de las {h}. Claude pide esperar.", de: "Stand {h}. Claude bittet um etwas Geduld.", fr: "Chiffres de {h}. Claude demande de patienter.")
+        }
+    };
+    Some(named(&s, gpt))
+}
+
+/// One limit: a ring, a row and a card.
+struct Win {
+    used: Option<f64>,
+    reset: Option<i64>,
+    len: i64, // seconds
+    name: String,
+    short: String, // on the card
+    of: String,    // under the number in the middle
+}
+
+const DAY: i64 = 86_400;
+
+/// The limits from the ring outside inwards: the short window, the long one, and one model's own.
+fn wins(u: Option<&crate::claude::Usage>) -> Vec<Win> {
+    let lens = u.and_then(|u| u.lens).unwrap_or([Some(5 * 3600), Some(7 * DAY)]);
+    let mut v = vec![];
+    if let Some(len) = lens[0] {
+        let n = (len / 3600).max(1);
+        let usual = n == 5;
+        v.push(Win {
+            used: u.and_then(|u| u.five_hour),
+            reset: u.and_then(|u| u.five_reset),
+            len,
+            name: if usual {
+                t!("Окно 5 часов", "5-hour window", pt: "Janela de 5 horas", es: "Ventana de 5 horas", de: "5-Stunden-Fenster", fr: "Fenêtre de 5 heures").into()
+            } else {
+                tf!("Окно {n} ч", "{n}-hour window", pt: "Janela de {n} h", es: "Ventana de {n} h", de: "{n}-Stunden-Fenster", fr: "Fenêtre de {n} h")
+            },
+            short: if usual {
+                t!("5 часов", "5 hours", pt: "5 horas", es: "5 horas", de: "5 Stunden", fr: "5 heures").into()
+            } else {
+                tf!("{n} ч", "{n} h", pt: "{n} h")
+            },
+            of: if usual {
+                t!("за 5 часов", "of the 5 hours", pt: "nas 5 horas", es: "en las 5 horas", de: "in 5 Stunden", fr: "sur 5 heures").into()
+            } else {
+                tf!("за {n} ч", "of {n} hours", pt: "em {n} horas", es: "en {n} horas", de: "in {n} Stunden", fr: "sur {n} heures")
+            },
+        });
+    }
+    let week = t!("Неделя", "Week", pt: "Semana", es: "Semana", de: "Woche", fr: "Semaine");
+    if let Some(len) = lens[1] {
+        let n = (len / DAY).max(1);
+        let name = match n {
+            7 => week.to_string(),
+            28..=31 => t!("Месяц", "Month", pt: "Mês", es: "Mes", de: "Monat", fr: "Mois").to_string(),
+            _ => tf!("Дней: {n}", "{n} days", pt: "{n} dias", es: "{n} días", de: "{n} Tage", fr: "{n} jours"),
+        };
+        let of = if n == 7 {
+            t!("за неделю", "of the week", pt: "na semana", es: "en la semana", de: "in der Woche", fr: "sur la semaine").into()
+        } else {
+            name.to_lowercase()
+        };
+        let (used, reset) = (u.and_then(|u| u.weekly), u.and_then(|u| u.weekly_reset));
+        v.push(Win { used, reset, len, short: name.clone(), name, of });
+    }
+    if let Some(m) = u.and_then(|u| u.model.clone()) {
+        let name = &m.name;
+        let only = tf!("Неделя, {name}", "Week, {name} only", pt: "Semana, só {name}", es: "Semana, solo {name}", de: "Woche, nur {name}", fr: "Semaine, {name} seul");
+        v.push(Win { used: Some(m.used), reset: m.reset, len: 7 * DAY, name: only, short: m.name.clone(), of: m.name });
+    }
+    v
+}
+
+fn parts() -> usize {
+    if ai() { ai_rings(wins(ai_usage(gpt()).as_ref()).len()).len() } else { shares().len() }
+}
+
+/// The rings of `n` limits from the outside in: radius and width.
+fn ai_rings(n: usize) -> &'static [(f32, f32)] {
+    match n {
+        0 | 1 => &[(98.0, 22.0)],
+        2 => &[(104.0, 18.0), (76.0, 18.0)],
+        _ => &[(107.0, 14.0), (87.0, 14.0), (67.0, 14.0)],
     }
 }
 
@@ -418,10 +550,10 @@ fn link_button() -> RECT {
     r(286, 86, 408, 122)
 }
 
-/// The Claude tab has nothing to show because nobody is signed in.
+/// The AI's tab has nothing to show because nobody is signed in.
 fn signed_out() -> bool {
-    use crate::claude::{Why, usage, why};
-    usage().is_none() && (matches!(why(), Some(Why::Out | Why::Old)) || fly::PREVIEW.load(Relaxed))
+    use crate::claude::Why;
+    ai_usage(gpt()).is_none() && (matches!(ai_why(gpt()), Some(Why::Out | Why::Old)) || fly::PREVIEW.load(Relaxed))
 }
 
 fn sign_in_button() -> RECT {
@@ -446,7 +578,7 @@ pub(crate) fn rects() -> Vec<(RECT, Hit)> {
         (0..parts() as i32)
             .map(|i| (r(12, ROWS_Y + row_h() * i, 428, ROWS_Y + row_h() * (i + 1) - 2), Hit::Part(i as u8))),
     );
-    if TAB.get() != 2 {
+    if !ai() {
         v.push((button(), Hit::Open));
     } else if signed_out() {
         v.push((sign_in_button(), Hit::Link));
@@ -480,9 +612,9 @@ pub(crate) fn ring_at(x: i32, y: i32) -> Option<Hit> {
     if TAB.get() == 3 {
         return None;
     }
-    if TAB.get() == 2 {
-        let half = claude_rings();
-        let gap = (half[0].0 - half[1].0) / 2.0;
+    if ai() {
+        let half = ai_rings(parts());
+        let gap = half.get(1).map_or(half[0].1, |b| (half[0].0 - b.0) / 2.0);
         return half.iter().position(|(rad, _)| (d - rad).abs() < gap).map(|i| Hit::Part(i as u8));
     }
     if !(74.0..122.0).contains(&d) {
@@ -505,9 +637,11 @@ pub(crate) fn click(h: Hit) -> bool {
         Hit::Tab(t) if t != TAB.get() => {
             TAB.set(t);
             fresh();
+            look();
         }
         Hit::Tab(_) => {}
-        Hit::Link if TAB.get() == 2 => crate::claude::sign_in(),
+        Hit::Link if gpt() => crate::chatgpt::sign_in(),
+        Hit::Link if ai() => crate::claude::sign_in(),
         Hit::Link => crate::tailscale::press(),
         Hit::Part(p) if TAB.get() == 3 => {
             let n = crate::tailscale::net().unwrap_or_default();
@@ -669,8 +803,8 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let c = (CENTER.0 as f32 * s, CENTER.1 as f32 * s);
     let quiet = motion::level(700_100, hot.is_some()); // how far the rest steps back
-    if tab == 2 {
-        claude_tab(dc, g, c, s, grow, hot, quiet, over)
+    if ai() {
+        ai_tab(dc, g, c, s, grow, hot, quiet, over)
     } else {
         programs_tab(dc, g, c, s, grow, hot, quiet, over)
     }
@@ -864,7 +998,7 @@ unsafe fn para(dc: HDC, s: &str, rc: RECT, color: u32) {
 }
 
 #[allow(clippy::too_many_arguments)] // one call; the ring's measures belong together
-unsafe fn claude_tab(
+unsafe fn ai_tab(
     dc: HDC,
     g: *mut GpGraphics,
     c: (f32, f32),
@@ -874,29 +1008,21 @@ unsafe fn claude_tab(
     quiet: f32,
     over: Option<Hit>,
 ) {
-    let (p, t) = (pal(), tok());
-    const HOURS: i64 = 5 * 3600;
-    const WEEK: i64 = 7 * 86_400;
-    let u = crate::claude::usage();
+    let (p, t, gpt) = (pal(), tok(), gpt());
+    let u = ai_usage(gpt);
     let now = utc_now();
-    let model = u.as_ref().and_then(|u| u.model.clone());
-    let rings = claude_rings();
-    let mut wins = vec![
-        (u.as_ref().and_then(|u| u.five_hour), u.as_ref().and_then(|u| u.five_reset), HOURS),
-        (u.as_ref().and_then(|u| u.weekly), u.as_ref().and_then(|u| u.weekly_reset), WEEK),
-    ];
-    if let Some(m) = &model {
-        wins.push((Some(m.used), m.reset, WEEK));
-    }
-    let passed = |reset: Option<i64>, len: i64| reset.map(|r| (1.0 - (r - now) as f64 / len as f64).clamp(0.0, 1.0));
-    for (i, ((used, reset, len), (rad, thick))) in wins.iter().zip(rings).enumerate() {
+    let wins = wins(u.as_ref());
+    let rings = ai_rings(wins.len());
+    let passed =
+        |w: &Win| w.reset.map(|r| (1.0 - (r - now) as f64 / w.len as f64).clamp(0.0, 1.0)).filter(|_| w.len > 0);
+    for (i, (w, (rad, thick))) in wins.iter().zip(rings).enumerate() {
         let l = motion::level(700_000 + i as i32, hot == Some(i as u8));
         let width = (thick + 4.0 * l) * s;
         arc(g, c, rad * s, width, 0.0, 1.0, t.track);
-        let v = ENDS.with_borrow_mut(|e| e[i].to(used.unwrap_or(0.0) as f32 / 100.0, motion::LONG)) * grow;
+        let v = ENDS.with_borrow_mut(|e| e[i].to(w.used.unwrap_or(0.0) as f32 / 100.0, motion::LONG)) * grow;
         arc(g, c, rad * s, width, 0.0, v.min(1.0), mix(t.chart[i], p.bg, 0.55 * quiet * (1.0 - l)));
         // the tick: how much of the time is gone
-        if let Some(q) = passed(*reset, *len) {
+        if let Some(q) = passed(w) {
             let a = q as f32 * std::f32::consts::TAU;
             let (dx, dy) = (a.sin(), -a.cos());
             let mut pen: *mut GpPen = null_mut();
@@ -906,35 +1032,32 @@ unsafe fn claude_tab(
             GdipDeletePen(pen);
         }
     }
-    let five = t!("Окно 5 часов", "5-hour window", pt: "Janela de 5 horas", es: "Ventana de 5 horas", de: "5-Stunden-Fenster", fr: "Fenêtre de 5 heures");
-    let week = t!("Неделя", "Week", pt: "Semana", es: "Semana", de: "Woche", fr: "Semaine");
-    let name = model.map_or(String::new(), |m| m.name);
-    let only = tf!("Неделя, {name}", "Week, {name} only", pt: "Semana, só {name}", es: "Semana, solo {name}", de: "Woche, nur {name}", fr: "Semaine, {name} seul");
     let z = zone();
     let pct = |v: Option<f64>| v.map_or("—".to_string(), |v| format!("{}%", v.round()));
-    for (i, (used, reset, _)) in wins.iter().enumerate() {
-        let when = reset.map(|r| local(r, z)).map_or(String::new(), |(d, h)| if i == 0 {
+    for (i, w) in wins.iter().enumerate() {
+        let when = w.reset.map(|r| local(r, z)).map_or(String::new(), |(d, h)| if w.len <= DAY {
             tf!("обновится в {h}", "renews at {h}", pt: "renova às {h}", es: "se renueva a las {h}", de: "neu um {h}", fr: "renouvelé à {h}")
         } else {
             let d = fly::weekday_initials()[d];
             tf!("обновится {d}, {h}", "renews {d}, {h}", pt: "renova {d}, {h}", es: "se renueva {d}, {h}", de: "neu {d}, {h}", fr: "renouvelé {d}, {h}")
         });
-        row(dc, i, hot == Some(i as u8), t.chart[i], [five, week, &only][i], &when, &pct(*used));
+        row(dc, i, hot == Some(i as u8), t.chart[i], &w.name, &when, &pct(w.used));
     }
-    let i = hot.unwrap_or(if wins[0].0.is_some() { 0 } else { 1 }).min(wins.len() as u8 - 1) as usize;
-    let of = [
-        t!("за 5 часов", "of the 5 hours", pt: "nas 5 horas", es: "en las 5 horas", de: "in 5 Stunden", fr: "sur 5 heures"),
-        t!("за неделю", "of the week", pt: "na semana", es: "en la semana", de: "in der Woche", fr: "sur la semaine"),
-        &name,
-    ][i];
-    middle(dc, hot, &pct(wins[i].0), of);
+    let i = hot.map_or_else(|| wins.iter().position(|w| w.used.is_some()).unwrap_or(0), |h| h as usize);
+    if let Some(w) = wins.get(i.min(wins.len().saturating_sub(1))) {
+        middle(dc, hot, &pct(w.used), &w.of);
+    }
     if u.is_none() {
-        use crate::claude::{Why, has_cli, why};
-        let here = has_cli();
-        let (head, say) = match why() {
+        use crate::claude::Why;
+        let here = if gpt { crate::chatgpt::has_cli() } else { crate::claude::has_cli() };
+        let (head, say) = match ai_why(gpt) {
+            Some(Why::Busy) => (
+                t!("Нужна пауза", "A short pause", pt: "Uma pausa", es: "Una pausa", de: "Kurze Pause", fr: "Une pause"),
+                t!("Claude просит спрашивать реже. Числа появятся сами.", "Claude asks to be asked less often. The numbers come by themselves.", pt: "O Claude pediu para perguntar menos vezes. Os números aparecem sozinhos.", es: "Claude pide que se le pregunte menos. Los datos aparecen solos.", de: "Claude möchte seltener gefragt werden. Die Zahlen kommen von selbst.", fr: "Claude demande moins de requêtes. Les chiffres arrivent seuls."),
+            ),
             Some(Why::Offline) => (
                 t!("Нет ответа", "No answer", pt: "Sem resposta", es: "Sin respuesta", de: "Keine Antwort", fr: "Pas de réponse"),
-                t!("Проверьте интернет. Попытка повторяется каждую минуту.", "Check the internet connection. It is tried again every minute.", pt: "Confira a internet. A barra tenta de novo a cada minuto.", es: "Revisa la conexión a internet. Se reintenta cada minuto.", de: "Prüfen Sie die Internetverbindung. Jede Minute wird es erneut versucht.", fr: "Vérifiez la connexion Internet. Un nouvel essai a lieu chaque minute."),
+                t!("Проверьте интернет. Попытка повторится сама.", "Check the internet connection. It is tried again by itself.", pt: "Confira a internet. A barra tenta de novo sozinha.", es: "Revisa la conexión a internet. Se reintenta solo.", de: "Prüfen Sie die Internetverbindung. Es wird von selbst erneut versucht.", fr: "Vérifiez la connexion Internet. Un nouvel essai a lieu tout seul."),
             ),
             None if !fly::PREVIEW.load(Relaxed) => (
                 t!("Проверяется", "Checking", pt: "Verificando", es: "Comprobando", de: "Wird geprüft", fr: "Vérification"),
@@ -954,8 +1077,8 @@ unsafe fn claude_tab(
             ),
         };
         SelectObject(dc, fnt(16, 600, false));
-        text(dc, head, r(20, 440, 420, 468), p.text, DT_LEFT);
-        para(dc, say, r(20, 470, 420, 520), p.dim);
+        text(dc, &named(head, gpt), r(20, 440, 420, 468), p.text, DT_LEFT);
+        para(dc, &named(say, gpt), r(20, 470, 420, 520), p.dim);
         if signed_out() {
             let (b, h) = (sign_in_button(), motion::hover(700_141, over == Some(Hit::Link)));
             fill(dc, b, mix(mix(p.bg, p.text, 0.1), p.active, h), sc(12));
@@ -965,41 +1088,41 @@ unsafe fn claude_tab(
             } else {
                 t!("Установить Claude Code", "Get Claude Code", pt: "Instalar o Claude Code", es: "Instalar Claude Code", de: "Claude Code installieren", fr: "Installer Claude Code")
             };
-            text(dc, word, b, p.text, DT_CENTER);
+            text(dc, &named(word, gpt), b, p.text, DT_CENTER);
         }
         return;
     }
     // room for two: of three, the one furthest from its limit is left to its row
     let spare = if wins.len() > 2 {
-        (0..wins.len()).rev().min_by(|a, b| wins[*a].0.unwrap_or(-1.0).total_cmp(&wins[*b].0.unwrap_or(-1.0)))
+        (0..wins.len()).rev().min_by(|a, b| wins[*a].used.unwrap_or(-1.0).total_cmp(&wins[*b].used.unwrap_or(-1.0)))
     } else {
         None
     };
     let top = if wins.len() > 2 { 460 } else { 434 };
     SelectObject(dc, fnt(14, 400, false));
+    let old = stale(gpt);
     text(
         dc,
-        t!("Черта показывает, сколько времени прошло.", "The tick shows how much of the time has gone.", pt: "O risco mostra quanto do tempo já passou.", es: "La raya muestra cuánto tiempo ha pasado.", de: "Der Strich zeigt die vergangene Zeit.", fr: "Le trait montre le temps écoulé."),
+        old.as_deref().unwrap_or(t!("Черта показывает, сколько времени прошло.", "The tick shows how much of the time has gone.", pt: "O risco mostra quanto do tempo já passou.", es: "La raya muestra cuánto tiempo ha pasado.", de: "Der Strich zeigt die vergangene Zeit.", fr: "Le trait montre le temps écoulé.")),
         r(20, top - 32, 420, top - 8),
-        p.dim,
-        DT_LEFT,
+        if old.is_some() { t.warn } else { p.dim },
+        DT_LEFT | DT_END_ELLIPSIS,
     );
     let card = card();
-    for (k, (i, (used, reset, len))) in wins.iter().enumerate().filter(|(i, _)| Some(*i) != spare).enumerate() {
+    for (k, (_, w)) in wins.iter().enumerate().filter(|(i, _)| Some(*i) != spare).enumerate() {
         let y = top + 70 * k as i32;
         fill(dc, r(20, y, 420, y + 62), card, sc(12));
-        let name =
-            [t!("5 часов", "5 hours", pt: "5 horas", es: "5 horas", de: "5 Stunden", fr: "5 heures"), week, &name][i];
-        let (ok, head, sub) = match (used, passed(*reset, *len)) {
+        let name = &w.short;
+        let (ok, head, sub) = match (w.used, passed(w)) {
             (Some(u), Some(q)) => {
-                let v = verdict(u / 100.0, q, *len, reset.unwrap_or(0));
+                let v = verdict(u / 100.0, q, w.len, w.reset.unwrap_or(0));
                 let tail = match &v {
                     Verdict::Lasts => t!("хватит", "will last", pt: "vai sobrar", es: "va a sobrar", de: "reicht", fr: "ça suffira").to_string(),
                     Verdict::Early => t!("ещё рано судить", "too early to tell", pt: "ainda é cedo para saber", es: "aún es pronto", de: "noch zu früh", fr: "trop tôt pour le dire").to_string(),
                     Verdict::Gone => t!("закончилось", "used up", pt: "acabou", es: "agotado", de: "aufgebraucht", fr: "épuisé").to_string(),
                     Verdict::Ends(at) => {
                         let (d, h) = local(*at, z);
-                        if i == 0 {
+                        if w.len <= DAY {
                             tf!("закончится в {h}", "runs out at {h}", pt: "acaba às {h}", es: "se acaba a las {h}", de: "endet um {h}", fr: "fini à {h}")
                         } else {
                             let d = weekday(d);
@@ -1175,6 +1298,25 @@ mod tests {
         assert_eq!(verdict(0.5, 0.25, 4 * h, 4 * h), Verdict::Ends(2 * h)); // half gone in the first hour of four
         assert_eq!(verdict(1.0, 0.5, h, h), Verdict::Gone);
         assert_eq!(verdict(0.2, 0.01, h, h), Verdict::Early);
+    }
+
+    #[test]
+    fn five_tabs_fit() {
+        let v = [(0, "", 88), (1, "", 104), (2, "", 76), (4, "", 84), (3, "", 100)];
+        let at = |n: usize| in_a_row(v[..n].to_vec());
+        assert_eq!(at(3), [(0, "", 20, 88), (1, "", 112, 104), (2, "", 220, 76)]);
+        let last = at(5)[4];
+        assert!(last.2 + last.3 <= 420 && last.3 > 80, "{last:?}");
+    }
+
+    #[test]
+    fn a_plan_shows_the_windows_it_has() {
+        use crate::claude::Usage;
+        assert_eq!(wins(None).iter().map(|w| w.len).collect::<Vec<_>>(), [5 * 3600, 7 * DAY]);
+        let u = Usage { weekly: Some(3.0), lens: Some([None, Some(30 * DAY)]), ..Default::default() };
+        let v = wins(Some(&u));
+        assert_eq!((v.len(), v[0].used, &*v[0].name), (1, Some(3.0), "Месяц"));
+        assert_eq!(named("Claude Code / Claude", true), "Codex / ChatGPT");
     }
 
     #[test]

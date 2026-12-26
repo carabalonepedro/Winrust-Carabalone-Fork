@@ -45,6 +45,7 @@ fn pal() -> &'static winrust_common::style::Pal {
 }
 mod accent; // Windows' accent colour follows ours
 mod badges;
+mod chatgpt; // the ChatGPT limits widget
 mod claude; // the Claude limits widget
 mod clip;
 mod daily; // a new wallpaper every day (Bing's image of the day)
@@ -224,6 +225,7 @@ const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block 
 const GAUGE_MEM: i32 = -20; // the gauges: each opens the usage panel on its own tab
 const GAUGE_CPU: i32 = -22;
 const GAUGE_TS: i32 = -23; // Tailscale
+const GAUGE_GPT: i32 = -24; // ChatGPT
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
 const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
@@ -328,8 +330,9 @@ pub(crate) enum Opt {
     DailyWallpaper,
     NoTailscale,
     OwnWinAccent,
+    ChatGptWidget,
 }
-pub(crate) const OPTS: [(Opt, &str); 28] = [
+pub(crate) const OPTS: [(Opt, &str); 29] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -358,6 +361,7 @@ pub(crate) const OPTS: [(Opt, &str); 28] = [
     (Opt::DailyWallpaper, "topbar-daily-wallpaper.txt"), // 1: Bing's image of the day as the wallpaper
     (Opt::NoTailscale, "topbar-no-tailscale.txt"), // 1: no Tailscale widget, and the bar does not connect it
     (Opt::OwnWinAccent, "topbar-own-windows-accent.txt"), // 1: Windows keeps an accent colour of its own
+    (Opt::ChatGptWidget, "topbar-widget-chatgpt.txt"), // 1: ChatGPT's usage limits, with Codex's login
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -999,7 +1003,7 @@ unsafe fn tip_text(h: i32) -> String {
             Link::Offline => t!("Нет подключения к сети", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into(),
         },
         VOL_I => vol_tip(),
-        GAUGE_TS..=GAUGE_MEM => widgets::tip(h),
+        GAUGE_GPT..=GAUGE_MEM => widgets::tip(h),
         BAT_I => match BAT.get() {
             (p, true) if p >= 0 => tf!("Батарея {p}%, заряжается", "Battery {p}%, plugged in", pt: "Bateria {p}%, na tomada", es: "Batería {p}%, enchufada"),
             (p, false) if p >= 0 => tf!("Батарея {p}%", "Battery {p}%", pt: "Bateria {p}%", es: "Batería {p}%"),
@@ -1976,11 +1980,25 @@ unsafe fn win_icon(w: HWND) -> HICON {
 }
 
 /// In the order of the icons in wintools.exe.
-const WINTOOLS: [&str; 9] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify", "cine"];
+const WINTOOLS: [&str; 8] = ["notepad", "calc", "regedit", "events", "devices", "disks", "player", "notify"];
 
 /// One exe with a program per icon (Notepad's first): only the window knows which one it is.
 fn is_wintools(exe: &str) -> bool {
     exe.rsplit('\\').next() == Some("wintools.exe")
+}
+
+/// Cine: its catalogue and its films are windows of one exe with one icon.
+fn is_cine(exe: &str) -> bool {
+    exe.rsplit('\\').next() == Some("winrust-cine.exe")
+}
+
+/// Cine's own exe, for a pin made while it was a tool of wintools (until fork.46); wintools still opens it for that pin.
+fn moved_cine(target: &str, args: &str) -> Option<String> {
+    if !is_wintools(target) || !args.trim().eq_ignore_ascii_case("cine") {
+        return None;
+    }
+    let exe = PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"winrust-cine\winrust-cine.exe");
+    exe.is_file().then(|| exe.to_string_lossy().to_lowercase())
 }
 
 /// Which icon of wintools.exe belongs to this window of it.
@@ -2008,6 +2026,9 @@ unsafe fn exe_icon(exe: &str, i: i32, px: i32) -> HICON {
 
 /// The AppUserModelID wintools gives its windows, from a shortcut's (lower-case) target and arguments; the shortcuts carry none.
 fn wintools_aumid(target: &str, args: &str) -> Option<String> {
+    if is_cine(target) {
+        return Some("winrust.cine".into());
+    }
     let tool = args.split_whitespace().next().filter(|_| is_wintools(target))?;
     Some(format!("winrust.{}", tool.to_lowercase()))
 }
@@ -2386,7 +2407,16 @@ unsafe fn load_pin_files(
             }
         } else {
             let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
-            let icon = lnk_icon(&lnk, &target);
+            let (target, args, icon) = match moved_cine(&target, &args) {
+                Some(exe) => {
+                    let icon = lnk_icon(&wide(&exe), &exe);
+                    (exe, String::new(), icon)
+                }
+                None => {
+                    let icon = lnk_icon(&lnk, &target);
+                    (target, args, icon)
+                }
+            };
             let aumid = if aumid.is_empty() { wintools_aumid(&target, &args).unwrap_or_default() } else { aumid };
             pins.push(Pin { lnk, target, args, aumid, icon, file_manager: false });
         }
@@ -5257,6 +5287,9 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                             // the player with a film of the web: the address goes stale and may carry a key
                             args = args.split_whitespace().next().unwrap_or_default().into();
                         }
+                        if is_cine(&exe.to_lowercase()) {
+                            args.clear(); // pinned from a film: the pin opens the catalogue
+                        }
                         pin_exe(&exe, &args)
                     }
                     None => {}
@@ -5976,7 +6009,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
-        GAUGE_TS..=GAUGE_MEM => fly::usage(widgets::tab(h), tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
+        GAUGE_GPT..=GAUGE_MEM => fly::usage(widgets::tab(h), tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
@@ -6122,7 +6155,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
             WIFI_I => l.sys.0 + sc(58),
             VOL_I => l.sys.0 + sc(90),
             BAT_I => l.sys.0 + sc(130),
-            GAUGE_TS..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
+            GAUGE_GPT..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
             t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
             i => l.btn_pos(i) + l.btn_width(i) / 2,
         }
@@ -6488,6 +6521,9 @@ fn main() {
     if std::env::args().any(|a| a == daily::WORKER) {
         return daily::worker(); // started by the bar without admin rights
     }
+    if std::env::args().any(|a| a == chatgpt::WORKER) {
+        return chatgpt::worker(); // the same
+    }
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
             winrust_common::eco::restore_left_behind(); // a killed bar left programs in efficiency mode
@@ -6581,11 +6617,20 @@ fn main() {
                         fly_toggle();
                         FHOT.set(1);
                     }
-                    "mem" | "cpu" | "claude" | "tailscale" => {
+                    "mem" | "cpu" | "claude" | "chatgpt" | "tailscale" => {
                         if p == "claude" {
                             claude::tick(now_ms()); // the widget may be off here
                             for _ in 0..50 {
                                 if claude::usage().is_some() || claude::why().is_some() {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                        }
+                        if p == "chatgpt" {
+                            for _ in 0..50 {
+                                chatgpt::tick(now_ms());
+                                if chatgpt::usage().is_some() || chatgpt::why().is_some() {
                                     break;
                                 }
                                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -6596,6 +6641,7 @@ fn main() {
                                 "mem" => 0,
                                 "cpu" => 1,
                                 "claude" => 2,
+                                "chatgpt" => 4,
                                 _ => 3,
                             },
                             GetSystemMetrics(SM_CXSCREEN) / 2,
@@ -6903,6 +6949,10 @@ mod pin_match_tests {
         assert_eq!(super::wintools_aumid(tools, "Player \"C:\\a b.mp4\"").as_deref(), Some("winrust.player"));
         assert_eq!(super::wintools_aumid(tools, ""), None);
         assert_eq!(super::wintools_aumid(app, "player"), None);
+        let cine = r"c:\program files\winrust-cine\winrust-cine.exe";
+        assert_eq!(super::wintools_aumid(cine, "").as_deref(), Some("winrust.cine"));
+        assert_eq!(super::moved_cine(cine, ""), None);
+        assert_eq!(super::moved_cine(tools, "player"), None);
     }
 }
 
