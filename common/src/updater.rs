@@ -176,9 +176,10 @@ fn plain(p: &str) -> bool {
     !p.split('\\').any(|n| n.ends_with(['.', ' '])) && std::path::absolute(p).is_ok_and(|a| a.as_os_str() == p)
 }
 
-/// Where the file really is. With the file held nobody can rename the folders of that path or put a link in their place; the
-/// path it was opened by may go through a link that can be turned elsewhere.
-fn real_path(f: &File) -> Result<PathBuf, String> {
+/// Where the file really is, spelled with `\\?\`: that spelling names no other file. With the file held nobody can rename the
+/// folders of that path or put a link in their place; the path it was opened by may go through a link that can be turned
+/// elsewhere.
+fn final_name(f: &File) -> Result<String, String> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     let mut buf = vec![0u16; 32768];
     let n = unsafe {
@@ -192,7 +193,12 @@ fn real_path(f: &File) -> Result<PathBuf, String> {
     if n == 0 || n >= buf.len() {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    let path = std::ffi::OsString::from_wide(&buf[..n]).into_string().map_err(|_| "path")?;
+    std::ffi::OsString::from_wide(&buf[..n]).into_string().map_err(|_| "path".into())
+}
+
+/// The same as a plain path, which a program can be started by.
+fn real_path(f: &File) -> Result<PathBuf, String> {
+    let path = final_name(f)?;
     // a drive of this PC, not a share
     match path.strip_prefix(r"\\?\") {
         Some(p) if p.as_bytes().get(1) == Some(&b':') => plain(p).then(|| p.into()).ok_or_else(|| tf!("Не удаётся запустить обновление из этой папки: {}", "The update cannot be run from this folder: {}", pt: "Não é possível executar a atualização a partir desta pasta: {}", es: "No se puede ejecutar la actualización desde esta carpeta: {}", path)),
@@ -205,27 +211,47 @@ fn real_path(f: &File) -> Result<PathBuf, String> {
 /// Our own exe, held so that nobody can swap it, and where it really is. Refused when the file of that name is no longer the
 /// one that runs: a running exe may be renamed, and another put in its place before we got hold of it.
 pub fn hold_running() -> Result<(File, PathBuf), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let f = hold(&me)?;
+    if !runs(&f)? {
+        return Err(
+            tf!("Файл установщика подменили во время работы, скачайте его заново: {}", "The installer's file was replaced while it was running, download it again: {}", pt: "O arquivo do instalador foi trocado enquanto ele rodava, baixe de novo: {}", es: "El archivo del instalador se cambió mientras se ejecutaba, descárguelo de nuevo: {}", me.display()),
+        );
+    }
+    let path = final_name(&f)?;
+    Ok((f, path.into()))
+}
+
+/// This process was started from the very file `f`. Windows is asked about the files, not their names: a name may be made to
+/// look like another, and the one a running exe is known by is out of date once its folder was renamed.
+fn runs(f: &File) -> Result<bool, String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
-        Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT},
-        System::{LibraryLoader::GetModuleHandleW, ProcessStatus::K32GetMappedFileNameW, Threading::GetCurrentProcess},
+        Foundation::CloseHandle,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile},
+        },
     };
-    let f = hold(&std::env::current_exe().map_err(|e| e.to_string())?)?;
-    let path = real_path(&f)?;
-    let (mut file, mut image) = (vec![0u16; 32768], vec![0u16; 32768]);
-    let len = file.len() as u32;
-    let (a, b) = unsafe {
-        let own = GetModuleHandleW(std::ptr::null());
-        (
-            GetFinalPathNameByHandleW(f.as_raw_handle(), file.as_mut_ptr(), len, VOLUME_NAME_NT) as usize,
-            K32GetMappedFileNameW(GetCurrentProcess(), own, image.as_mut_ptr(), len) as usize,
-        )
-    };
-    let text = |v: &[u16], n: usize| String::from_utf16_lossy(&v[..n.min(v.len())]).to_lowercase();
-    if a == 0 || text(&file, a) != text(&image, b) {
-        return Err(format!("{}: not the file that runs", path.display()));
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtAreMappedFilesTheSame(image: *const core::ffi::c_void, file: *const core::ffi::c_void) -> i32;
     }
-    Ok((f, path))
+    unsafe {
+        let map = CreateFileMappingW(f.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if map.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 1);
+        let e = std::io::Error::last_os_error();
+        CloseHandle(map);
+        if view.Value.is_null() {
+            return Err(e.to_string());
+        }
+        let same = NtAreMappedFilesTheSame(GetModuleHandleW(std::ptr::null()), view.Value) == 0;
+        UnmapViewOfFile(view);
+        Ok(same)
+    }
 }
 
 fn sha256_of(f: &mut File) -> Result<String, String> {
@@ -535,20 +561,48 @@ mod tests {
     #[test]
     fn only_the_exe_that_runs_is_held() {
         let me = std::env::current_exe().unwrap();
+        if std::env::var_os("WR_CASE").is_some() {
+            hold_running().unwrap();
+            return;
+        }
         if std::env::var_os("WR_SWAPPED").is_some() {
             // the copy started below: somebody renames it while it runs and puts another file there
-            std::fs::rename(&me, me.with_extension("old")).unwrap();
+            std::fs::rename(&me, me.with_file_name(std::env::var_os("WR_SWAPPED").unwrap())).unwrap();
             std::fs::write(&me, "another").unwrap();
-            assert!(hold_running().unwrap_err().ends_with("not the file that runs"));
+            assert!(!runs(&hold(&me).unwrap()).unwrap());
+            assert!(hold_running().is_err());
             return;
         }
         let d = std::env::temp_dir().join(format!("wr-hold-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let copy = d.join("copy.exe");
+        let run = |exe: &Path, var: &str, value: &str| {
+            let o = Command::new(exe).arg("only_the_exe_that_runs_is_held").env(var, value).output().unwrap();
+            assert!(o.status.success(), "{var} {value}: {}", String::from_utf8_lossy(&o.stdout));
+        };
+        // started by a name in other letters it is still itself
         std::fs::copy(&me, &copy).unwrap();
-        let o = Command::new(&copy).arg("only_the_exe_that_runs_is_held").env("WR_SWAPPED", "1").output().unwrap();
+        run(&PathBuf::from(d.to_string_lossy().to_uppercase()).join("COPY.EXE"), "WR_CASE", "1");
+        run(&copy, "WR_SWAPPED", "copy.old");
+        // its folder renamed after it ran once: Windows still knows it by the old name
+        let (was, now) = (d.join("was"), d.join("now"));
+        std::fs::create_dir(&was).unwrap();
+        std::fs::copy(&me, was.join("c.exe")).unwrap();
+        run(&was.join("c.exe"), "WR_CASE", "1");
+        std::fs::rename(&was, &now).unwrap();
+        run(&now.join("c.exe"), "WR_CASE", "1");
+        // from a share, where this account may open one
+        let share =
+            PathBuf::from(format!(r"\\localhost\{}", now.join("c.exe").display().to_string().replacen(':', "$", 1)));
+        println!("share: {}", share.exists());
+        if share.exists() {
+            run(&share, "WR_CASE", "1");
+        }
+        // the Kelvin sign, which Unicode lowers to a `k`
+        let k = d.join("k.exe");
+        std::fs::copy(&me, &k).unwrap();
+        run(&k, "WR_SWAPPED", "\u{212a}.exe");
         let _ = std::fs::remove_dir_all(&d);
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         let (held, path) = hold_running().unwrap();
         assert_eq!(path.file_name(), me.file_name());
         assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());

@@ -105,7 +105,9 @@ fn only_the_official_leftovers_go() {
 pub(crate) fn hold_self() -> &'static Option<Result<PathBuf, String>> {
     static HELD: std::sync::OnceLock<Option<Result<PathBuf, String>>> = std::sync::OnceLock::new();
     HELD.get_or_init(|| {
-        if env::current_exe().is_ok_and(|e| e.starts_with(program_files())) {
+        // Windows gives the path in the letters it was typed in
+        let low = |p: PathBuf| PathBuf::from(p.as_os_str().to_ascii_lowercase());
+        if env::current_exe().is_ok_and(|e| low(e).starts_with(low(program_files()))) {
             return None;
         }
         Some(winrust_common::updater::hold_running().map(|(file, path)| {
