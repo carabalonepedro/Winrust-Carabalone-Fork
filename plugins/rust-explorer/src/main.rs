@@ -1337,7 +1337,14 @@ fn missing_small_icon_list_is_restored() {
         );
         assert!(!list.is_null());
         assert_eq!(put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0), 0);
-        let system = ensure_small_icon_list(list);
+        // the Shell may have none yet while other threads ask it too: the window tries again, so does this
+        let system = (0..40)
+            .map(|n| {
+                std::thread::sleep(std::time::Duration::from_millis(if n == 0 { 0 } else { 50 }));
+                ensure_small_icon_list(list)
+            })
+            .find(|&l| l != 0)
+            .unwrap_or(0);
         assert_ne!(system, 0);
         assert_eq!(put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0), system);
         ui::row_height(list, true);
