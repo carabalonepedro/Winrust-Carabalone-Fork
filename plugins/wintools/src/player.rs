@@ -157,8 +157,8 @@ const LENGTH: u32 = WM_APP + 1;
 /// The engine can be made, or not (lp: the error).
 const BASE: u32 = WM_APP + 5;
 /// How far an arrow goes: in the file (with Shift), and on the volume slider.
-const JUMP_BY: i64 = 5 * TICKS;
-const JUMP_FAR: i64 = 30 * TICKS;
+const JUMP_BY: i64 = 30 * TICKS;
+const JUMP_LITTLE: i64 = 5 * TICKS;
 /// The slider's middle is 100 %, its end 200 %: this is 5 %.
 const VOLUME_BY: i32 = slider::FULL / 40;
 // timers
@@ -1408,9 +1408,9 @@ fn keys(h: HWND) {
     info(
         h,
         t!(
-            "Пробел или щелчок:  пауза\nF, F11, двойной щелчок:  полный экран\n← →:  5 секунд (с Shift 30)\n↑ ↓, колесо:  громкость (до 200 %)\nM:  без звука\n0…9:  к части файла\nHome:  в начало\n, .:  по кадрам\n+ −:  скорость\nN, P:  следующий, предыдущий\nI:  изображение и фильтры\nL:  список\nS:  сохранить кадр\nR:  повтор\nC:  субтитры и звук\nV:  вкл./выкл. субтитры\nG, H:  субтитры раньше, позже (с Shift 1 с)\nJ:  подогнать субтитры по звуку\nA:  звуковая дорожка\nT:  поверх всех окон",
-            "Space or click:  pause\nF, F11, double click:  full screen\n← →:  5 seconds (30 with Shift)\n↑ ↓, wheel:  volume (up to 200%)\nM:  mute\n0…9:  to a part of the file\nHome:  to the start\n, .:  frame by frame\n+ −:  speed\nN, P:  next, previous\nI:  picture and filters\nL:  list\nS:  save the frame\nR:  repeat\nC:  subtitles and sound\nV:  subtitles on, off\nG, H:  subtitles earlier, later (1 s with Shift)\nJ:  match the subtitles to the sound\nA:  sound track\nT:  always on top",
-            pt: "Espaço ou clique:  pausa\nF, F11, clique duplo:  tela cheia\n← →:  5 segundos (30 com Shift)\n↑ ↓, roda do mouse:  volume (até 200%)\nM:  sem som\n0…9:  pula para uma parte do arquivo\nHome:  volta ao começo\n, .:  quadro a quadro\n+ −:  velocidade\nN, P:  próximo, anterior\nI:  imagem e filtros\nL:  lista\nS:  salva o quadro\nR:  repetição\nC:  legendas e áudio\nV:  liga ou desliga a legenda\nG, H:  legenda antes, depois (1 s com Shift)\nJ:  sincroniza a legenda com o som\nA:  faixa de áudio\nT:  sempre no topo"
+            "Пробел или щелчок:  пауза\nF, F11, двойной щелчок:  полный экран\n← →:  30 секунд (с Shift 5)\n↑ ↓, колесо:  громкость (до 200 %)\nM:  без звука\n0…9:  к части файла\nHome:  в начало\n, .:  по кадрам\n+ −:  скорость\nN, P:  следующий, предыдущий\nI:  изображение и фильтры\nL:  список\nS:  сохранить кадр\nR:  повтор\nC:  субтитры и звук\nV:  вкл./выкл. субтитры\nG, H:  субтитры раньше, позже (с Shift 1 с)\nJ:  подогнать субтитры по звуку\nA:  звуковая дорожка\nT:  поверх всех окон",
+            "Space or click:  pause\nF, F11, double click:  full screen\n← →:  30 seconds (5 with Shift)\n↑ ↓, wheel:  volume (up to 200%)\nM:  mute\n0…9:  to a part of the file\nHome:  to the start\n, .:  frame by frame\n+ −:  speed\nN, P:  next, previous\nI:  picture and filters\nL:  list\nS:  save the frame\nR:  repeat\nC:  subtitles and sound\nV:  subtitles on, off\nG, H:  subtitles earlier, later (1 s with Shift)\nJ:  match the subtitles to the sound\nA:  sound track\nT:  always on top",
+            pt: "Espaço ou clique:  pausa\nF, F11, clique duplo:  tela cheia\n← →:  30 segundos (5 com Shift)\n↑ ↓, roda do mouse:  volume (até 200%)\nM:  sem som\n0…9:  pula para uma parte do arquivo\nHome:  volta ao começo\n, .:  quadro a quadro\n+ −:  velocidade\nN, P:  próximo, anterior\nI:  imagem e filtros\nL:  lista\nS:  salva o quadro\nR:  repetição\nC:  legendas e áudio\nV:  liga ou desliga a legenda\nG, H:  legenda antes, depois (1 s com Shift)\nJ:  sincroniza a legenda com o som\nA:  faixa de áudio\nT:  sempre no topo"
         ),
     );
 }
@@ -1774,7 +1774,7 @@ fn command(h: HWND, wp: WPARAM, lp: LPARAM) {
             if (TUNE..TUNE + video::TUNES).contains(&(unsafe { GetDlgCtrlID(on) } as usize)) {
                 send(on, WM_KEYDOWN, if id == BACK { VK_LEFT } else { VK_RIGHT } as usize, 0);
             } else {
-                let by = if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 { JUMP_FAR } else { JUMP_BY };
+                let by = if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 { JUMP_LITTLE } else { JUMP_BY };
                 jump(h, if id == BACK { -by } else { by });
             }
             wake(h);
@@ -1886,7 +1886,7 @@ mod tests {
     #[test]
     fn a_jump_stays_inside_the_file() {
         let len = 60 * TICKS;
-        assert_eq!(landing(10 * TICKS, JUMP_BY, len), 15 * TICKS);
+        assert_eq!(landing(10 * TICKS, JUMP_BY, len), 40 * TICKS);
         assert_eq!(landing(2 * TICKS, -JUMP_BY, len), 0);
         assert_eq!(landing(58 * TICKS, JUMP_BY, len), 59 * TICKS);
         assert_eq!(landing(0, JUMP_BY, TICKS / 2), 0); // shorter than the margin
