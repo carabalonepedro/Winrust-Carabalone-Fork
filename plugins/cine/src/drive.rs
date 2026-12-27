@@ -1030,7 +1030,13 @@ impl Desk {
                 let _ = busy.changed().await;
                 continue;
             }
+            // the files do not change their place meanwhile
+            let hands = self.hands.read().await;
+            if *self.busy.borrow() {
+                continue;
+            }
             let Some(job) = self.queue.next_to_send() else {
+                drop(hands);
                 tokio::select! {
                     _ = turn.changed() => {}
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -1044,6 +1050,7 @@ impl Desk {
             let file = self.queue.ready().join(name);
             let (side, drive) = (Side::of(&job.stem), &self.queue.drive);
             let Ok(Some(root)) = drive.root(side) else {
+                drop(hands);
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             };

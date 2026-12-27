@@ -67,7 +67,7 @@ impl Desk {
         self.made(&mut e, keep).await
     }
 
-    async fn made(&self, e: &mut Option<Arc<Engine>>, keep: Option<Keep>) -> Result<Arc<Engine>> {
+    pub(crate) async fn made(&self, e: &mut Option<Arc<Engine>>, keep: Option<Keep>) -> Result<Arc<Engine>> {
         // clones are only made under the lock: one more, and a film is watched with it. Another time, then
         if let Some(e) = e.as_ref().filter(|e| Arc::strong_count(e) > 1) {
             return Ok(e.clone());
@@ -138,8 +138,14 @@ impl Desk {
                 let _ = busy.changed().await;
                 continue;
             }
+            // the films do not change their place meanwhile
+            let hands = self.hands.read().await;
+            if *self.busy.borrow() {
+                continue;
+            }
             let job = if library(&self.home) { self.queue.next() } else { None };
             let Some(job) = job else {
+                drop(hands);
                 tokio::select! {
                     _ = turn.changed() => {}
                     _ = tokio::time::sleep(TICK * 5) => {}
@@ -217,7 +223,7 @@ impl Desk {
             None => self.offer(job).await?,
         };
         let e = self.engine().await?;
-        ensure!(e.keeps(), "outra janela do Cine cuida dos downloads");
+        ensure!(e.keeps(), crate::place::theirs(&self.home));
         let ready = self.queue.ready();
         match play {
             Play::Torrent(w) => {
@@ -410,6 +416,20 @@ mod tests {
         is("Um S01E02.srt", trial::body("b.pt.srt", 300));
         is("Um S01E03.mp4", trial::body("c", 700_000));
         assert_eq!(std::fs::read_dir(home.join("enviar")).unwrap().count(), 1, "nothing half is left");
+        // all of it goes to another folder and is still known there
+        let new = dir.join("outro");
+        std::fs::create_dir_all(&new).unwrap();
+        let v = ask(json!({ "do": "place", "dir": new })).await;
+        assert!(v["error"].is_null() && v["ok"]["chosen"] == true && v["ok"]["n"] == 1, "{v}");
+        assert!(!at.exists() && !home.join("filmes/t").exists());
+        let at = new.join("WinRust Cine/enviar/Séries/Um (2020)/Temporada 01");
+        assert_eq!(std::fs::read_dir(&at).unwrap().count(), 4);
+        let v = ask(json!({ "do": "downloads" })).await;
+        assert_eq!((&v["ok"]["jobs"][1]["part"], &v["ok"]["jobs"][1]["state"]), (&json!([1, 2]), &json!("done")));
+        // the downloads stay when what was watched goes
+        let v = ask(json!({ "do": "clear" })).await;
+        assert!(v["ok"]["n"] == 0 && v["ok"]["films"] == 0 && v["ok"]["downloads"].as_u64() > Some(2_000_000), "{v}");
+        assert_eq!(std::fs::read_dir(&at).unwrap().count(), 4);
         assert!(ask(json!({ "do": "forget", "job": 2 })).await["error"].is_null());
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 2);
         // else it would stay to send them

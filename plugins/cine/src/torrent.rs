@@ -295,6 +295,25 @@ impl Engine {
         }
     }
 
+    /// Films that were watched go, but for those in use or to be downloaded for good.
+    pub async fn clear(&self) {
+        let Some(k) = &self.keep else { return };
+        let _turn = self.turn.lock().await;
+        let open: Vec<String> = self.wants.lock().unwrap().iter().flatten().map(|x| x.0.clone()).collect();
+        let idle = k.idle(&open);
+        for id in idle.iter().filter_map(|h| TorrentIdOrHash::parse(h).ok()) {
+            let _ = self.session.delete(id, false).await;
+        }
+        // Windows lets go of the files a moment later
+        for _ in 0..5 {
+            tokio::time::sleep(SETTLE).await;
+            idle.iter().for_each(|h| k.forget(h));
+            if k.idle(&open).is_empty() {
+                return;
+            }
+        }
+    }
+
     pub async fn stop(&self) {
         self.leave(Who::Fetch).await;
         self.leave(Who::Watch).await;

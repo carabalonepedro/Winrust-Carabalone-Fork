@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 const TRIES: u32 = 8;
 const MANY: usize = 1000;
 /// Of those already in the Drive.
-const SHOWN: usize = 50;
+const SHOWN: usize = 500;
 const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -84,6 +84,9 @@ pub struct Job {
     /// The film or the series, as the screen shows it.
     #[serde(default)]
     pub card: Value,
+    /// How many episodes its season has, as far as the screen knew.
+    #[serde(default)]
+    pub whole: u64,
     /// Where it goes in the library, without its ending.
     pub stem: String,
     pub like: Like,
@@ -162,6 +165,15 @@ pub fn stem(name: &str, year: &str, part: Option<(u64, u64)>, about: &str) -> St
     }
 }
 
+/// Season and episode, from what `stem` made of them.
+fn part_of(stem: &str) -> Option<(u64, u64)> {
+    let name = stem.rsplit('/').next().filter(|_| stem.starts_with("Séries/"))?;
+    name.split(' ').rev().find_map(|w| {
+        let (s, e) = w.strip_prefix('S')?.split_once('E')?;
+        Some((s.parse().ok()?, e.parse().ok()?))
+    })
+}
+
 /// An error when the file is there but cannot be read now: that is not an empty queue.
 fn read(home: &Path) -> Result<Vec<Job>> {
     let file = home.join("fila.json");
@@ -225,6 +237,24 @@ impl Queue {
         if jobs.is_none() {
             let mut all = read(&self.home)?;
             all.iter_mut().filter(|j| j.state == State::Bad).for_each(|j| j.state = State::Wait);
+            // the file was left behind on a disk that is away, say
+            let gone = |f: &String| matches!(self.ready().join(f).try_exists(), Ok(false));
+            for j in all.iter_mut().filter(|j| j.state == State::Done) {
+                if j.files.iter().any(|f| crate::torrent::is_video(f) && gone(f)) {
+                    (j.state, j.done, j.link) = (State::Wait, 0, None);
+                    j.files.clear();
+                } else if !j.files.is_empty() {
+                    // only a subtitle: the film may be in the Drive by now
+                    let first = j.files[0].clone();
+                    j.files.retain(|f| !gone(f));
+                    if j.files.first() != Some(&first) {
+                        j.link = None;
+                    }
+                    if j.files.is_empty() {
+                        j.state = State::Sent;
+                    }
+                }
+            }
             // halves nobody goes on with
             for f in std::fs::read_dir(self.ready()).into_iter().flatten().flatten() {
                 let name = f.file_name();
@@ -238,6 +268,12 @@ impl Queue {
         drop(jobs);
         self.turn.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// Not ours any more, as the films are not.
+    pub fn leave(&self) {
+        *self.jobs.lock().unwrap() = None;
+        self.turned();
     }
 
     /// The time without anything going on counts from now.
@@ -268,7 +304,7 @@ impl Queue {
 
     fn change<T>(&self, f: impl FnOnce(&mut Vec<Job>) -> T) -> Result<T> {
         let mut jobs = self.jobs.lock().unwrap();
-        let all = jobs.as_mut().ok_or_else(|| anyhow::anyhow!("outra janela do Cine cuida dos downloads"))?;
+        let all = jobs.as_mut().ok_or_else(|| crate::place::theirs(&self.home))?;
         let r = f(all);
         // whole or not at all
         let new = self.home.join("fila.new");
@@ -294,7 +330,9 @@ impl Queue {
                     }
                     stays
                 });
-                if all.len() >= MANY || all.iter().any(|o| (&o.kind, &o.id) == (&j.kind, &j.id)) {
+                if all.iter().filter(|o| o.state != State::Sent).count() >= MANY
+                    || all.iter().any(|o| (&o.kind, &o.id) == (&j.kind, &j.id))
+                {
                     continue;
                 }
                 j.n = all.iter().map(|j| j.n).max().unwrap_or(0).max(self.last.load(Relaxed)) + 1;
@@ -318,13 +356,13 @@ impl Queue {
         Ok(n)
     }
 
-    pub fn remove(&self, n: u64) -> Result<()> {
-        let gone = self.change(|all| all.iter().position(|j| j.n == n).map(|i| all.remove(i)))?;
+    pub fn remove(&self, these: &[u64]) -> Result<()> {
+        let gone = self.change(|all| all.extract_if(.., |j| these.contains(&j.n)).collect::<Vec<_>>())?;
         self.turned();
-        ensure!(gone.is_some(), "este download não existe mais");
-        let _ = std::fs::remove_file(self.part(n));
-        for f in gone.into_iter().flat_map(|j| j.files) {
-            self.away(&f);
+        ensure!(!gone.is_empty(), "este download não existe mais");
+        for j in gone {
+            let _ = std::fs::remove_file(self.part(j.n));
+            j.files.iter().for_each(|f| self.away(f));
         }
         Ok(())
     }
@@ -332,7 +370,7 @@ impl Queue {
     /// Nothing is to be sent any more: all that waits goes.
     pub fn clear(&self) -> Result<()> {
         let all = self.change(|all| all.iter().filter(|j| j.state != State::Sent).map(|j| j.n).collect::<Vec<_>>())?;
-        all.into_iter().try_for_each(|n| self.remove(n))
+        if all.is_empty() { Ok(()) } else { self.remove(&all) }
     }
 
     /// Now, also one that would wait a while.
@@ -531,7 +569,7 @@ impl Queue {
 
     /// On the TV it is with the films, as these lie on the card.
     pub fn ready(&self) -> PathBuf {
-        self.home.join(if cfg!(target_os = "android") { "filmes/enviar" } else { "enviar" })
+        crate::place::place(&self.home).join(if cfg!(target_os = "android") { "filmes/enviar" } else { "enviar" })
     }
 
     /// What is there so far of one that comes from a direct address.
@@ -545,7 +583,8 @@ impl Queue {
         let other = if theirs { read(&self.home).unwrap_or_default() } else { vec![] };
         let all = jobs.as_ref().unwrap_or(&other).iter().map(|j| {
             json!({ "n": j.n, "title": j.title, "state": j.state, "error": j.error, "done": j.done, "total": j.total,
-                "speed": j.speed, "up": j.up, "id": j.id, "card": j.shown() })
+                "speed": j.speed, "up": j.up, "id": j.id, "card": j.shown(),
+                "part": part_of(&j.stem), "whole": j.whole })
         });
         json!({ "on": library(&self.home), "drive": self.drive.view(), "jobs": all.collect::<Vec<_>>() })
     }
@@ -585,6 +624,10 @@ mod tests {
             stem("Ruptura", "2022–", Some((1, 2)), "2160p"),
             "Séries/Ruptura (2022)/Temporada 01/Ruptura S01E02"
         );
+        let of = |s: &str| part_of(s);
+        assert_eq!(of(&stem("SOS S1", "2022", Some((1, 12)), "")), Some((1, 12)));
+        assert_eq!(of("Séries/Um/Temporada 02/Um S02E03 (2)"), Some((2, 3)));
+        assert_eq!((of("Filmes/Um S02E03"), of("x")), (None, None));
         assert_eq!([r"..\..\a?", "...", "a\0b"].map(plain), ["a", "Sem nome", "a b"]);
     }
 
@@ -688,9 +731,9 @@ mod tests {
         .unwrap();
         assert!(!std::fs::read_to_string(home.join("fila.json")).unwrap().contains("chave"));
         assert_eq!(pins(&home).unwrap(), ["a".repeat(40)]);
-        b.remove(2).unwrap();
+        b.remove(&[2]).unwrap();
         assert!(!a.ready().join("Filmes").exists() && home.join("f").exists());
-        assert!(b.remove(2).is_err());
+        assert!(b.remove(&[2]).is_err());
         b.clear().unwrap();
         assert!(b.view()["jobs"].as_array().unwrap().is_empty() && pins(&home).unwrap().is_empty());
         std::fs::write(home.join("fila.json"), "[{").unwrap();

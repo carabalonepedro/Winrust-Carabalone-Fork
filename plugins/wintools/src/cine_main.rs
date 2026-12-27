@@ -4,10 +4,12 @@
 // Cine, a program of its own: the catalogue, and the player its films open in. Its engine is cine.exe (plugins/cine).
 mod anim;
 mod cine;
+mod cine_downs;
 mod cine_face;
 mod cine_link;
 mod cine_offer;
 mod cine_people;
+mod cine_setup;
 mod cine_side;
 mod dolby;
 mod draw;

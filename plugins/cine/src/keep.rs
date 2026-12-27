@@ -1,5 +1,6 @@
 //! Films stay on this disk for a few days, so that one can go back to them; then they make room by themselves.
 //! `t/<hash>` holds the files of a torrent, `s/<hash>.*` what is known about it.
+use crate::place::place;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,13 +10,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const DAYS: u64 = 5;
+pub const DAYS: u64 = 5;
 /// All of them together.
-const MOST: u64 = 40 << 30;
+pub const MOST: u64 = 40 << 30;
 /// Films of other days do not fill the disk further than this, or a tenth of a small one like that of the TV box ...
 const LEFT: u64 = 10 << 30;
 /// ... and the one that is watched no further than this.
-const LEAST: u64 = 1 << 30;
+pub const LEAST: u64 = 1 << 30;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
 struct Note {
@@ -59,13 +60,13 @@ fn expired(mut all: Vec<Held>, now: u64, room: u64) -> Vec<String> {
     all.into_iter().map(|x| x.0).collect()
 }
 
-fn left(whole: u64) -> u64 {
+pub fn left(whole: u64) -> u64 {
     LEFT.min(whole / 10)
 }
 
 /// What is free on the disk, and how large that is.
 #[cfg(windows)]
-fn space(dir: &Path) -> Option<(u64, u64)> {
+pub fn space(dir: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let (mut n, mut all) = (0, 0);
@@ -81,7 +82,7 @@ fn space(dir: &Path) -> Option<(u64, u64)> {
 }
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)] // these are as wide as the machine
-fn space(dir: &Path) -> Option<(u64, u64)> {
+pub fn space(dir: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -92,7 +93,7 @@ fn space(dir: &Path) -> Option<(u64, u64)> {
 }
 
 /// What a file really takes: those that are still coming have holes.
-fn size(file: &Path) -> u64 {
+pub fn size(file: &Path) -> u64 {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -115,7 +116,7 @@ pub fn held(home: &Path, w: &crate::torrent::Wish) -> Option<u64> {
     if !is_hash(&w.hash) {
         return None;
     }
-    let dir = home.join("filmes/t").join(&w.hash);
+    let dir = place(home).join("filmes/t").join(&w.hash);
     let mut all = within(&dir);
     all.retain(|f| f.file_name().is_some_and(|n| crate::torrent::is_video(&n.to_string_lossy())));
     let called = |f: &&PathBuf| f.file_name().is_some_and(|n| *n == *w.name);
@@ -126,7 +127,7 @@ pub fn held(home: &Path, w: &crate::torrent::Wish) -> Option<u64> {
 }
 
 /// Every file in a folder, however deep. Links are not followed.
-fn within(dir: &Path) -> Vec<PathBuf> {
+pub fn within(dir: &Path) -> Vec<PathBuf> {
     let mut all = vec![];
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         match f.file_type() {
@@ -136,6 +137,25 @@ fn within(dir: &Path) -> Vec<PathBuf> {
         }
     }
     all
+}
+
+/// Each torrent in the folder `dir`, and the bytes of it on the disk.
+pub fn sizes(dir: &Path) -> Vec<(String, u64)> {
+    let mut all = std::collections::BTreeSet::<String>::new();
+    for f in ["t", "s"].iter().flat_map(|d| std::fs::read_dir(dir.join(d))).flatten().flatten() {
+        all.insert(f.file_name().to_string_lossy().split('.').next().unwrap_or_default().into());
+    }
+    all.retain(|hash| is_hash(hash));
+    let size = |hash: &str| within(&dir.join("t").join(hash)).iter().map(|f| size(f)).sum();
+    all.into_iter().map(|hash| (size(&hash), hash)).map(|(n, hash)| (hash, n)).collect()
+}
+
+/// Nobody else has the films as long as this is held. It stays where it is, wherever they lie.
+pub fn alone(home: &Path) -> Option<File> {
+    std::fs::create_dir_all(home.join("filmes")).ok()?;
+    let lock = File::create(home.join("filmes/lock")).ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
 }
 
 #[derive(Debug)]
@@ -150,18 +170,28 @@ impl std::fmt::Display for Full {
 impl std::error::Error for Full {}
 
 impl Keep {
-    /// None while another program has it.
+    /// None while another program has it, or the disk is away.
     pub fn open(home: &Path) -> Option<Self> {
-        let dir = home.join("filmes");
+        Self::with(alone(home)?, home)
+    }
+
+    /// `lock`: from `alone`.
+    pub fn with(lock: File, home: &Path) -> Option<Self> {
+        // only once it is ours: until then the place may change
+        crate::place::finish(home);
+        let dir = place(home).join("filmes");
         std::fs::create_dir_all(dir.join("s")).ok()?;
-        let lock = File::create(dir.join("lock")).ok()?;
-        lock.try_lock().ok()?;
         // the engine would open all of them again by this list; it is to know only the one that is watched
         let _ = std::fs::remove_file(dir.join("s/session.json"));
         // what the queue needs must not go, whoever opens this; not known, nothing is touched
         let pins = Mutex::new(crate::queue::pins(home).ok()?);
-        let _ = std::fs::remove_file(dir.join("vez"));
+        Self::no_more(home);
         Some(Self { dir, pins, _lock: lock })
+    }
+
+    /// The same lock once more: nobody else gets the films between this one and the next.
+    pub fn lock(&self) -> Option<File> {
+        self._lock.try_clone().ok()
     }
 
     pub fn pin(&self, all: Vec<String>) {
@@ -230,27 +260,19 @@ impl Keep {
     }
 
     fn held(&self) -> Vec<Held> {
-        let mut all = std::collections::BTreeSet::<String>::new();
-        for f in std::fs::read_dir(self.files()).into_iter().flatten().flatten() {
-            all.insert(f.file_name().to_string_lossy().into());
-        }
-        for f in std::fs::read_dir(self.notes()).into_iter().flatten().flatten() {
-            all.insert(f.file_name().to_string_lossy().split('.').next().unwrap_or_default().into());
-        }
-        all.retain(|hash| is_hash(hash));
-        let size = |hash: &str| within(&self.files().join(hash)).iter().map(|f| size(f)).sum();
-        all.into_iter()
-            .map(|hash| {
-                let n = self.note(&hash).unwrap_or_default();
-                let size = size(&hash);
-                (hash, n.seen, size)
-            })
-            .collect()
+        let seen = |hash: &str| self.note(hash).unwrap_or_default().seen;
+        sizes(&self.dir).into_iter().map(|(hash, size)| (seen(&hash), hash, size)).map(|(t, h, n)| (h, t, n)).collect()
     }
 
     /// What has to go because of its age or the space.
     pub fn old(&self) -> Vec<String> {
         self.room("", 0, &[]).0
+    }
+
+    /// All that only waits to be watched again. `open`: those in use.
+    pub fn idle(&self, open: &[String]) -> Vec<String> {
+        let all = sizes(&self.dir).into_iter().map(|x| x.0);
+        all.filter(|h| !self.pinned(h) && !open.contains(h)).collect()
     }
 
     /// What has to go before `need` more bytes come to `stays`, which is not among it, and whether the other files of
@@ -341,6 +363,10 @@ mod tests {
         let home = std::env::temp_dir().join(format!("cine-keep-{}", crate::serve::token()));
         let k = Keep::open(&home).unwrap();
         assert!(Keep::open(&home).is_none(), "one at a time");
+        let lock = k.lock().unwrap();
+        drop(k);
+        assert!(Keep::open(&home).is_none(), "the lock is still held");
+        let k = Keep::with(lock, &home).unwrap();
         let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
         for h in [&a, &b, &c] {
             std::fs::create_dir_all(k.files().join(h)).unwrap();

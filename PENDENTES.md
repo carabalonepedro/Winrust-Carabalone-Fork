@@ -4,6 +4,10 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Depois da fork.50
+- **Cine:** página de configurações (tema, Google Drive, pasta e limpeza do cache, complementos, perfis) e Downloads com filmes e séries separados, capas e temporadas.
+- **Falta ver na tela:** trocar a pasta do cache com filmes grandes, para outro disco e para um disco externo desligado depois.
+
 ### Depois da fork.49
 - **Cine:** escolha de perfil ao abrir, janela própria de perfil, "Minha lista" pela capa, fontes ordenadas (dublado, qualidade, pessoas) com painel de confirmação, e o que já está no PC, no cache ou no Drive como fonte.
 - **Player:** as setas andam 30 s; com Shift, 5 s.

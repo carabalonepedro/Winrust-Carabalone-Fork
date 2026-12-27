@@ -126,7 +126,7 @@ static LIGHT: AtomicBool = AtomicBool::new(false); // Windows' app mode, for Sty
 
 /// The current style as it is drawn. The file is read again at most once a second, so a program that missed the broadcast still follows.
 pub fn style() -> Style {
-    if darkened() { Style::Brasa } else { picked() }
+    leaned().unwrap_or_else(picked)
 }
 
 fn picked() -> Style {
@@ -137,16 +137,29 @@ fn picked() -> Style {
     }
 }
 
-static DARK: AtomicBool = AtomicBool::new(false);
+static LEAN: AtomicU8 = AtomicU8::new(0); // 1 light, 2 dark
+
+/// This program is light or dark whatever the style; None: as the style is.
+pub fn lean(light: Option<bool>) {
+    LEAN.store(light.map_or(0, |l| if l { 1 } else { 2 }), Relaxed);
+}
 
 /// This program is dark whatever the style: the player, where a light ground would outshine the film.
 pub fn stay_dark() {
-    DARK.store(true, Relaxed);
+    lean(Some(false));
 }
 
-/// The style in use would be light and is not taken.
-fn darkened() -> bool {
-    DARK.load(Relaxed) && (picked().light() || own_colors().is_some_and(|c| c[0] != u32::MAX && luma(c[0]) > 90))
+/// What is taken in place of the style in use when that is not as `lean` wants it.
+fn leaned() -> Option<Style> {
+    let light = || {
+        let ground = own_colors().map_or(u32::MAX, |c| c[0]);
+        if ground == u32::MAX { (picked().light(), picked().light()) } else { (luma(ground) > 160, luma(ground) > 90) }
+    };
+    match LEAN.load(Relaxed) {
+        1 if !light().0 => Some(Style::Zinco),
+        2 if light().1 || picked().light() => Some(Style::Brasa),
+        _ => None,
+    }
 }
 
 /// The style as it was picked: `Auto` stays `Auto`.
@@ -813,7 +826,7 @@ fn colors_text(c: &[u32; 7], sep: &str) -> String {
 
 /// The user's colours (one per `COLOR_NAMES`, u32::MAX = not set), None when none is set. Re-read once a second.
 pub fn custom_colors() -> Option<[u32; 7]> {
-    if darkened() { None } else { own_colors() }
+    if leaned().is_some() { None } else { own_colors() }
 }
 
 fn own_colors() -> Option<[u32; 7]> {

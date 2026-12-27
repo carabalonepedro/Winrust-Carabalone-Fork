@@ -2,10 +2,12 @@
 //! (`cine_link`), the player plays.
 //! Rule: the state is never borrowed across a call that can send a message to this window.
 use crate::{
+    cine_downs::{self as downs, Down, Group, Tone},
     cine_face::{self as face, Said},
     cine_link::{Cut, EVENT, Key, Link, News, Pixels},
     cine_offer::{Source, order},
     cine_people::{self as people, Person},
+    cine_setup::{self as setup, Cache, Set},
     cine_side::{self as side, BEGUN, Entry, List, MINE},
     draw,
     gui::*,
@@ -22,7 +24,7 @@ use winrust_common::{
 
 const SEARCH: usize = 10;
 const BACK: usize = 11;
-const ADDONS: usize = 12;
+const SETUP: usize = 12;
 const ADD: usize = 13;
 const SUBTITLES: usize = 18;
 /// The addon most people use for subtitles; it wants no account.
@@ -33,11 +35,6 @@ const SEASON: usize = 16;
 const PARTS: usize = 17;
 const ALL: usize = 19; // the whole season
 const DOWNS: usize = 24;
-// the Google Drive, on the page of the downloads
-const KEY: usize = 25;
-const FILMS: usize = 26;
-const SERIES: usize = 27;
-const LEAVE: usize = 28;
 const KINDS: usize = 20; // three segments
 const WHO: usize = 32;
 const WANT: usize = 33; // onto the own list
@@ -57,6 +54,7 @@ const CARD: (i32, i32) = (150, 225);
 const COVER: (i32, i32) = (150, 225);
 const PANEL: (i32, i32) = (300, 350); // what is known of the chosen source
 const LINE: i32 = 60;
+const HEAD: i32 = 40; // over the lines that belong together
 const HOVER: i32 = 5000; // keys of motion::hover
 const SIDE_HOVER: i32 = 4000;
 const NEW_WORDS: usize = 3; // titles whose words are drawn for the first time, by frame
@@ -71,6 +69,7 @@ enum Page {
     Addons,
     Downs,
     People,
+    Setup,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,6 +95,10 @@ enum Want {
     Own,
     /// What there was between them and the open title.
     Past,
+    /// Where the films lie, and how much room they take.
+    Cache,
+    /// They are to lie elsewhere, or to go.
+    Place,
 }
 
 impl Want {
@@ -104,6 +107,7 @@ impl Want {
             Want::Lists | Want::Shelf | Want::More => Page::Shelf,
             Want::Addons => Page::Addons,
             Want::Downs => Page::Downs,
+            Want::Cache => Page::Setup,
             Want::People | Want::Sit => Page::People,
             _ => Page::Title,
         }
@@ -111,19 +115,19 @@ impl Want {
 }
 
 #[derive(Clone, Default)]
-struct Title {
-    id: String,
-    kind: String,
-    name: String,
-    year: String,
-    rating: String,
-    poster: String,
+pub struct Title {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub year: String,
+    pub rating: String,
+    pub poster: String,
     /// How well it fits the search; 0 is the very name.
-    fit: u64,
+    pub fit: u64,
     /// Of one that was begun: the episode, and where in it, in seconds.
-    part: Option<(u64, u64)>,
-    pos: u64,
-    len: u64,
+    pub part: Option<(u64, u64)>,
+    pub pos: u64,
+    pub len: u64,
 }
 
 struct Part {
@@ -185,22 +189,6 @@ struct Addon {
     ill: String,
     streams: bool,
     subs: bool,
-}
-
-/// Something that is downloaded for good.
-struct Down {
-    n: u64,
-    title: String,
-    state: String,
-    error: String,
-    done: u64,
-    total: u64,
-    speed: f64,
-    /// Bytes that are in the Drive.
-    up: u64,
-    /// The title it belongs to, and the number of the film or the episode.
-    of: Title,
-    id: String,
 }
 
 /// The library in the Google Drive: the names of its folders, and whether Google wants to be asked anew.
@@ -275,6 +263,16 @@ struct State {
     open: Open,
     addons: Vec<Addon>,
     downs: Vec<Down>,
+    /// They, by their titles, and which of these are shown: films or series.
+    groups: Vec<Group>,
+    group_rows: Vec<usize>,
+    series: bool,
+    /// The kind and the number of the one that is open.
+    folder: Option<(String, String)>,
+    cache: Cache,
+    /// How far they are on their way to another folder.
+    moved: Option<(u64, u64)>,
+    theme: usize,
     drive: Drive,
     /// There is a library to download for.
     library: bool,
@@ -365,6 +363,13 @@ fn kind_of(kind: &str) -> usize {
     }
 }
 
+enum Stood {
+    Nowhere,
+    Set(Set),
+    /// The number of a download, or of one of a cover.
+    Down(u64),
+}
+
 impl State {
     fn ask(&mut self, want: Want, v: Value) -> u64 {
         let Some(l) = &mut self.link else { return 0 };
@@ -427,6 +432,7 @@ impl State {
                 self.open.asked = n;
                 self.sort_sources();
             }
+            Want::Place => self.moved = v["done"].as_u64().zip(v["total"].as_u64()),
             _ => {}
         }
     }
@@ -447,7 +453,8 @@ impl State {
         match self.page {
             Page::Shelf => vec![],
             Page::Addons => (0..self.addons.len()).collect(),
-            Page::Downs => (0..self.downs.len()).collect(),
+            Page::Downs => self.folder().map_or(vec![], |g| g.all.clone()),
+            Page::Setup => (0..self.sets().0.len()).collect(),
             Page::People if self.people.is_empty() => vec![],
             Page::People => (0..(self.people.len() + 1).min(self.room)).collect(),
             Page::Title if self.picks_part() => {
@@ -455,6 +462,59 @@ impl State {
                 (0..o.parts.len()).filter(|&i| o.parts[i].season == o.season).collect()
             }
             Page::Title => self.open.rows.clone(),
+        }
+    }
+
+    fn sets(&self) -> (Vec<Set>, Vec<(usize, &'static str)>) {
+        setup::rows(self.drive.key, self.drive.films.is_some() || self.drive.series.is_some(), self.cache.chosen)
+    }
+
+    /// The series whose downloads are listed.
+    fn folder(&self) -> Option<&Group> {
+        let (kind, id) = self.folder.as_ref()?;
+        self.groups.iter().find(|g| g.is(kind, id))
+    }
+
+    /// The downloads are shown by their covers.
+    fn covers(&self) -> bool {
+        self.page == Page::Downs && self.folder.is_none()
+    }
+
+    /// The cover in this place.
+    fn group(&self, row: usize) -> Option<&Group> {
+        self.groups.get(*self.group_rows.get(row)?)
+    }
+
+    fn sort_downs(&mut self) {
+        self.groups = downs::groups(&self.downs);
+        if self.folder().is_none() {
+            self.folder = None;
+        }
+        self.group_rows = (0..self.groups.len()).filter(|&i| self.groups[i].series == self.series).collect();
+    }
+
+    /// What stands over which lines, and what is said of them.
+    fn heads(&self) -> Vec<(usize, String, String)> {
+        match self.page {
+            Page::Setup => self.sets().1.into_iter().map(|(i, name)| (i, name.into(), String::new())).collect(),
+            Page::Downs => {
+                let (mut at, mut all) = (0, vec![]);
+                for (n, of) in self.folder().map_or(vec![], |g| g.seasons(&self.downs)) {
+                    all.push((at, season(n), downs::season_says(&self.downs, &of)));
+                    at += of.len();
+                }
+                all
+            }
+            _ => vec![],
+        }
+    }
+
+    fn shape(&self) -> Shape {
+        match self.page {
+            Page::Shelf => Shape::Cards,
+            Page::Downs if self.covers() => Shape::Cards,
+            Page::People => Shape::People,
+            _ => Shape::Lines(self.heads().into_iter().map(|h| h.0).collect()),
         }
     }
 
@@ -626,13 +686,49 @@ impl State {
             at => at.and_then(|i| o.parts.get(i)).into_iter().collect(),
         };
         let parts: Vec<_> = parts.iter().map(|p| json!([p.id, p.season, p.n])).collect();
+        let season = o.part.and_then(|i| o.parts.get(i)).map(|p| p.season);
+        let whole = o.parts.iter().filter(|p| Some(p.season) == season).count();
         let v = json!({ "do": "download", "of": o.asked, "at": i, "work": self.work(), "parts": parts,
-            "card": self.card() });
+            "card": self.card(), "whole": whole });
         self.ask(Want::Get, v);
+    }
+
+    /// What the keyboard stands on: the list may be in another order in a moment.
+    fn stood(&self) -> Stood {
+        match self.page {
+            Page::Setup => self.sets().0.get(self.at).map_or(Stood::Nowhere, |s| Stood::Set(*s)),
+            Page::Downs if self.covers() => {
+                self.group(self.at).map_or(Stood::Nowhere, |g| Stood::Down(g.first(&self.downs)))
+            }
+            Page::Downs => {
+                let i = self.lines().get(self.at).copied();
+                i.and_then(|i| self.downs.get(i)).map_or(Stood::Nowhere, |d| Stood::Down(d.n))
+            }
+            _ => Stood::Nowhere,
+        }
+    }
+
+    fn stand(&mut self, was: Stood) {
+        let at = match was {
+            Stood::Nowhere => None,
+            Stood::Set(s) => self.sets().0.iter().position(|x| *x == s),
+            Stood::Down(n) => {
+                let is = |i: &usize| self.downs[*i].n == n;
+                if self.covers() {
+                    self.group_rows.iter().position(|&g| self.groups[g].all.iter().any(is))
+                } else {
+                    self.lines().iter().position(is)
+                }
+            }
+        };
+        if matches!(self.page, Page::Downs | Page::Setup) {
+            self.at = at.unwrap_or(self.at).min(self.count().saturating_sub(1));
+        }
     }
 
     /// The state of the downloads.
     fn take_downs(&mut self, v: &Value) {
+        let was = self.stood();
         self.library = v["on"] == true;
         let d = &v["drive"];
         let of = |f: &Value| f.is_object().then(|| (string(&f["name"]), f["lost"] == true));
@@ -655,15 +751,20 @@ impl State {
             up: j["up"].as_u64().unwrap_or(0),
             of: title(&j["card"]),
             id: string(&j["id"]),
+            part: j["part"][0].as_u64().zip(j["part"][1].as_u64()),
+            whole: j["whole"].as_u64().unwrap_or(0),
         });
         self.downs = downs.collect();
-        if self.page == Page::Downs {
-            self.at = self.at.min(self.downs.len().saturating_sub(1));
-        }
+        self.sort_downs();
+        self.stand(was);
     }
 
     fn count(&self) -> usize {
-        if self.page == Page::Shelf { self.shown.len() } else { self.lines().len() }
+        match self.page {
+            Page::Shelf => self.shown.len(),
+            _ if self.covers() => self.group_rows.len(),
+            _ => self.lines().len(),
+        }
     }
 
     /// A page is entered: its list starts at the top.
@@ -989,6 +1090,23 @@ impl State {
                 o.past = Some((string(&v["part"][0]), at("pos"), at("len")));
                 self.settle();
             }
+            Want::Cache | Want::Place => {
+                let n = |k: &str| v[k].as_u64().unwrap_or(0);
+                self.cache = Cache {
+                    path: string(&v["path"]),
+                    chosen: v["chosen"] == true,
+                    lost: v["lost"] == true,
+                    films: n("films"),
+                    n: n("n"),
+                    downloads: n("downloads"),
+                    free: v["free"].as_u64(),
+                    days: n("days"),
+                    most: n("most"),
+                };
+                if self.page == Page::Setup {
+                    self.at = self.at.min(self.count().saturating_sub(1));
+                }
+            }
             Want::Play | Want::Get | Want::Drive => {}
         }
     }
@@ -1014,7 +1132,10 @@ fn area(s: &State, (cx, cy): (i32, i32), head: i32) -> RECT {
             RECT { left: px(EDGE), top: top + px(LIST_Y), right: cx - px(EDGE - 12) - panel, bottom }
         }
         Page::People => people::area(cx, top, bottom, s.count()),
-        Page::Addons | Page::Downs => RECT { left: px(EDGE), top: top + px(52), right: cx - px(EDGE - 12), bottom },
+        Page::Downs if s.covers() => RECT { left: 0, top: top + px(44), right: cx, bottom },
+        Page::Addons | Page::Downs | Page::Setup => {
+            RECT { left: px(EDGE), top: top + px(52), right: cx - px(EDGE - 12), bottom }
+        }
     }
 }
 /// What is told of the chosen source, right of the list.
@@ -1058,33 +1179,43 @@ fn card_height() -> i32 {
     px(CARD.1 + 64)
 }
 
+/// How the things of a page stand.
+enum Shape {
+    Cards,
+    People,
+    /// With something written over these.
+    Lines(Vec<usize>),
+}
+
 /// Item `i` in a list scrolled to `scroll`.
-fn place_of(page: Page, a: &RECT, i: usize, scroll: i32) -> RECT {
-    let i = i as i32;
-    if page == Page::People {
-        return people::tile(a, i, scroll);
-    }
-    if page == Page::Shelf {
-        let (n, gap) = columns(a.right - a.left);
-        let left = a.left + px(EDGE) + (i % n) * (px(CARD.0) + gap);
-        let top = a.top + px(10) + (i / n) * card_height() - scroll;
-        RECT { left, top, right: left + px(CARD.0), bottom: top + px(CARD.1) }
-    } else {
-        let top = a.top + i * px(LINE) - scroll;
-        RECT { left: a.left, top, right: a.right - px(12), bottom: top + px(LINE - 4) }
+fn place_of(shape: &Shape, a: &RECT, i: usize, scroll: i32) -> RECT {
+    let n = i as i32;
+    match shape {
+        Shape::People => people::tile(a, n, scroll),
+        Shape::Cards => {
+            let (cols, gap) = columns(a.right - a.left);
+            let left = a.left + px(EDGE) + (n % cols) * (px(CARD.0) + gap);
+            let top = a.top + px(10) + (n / cols) * card_height() - scroll;
+            RECT { left, top, right: left + px(CARD.0), bottom: top + px(CARD.1) }
+        }
+        Shape::Lines(heads) => {
+            let over = heads.iter().filter(|&&h| h <= i).count() as i32;
+            let top = a.top + n * px(LINE) + over * px(HEAD) - scroll;
+            RECT { left: a.left, top, right: a.right - px(12), bottom: top + px(LINE - 4) }
+        }
     }
 }
 
 /// How far it can be scrolled.
 fn most(s: &State, a: &RECT) -> i32 {
     let n = s.count() as i32;
-    let high = if s.page == Page::Shelf {
-        let (cols, _) = columns(a.right - a.left);
-        (n + cols - 1) / cols * card_height() + px(10)
-    } else if s.page == Page::People {
-        people::rows_high(a, n)
-    } else {
-        n * px(LINE) + px(8)
+    let high = match s.shape() {
+        Shape::Cards => {
+            let (cols, _) = columns(a.right - a.left);
+            (n + cols - 1) / cols * card_height() + px(10)
+        }
+        Shape::People => people::rows_high(a, n),
+        Shape::Lines(heads) => n * px(LINE) + heads.len() as i32 * px(HEAD) + px(8),
     };
     (high - (a.bottom - a.top)).max(0)
 }
@@ -1094,10 +1225,13 @@ fn reveal(s: &mut State, a: &RECT) {
     if s.count() == 0 {
         return;
     }
-    let r = place_of(s.page, a, s.at, s.scroll);
-    let below = if s.page == Page::Shelf { px(56) } else { px(8) };
-    if r.top < a.top + px(8) {
-        s.scroll -= a.top + px(8) - r.top;
+    let shape = s.shape();
+    let r = place_of(&shape, a, s.at, s.scroll);
+    let below = if matches!(shape, Shape::Cards) { px(56) } else { px(8) };
+    // what is written over it is seen too
+    let above = matches!(shape, Shape::Lines(h) if h.contains(&s.at)) as i32 * px(HEAD) + px(8);
+    if r.top < a.top + above {
+        s.scroll -= a.top + above - r.top;
     } else if r.bottom + below > a.bottom {
         s.scroll += r.bottom + below - a.bottom;
     }
@@ -1113,13 +1247,15 @@ fn hit(h: HWND, s: &State, at: (i32, i32)) -> Option<usize> {
     if !draw::inside(&a, at) || s.fault().is_some() {
         return None;
     }
-    (0..s.count()).find(|&i| draw::inside(&place_of(s.page, &a, i, s.scroll), at))
+    let shape = s.shape();
+    (0..s.count()).find(|&i| draw::inside(&place_of(&shape, &a, i, s.scroll), at))
 }
 
 /// Where the mark of item `i` stands.
 fn mark_place(s: &State, a: &RECT, i: usize) -> RECT {
-    let r = place_of(s.page, a, i, s.scroll);
-    if matches!(s.page, Page::Shelf | Page::People) { people::corner_of(&r) } else { bin(&r) }
+    let shape = s.shape();
+    let r = place_of(&shape, a, i, s.scroll);
+    if matches!(shape, Shape::Lines(_)) { bin(&r) } else { people::corner_of(&r) }
 }
 
 /// The bin or the arrow at the end of a line.
@@ -1236,34 +1372,87 @@ fn card(s: &mut State, dc: HDC, r: &RECT, t: &Title, radius: i32) {
     }
 }
 
+/// The card under the pointer or the keyboard rises, with a ring around it.
+fn lift(dc: HDC, r: &mut RECT, i: usize, on: bool) {
+    let up = motion::hover(HOVER + i as i32, on);
+    let by = (up * px(4) as f32).round() as i32;
+    (r.top, r.bottom) = (r.top - by, r.bottom - by);
+    if up > 0.0 {
+        let ring = RECT { left: r.left - px(3), top: r.top - px(3), right: r.right + px(3), bottom: r.bottom + px(3) };
+        draw::round(dc, &ring, draw::corner(13), crate::anim::mix(pal().bg, pal().accent, up), None);
+    }
+}
+
+/// The downloads by their covers, each with its state on it.
+fn covers(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
+    let p = pal();
+    for i in 0..s.group_rows.len() {
+        let mut r = place_of(&Shape::Cards, a, i, scroll);
+        if r.bottom + px(60) < a.top || r.top > a.bottom {
+            continue;
+        }
+        let on = s.hot == Some(i) || s.keys && s.at == i;
+        let Some(g) = s.group(i).cloned() else { return };
+        let words = RECT { top: r.bottom + px(8), bottom: r.bottom + px(28), ..r };
+        lift(dc, &mut r, i, on);
+        card(s, dc, &r, &g.of, 10);
+        let b = downs::badge(&s.downs, &g.all);
+        let f = draw::ui(12, 600);
+        let wide = (draw::width(dc, &b.text, &f) + px(36)).min(r.right - r.left - px(16));
+        let under = if b.part.is_some() { px(20) } else { px(8) };
+        let pill = RECT {
+            left: r.left + px(8),
+            right: r.left + px(8) + wide,
+            top: r.bottom - under - px(26),
+            bottom: r.bottom - under,
+        };
+        draw::round(dc, &pill, px(13), p.bg, None);
+        let ink = match b.tone {
+            Tone::Good => tok().good,
+            Tone::Busy => p.accent,
+            Tone::Rests => p.dim,
+            Tone::Bad => tok().bad,
+        };
+        draw::glyph(dc, b.glyph, RECT { left: pill.left + px(6), right: pill.left + px(26), ..pill }, ink, 13);
+        draw::text(dc, &b.text, RECT { left: pill.left + px(28), right: pill.right - px(4), ..pill }, p.text, &f, CUT);
+        if let Some((n, all)) = b.part {
+            let bar =
+                RECT { left: r.left + px(8), right: r.right - px(8), top: r.bottom - px(13), bottom: r.bottom - px(8) };
+            draw::round(dc, &bar, px(5), p.bg, None);
+            let part = ((bar.right - bar.left) as f64 * n.min(all) as f64 / all as f64) as i32;
+            draw::round(dc, &RECT { right: bar.left + part.max(px(5)), ..bar }, px(5), p.accent, None);
+        }
+        if on {
+            people::draw_corner(dc, &r, s.mark(i).unwrap_or_default(), s.bin && s.hot == Some(i));
+        }
+        draw::text(dc, &g.of.name, words, p.text, &draw::ui(14, 600), CUT);
+        let facts = RECT { top: words.bottom, bottom: words.bottom + px(18), ..words };
+        let says = if g.series { downs::series_says(&s.downs, &g) } else { g.of.year.clone() };
+        draw::text(dc, &says, facts, p.dim, &draw::ui(12, 400), CUT);
+    }
+}
+
 fn shelf(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
     let p = pal();
     let mut new = 0;
     if s.said.len() > 500 {
         // those in sight stay, or they would blink
         let sight = |i: &usize| {
-            let r = place_of(Page::Shelf, a, *i, scroll);
+            let r = place_of(&Shape::Cards, a, *i, scroll);
             r.bottom + px(60) >= a.top && r.top <= a.bottom
         };
         let ids = (0..s.shown.len()).filter(sight).map(|i| s.titles[s.shown[i]].id.clone());
         s.said = ids.filter(|id| s.said.contains(id)).collect();
     }
     for i in 0..s.shown.len() {
-        let mut r = place_of(Page::Shelf, a, i, scroll);
+        let mut r = place_of(&Shape::Cards, a, i, scroll);
         if r.bottom + px(60) < a.top || r.top > a.bottom {
             continue;
         }
         let on = s.hot == Some(i) || s.keys && s.at == i && s.side_at.is_none();
-        let up = motion::hover(HOVER + i as i32, on);
         let t = s.titles[s.shown[i]].clone();
         let words = RECT { top: r.bottom + px(8), bottom: r.bottom + px(28), ..r };
-        let lift = (up * px(4) as f32).round() as i32;
-        (r.top, r.bottom) = (r.top - lift, r.bottom - lift);
-        if up > 0.0 {
-            let ring =
-                RECT { left: r.left - px(3), top: r.top - px(3), right: r.right + px(3), bottom: r.bottom + px(3) };
-            draw::round(dc, &ring, draw::corner(13), crate::anim::mix(p.bg, p.accent, up), None);
-        }
+        lift(dc, &mut r, i, on);
         card(s, dc, &r, &t, 10);
         if s.owns() {
             people::draw_part(dc, &r, t.pos, t.len);
@@ -1295,7 +1484,7 @@ fn shelf(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
     if scroll == s.scroll {
         let cut = Cut::Card(px(CARD.0), px(CARD.1), draw::corner(10) / 2);
         for i in 0..s.shown.len() {
-            let r = place_of(Page::Shelf, a, i, scroll);
+            let r = place_of(&Shape::Cards, a, i, scroll);
             if r.top > a.bottom && r.top < a.bottom + 2 * card_height() {
                 let poster = s.titles[s.shown[i]].poster.clone();
                 let key = (poster, cut);
@@ -1310,7 +1499,7 @@ fn shelf(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
 /// Where the posters will stand, while the titles are on their way.
 fn waiting(dc: HDC, a: &RECT) {
     for i in 0.. {
-        let r = place_of(Page::Shelf, a, i, 0);
+        let r = place_of(&Shape::Cards, a, i, 0);
         if r.top > a.bottom {
             return;
         }
@@ -1352,14 +1541,11 @@ fn side_list(s: &mut State, dc: HDC, a: &RECT) {
     }
 }
 
-/// How far it is: of what is downloaded, or of what is sent to the Drive.
-fn part_of(d: &Down) -> Option<(u64, u64)> {
-    let (n, sends) = match d.state.as_str() {
-        "sent" => return None,
-        "done" => (d.up, true),
-        _ => (d.done, false),
-    };
-    (d.total > 0 && !(sends && n == 0)).then_some((n, d.total))
+fn season(n: u64) -> String {
+    match n {
+        0 => t!("Спецвыпуски", "Specials", pt: "Especiais").into(),
+        n => tf!("Сезон {}", "Season {}", pt: "Temporada {}", n),
+    }
 }
 
 /// The line over the downloads: what the Drive waits for, and else how all this goes.
@@ -1437,7 +1623,7 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
         }
         Page::Downs => {
             let d = &s.downs[i];
-            let share = part_of(d).map_or(String::new(), |(a, b)| format!("{}%", a.min(b) * 100 / b));
+            let share = d.reached().map_or(String::new(), |(a, b)| format!("{}%", a.min(b) * 100 / b));
             let watched = s.film.as_ref().is_some_and(|f| f.state != "failed" && (f.total == 0 || f.done < f.total));
             let (icon, about) = match d.state.as_str() {
                 "sent" => (
@@ -1475,8 +1661,13 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
                 }
                 _ => ("\u{E823}", t!("В очереди", "In the queue", pt: "Na fila").into()),
             };
-            (icon, d.title.clone(), about, share)
+            let name = match d.part {
+                Some((_, n)) => tf!("Серия {}", "Episode {}", pt: "Episódio {}", n),
+                None => d.title.clone(),
+            };
+            (icon, name, about, share)
         }
+        Page::Setup => set_line(s, i),
         _ if s.picks_part() => {
             let e = &s.open.parts[i];
             let name = if e.name.is_empty() {
@@ -1515,9 +1706,99 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
     }
 }
 
+/// A line of the settings.
+fn set_line(s: &State, i: usize) -> (&'static str, String, String, String) {
+    let d = &s.drive;
+    let folder = |f: &Option<(String, bool)>| match f {
+        Some((name, true)) => {
+            tf!("{name}  ·  Google просит войти снова", "{name}  ·  Google wants you to sign in again",
+            pt: "{name}  ·  o Google pede para entrar de novo")
+        }
+        Some((name, _)) => name.clone(),
+        None => t!("Не выбрана", "Not chosen yet", pt: "Ainda não escolhida").into(),
+    };
+    let change = |has: bool| {
+        if has { t!("Сменить", "Change", pt: "Trocar") } else { t!("Выбрать", "Choose", pt: "Escolher") }
+    };
+    let Some(set) = s.sets().0.get(i).copied() else { return Default::default() };
+    let (icon, name, about, tag) = match set {
+        Set::Theme => (
+            "\u{E790}",
+            t!("Тема", "Theme", pt: "Tema"),
+            t!("Только для Cine", "Only for Cine", pt: "Vale só para o Cine").into(),
+            "",
+        ),
+        Set::Key if d.key => (
+            "\u{E8D7}",
+            t!("Учётные данные Google", "Google credential", pt: "Credencial do Google"),
+            t!("Уже есть; можно заменить файл", "It is there; the file can be changed", pt: "Já está aqui; dá para trocar o arquivo").into(),
+            change(true),
+        ),
+        Set::Key => (
+            "\u{E753}",
+            t!("Подключить Google Диск", "Connect Google Drive", pt: "Conectar o Google Drive"),
+            t!("Файл (JSON) из Google Cloud", "The credential file (JSON) from the Google Cloud",
+                pt: "Com o arquivo de credencial (JSON) do Google Cloud").into(),
+            change(false),
+        ),
+        Set::Films => (
+            "\u{E8B2}",
+            t!("Папка для фильмов", "Folder for films", pt: "Pasta de filmes"),
+            folder(&d.films),
+            change(d.films.is_some()),
+        ),
+        Set::Series => (
+            "\u{E7F4}",
+            t!("Папка для сериалов", "Folder for series", pt: "Pasta de séries"),
+            folder(&d.series),
+            change(d.series.is_some()),
+        ),
+        Set::Leave => (
+            "\u{E8BB}",
+            t!("Отключить Google Диск", "Disconnect Google Drive", pt: "Desconectar o Google Drive"),
+            t!("Файлы в нём останутся", "The files in it stay", pt: "Os arquivos que estão lá ficam").into(),
+            "",
+        ),
+        Set::Place => {
+            let about = match s.moved.filter(|_| s.waits(Want::Place)) {
+                Some((n, all)) => tf!("Переносим: {} из {}", "Moving: {} of {}", pt: "Mudando: {} de {}", setup::size(n), setup::size(all)),
+                None if s.waits(Want::Place) => t!("Подождите…", "One moment…", pt: "Um momento…").into(),
+                None if s.cache.path.is_empty() => t!("Считаем…", "Counting…", pt: "Calculando…").into(),
+                None => s.cache.where_it_is(),
+            };
+            ("\u{E8B7}", t!("Папка кэша", "Cache folder", pt: "Pasta do cache"), about, change(true))
+        }
+        Set::Home => (
+            "\u{E777}",
+            t!("Вернуть обычную папку", "Back to the usual folder", pt: "Voltar para a pasta padrão"),
+            t!("Всё переедет туда", "All of it moves back there", pt: "Tudo volta para lá").into(),
+            "",
+        ),
+        Set::Clear => (
+            "\u{E74D}",
+            t!("Очистить кэш", "Clear the cache", pt: "Limpar o cache"),
+            if s.cache.path.is_empty() { String::new() } else { s.cache.how_much() },
+            t!("Очистить", "Clear", pt: "Limpar"),
+        ),
+        Set::Addons => (
+            "\u{EA86}",
+            t!("Дополнения", "Addons", pt: "Complementos"),
+            t!("Каталоги, источники и субтитры", "Catalogues, sources and subtitles", pt: "Catálogos, fontes e legendas").into(),
+            t!("Открыть", "Open", pt: "Abrir"),
+        ),
+        Set::People => (
+            "\u{E77B}",
+            t!("Профили", "Profiles", pt: "Perfis"),
+            t!("Кто смотрит", "Who is watching", pt: "Quem assiste, com nome, rosto e cor").into(),
+            t!("Открыть", "Open", pt: "Abrir"),
+        ),
+    };
+    (icon, name.into(), about, tag.into())
+}
+
 fn tiles(s: &State, dc: HDC, a: &RECT, scroll: i32) {
     for i in 0..s.count() {
-        let r = place_of(s.page, a, i, scroll);
+        let r = place_of(&Shape::People, a, i, scroll);
         let on = s.hot == Some(i) || s.keys && s.at == i;
         let who = s.people.get(i);
         people::draw_tile(dc, &r, who, motion::hover(HOVER + i as i32, on), who.is_some_and(|p| Some(p.n) == s.me));
@@ -1529,8 +1810,20 @@ fn tiles(s: &State, dc: HDC, a: &RECT, scroll: i32) {
 
 fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
     let p = pal();
+    let shape = s.shape();
+    for (row, name, says) in s.heads() {
+        let r = place_of(&shape, a, row, scroll);
+        let at = RECT { left: r.left + px(2), top: r.top - px(HEAD - 10), bottom: r.top - px(4), ..r };
+        if at.bottom < a.top || at.top > a.bottom {
+            continue;
+        }
+        let f = draw::ui(15, 600);
+        draw::text(dc, &name, at, p.text, &f, CUT);
+        let left = at.left + draw::width(dc, &name, &f) + px(14);
+        draw::text(dc, &says, RECT { left, ..at }, p.dim, &draw::ui(13, 400), CUT);
+    }
     for (row, i) in s.lines().into_iter().enumerate() {
-        let r = place_of(s.page, a, row, scroll);
+        let r = place_of(&shape, a, row, scroll);
         if r.bottom < a.top || r.top > a.bottom {
             continue;
         }
@@ -1559,7 +1852,17 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
             right = b.left;
             draw::glyph(dc, g, b, if s.bin && s.hot == Some(row) { tok().bad } else { p.dim }, 16);
         }
-        if let Some((done, total)) = s.downs.get(i).filter(|_| s.page == Page::Downs).and_then(part_of) {
+        let set = if s.page == Page::Setup { s.sets().0.get(i).copied() } else { None };
+        if set == Some(Set::Theme) {
+            setup::draw_chips(dc, &r, s.theme);
+            right = setup::chip(&r, 0).left - px(14);
+        }
+        let under_way = match s.page {
+            Page::Downs => s.downs.get(i).and_then(Down::reached),
+            _ if set == Some(Set::Place) && s.waits(Want::Place) => s.moved.filter(|m| m.1 > 0),
+            _ => None,
+        };
+        if let Some((done, total)) = under_way {
             let (left, wide) = (r.left + px(8), r.right - r.left - px(16));
             let part = (wide as f64 * done.min(total) as f64 / total as f64) as i32;
             draw::fill(
@@ -1722,8 +2025,13 @@ fn nothing(s: &State) -> Option<(String, String)> {
             )
             .into(),
         )),
+        Page::Setup => busy(""),
         Page::Downs => Some((
-            t!("Загрузок нет", "No downloads", pt: "Nenhum download").into(),
+            if s.series {
+                t!("Сериалов нет", "No series here", pt: "Nenhuma série por aqui").into()
+            } else {
+                t!("Фильмов нет", "No films here", pt: "Nenhum filme por aqui").into()
+            },
             t!(
                 "Откройте фильм, выберите источник и нажмите «Скачать»",
                 "Open a film, choose a source and click Download",
@@ -1747,7 +2055,7 @@ fn nothing(s: &State) -> Option<(String, String)> {
                 None => t!(
                     "Каталог только показывает названия. Добавьте дополнение, чтобы смотреть.",
                     "The catalogue only shows titles. Register an addon to watch them.",
-                    pt: "O catálogo só mostra os títulos. Para assistir, adicione um complemento em Complementos."
+                    pt: "O catálogo só mostra os títulos. Para assistir, adicione um complemento em Configurações."
                 )
                 .into(),
             },
@@ -1826,8 +2134,23 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
         if s.page == Page::Downs {
             let at =
                 RECT { left: px(EDGE), top: head + px(BAR), right: r.right - px(EDGE), bottom: head + px(BAR + 44) };
+            if let Some(g) = s.folder() {
+                let f = draw::ui(22, 600);
+                draw::text(dc, &g.of.name, at, p.text, &f, CUT);
+            } else {
+                let (why, bad) = drive_says(s);
+                draw::text(dc, &why, at, if bad { tok().bad } else { p.dim }, &draw::ui(14, 400), CUT);
+            }
+        }
+        if s.page == Page::Setup {
+            let at =
+                RECT { left: px(EDGE), top: head + px(BAR), right: r.right - px(EDGE), bottom: head + px(BAR + 44) };
+            draw::text(dc, t!("Настройки", "Settings", pt: "Configurações"), at, p.text, &draw::ui(22, 600), CUT);
             let (why, bad) = drive_says(s);
-            draw::text(dc, &why, at, if bad { tok().bad } else { p.dim }, &draw::ui(14, 400), CUT);
+            if bad || s.drive.wait {
+                let at = RECT { left: at.left + px(200), ..at };
+                draw::text(dc, &why, at, if bad { tok().bad } else { p.accent }, &draw::ui(14, 400), CUT);
+            }
         }
         if s.page == Page::Shelf && s.count() == 0 && s.waits_shelf() && s.fault().is_none() {
             unsafe {
@@ -1849,6 +2172,7 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
                 IntersectClipRect(dc, if s.page == Page::Shelf { a.left } else { 0 }, a.top, r.right, a.bottom);
                 match s.page {
                     Page::Shelf => shelf(s, dc, &a, scroll),
+                    _ if s.covers() => covers(s, dc, &a, scroll),
                     Page::People => tiles(s, dc, &a, scroll),
                     _ => list(s, dc, &a, scroll),
                 }
@@ -1922,18 +2246,16 @@ fn arrange(h: HWND) {
     // most catalogues know films and series only
     let other = with(|s| s.kind == 2 || s.lists.iter().any(|l| l.kind == 2) || s.found().is_some_and(|n| n[2] > 0));
     show_if(item(h, KINDS + 2), on && other);
-    for id in [SEARCH, ADDONS, WHO, KINDS, KINDS + 1] {
+    let (here, lacks_drive) = with(|s| (s.covers(), !s.library));
+    for id in [SEARCH, WHO] {
         show_if(item(h, id), on);
     }
+    for id in [KINDS, KINDS + 1] {
+        show_if(item(h, id), on || here);
+    }
+    show_if(item(h, SETUP), on || here && lacks_drive);
     let left = with(|s| s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run" | "done")).count());
     show_if(item(h, DOWNS), on);
-    let (key, folders) = with(|s| (s.drive.key, [s.drive.films.clone(), s.drive.series.clone()]));
-    let (here, any) = (page == Page::Downs, folders.iter().any(Option::is_some));
-    // a wrong one can be changed: as long as no folder hangs on it, or once Google refuses it
-    show_if(item(h, KEY), here && (!key || !any));
-    show_if(item(h, FILMS), here && key);
-    show_if(item(h, SERIES), here && key);
-    show_if(item(h, LEAVE), here && any);
     show_if(item(h, ALL), page == Page::Title && picks);
     show_if(item(h, BACK), !on && (page != Page::People || with(|s| !s.left.is_empty())));
     show_if(item(h, WANT), page == Page::Title);
@@ -1961,8 +2283,11 @@ fn arrange(h: HWND) {
             }
         }
         let end = place_segments(h, KINDS, if other { 3 } else { 2 }, px(EDGE), y);
-        let right = cx - px(EDGE) - wide(ADDONS);
-        place(item(h, ADDONS), right, y, wide(ADDONS), px(34));
+        if text(item(h, SETUP)) != "\u{E713}" {
+            set_text(item(h, SETUP), "\u{E713}");
+        }
+        let right = cx - px(EDGE) - wide(SETUP);
+        place(item(h, SETUP), right, y, wide(SETUP), px(34));
         let right = {
             let name = "\u{E896}".to_string() + t!("Загрузки", "Downloads", pt: "Downloads");
             let label = if left > 0 { format!("{name}  {left}") } else { name };
@@ -1990,36 +2315,21 @@ fn arrange(h: HWND) {
     }
     place(item(h, BACK), px(EDGE - 12), y, wide(BACK), px(34));
     if here {
-        let ask = [
-            t!("Папка для фильмов", "Folder for films", pt: "Pasta de filmes"),
-            t!("Папка для сериалов", "Folder for series", pt: "Pasta de séries"),
-        ];
-        for (id, f, ask) in [(FILMS, &folders[0], ask[0]), (SERIES, &folders[1], ask[1])] {
-            let label = match f {
-                // a long name would push the others off the window
-                Some((n, _)) => format!("\u{E8B7}{ask}: {}", n.chars().take(24).collect::<String>()),
-                None => format!("\u{E8B7}{ask}…"),
-            };
-            if text(item(h, id)) != label {
-                set_text(item(h, id), &label);
+        let n = with(|s| [false, true].map(|k| s.groups.iter().filter(|g| g.series == k).count()));
+        for (i, name) in kinds().into_iter().take(2).enumerate() {
+            let label = if n[i] > 0 { format!("{name}  {}", n[i]) } else { name.into() };
+            if text(item(h, KINDS + i)) != label {
+                set_text(item(h, KINDS + i), &label);
             }
         }
-        let label = if key {
-            t!("Другие учётные данные…", "Change credential…", pt: "Trocar credencial…")
-        } else {
-            t!("\u{E753}Подключить Google Диск", "\u{E753}Connect Google Drive", pt: "\u{E753}Conectar Google Drive")
-        };
-        if text(item(h, KEY)) != label {
-            set_text(item(h, KEY), label);
+        place_segments(h, KINDS, 2, px(EDGE) + wide(BACK) + px(8), y);
+        pick_segment(h, KINDS, 3, with(|s| s.series) as usize);
+        let label =
+            t!("\u{E713}Настроить Google Диск", "\u{E713}Set up Google Drive", pt: "\u{E713}Configurar o Google Drive");
+        if lacks_drive && text(item(h, SETUP)) != label {
+            set_text(item(h, SETUP), label);
         }
-        let mut right = cx - px(EDGE);
-        for (id, on) in [(LEAVE, any), (KEY, !key || !any), (SERIES, key), (FILMS, key)] {
-            if on {
-                right -= wide(id);
-                place(item(h, id), right, y, wide(id), px(34));
-                right -= px(10);
-            }
-        }
+        place(item(h, SETUP), cx - px(EDGE) - wide(SETUP), y, wide(SETUP), px(34));
     }
     let right = cx - px(EDGE) - wide(ADD);
     place(item(h, ADD), right, y, wide(ADD), px(34));
@@ -2087,11 +2397,7 @@ fn fill_seasons(h: HWND) {
     let c = item(h, SEASON);
     send(c, CB_RESETCONTENT, 0, 0);
     for n in all {
-        let name = match n {
-            0 => t!("Спецвыпуски", "Specials", pt: "Especiais").to_string(),
-            n => tf!("Сезон {}", "Season {}", pt: "Temporada {}", n),
-        };
-        send(c, CB_ADDSTRING, 0, w(&name).as_ptr() as isize);
+        send(c, CB_ADDSTRING, 0, w(&season(n)).as_ptr() as isize);
     }
     send(c, CB_SETCURSEL, at, 0);
 }
@@ -2156,6 +2462,14 @@ fn back(h: HWND) {
             s.top();
             // to the episode it came from
             s.at = s.lines().iter().position(|&i| Some(i) == was).unwrap_or(0);
+            return false;
+        }
+        if s.page == Page::Downs
+            && let Some((kind, id)) = s.folder.take()
+        {
+            s.top();
+            // to the cover it came from
+            s.at = (0..s.group_rows.len()).position(|i| s.group(i).is_some_and(|g| g.is(&kind, &id))).unwrap_or(0);
             return false;
         }
         let Some((page, at, scroll)) = s.left.pop() else { return false };
@@ -2258,20 +2572,132 @@ fn choose(h: HWND, i: usize) {
             }
         }
         Page::Downs => {
-            let ill =
-                |d: &&Down| d.state == "bad" || matches!(d.state.as_str(), "wait" | "done") && !d.error.is_empty();
-            match with(|s| s.downs.get(i).filter(ill).map(|d| d.n)) {
+            let over = with(|s| s.covers().then(|| s.group(i).cloned()));
+            let i = match over {
+                Some(Some(g)) if g.series => {
+                    with(|s| {
+                        s.folder = Some((g.of.kind, g.of.id));
+                        s.top();
+                    });
+                    return arrange(h);
+                }
+                Some(g) => g.and_then(|g| g.all.first().copied()),
+                None => with(|s| s.lines().get(i).copied()),
+            };
+            let Some(i) = i else { return };
+            match with(|s| s.downs.get(i).filter(|d| d.is_ill()).map(|d| d.n)) {
                 Some(n) => drop(with(|s| s.ask(Want::Get, json!({ "do": "again", "job": n })))),
                 None => open_down(h, i),
             }
         }
+        Page::Setup => {
+            let Some(set) = with(|s| s.sets().0.get(i).copied()) else { return };
+            change(h, set);
+        }
     }
+}
+
+/// A line of the settings was chosen.
+fn change(h: HWND, set: Set) {
+    match set {
+        Set::Theme => wear(h, (with(|s| s.theme) + 1) % 3),
+        Set::Key => {
+            let kind =
+                t!("Учётные данные (*.json)|*.json|", "Credential (*.json)|*.json|", pt: "Credencial (*.json)|*.json|");
+            if let Some(f) = open_file(h, kind) {
+                with(|s| s.ask(Want::Drive, json!({ "do": "key", "file": f })));
+            }
+        }
+        Set::Films | Set::Series => {
+            let side = if set == Set::Films { "films" } else { "series" };
+            with(|s| s.ask(Want::Drive, json!({ "do": "connect", "side": side })));
+        }
+        Set::Leave => {
+            let sure = t!(
+                "Отключить Google Диск? Файлы в нём останутся, но загрузки остановятся.",
+                "Disconnect the Google Drive? The files in it stay, but downloads stop.",
+                pt: "Desconectar o Google Drive? Os arquivos que estão lá ficam, mas os downloads param."
+            );
+            if confirm(h, sure) {
+                with(|s| s.ask(Want::Drive, json!({ "do": "disconnect" })));
+            }
+        }
+        // one after the other
+        Set::Place | Set::Home | Set::Clear if with(|s| s.waits(Want::Place)) => {}
+        Set::Place => {
+            let title = t!("Где хранить кэш Cine", "Where Cine keeps its cache", pt: "Onde guardar o cache do Cine");
+            let now = with(|s| s.cache.path.clone());
+            if let Some(dir) = setup::pick_folder(h, title, &now)
+                && let Some(lose) = leaves_behind(h)
+            {
+                put_cache(json!({ "do": "place", "dir": dir, "lose": lose }));
+            }
+        }
+        Set::Home => {
+            if let Some(lose) = leaves_behind(h) {
+                put_cache(json!({ "do": "place", "dir": null, "lose": lose }));
+            }
+        }
+        Set::Clear => {
+            let sure = t!(
+                "Очистить кэш? Просмотренные фильмы придётся загружать заново. Загрузки и файлы в Диске останутся.",
+                "Clear the cache? Films you have watched will have to be loaded again. Downloads and what is in the Drive stay.",
+                pt: "Limpar o cache? O que você já assistiu terá de ser carregado de novo. Os downloads e os arquivos do Drive ficam."
+            );
+            if confirm(h, sure) {
+                put_cache(json!({ "do": "clear" }));
+            }
+        }
+        Set::Addons => with(|s| {
+            s.go(Page::Addons);
+            s.ask(Want::Addons, json!({ "do": "addons" }));
+        }),
+        Set::People => with(|s| {
+            s.go(Page::People);
+            s.ask(Want::People, json!({ "do": "people" }));
+        }),
+    }
+    unsafe { SetFocus(h) };
+    arrange(h);
+}
+
+/// Whether the films stay where they cannot be reached now; None: it is not to be done.
+fn leaves_behind(h: HWND) -> Option<bool> {
+    let (lost, path) = with(|s| (s.cache.lost, s.cache.path.clone()));
+    let sure = tf!("Папка «{}» сейчас недоступна. Подключите диск, чтобы перенести фильмы. Продолжить без них? Загрузки начнутся заново.",
+        "“{}” cannot be reached now. Plug in the disk to take the films along. Go on without them? Downloads start again.",
+        pt: "“{}” não está acessível agora. Ligue o disco para levar os filmes junto. Continuar sem eles? Os downloads recomeçam.", path);
+    if lost && !confirm(h, &sure) {
+        return None;
+    }
+    Some(lost)
+}
+
+fn put_cache(v: Value) {
+    with(|s| {
+        s.moved = None;
+        s.ask(Want::Place, v);
+    });
+}
+
+fn wear(h: HWND, theme: usize) {
+    with(|s| s.theme = theme);
+    setup::set_theme(h, theme);
+}
+
+fn open_setup(h: HWND) {
+    with(|s| {
+        s.go(Page::Setup);
+        s.ask(Want::Cache, json!({ "do": "cache" }));
+    });
+    unsafe { SetFocus(h) };
+    arrange(h);
 }
 
 /// From the chosen source, into the library; without one, to where it is connected.
 fn download(h: HWND) {
     if !with(|s| s.library) {
-        return open_downs(h);
+        return open_setup(h);
     }
     with(|s| {
         if let Some(i) = s.chosen() {
@@ -2299,10 +2725,39 @@ fn end_of(h: HWND, i: usize) {
             s.ask(Want::Own, v);
         }),
         Page::Title => download(h),
+        Page::Setup => {}
+    }
+}
+
+/// All there is of a title is taken off the downloads.
+fn forget_all(h: HWND, g: Group) {
+    let left = with(|s| g.all.iter().filter_map(|&i| s.downs.get(i)).any(|d| d.state != "sent"));
+    let (name, n) = (g.of.name, g.all.len());
+    let sure = match (g.series, left) {
+        (false, false) => None,
+        (false, true) => Some(
+            tf!("Убрать «{}» из загрузок? Файл будет удалён.", "Take “{}” off the downloads? Its file is deleted.",
+            pt: "Tirar “{}” dos downloads? O arquivo será apagado.", name),
+        ),
+        (true, false) => Some(tf!("Убрать «{name}» из списка (серий: {n})? Файлы в Диске останутся.",
+            "Take “{name}” off the list ({n} episodes)? The files in the Drive stay.",
+            pt: "Tirar “{name}” da lista ({n} episódios)? Os arquivos no Drive ficam.")),
+        (true, true) => Some(tf!("Убрать «{name}» из загрузок (серий: {n})? То, что ещё не в Диске, будет удалено.",
+            "Take “{name}” off the downloads ({n} episodes)? What is not in the Drive yet is deleted.",
+            pt: "Tirar “{name}” dos downloads ({n} episódios)? O que ainda não foi para o Drive será apagado.")),
+    };
+    // by their numbers: the list may be another one by the time of the answer
+    let jobs = with(|s| g.all.iter().filter_map(|&i| s.downs.get(i)).map(|d| d.n).collect::<Vec<_>>());
+    if sure.is_none_or(|s| confirm(h, &s)) {
+        with(|s| s.ask(Want::Get, json!({ "do": "forget", "jobs": jobs })));
     }
 }
 
 fn forget(h: HWND, i: usize) {
+    if with(|s| s.covers()) {
+        return with(|s| s.group(i).cloned()).into_iter().for_each(|g| forget_all(h, g));
+    }
+    let Some(i) = with(|s| s.lines().get(i).copied()) else { return };
     let Some((n, name, there)) = with(|s| s.downs.get(i).map(|d| (d.n, d.title.clone(), d.state == "sent"))) else {
         return;
     };
@@ -2350,6 +2805,12 @@ fn edit_person(h: HWND, i: usize) {
 fn open_downs(h: HWND) {
     with(|s| {
         s.go(Page::Downs);
+        s.folder = None;
+        // what is there, rather than nothing
+        if !s.groups.iter().any(|g| g.series == s.series) && !s.groups.is_empty() {
+            s.series = !s.series;
+        }
+        s.sort_downs();
         s.ask(Want::Downs, json!({ "do": "downloads" }));
     });
     unsafe { SetFocus(h) };
@@ -2373,8 +2834,8 @@ fn changed() {
         s.seen.clear();
         s.titles.clear();
         s.shown.clear();
-        s.left.retain(|l| l.0 == Page::Shelf);
-        s.left.iter_mut().for_each(|l| (l.1, l.2) = (0, 0));
+        s.left.retain(|l| matches!(l.0, Page::Shelf | Page::Setup));
+        s.left.iter_mut().filter(|l| l.0 == Page::Shelf).for_each(|l| (l.1, l.2) = (0, 0));
     });
 }
 
@@ -2408,7 +2869,13 @@ fn retry(h: HWND) {
             });
             arrange(h);
         }
-        Page::Downs => arrange(h),
+        Page::Downs | Page::Setup => {
+            with(|s| {
+                s.error = None;
+                s.ask(Want::Cache, json!({ "do": "cache" }));
+            });
+            arrange(h);
+        }
         Page::People => {
             with(|s| {
                 s.error = None;
@@ -2471,10 +2938,13 @@ fn hear(h: HWND) {
                         seated |= want == Want::Sit || s.me != me && s.page == Page::Shelf;
                     }
                     Err(e)
-                        if matches!(want, Want::Play | Want::Get | Want::Drive)
+                        if matches!(want, Want::Play | Want::Get | Want::Drive | Want::Place)
                             || matches!(want, Want::People | Want::Sit) && !s.people.is_empty()
                             || want == Want::Addons && !s.addons.is_empty() =>
                     {
+                        if want == Want::Place {
+                            s.ask(Want::Cache, json!({ "do": "cache" })); // the disk may be away by now
+                        }
                         later.push(e)
                     }
                     Err(e) => s.fail(want, e),
@@ -2537,6 +3007,7 @@ fn hear(h: HWND) {
         return redraw(h);
     }
     if added {
+        with(|s| s.series = s.open.part.is_some());
         open_downs(h);
     }
     arrange(h);
@@ -2699,7 +3170,7 @@ fn key(h: HWND, k: u16, held: bool) {
     with(|s| {
         let a = here(h, s);
         let n = cols(h, s);
-        let high = if matches!(s.page, Page::Shelf | Page::People) { card_height() } else { px(LINE) };
+        let high = if matches!(s.shape(), Shape::Lines(_)) { px(LINE) } else { card_height() };
         let rows = ((a.bottom - a.top) / high).max(1) as usize;
         // the first press only shows where the keyboard stands
         if s.keys || s.chosen().is_some() {
@@ -2717,6 +3188,7 @@ fn cols(h: HWND, s: &State) -> usize {
     let a = here(h, s);
     match s.page {
         Page::Shelf => columns(a.right - a.left).0 as usize,
+        Page::Downs if s.covers() => columns(a.right - a.left).0 as usize,
         Page::People => people::columns(&a) as usize,
         _ => 1,
     }
@@ -2749,17 +3221,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             segments(h, KINDS, &kinds());
             for (id, label, kind) in [
                 (BACK, t!("\u{E72B}Назад", "\u{E72B}Back", pt: "\u{E72B}Voltar"), KIND_FLAT),
-                (ADDONS, t!("\u{EA86}Дополнения", "\u{EA86}Addons", pt: "\u{EA86}Complementos"), 0),
+                (SETUP, "\u{E713}", 0),
                 (
                     SUBTITLES,
                     t!("\u{E7F0}Субтитры OpenSubtitles", "\u{E7F0}OpenSubtitles subtitles", pt: "\u{E7F0}Legendas do OpenSubtitles"),
                     0,
                 ),
                 (DOWNS, t!("\u{E896}Загрузки", "\u{E896}Downloads", pt: "\u{E896}Downloads"), 0),
-                (KEY, "", 0),
-                (FILMS, "", 0),
-                (SERIES, "", 0),
-                (LEAVE, t!("Отключить", "Disconnect", pt: "Desconectar"), 0),
                 (ALL, t!("\u{E896}Скачать сезон", "\u{E896}Download season", pt: "\u{E896}Baixar temporada"), 0),
                 (ADD, t!("\u{E710}Добавить", "\u{E710}Add", pt: "\u{E710}Adicionar"), KIND_ACCENT),
                 (RETRY, t!("Ещё раз", "Try again", pt: "Tentar de novo"), 0),
@@ -2839,6 +3307,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return 0;
             }
             let row = with(|s| hit(h, s, at));
+            let theme = with(|s| {
+                let i = row.filter(|&i| s.page == Page::Setup && s.sets().0.get(i) == Some(&Set::Theme))?;
+                let r = place_of(&s.shape(), &here(h, s), i, s.scroll);
+                Some((0..3).find(|&n| draw::inside(&setup::chip(&r, n), at)))
+            });
+            if let Some(chosen) = theme {
+                chosen.into_iter().for_each(|n| wear(h, n));
+                return 0;
+            }
             if let Some(i) = row.filter(|_| with(|s| s.chosen().is_some())) {
                 click_source(h, i);
             } else if let Some(i) = row {
@@ -2924,32 +3401,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     retry(h);
                 }
                 (DOWNS, _) => open_downs(h),
-                (KEY, _) => {
-                    if let Some(f) = open_file(
-                        h,
-                        t!("Учётные данные (*.json)|*.json|", "Credential (*.json)|*.json|", pt: "Credencial (*.json)|*.json|"),
-                    ) {
-                        with(|s| s.ask(Want::Drive, json!({ "do": "key", "file": f })));
-                    }
-                    unsafe { SetFocus(h) };
-                }
-                (k @ (FILMS | SERIES), _) => {
-                    let side = if k == FILMS { "films" } else { "series" };
-                    with(|s| s.ask(Want::Drive, json!({ "do": "connect", "side": side })));
-                    unsafe { SetFocus(h) };
-                }
-                (LEAVE, _) => {
-                    let sure = t!(
-                        "Отключить Google Диск? Файлы в нём останутся, но загрузки остановятся.",
-                        "Disconnect the Google Drive? The files in it stay, but downloads stop.",
-                        pt: "Desconectar o Google Drive? Os arquivos que estão lá ficam, mas os downloads param."
-                    );
-                    if confirm(h, sure) {
-                        with(|s| s.ask(Want::Drive, json!({ "do": "disconnect" })));
-                    }
-                    unsafe { SetFocus(h) };
-                }
-                (ALL, _) if !with(|s| s.library) => open_downs(h),
+                (ALL, _) if !with(|s| s.library) => open_setup(h),
                 (ALL, _) => {
                     with(|s| {
                         let Some(&i) = s.lines().first() else { return };
@@ -2986,14 +3438,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     unsafe { SetFocus(h) };
                     download(h);
                 }
-                (ADDONS, _) => {
-                    with(|s| {
-                        s.go(Page::Addons);
-                        s.ask(Want::Addons, json!({ "do": "addons" }));
-                    });
-                    unsafe { SetFocus(h) };
-                    arrange(h);
-                }
+                (SETUP, _) => open_setup(h),
                 (SUBTITLES, _) => {
                     with(|s| s.ask(Want::Addons, json!({ "do": "add", "address": OPEN_SUBTITLES })));
                     changed();
@@ -3010,6 +3455,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         {
                             l.ask(json!({ "do": "stop" }));
                         }
+                    });
+                    unsafe { SetFocus(h) };
+                    arrange(h);
+                }
+                (k, _) if (KINDS..KINDS + 3).contains(&k) && with(|s| s.page == Page::Downs) => {
+                    with(|s| {
+                        s.series = k == KINDS + 1;
+                        s.top();
+                        s.sort_downs();
                     });
                     unsafe { SetFocus(h) };
                     arrange(h);
@@ -3040,6 +3494,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 }
 
 pub fn run() {
+    let theme = setup::theme();
+    setup::wear(theme);
+    with(|s| s.theme = theme);
     let h = window("wintools-cine", "Cine", 1180, 800, proc, MAIN, 0);
     unsafe { SetFocus(h) };
     crate::gui::run(h, &[(true, b'F' as u16, FIND), (true, b'E' as u16, FIND), (false, VK_F5, RELOAD)]);
@@ -3280,7 +3737,7 @@ mod tests {
         for at in [0, 49, 20, 3] {
             s.at = at;
             reveal(&mut s, &a);
-            let r = place_of(s.page, &a, at, s.scroll);
+            let r = place_of(&s.shape(), &a, at, s.scroll);
             assert!(r.top >= a.top && r.bottom <= a.bottom, "{at}: {} {}", r.top, r.bottom);
         }
         s.scroll = 0;

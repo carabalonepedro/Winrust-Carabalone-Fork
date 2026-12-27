@@ -19,12 +19,15 @@ use std::{
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex as Now},
+    sync::{
+        Arc, Mutex as Now,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, Semaphore, mpsc, oneshot, watch},
+    sync::{Mutex, RwLock, Semaphore, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -121,11 +124,18 @@ enum Ask {
         /// The title as the screen shows it: by it one comes back to it from the download.
         #[serde(default)]
         card: Value,
+        /// How many episodes the season has.
+        #[serde(default)]
+        whole: u64,
     },
     Downloads,
     /// A download, with what there is of it.
     Forget {
+        #[serde(default)]
         job: u64,
+        /// Or several at once.
+        #[serde(default)]
+        jobs: Vec<u64>,
     },
     Again {
         job: u64,
@@ -142,6 +152,17 @@ enum Ask {
     Grant(Grant),
     /// The Drive is forgotten; what lies in it stays.
     Disconnect,
+    /// Where the films lie, and how much room they take.
+    Cache,
+    /// Those that were only watched go.
+    Clear,
+    /// They lie in this folder from now on; none: where they did at first. Takes as long as it takes to copy them.
+    Place {
+        dir: Option<PathBuf>,
+        /// The disk they lie on is away: they are left behind.
+        #[serde(default)]
+        lose: bool,
+    },
     Stop,
     /// To the one that looks after the subtitles, from a screen that plays by itself: see `Desk::here`.
     Player {
@@ -198,6 +219,9 @@ pub(crate) struct Desk {
     pub(crate) queue: Queue,
     /// A film is watched that is not here yet.
     pub(crate) busy: watch::Sender<bool>,
+    /// Held by whoever downloads or sends; all of it while the films change their place.
+    pub(crate) hands: RwLock<()>,
+    moving: AtomicBool,
     pictures: Semaphore,
     /// Makes names for the addons out of their addresses, which are not told.
     names: RandomState,
@@ -226,6 +250,8 @@ pub async fn run(
         plays,
         player: Now::default(),
         engine: Mutex::default(),
+        hands: RwLock::default(),
+        moving: AtomicBool::new(false),
         pictures: Semaphore::new(16),
         names: RandomState::new(),
         out,
@@ -482,6 +508,7 @@ impl Desk {
                 json!({ "list": list.into_inner().unwrap(), "bad": bad })
             }
             Ask::Play { of, at, title, work, show } => {
+                self.rests()?;
                 let of = {
                     let s = self.streams.lock().unwrap();
                     let stream = s.all.get(at).filter(|_| s.n == of);
@@ -526,7 +553,8 @@ impl Desk {
                     }
                 }
             }
-            Ask::Download { of, at, work, parts, card } => {
+            Ask::Download { of, at, work, parts, card, whole } => {
+                self.rests()?;
                 self.queue.drive.needs(if parts.is_empty() { Side::Films } else { Side::Series })?;
                 let of = {
                     let s = self.streams.lock().unwrap();
@@ -548,6 +576,7 @@ impl Desk {
                     kind: kind.clone(),
                     like: like.clone(),
                     card: card.clone(),
+                    whole,
                     id,
                     ..Default::default()
                 };
@@ -555,7 +584,7 @@ impl Desk {
                     true => vec![job(told.clone(), None)],
                     false => parts.into_iter().map(|(id, s, n)| job(id, Some((s, n)))).collect(),
                 };
-                ensure!(self.engine().await?.keeps(), "outra janela do Cine cuida dos downloads");
+                ensure!(self.engine().await?.keeps(), crate::place::theirs(&self.home));
                 let n = self.queue.add(new)?;
                 self.pin().await;
                 ensure!(n > 0, "já está nos downloads ou no Drive");
@@ -589,13 +618,18 @@ impl Desk {
                 self.people.leave(&kind, &id)?;
                 self.people.own()
             }
-            Ask::Forget { job } => {
+            Ask::Forget { job, mut jobs } => {
+                self.rests()?;
                 self.engine().await?;
-                self.queue.remove(job)?;
+                if jobs.is_empty() {
+                    jobs.push(job);
+                }
+                self.queue.remove(&jobs)?;
                 self.pin().await;
                 Value::Null
             }
             Ask::Again { job } => {
+                self.rests()?;
                 self.engine().await?;
                 self.queue.again(job)?;
                 Value::Null
@@ -632,6 +666,20 @@ impl Desk {
                 self.queue.moved();
                 Value::Null
             }
+            Ask::Cache => self.cache().await?,
+            Ask::Clear => {
+                self.rests()?;
+                let e = self.engine().await?;
+                ensure!(e.keeps(), crate::place::theirs(&self.home));
+                // with what was asked for just now
+                self.pin().await;
+                e.clear().await;
+                self.cache().await?
+            }
+            Ask::Place { dir, lose } => {
+                self.shift(n, dir, lose).await?;
+                self.cache().await?
+            }
             Ask::Stop => {
                 self.stop().await;
                 Value::Null
@@ -662,6 +710,78 @@ impl Desk {
             }
             Ask::Picture { address } => self.picture(&address).await?.display().to_string().into(),
         })
+    }
+
+    /// While the films move, what needs them would wait until they are there, without a word.
+    fn rests(&self) -> Result<()> {
+        ensure!(!self.moving.load(Relaxed), "o cache está mudando de pasta: espere terminar");
+        Ok(())
+    }
+
+    async fn cache(&self) -> Result<Value> {
+        let home = self.home.clone();
+        Ok(tokio::task::spawn_blocking(move || crate::place::view(&home)).await?)
+    }
+
+    /// The films go to another folder. Nothing is watched, downloaded or sent until they are there.
+    async fn shift(&self, n: u64, dir: Option<PathBuf>, lose: bool) -> Result<()> {
+        /// However this ends, also when the screen is gone.
+        struct Over<'a>(&'a Desk, Arc<AtomicBool>);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, Relaxed);
+                self.0.busy.send_replace(false);
+                self.0.moving.store(false, Relaxed);
+            }
+        }
+        let film = self.film.try_lock().ok().filter(|f| f.as_ref().is_none_or(|x| x.1.is_finished()));
+        let _film = film.context("feche o filme que está aberto antes de mudar a pasta")?;
+        ensure!(!self.moving.swap(true, Relaxed), "o cache já está mudando de pasta");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _over = Over(self, stop.clone());
+        self.busy.send_replace(true);
+        let _hands = self.hands.write().await;
+        let mut i = 0;
+        let mut e = loop {
+            let e = self.engine.lock().await;
+            if e.as_ref().is_none_or(|e| Arc::strong_count(e) == 1) {
+                break e;
+            }
+            drop(e);
+            i += 1;
+            ensure!(i < 100, "os filmes estão em uso: tente de novo daqui a pouco");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        // never let go of in between: another window would take over the films and the downloads
+        let mut lock = e.as_ref().and_then(|e| e.keep()?.lock());
+        // the queue is ours again only with the films, also when the window is closed in the middle of this
+        self.queue.leave();
+        if let Some(old) = e.take() {
+            old.stop().await;
+        }
+        lock = lock.or_else(|| crate::keep::alone(&self.home));
+        let (moved, lock) = match lock {
+            None => (Err(anyhow::anyhow!("outra janela do Cine está aberta ou terminando um download")), None),
+            Some(lock) => {
+                let (home, out) = (self.home.clone(), self.out.clone());
+                let mut told = std::time::Instant::now();
+                let mut tell = move |done, total| {
+                    if done == total || told.elapsed() > Duration::from_millis(250) {
+                        told = std::time::Instant::now();
+                        let _ = out.send(json!({ "n": n, "part": { "done": done, "total": total } }));
+                    }
+                };
+                let work = tokio::task::spawn_blocking(move || {
+                    (crate::place::shift(&home, dir.as_deref(), lose, &stop, &mut tell), Some(lock))
+                });
+                work.await.unwrap_or_else(|e| (Err(e.into()), None))
+            }
+        };
+        // the downloads are ours only together with the films
+        let again = self.made(&mut e, lock.and_then(|l| Keep::with(l, &self.home))).await;
+        self.queue.moved();
+        moved?;
+        again.map(drop)
     }
 
     /// Tells of the file the user has of it already: here, or in the Drive.
