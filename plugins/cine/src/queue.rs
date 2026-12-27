@@ -81,6 +81,9 @@ pub struct Job {
     pub kind: String,
     pub id: String,
     pub title: String,
+    /// The film or the series, as the screen shows it.
+    #[serde(default)]
+    pub card: Value,
     /// Where it goes in the library, without its ending.
     pub stem: String,
     pub like: Like,
@@ -111,6 +114,23 @@ pub struct Job {
     pub tries: u32,
     #[serde(skip)]
     pub after: Option<Instant>,
+}
+
+impl Job {
+    /// Those of earlier versions have no card: the number of a series is that of its episode without the end.
+    fn shown(&self) -> Value {
+        if self.card.is_object() {
+            return self.card.clone();
+        }
+        let id = match self.id.split_once(':') {
+            Some((id, _)) if id.starts_with("tt") => id,
+            Some(_) if self.kind != "movie" => self.id.rsplit_once(':').map_or("", |x| x.0),
+            _ => &self.id,
+        };
+        let name =
+            self.title.rsplit_once(' ').filter(|x| self.id != id && x.1.contains('×')).map_or(&*self.title, |x| x.0);
+        json!({ "kind": self.kind, "id": id, "name": name })
+    }
 }
 
 /// A name for a file on Windows and in the Drive.
@@ -421,6 +441,25 @@ impl Queue {
         }
     }
 
+    /// The video of this film or episode, as long as it lies here whole.
+    pub fn here(&self, kind: &str, id: &str) -> Option<(PathBuf, u64)> {
+        let jobs = self.jobs.lock().unwrap();
+        let other = if jobs.is_none() { read(&self.home).ok()? } else { vec![] };
+        let j =
+            jobs.as_ref().unwrap_or(&other).iter().find(|j| j.state == State::Done && j.kind == kind && j.id == id)?;
+        let f = self.ready().join(j.files.iter().find(|f| crate::torrent::is_video(f))?);
+        let len = f.metadata().ok()?.len();
+        Some((f, len))
+    }
+
+    /// What it is called in the Drive, when it was sent there from here.
+    pub fn sent_as(&self, kind: &str, id: &str) -> Option<String> {
+        let jobs = self.jobs.lock().unwrap();
+        let other = if jobs.is_none() { read(&self.home).ok()? } else { vec![] };
+        let of = |j: &&Job| j.state == State::Sent && j.kind == kind && j.id == id;
+        jobs.as_ref().unwrap_or(&other).iter().find(of).map(|j| j.stem.clone())
+    }
+
     pub fn has(&self, n: u64) -> bool {
         self.jobs.lock().unwrap().iter().flatten().any(|j| j.n == n)
     }
@@ -506,7 +545,7 @@ impl Queue {
         let other = if theirs { read(&self.home).unwrap_or_default() } else { vec![] };
         let all = jobs.as_ref().unwrap_or(&other).iter().map(|j| {
             json!({ "n": j.n, "title": j.title, "state": j.state, "error": j.error, "done": j.done, "total": j.total,
-                "speed": j.speed, "up": j.up })
+                "speed": j.speed, "up": j.up, "id": j.id, "card": j.shown() })
         });
         json!({ "on": library(&self.home), "drive": self.drive.view(), "jobs": all.collect::<Vec<_>>() })
     }
@@ -553,6 +592,19 @@ mod tests {
         let v = json!({ "name": name, "title": about, "infoHash": hash.to_string().repeat(40),
             "behaviorHints": { "bingeGroup": group } });
         ("A".into(), serde_json::from_value(v).unwrap())
+    }
+
+    #[test]
+    fn an_old_download_leads_back_to_its_title() {
+        let of = |kind: &str, id: &str, title: &str| {
+            Job { kind: kind.into(), id: id.into(), title: title.into(), ..Default::default() }.shown()
+        };
+        assert_eq!(
+            of("series", "tt7:1:2", "A série 1×02"),
+            json!({ "kind": "series", "id": "tt7", "name": "A série" })
+        );
+        assert_eq!(of("anime", "kitsu:9:3", "B 1×03")["id"], "kitsu:9");
+        assert_eq!(of("movie", "tt8", "Um 2×2"), json!({ "kind": "movie", "id": "tt8", "name": "Um 2×2" }));
     }
 
     #[test]
@@ -625,6 +677,10 @@ mod tests {
         // another title of the same name has a file of its own
         b.add(vec![Job { stem: "filmes/1".into(), ..job("4") }]).unwrap();
         assert_eq!(b.jobs.lock().unwrap().as_ref().unwrap()[2].stem, "filmes/1 (2)");
+        assert_eq!(b.sent_as("", "4"), None, "it is not there yet");
+        b.change(|all| all.iter_mut().filter(|j| j.id == "4").for_each(|j| j.state = State::Sent)).unwrap();
+        assert_eq!(b.sent_as("", "4").as_deref(), Some("filmes/1 (2)"));
+        b.change(|all| all.iter_mut().filter(|j| j.id == "4").for_each(|j| j.state = State::Wait)).unwrap();
         b.wish(
             4,
             &Wish { hash: "a".repeat(40), trackers: vec!["http://t/chave".into()], file: None, name: String::new() },

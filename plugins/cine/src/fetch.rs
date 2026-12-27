@@ -282,6 +282,7 @@ impl Desk {
                 Ok(End::Done(vec![to]))
             }
             Play::Outside(_) => bail!("este só abre no site do serviço"),
+            Play::Own(_) => bail!("este já foi baixado"),
         }
     }
 }

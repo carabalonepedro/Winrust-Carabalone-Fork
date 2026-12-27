@@ -4,6 +4,12 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Depois da fork.49
+- **Cine:** escolha de perfil ao abrir, janela própria de perfil, "Minha lista" pela capa, fontes ordenadas (dublado, qualidade, pessoas) com painel de confirmação, e o que já está no PC, no cache ou no Drive como fonte.
+- **Player:** as setas andam 30 s; com Shift, 5 s.
+- **Barra:** o clique esquerdo num app com várias janelas mostra as miniaturas; o medidor do Claude atualiza a cada minuto enquanto o Claude Code trabalha.
+- **Falta ver na tela:** assistir a um filme vindo do Drive e a um já baixado, o clique na barra real, um segundo monitor e as miniaturas com toque.
+
 ### Modo eficiência no dia a dia (issue nº 4)
 - **Feito:** opção na página Aceleração, desligada por padrão. A regra fica em `common/src/eco.rs` e a barra a executa. O que está freado fica em `HKCU\Software\WinRust` (`EfficiencyHeld`), para uma barra reiniciada devolver.
 - **Decidido:** o que roda dentro do programa da frente (um conversor no terminal em uso) também fica de fora.

@@ -685,7 +685,6 @@ impl Drive {
 
     /// Of what we made ourselves: the rest of the Drive is not shown to us.
     async fn find(&self, side: Side, parent: &str, name: &str, folder: bool) -> Result<Vec<Value>> {
-        let quote = |s: &str| s.replace('\\', "\\\\").replace('\'', "\\'");
         let is = if folder { "=" } else { "!=" };
         let q = format!(
             "name = '{}' and '{}' in parents and mimeType {is} '{FOLDER}' and trashed = false",
@@ -703,6 +702,93 @@ impl Drive {
         )?;
         let (_, mut v) = said(self.ask(side, |w| w.get(a.clone())).await?).await;
         Ok(v["files"].as_array_mut().map(std::mem::take).unwrap_or_default())
+    }
+
+    /// The video that lies in the library as `stem`, or as `stem` with what we add to a name: its id, name and size.
+    pub async fn film(&self, stem: &str) -> Result<Option<(String, String, u64)>> {
+        let side = Side::of(stem);
+        let mut parent = self.root(side)?.context("sem pasta")?;
+        let (dirs, name) = stem.rsplit_once('/').context("sem pasta")?;
+        for d in dirs.split('/').skip(1) {
+            let there = self.find(side, &parent, d, true).await?;
+            let Some(id) = there.first().and_then(|f| f["id"].as_str()) else { return Ok(None) };
+            parent = id.into();
+        }
+        let q = format!("'{}' in parents and mimeType != '{FOLDER}' and trashed = false", quote(&parent));
+        let (mut page, mut best) = (String::new(), None);
+        // a folder of more films than this is nobody's
+        for _ in 0..10 {
+            let mut a = Url::parse_with_params(
+                &self.google.api,
+                &[
+                    ("q", q.as_str()),
+                    ("fields", "nextPageToken,files(id,name,size)"),
+                    ("pageSize", "1000"),
+                    ("supportsAllDrives", "true"),
+                    ("includeItemsFromAllDrives", "true"),
+                ],
+            )?;
+            if !page.is_empty() {
+                a.query_pairs_mut().append_pair("pageToken", &page);
+            }
+            let (_, v) = said(self.ask(side, |w| w.get(a.clone())).await?).await;
+            for f in v["files"].as_array().into_iter().flatten() {
+                let (Some(id), Some(n)) = (f["id"].as_str(), f["name"].as_str()) else { continue };
+                let len = f["size"].as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+                // the largest is the best picture
+                if len > 0 && is_called(n, name) && best.as_ref().is_none_or(|b: &(_, _, u64)| b.2 < len) {
+                    best = Some((id.to_string(), n.to_string(), len));
+                }
+            }
+            page = v["nextPageToken"].as_str().unwrap_or_default().into();
+            if page.is_empty() {
+                break;
+            }
+        }
+        Ok(best)
+    }
+
+    /// The part `r` of a file goes to `to` as it comes. A line that breaks is picked up where it was.
+    pub async fn pour(
+        &self,
+        side: Side,
+        id: &str,
+        r: std::ops::Range<u64>,
+        to: &mut (impl AsyncWriteExt + Unpin),
+    ) -> Result<()> {
+        let mut a = Url::parse(&self.google.api)?;
+        a.path_segments_mut().ok().context("endereço")?.push(id);
+        a.query_pairs_mut().append_pair("alt", "media").append_pair("supportsAllDrives", "true");
+        let (mut at, mut idle) = (r.start, 0);
+        while at < r.end {
+            let from = at;
+            let part = format!("bytes={at}-{}", r.end - 1);
+            let ask = self.ask(side, |w| {
+                w.get(a.clone())
+                    .header("Range", &part)
+                    .header("Accept-Encoding", "identity")
+                    .timeout(Duration::from_secs(12 * 3600))
+            });
+            match tokio::time::timeout(Duration::from_secs(30), ask).await {
+                Ok(Ok(mut s)) => {
+                    ensure!(s.status().as_u16() == 206 || at == 0, "o Google Drive não respondeu agora");
+                    while let Ok(Ok(Some(b))) = tokio::time::timeout(Duration::from_secs(30), s.chunk()).await {
+                        let b = &b[..b.len().min((r.end - at) as usize)];
+                        to.write_all(b).await?;
+                        at += b.len() as u64;
+                        if at >= r.end {
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(Err(e)) if e.is::<Lost>() => return Err(e),
+                _ => {}
+            }
+            idle = if at > from { 0 } else { idle + 1 };
+            ensure!(idle < 5, NO_LINE);
+            tokio::time::sleep(Duration::from_secs(idle)).await;
+        }
+        Ok(())
     }
 
     async fn dir(&self, side: Side, parent: &str, name: &str) -> Result<String> {
@@ -877,6 +963,20 @@ impl Drive {
             }
         }
     }
+}
+
+fn quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Whether `file` is the video that was sent as `name`: with its ending, "2160p", or the number of a second one.
+fn is_called(file: &str, name: &str) -> bool {
+    let Some((stem, _)) = file.rsplit_once('.').filter(|_| crate::torrent::is_video(file)) else { return false };
+    let Some(rest) = stem.strip_prefix(name) else { return false };
+    let rest = rest.strip_prefix(" 2160p").unwrap_or(rest);
+    let number =
+        |r: &str| r.strip_prefix(" (").and_then(|r| r.strip_suffix(')')).is_some_and(|n| n.parse::<u8>().is_ok());
+    rest.is_empty() || number(rest)
 }
 
 /// As Google tells it.
@@ -1075,7 +1175,16 @@ mod tests {
         }
         if let Some(id) = what.path().strip_prefix("/files/") {
             let bin = t.bin.iter().any(|b| b == id);
+            let broken = of("alt") == "media" && t.fail.pop().is_some();
             if let Some(Some(b)) = t.files.iter().find(|f| f.0 == id).map(|f| &f.3) {
+                if of("alt") == "media" {
+                    let r = head["range"].strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    let (a, z): (usize, usize) = (r.0.parse().unwrap(), r.1.parse().unwrap());
+                    // the line breaks once in the middle
+                    let whole = format!("Content-Length: {}\r\n", z + 1 - a);
+                    let end = if broken { a + (z - a) / 2 } else { z };
+                    return (206, whole, b[a..=end].iter().map(|b| *b as char).collect());
+                }
                 return json(
                     200,
                     json!({ "id": id, "trashed": bin, "size": b.len().to_string(), "sha256Checksum": sum(b) }),
@@ -1084,6 +1193,11 @@ mod tests {
             return json(200, json!({ "id": id, "name": format!("Pasta {id}"), "mimeType": FOLDER, "trashed": bin }));
         }
         let q = of("q");
+        if !q.contains("name = ") {
+            let all = t.files.iter().filter(|f| f.3.is_some() && q.starts_with(&format!("'{}' in parents", f.2)));
+            let all = all.map(|f| json!({ "id": f.0, "name": f.1, "size": f.3.as_ref().unwrap().len().to_string() }));
+            return json(200, json!({ "files": all.collect::<Vec<_>>() }));
+        }
         let is = |f: &&(String, String, String, Option<Vec<u8>>)| {
             q.starts_with(&format!("name = '{}' and '{}' in parents", f.1.replace('\'', "\\'"), f.2))
                 && q.contains("mimeType = ") == f.3.is_none()
@@ -1120,11 +1234,15 @@ mod tests {
                     let how = first.next().unwrap();
                     let what = Url::parse(&at).unwrap().join(first.next().unwrap()).unwrap();
                     let (code, more, text) = answer(&there, &at, how, &what, &head, &body);
-                    let r = format!(
-                        "HTTP/1.1 {code} X\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                        text.len()
-                    );
+                    // each letter is a byte of a film
+                    let text: Vec<u8> = if code == 206 { text.chars().map(|c| c as u8).collect() } else { text.into() };
+                    let long = match code {
+                        206 => String::new(),
+                        _ => format!("Content-Length: {}\r\n", text.len()),
+                    };
+                    let r = format!("HTTP/1.1 {code} X\r\n{more}{long}Connection: close\r\n\r\n");
                     let _ = s.write_all(r.as_bytes()).await;
+                    let _ = s.write_all(&text).await;
                 });
             }
         });
@@ -1145,6 +1263,13 @@ mod tests {
         let mut all = String::new();
         s.read_to_string(&mut all).await.unwrap();
         all
+    }
+
+    #[test]
+    fn a_film_is_known_by_its_name() {
+        let is = |f: &str| is_called(f, "Um (2010)");
+        assert!(is("Um (2010).mkv") && is("Um (2010) 2160p.mp4") && is("Um (2010) (2).mkv"));
+        assert!(!is("Um (2010).srt") && !is("Um (2010) e Dois.mkv") && !is("Um (2011).mkv") && !is("Um (2010)"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1220,6 +1345,37 @@ mod tests {
             assert_eq!(names[..2], [("D'Um (2020)", "S"), ("Temporada 01", "d0")]);
             assert_eq!(names[2..], [("Um S01E01.mkv", "d1"), ("Um S01E01.srt", "d1")]);
             assert!(t.files[2].3.as_ref() == Some(&film));
+        }
+
+        // it is found again, and any part of it can be read, also when the line breaks
+        let stem = to.strip_suffix(".mkv").unwrap();
+        let (id, name, len) = d.film(stem).await.unwrap().unwrap();
+        assert_eq!((name.as_str(), len), ("Um S01E01.mkv", film.len() as u64));
+        assert!(d.film(&stem.replace("E01", "E09")).await.unwrap().is_none());
+        assert!(d.film(&stem.replace("D'Um", "Outro")).await.unwrap().is_none());
+        for (broken, r) in [(false, 0..len), (true, 5..len - 7), (false, len - 1..len)] {
+            there.lock().unwrap().fail = if broken { vec![1] } else { vec![] };
+            let mut got = vec![];
+            d.pour(Side::Series, &id, r.clone(), &mut got).await.unwrap();
+            assert!(got == film[r.start as usize..r.end as usize], "{r:?}");
+        }
+        {
+            use tokio::io::AsyncReadExt;
+            let from = crate::serve::From::Drive(d.clone(), Side::Series, id.clone());
+            let server = crate::serve::Server::of(from, name.clone(), len).await.unwrap();
+            let u = Url::parse(&server.address).unwrap();
+            let mut s = TcpStream::connect(("127.0.0.1", u.port().unwrap())).await.unwrap();
+            let ask = format!("GET {} HTTP/1.1\r\nRange: bytes=10-19\r\n\r\n", u.path());
+            s.write_all(ask.as_bytes()).await.unwrap();
+            let mut all = vec![];
+            while !all.ends_with(b"\r\n\r\n") {
+                all.push(s.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(all).unwrap();
+            assert!(head.contains("206") && head.contains(&format!("bytes 10-19/{len}")), "{head}");
+            let mut ten = [0; 10];
+            s.read_exact(&mut ten).await.unwrap();
+            assert_eq!(ten, film[10..20]);
         }
 
         // another text of the same size is another file

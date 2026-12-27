@@ -101,6 +101,7 @@ async fn run() -> Result<()> {
             match n.and_then(|n| all.get(n)).and_then(|s| s.1.play()).context("não há esse número na lista")? {
                 Play::Torrent(w) => torrent(&w).await?,
                 Play::Address(a) => player(&a, None).await?,
+                Play::Own(_) => {}
                 Play::Outside(a) => println!("Este abre no site do serviço: {a}"),
             }
         }

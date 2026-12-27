@@ -110,6 +110,21 @@ fn size(file: &Path) -> u64 {
     file.metadata().map_or(0, |m| m.len())
 }
 
+/// How much of a film from this torrent is on this disk, in percent. None: nothing of it.
+pub fn held(home: &Path, w: &crate::torrent::Wish) -> Option<u64> {
+    if !is_hash(&w.hash) {
+        return None;
+    }
+    let dir = home.join("filmes/t").join(&w.hash);
+    let mut all = within(&dir);
+    all.retain(|f| f.file_name().is_some_and(|n| crate::torrent::is_video(&n.to_string_lossy())));
+    let called = |f: &&PathBuf| f.file_name().is_some_and(|n| *n == *w.name);
+    // of several only the one that is meant
+    let f = all.iter().find(called).or(all.first().filter(|_| all.len() == 1))?;
+    let len = f.metadata().ok().filter(|m| m.len() > 0)?.len();
+    Some(size(f).min(len) * 100 / len)
+}
+
 /// Every file in a folder, however deep. Links are not followed.
 fn within(dir: &Path) -> Vec<PathBuf> {
     let mut all = vec![];
@@ -353,6 +368,10 @@ mod tests {
         std::fs::write(dir.join("x/2.mkv"), vec![1; 200_000]).unwrap();
         assert!(k.held().iter().any(|x| x.0 == a && x.2 >= 300_000));
         assert_eq!(k.plan(&a, "x/1.mkv", 100_000, &[]).0, 0);
+        let wish =
+            |h: &str, name: &str| crate::torrent::Wish { hash: h.into(), name: name.into(), ..Default::default() };
+        assert_eq!(held(&home, &wish(&a, "1.mkv")), Some(100));
+        assert_eq!((held(&home, &wish(&a, "")), held(&home, &wish(&c, ""))), (None, None), "which of the two?");
         assert_eq!(k.plan(&a, "x/3.mkv", 7, &[]).0, 7);
         let (old, crowded) = k.room(&c, u64::MAX, &[]);
         assert!(old.contains(&a) && crowded, "it makes room for a larger one");

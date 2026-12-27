@@ -2,7 +2,7 @@
 //! both speak it. Neither ever sees an address that carries the user's key, but for that of the film where the screen
 //! plays it by itself, as on the TV.
 use crate::{
-    addon::{Meta, Play, Stream},
+    addon::{Meta, Own, Play, Stream},
     drive::{Grant, Side},
     keep::Keep,
     people::{Card, People, Show},
@@ -57,9 +57,12 @@ enum Ask {
         kind: String,
         id: String,
     },
+    /// `work`: what the library calls it, to be looked for there too.
     Streams {
         kind: String,
         id: String,
+        #[serde(default)]
+        work: Work,
     },
     /// `at`: the place in the answer to the `Streams` with the number `of`.
     Play {
@@ -79,11 +82,15 @@ enum Ask {
     },
     Join {
         name: String,
+        colour: Option<u64>,
+        #[serde(default)]
+        face: u64,
     },
     Edit {
         who: u64,
         name: Option<String>,
         colour: Option<u64>,
+        face: Option<u64>,
     },
     /// With all that is known about them.
     Part {
@@ -111,6 +118,9 @@ enum Ask {
         work: Work,
         #[serde(default)]
         parts: Vec<(String, u64, u64)>,
+        /// The title as the screen shows it: by it one comes back to it from the download.
+        #[serde(default)]
+        card: Value,
     },
     Downloads,
     /// A download, with what there is of it.
@@ -366,14 +376,20 @@ fn hit(h: &Hit) -> Value {
     v
 }
 
-/// `last`: the one they saw it from.
-fn offer((addon, s): &(String, Stream), last: bool) -> Value {
+/// `last`: the one they saw it from. `held`: how much of it is on this disk, in percent.
+fn offer((addon, s): &(String, Stream), last: bool, home: &Path) -> Value {
     let how = match s.play() {
         Some(Play::Torrent(_)) => "torrent",
         Some(Play::Address(_)) => "address",
+        Some(Play::Own(Own::Here { .. })) => "here",
+        Some(Play::Own(Own::Drive { .. })) => "drive",
         _ => "outside",
     };
-    json!({ "addon": addon, "name": s.name, "about": s.about(), "how": how, "last": last })
+    let held = match s.play() {
+        Some(Play::Torrent(w)) => crate::keep::held(home, &w),
+        _ => None,
+    };
+    json!({ "addon": addon, "name": s.name, "about": s.about(), "how": how, "last": last, "held": held })
 }
 
 impl Desk {
@@ -431,9 +447,11 @@ impl Desk {
                 v["runtime"] = m.runtime.into();
                 v["genres"] = m.genres.iter().map(|g| g.chars().take(40).collect::<String>()).collect();
                 v["parts"] = parts.into();
+                v["cast"] = m.cast.into();
+                v["director"] = m.director.into();
                 v
             }
-            Ask::Streams { kind, id } => {
+            Ask::Streams { kind, id, work } => {
                 {
                     // a slow answer to an earlier question does not take the place of the newest
                     let mut kept = self.streams.lock().unwrap();
@@ -443,23 +461,25 @@ impl Desk {
                 }
                 let s = self.shelf(false).await?;
                 let like = self.people.like(&kind, &id);
-                let mut list = vec![];
+                let list = std::sync::Mutex::new(vec![]);
                 // as they come: a place in the list stays what it is
                 let tell = |new: &[(String, Stream)]| {
                     // all of one addon: what is most like the last one is among them, or not there
                     let last = like.as_ref().and_then(|l| l.find(new));
-                    let of = |x: &(String, Stream)| offer(x, last.is_some_and(|l| std::ptr::eq(l, &x.1)));
+                    let of = |x: &(String, Stream)| offer(x, last.is_some_and(|l| std::ptr::eq(l, &x.1)), &self.home);
                     let told: Vec<_> = new.iter().map(of).collect();
                     let mut kept = self.streams.lock().unwrap();
                     if kept.n == n {
                         kept.all.extend_from_slice(new);
                         self.part(n, json!({ "list": told }));
                     }
-                    drop(kept);
-                    list.extend(told);
+                    // in the same order as there
+                    list.lock().unwrap().extend(told);
                 };
-                let (_, bad) = s.streams(&kind, &id, tell).await;
-                json!({ "list": list, "bad": bad })
+                let ((_, mut bad), owned) =
+                    tokio::join!(s.streams(&kind, &id, &tell), async { self.owned(&kind, &id, &work, &tell).await });
+                bad.extend(owned.err().map(|e| format!("Google Drive: {e:#}")));
+                json!({ "list": list.into_inner().unwrap(), "bad": bad })
             }
             Ask::Play { of, at, title, work, show } => {
                 let of = {
@@ -486,10 +506,13 @@ impl Desk {
                             ..Default::default()
                         };
                         let who = self.people.now();
+                        // an own file is no addon's: the next episode is looked for where the last one came from
+                        let own = matches!(play, Play::Own(_));
+                        let like = self.people.like(&kind, &id).filter(|_| own).unwrap_or(job.like.clone());
                         let words = Words {
                             who: who.filter(|&w| w > 1),
                             from: self.people.place(who, &show),
-                            at: Some(self.follow(who, show, job.like.clone())),
+                            at: Some(self.follow(who, show, like)),
                             shelf: self.shelf(false).await?,
                             kind,
                             id,
@@ -503,7 +526,7 @@ impl Desk {
                     }
                 }
             }
-            Ask::Download { of, at, work, parts } => {
+            Ask::Download { of, at, work, parts, card } => {
                 self.queue.drive.needs(if parts.is_empty() { Side::Films } else { Side::Series })?;
                 let of = {
                     let s = self.streams.lock().unwrap();
@@ -524,6 +547,7 @@ impl Desk {
                     wish: wish.clone().filter(|_| id == told),
                     kind: kind.clone(),
                     like: like.clone(),
+                    card: card.clone(),
                     id,
                     ..Default::default()
                 };
@@ -543,12 +567,12 @@ impl Desk {
                 self.people.sit(who)?;
                 self.people.view()?
             }
-            Ask::Join { name } => {
-                self.people.add(&name)?;
+            Ask::Join { name, colour, face } => {
+                self.people.add(&name, colour, face)?;
                 self.people.view()?
             }
-            Ask::Edit { who, name, colour } => {
-                self.people.edit(who, name.as_deref(), colour)?;
+            Ask::Edit { who, name, colour, face } => {
+                self.people.edit(who, name.as_deref(), colour, face)?;
                 self.people.view()?
             }
             Ask::Part { who } => {
@@ -638,6 +662,33 @@ impl Desk {
             }
             Ask::Picture { address } => self.picture(&address).await?.display().to_string().into(),
         })
+    }
+
+    /// Tells of the file the user has of it already: here, or in the Drive.
+    async fn owned(&self, kind: &str, id: &str, work: &Work, tell: &impl Fn(&[(String, Stream)])) -> Result<()> {
+        if work.name.is_empty() {
+            return Ok(());
+        }
+        if let Some((file, len)) = self.queue.here(kind, id) {
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            tell(&[("WinRust".into(), Stream::own(name, Own::Here { file, len }))]);
+            return Ok(());
+        }
+        // first by the name it was sent with: a catalogue may call it something else by now
+        let now = stem(&work.name, &work.year, work.part, "");
+        let sent = self.queue.sent_as(kind, id).filter(|s| *s != now);
+        for stem in sent.into_iter().chain([now]) {
+            let side = Side::of(&stem);
+            if !self.queue.drive.ready(side) {
+                continue;
+            }
+            let found = tokio::time::timeout(Duration::from_secs(15), self.queue.drive.film(&stem)).await;
+            if let Some((id, name, len)) = found.context("não respondeu")?? {
+                tell(&[("Google Drive".into(), Stream::own(name.clone(), Own::Drive { side, id, name, len }))]);
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Writes down where the player is.
@@ -812,6 +863,23 @@ impl Desk {
                 return self.play(a, title, words).await;
             }
             Play::Outside(_) => bail!("este abre no navegador"),
+            Play::Own(own) => {
+                let (from, name, len) = match own.clone() {
+                    Own::Here { file, len } => {
+                        ensure!(file.is_file(), "o arquivo já foi para o Google Drive: abra o título de novo");
+                        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        (crate::serve::From::File(file), name, len)
+                    }
+                    Own::Drive { side, id, name, len } => {
+                        (crate::serve::From::Drive(self.queue.drive.clone(), side, id), name, len)
+                    }
+                };
+                words.name = name.clone();
+                let server = Server::of(from, name, len).await?;
+                *self.playing.lock().unwrap() = true;
+                self.tell("playing", title, Value::Null);
+                return self.play(&server.address, title, words).await;
+            }
         };
         self.tell("searching", title, Value::Null);
         // kept to the end: an engine that is in use is not changed for another
@@ -1026,7 +1094,7 @@ mod tests {
         let list = s.ask(json!({"do":"streams","kind":"movie","id":"tt1"})).await;
         assert_eq!(
             list["ok"]["list"],
-            json!([{"addon":"Prova","name":"Loja","about":"","how":"outside","last":false}])
+            json!([{"addon":"Prova","name":"Loja","about":"","how":"outside","last":false,"held":null}])
         );
         let of = list["n"].clone();
         let open = s.ask(json!({"do":"play","of":of,"at":0,"title":"Um"})).await;

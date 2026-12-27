@@ -1,7 +1,10 @@
 //! The film at an address of this computer only, so that any player can read it and jump about in it.
-use crate::torrent::Film;
+use crate::{
+    drive::{Drive, Side},
+    torrent::Film,
+};
 use anyhow::{Result, ensure};
-use std::{io::SeekFrom, ops::Range, sync::Arc, time::Duration};
+use std::{io::SeekFrom, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -12,6 +15,13 @@ use tokio::{
 pub fn token() -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
     (0..2).map(|_| format!("{:016x}", RandomState::new().build_hasher().finish())).collect()
+}
+
+/// Where the film comes from.
+pub enum From {
+    Film(Arc<Film>),
+    File(PathBuf),
+    Drive(Arc<Drive>, Side, String),
 }
 
 pub struct Server {
@@ -27,9 +37,15 @@ impl Drop for Server {
 
 impl Server {
     pub async fn new(film: Arc<Film>) -> Result<Self> {
+        let (name, len) = (film.name.clone(), film.len);
+        Self::of(From::Film(film), name, len).await
+    }
+
+    pub async fn of(from: From, name: String, len: u64) -> Result<Self> {
+        let film = Arc::new((from, name, len));
         let l = TcpListener::bind(("127.0.0.1", 0)).await?;
         let path = format!("/{}/", token());
-        let name: String = url::form_urlencoded::byte_serialize(film.name.as_bytes()).collect();
+        let name: String = url::form_urlencoded::byte_serialize(film.1.as_bytes()).collect();
         let address = format!("http://{}{path}{}", l.local_addr()?, name.replace('+', "%20"));
         let task = tokio::spawn(async move {
             let mut open = tokio::task::JoinSet::new(); // ends with the server
@@ -74,7 +90,7 @@ fn kind(name: &str) -> &'static str {
     }
 }
 
-async fn talk(mut s: TcpStream, film: &Film, path: &str) -> Result<()> {
+async fn talk(mut s: TcpStream, (from, name, len): &(From, String, u64), path: &str) -> Result<()> {
     loop {
         let Some(head) = head(&mut s).await? else { return Ok(()) };
         let mut first = head.split_whitespace();
@@ -83,8 +99,23 @@ async fn talk(mut s: TcpStream, film: &Film, path: &str) -> Result<()> {
             s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
             return Ok(());
         }
-        let from = film.torrent.clone().stream(film.file).await?;
-        answer(&mut s, from, film.len, &head, how == "GET", kind(&film.name)).await?;
+        let (body, kind) = (how == "GET", kind(name));
+        match from {
+            From::Film(f) => {
+                let from = f.torrent.clone().stream(f.file).await?;
+                answer(&mut s, from, *len, &head, body, kind).await?;
+            }
+            From::File(f) => answer(&mut s, tokio::fs::File::open(f).await?, *len, &head, body, kind).await?,
+            From::Drive(d, side, id) => {
+                let Some(r) = begin(&mut s, *len, &head, kind).await?.filter(|_| body) else { continue };
+                let (mut heard, mut said) = s.split();
+                let mut one = [0];
+                tokio::select! {
+                    r = d.pour(*side, id, r, &mut said) => r?,
+                    _ = heard.peek(&mut one) => anyhow::bail!("gone"),
+                }
+            }
+        }
     }
 }
 
@@ -100,18 +131,13 @@ async fn head(s: &mut TcpStream) -> Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&all).into()))
 }
 
-async fn answer(
-    s: &mut TcpStream,
-    mut from: impl AsyncRead + AsyncSeek + Unpin,
-    len: u64,
-    head: &str,
-    body: bool,
-    kind: &str,
-) -> Result<()> {
+/// Says what comes now: this part of the film. None: there is no such part, and that was said.
+async fn begin(s: &mut TcpStream, len: u64, head: &str, kind: &str) -> Result<Option<Range<u64>>> {
     let Ok(part) = range(head, len) else {
         let no =
             format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\n\r\n");
-        return Ok(s.write_all(no.as_bytes()).await?);
+        s.write_all(no.as_bytes()).await?;
+        return Ok(None);
     };
     let r = part.clone().unwrap_or(0..len);
     let status = match part {
@@ -122,7 +148,19 @@ async fn answer(
     let out =
         format!("HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Type: {kind}\r\nContent-Length: {n}\r\n\r\n");
     s.write_all(out.as_bytes()).await?;
-    if body {
+    Ok(Some(r))
+}
+
+async fn answer(
+    s: &mut TcpStream,
+    mut from: impl AsyncRead + AsyncSeek + Unpin,
+    len: u64,
+    head: &str,
+    body: bool,
+    kind: &str,
+) -> Result<()> {
+    if let Some(r) = begin(s, len, head, kind).await?.filter(|_| body) {
+        let n = r.end - r.start;
         from.seek(SeekFrom::Start(r.start)).await?;
         let mut from = from.take(n);
         let (mut heard, mut said) = s.split();

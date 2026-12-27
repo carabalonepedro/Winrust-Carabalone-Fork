@@ -6,10 +6,12 @@ use windows_sys::Win32::{
 };
 use winrust_common::{style::pal, t, tf};
 
+#[derive(Clone, Default)]
 pub struct Person {
     pub n: u64,
     pub name: String,
     pub colour: usize,
+    pub face: usize,
 }
 
 const TILE: i32 = 140;
@@ -62,7 +64,7 @@ pub fn draw_tile(dc: HDC, r: &RECT, who: Option<&Person>, lit: f32, now: bool) {
     let (name, ink) = match who {
         Some(w) => {
             draw::round(dc, r, draw::corner(16), COLOURS[w.colour % COLOURS.len()], None);
-            draw::text(dc, &initial(&w.name), *r, 0x00FF_FFFF, &draw::ui(56, 600), DT_CENTER | draw::ONE);
+            crate::cine_face::face(dc, r, w);
             (w.name.as_str(), p.text)
         }
         None => {
@@ -74,7 +76,7 @@ pub fn draw_tile(dc: HDC, r: &RECT, who: Option<&Person>, lit: f32, now: bool) {
     draw::text(dc, name, words, ink, &draw::ui(15, if now { 600 } else { 400 }), cut);
 }
 
-fn initial(name: &str) -> String {
+pub fn initial(name: &str) -> String {
     name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
 }
 

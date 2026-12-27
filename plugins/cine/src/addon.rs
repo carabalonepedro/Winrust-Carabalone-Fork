@@ -29,6 +29,17 @@ fn list<'d, D: Deserializer<'d>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D:
     Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).take(MANY).collect())
 }
 
+/// Some addons write one name without a list around it, or all of them in one.
+fn names<'d, D: Deserializer<'d>>(d: D) -> Result<Vec<String>, D::Error> {
+    let of = |s: &str| s.split(',').map(|n| n.trim().chars().take(60).collect::<String>()).collect::<Vec<_>>();
+    let all = match Value::deserialize(d)? {
+        Value::String(s) => of(&s),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).take(20).flat_map(of).collect(),
+        _ => vec![],
+    };
+    Ok(all.into_iter().filter(|n| !n.is_empty()).take(20).collect())
+}
+
 fn lenient<'d, D: Deserializer<'d>, T: DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
@@ -128,6 +139,10 @@ pub struct Meta {
     pub runtime: String,
     #[serde(default, deserialize_with = "list")]
     pub genres: Vec<String>,
+    #[serde(default, deserialize_with = "names")]
+    pub cast: Vec<String>,
+    #[serde(default, deserialize_with = "names")]
+    pub director: Vec<String>,
     #[serde(default, deserialize_with = "list")]
     pub videos: Vec<Video>,
 }
@@ -170,6 +185,16 @@ pub struct Stream {
     hints: Hints,
     #[serde(default, deserialize_with = "list")]
     pub subtitles: Vec<Text>,
+    /// It is the user's already. Never from an addon.
+    #[serde(skip)]
+    own: Option<Own>,
+}
+
+/// A file of the library: downloaded, and here still or in the Google Drive.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Own {
+    Here { file: std::path::PathBuf, len: u64 },
+    Drive { side: crate::drive::Side, id: String, name: String, len: u64 },
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -220,9 +245,14 @@ pub enum Play {
     Address(String),
     /// A service with its own app or site: it opens in the browser.
     Outside(String),
+    Own(Own),
 }
 
 impl Stream {
+    pub fn own(about: String, own: Own) -> Self {
+        Self { title: about, own: Some(own), ..Default::default() }
+    }
+
     pub fn file_name(&self) -> &str {
         &self.hints.filename
     }
@@ -236,6 +266,9 @@ impl Stream {
 
     /// None for what is not understood (or not safe to open).
     pub fn play(&self) -> Option<Play> {
+        if let Some(o) = &self.own {
+            return Some(Play::Own(o.clone()));
+        }
         let web = |s: &str| Url::parse(s).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(String::from);
         if self.hash.len() == 40 && self.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             let trackers = self.sources.iter().filter_map(|s| s.strip_prefix("tracker:")).map(Into::into).collect();

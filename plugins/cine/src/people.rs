@@ -15,6 +15,7 @@ const MOST: usize = 8; // people
 const BEGUN: usize = 60; // titles somebody watches at the same time
 const MINE: usize = 1000;
 pub const COLOURS: u64 = 8;
+pub const FACES: u64 = 9; // the first is their initial
 
 /// A title, as much of it as its card shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -59,6 +60,7 @@ struct Person {
     n: u64,
     name: String,
     colour: u64,
+    face: u64,
     /// The latest first, both.
     begun: Vec<Begun>,
     mine: Vec<Card>,
@@ -149,7 +151,8 @@ impl People {
 
     pub fn view(&self) -> Result<Value> {
         let b = self.read()?;
-        let all: Vec<_> = b.all.iter().map(|p| json!({ "n": p.n, "name": p.name, "colour": p.colour })).collect();
+        let all: Vec<_> =
+            b.all.iter().map(|p| json!({ "n": p.n, "name": p.name, "colour": p.colour, "face": p.face })).collect();
         Ok(json!({ "now": self.now(), "all": all, "most": MOST }))
     }
 
@@ -159,7 +162,7 @@ impl People {
         Ok(())
     }
 
-    pub fn add(&self, name: &str) -> Result<()> {
+    pub fn add(&self, name: &str, colour: Option<u64>, face: u64) -> Result<()> {
         let name = name_of(name)?;
         // whoever sat there alone goes on sitting there
         let now = self.now();
@@ -170,15 +173,16 @@ impl People {
                 "já há um perfil com este nome"
             );
             b.last += 1;
-            let colour = (0..COLOURS).find(|c| !b.all.iter().any(|p| p.colour == *c)).unwrap_or(0);
-            b.all.push(Person { n: b.last, name, colour, ..Default::default() });
+            let free = || (0..COLOURS).find(|c| !b.all.iter().any(|p| p.colour == *c)).unwrap_or(0);
+            let colour = colour.map_or_else(free, |c| c % COLOURS);
+            b.all.push(Person { n: b.last, name, colour, face: face % FACES, ..Default::default() });
             Ok(((), true))
         })?;
         *self.now.lock().unwrap() = now;
         Ok(())
     }
 
-    pub fn edit(&self, n: u64, name: Option<&str>, colour: Option<u64>) -> Result<()> {
+    pub fn edit(&self, n: u64, name: Option<&str>, colour: Option<u64>, face: Option<u64>) -> Result<()> {
         let name = name.map(name_of).transpose()?;
         self.change(|b| {
             let twice = |x: &String| b.all.iter().any(|p| p.n != n && p.name.to_lowercase() == x.to_lowercase());
@@ -189,6 +193,9 @@ impl People {
             }
             if let Some(c) = colour {
                 p.colour = c % COLOURS;
+            }
+            if let Some(f) = face {
+                p.face = f % FACES;
             }
             Ok(((), true))
         })
@@ -349,8 +356,8 @@ mod tests {
         assert_eq!(p.now(), Some(1), "one alone is not asked");
         assert!(p.at(p.now(), &show("tt1", 1, Some(2)), &like, 600, 3000).unwrap());
         assert!(!p.at(p.now(), &show("tt1", 1, Some(2)), &like, 600, 3000).unwrap(), "nothing new");
-        p.add("  Ana  Maria ").unwrap();
-        assert!(p.add("ana maria").is_err() && p.add(" ").is_err());
+        p.add("  Ana  Maria ", None, 0).unwrap();
+        assert!(p.add("ana maria", None, 0).is_err() && p.add(" ", None, 0).is_err());
         assert_eq!((p.now(), People::new(&home).now()), (Some(1), None), "with two it is asked at the next start");
         p.sit(2).unwrap();
         assert_eq!(p.own(), json!({ "begun": [], "mine": [] }));
@@ -363,12 +370,13 @@ mod tests {
         p.sit(1).unwrap();
         assert_eq!(p.own()["begun"][0]["pos"], 900);
         assert_eq!(p.own()["mine"], json!([]));
-        p.edit(2, Some("Bia"), Some(9)).unwrap();
-        assert!(p.edit(2, Some("perfil 1"), None).is_err());
-        assert_eq!(p.view().unwrap()["all"][1], json!({ "n": 2, "name": "Bia", "colour": 1 }));
+        p.edit(2, Some("Bia"), Some(9), Some(FACES + 2)).unwrap();
+        assert_eq!(p.view().unwrap()["all"][1]["face"], 2);
+        assert!(p.edit(2, Some("perfil 1"), None, None).is_err());
+        assert_eq!(p.view().unwrap()["all"][1], json!({ "n": 2, "name": "Bia", "colour": 1, "face": 2 }));
         p.part(2).unwrap();
         assert!(p.part(1).is_err() && p.sit(2).is_err());
-        p.add("Caio").unwrap();
+        p.add("Caio", Some(5), 3).unwrap();
         assert_eq!(p.view().unwrap()["all"][1]["n"], 3, "a number is not given twice");
         std::fs::remove_dir_all(home).unwrap();
     }

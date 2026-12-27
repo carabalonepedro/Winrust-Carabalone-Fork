@@ -2,7 +2,9 @@
 //! (`cine_link`), the player plays.
 //! Rule: the state is never borrowed across a call that can send a message to this window.
 use crate::{
+    cine_face::{self as face, Said},
     cine_link::{Cut, EVENT, Key, Link, News, Pixels},
+    cine_offer::{Source, order},
     cine_people::{self as people, Person},
     cine_side::{self as side, BEGUN, Entry, List, MINE},
     draw,
@@ -39,11 +41,8 @@ const LEAVE: usize = 28;
 const KINDS: usize = 20; // three segments
 const WHO: usize = 32;
 const WANT: usize = 33; // onto the own list
-const GO_ON: usize = 34; // from the source it was seen from
-// the menu of a person
-const RENAME: usize = 40;
-const COLOUR: usize = 41;
-const PART: usize = 42;
+const PLAY: usize = 34; // from the chosen source
+const GET: usize = 35; // it is downloaded from there
 const FIND: usize = 30; // keys only
 const RELOAD: usize = 31;
 
@@ -55,7 +54,8 @@ const FILM: i32 = 60; // the strip of the film that runs
 const EDGE: i32 = 32;
 const SIDE: i32 = 184; // the lists and genres left of the posters
 const CARD: (i32, i32) = (150, 225);
-const COVER: (i32, i32) = (220, 330);
+const COVER: (i32, i32) = (150, 225);
+const PANEL: (i32, i32) = (300, 350); // what is known of the chosen source
 const LINE: i32 = 60;
 const HOVER: i32 = 5000; // keys of motion::hover
 const SIDE_HOVER: i32 = 4000;
@@ -133,21 +133,18 @@ struct Part {
     name: String,
 }
 
-struct Source {
-    addon: String,
-    name: String,
-    about: String,
-    how: String,
-    /// The one it was seen from.
-    last: bool,
-}
-
 /// The title that is looked at.
 #[derive(Default)]
 struct Open {
     of: Title,
     facts: String,
     about: String,
+    /// Who made it, and who plays in it.
+    crew: String,
+    /// Where the plot stands when it is longer than its place.
+    cut: Option<RECT>,
+    /// The width it was measured for, and whether it is.
+    long: Option<(i32, bool)>,
     back: String,
     parts: Vec<Part>,
     seasons: Vec<u64>,
@@ -157,6 +154,12 @@ struct Open {
     /// They are to be chosen from for the whole season.
     all: bool,
     sources: Option<Vec<Source>>,
+    /// They, the best first.
+    rows: Vec<usize>,
+    /// The one the user has gone to; else it is the best.
+    pick: Option<usize>,
+    /// The episode that is to be opened, once they are known.
+    goal: Option<String>,
     /// Addons that did not answer about it.
     bad: Vec<String>,
     /// The number of the answer the sources came with.
@@ -195,6 +198,9 @@ struct Down {
     speed: f64,
     /// Bytes that are in the Drive.
     up: u64,
+    /// The title it belongs to, and the number of the film or the episode.
+    of: Title,
+    id: String,
 }
 
 /// The library in the Google Drive: the names of its folders, and whether Google wants to be asked anew.
@@ -292,8 +298,6 @@ struct State {
     me: Option<u64>,
     /// Somebody has just sat down.
     greet: bool,
-    /// Whose menu is open.
-    menu_of: u64,
     begun: Vec<Title>,
     mine: Vec<Title>,
     /// Which of these two is open, in place of a list of the addons.
@@ -340,13 +344,16 @@ fn title(v: &Value) -> Title {
 }
 
 fn source(v: &Value) -> Source {
+    let of = |k: &str| string(&v[k]);
     Source {
-        addon: string(&v["addon"]),
-        name: string(&v["name"]).replace('\n', " "),
-        about: string(&v["about"]).replace('\n', "  "),
-        how: string(&v["how"]),
         last: v["last"] == true,
+        held: v["held"].as_u64(),
+        ..Source::new(of("addon"), of("name"), of("about"), of("how"))
     }
+}
+
+fn card_of(t: &Title) -> Value {
+    json!({ "kind": t.kind, "id": t.id, "name": t.name, "year": t.year, "rating": t.rating, "poster": t.poster })
 }
 
 /// The segment a title belongs under.
@@ -418,6 +425,7 @@ impl State {
             Want::Streams => {
                 self.open.sources.get_or_insert_default().extend(all(&v["list"]).iter().map(source));
                 self.open.asked = n;
+                self.sort_sources();
             }
             _ => {}
         }
@@ -446,8 +454,36 @@ impl State {
                 let o = &self.open;
                 (0..o.parts.len()).filter(|&i| o.parts[i].season == o.season).collect()
             }
-            Page::Title => (0..self.open.sources.as_ref().map_or(0, Vec::len)).collect(),
+            Page::Title => self.open.rows.clone(),
         }
+    }
+
+    /// More of them have come: whoever has gone to one stays there.
+    fn sort_sources(&mut self) {
+        let o = &mut self.open;
+        o.rows = order(o.sources.as_deref().unwrap_or_default(), o.all);
+        if self.page == Page::Title && !self.picks_part() {
+            let o = &self.open;
+            self.at = o.pick.and_then(|p| o.rows.iter().position(|&i| i == p)).unwrap_or(0);
+        }
+    }
+
+    /// The source that is chosen, by its number in the answer.
+    fn chosen(&self) -> Option<usize> {
+        if self.page != Page::Title || self.picks_part() {
+            return None;
+        }
+        self.open.rows.get(self.at).copied()
+    }
+
+    fn chosen_source(&self) -> Option<&Source> {
+        self.open.sources.as_ref()?.get(self.chosen()?)
+    }
+
+    /// It is gone to; nothing starts by it.
+    fn select(&mut self, row: usize) {
+        self.at = row;
+        self.open.pick = self.chosen();
     }
 
     /// The episodes are listed, not the sources.
@@ -460,13 +496,18 @@ impl State {
         match self.page {
             Page::Addons | Page::Downs => Some("\u{E74D}"),
             Page::Shelf if self.owns() => Some("\u{E711}"),
-            Page::People if row < self.people.len() => Some("\u{E712}"),
-            Page::Title if self.library && !self.open.all && !self.picks_part() => {
-                let x = self.open.sources.as_ref()?.get(row)?;
-                (x.how != "outside").then_some("\u{E896}")
+            Page::Shelf => {
+                let t = self.titles.get(*self.shown.get(row)?)?;
+                Some(if self.keeps(t) { "\u{E73E}" } else { "\u{E710}" })
             }
+            Page::People if row < self.people.len() => Some("\u{E712}"),
             _ => None,
         }
+    }
+
+    /// It is on the list of whoever sits there.
+    fn keeps(&self, t: &Title) -> bool {
+        self.mine.iter().any(|m| m.id == t.id && m.kind == t.kind)
     }
 
     /// The own titles are shown.
@@ -516,6 +557,17 @@ impl State {
     /// Both the episodes and what was seen of them are known: it opens where it was left.
     fn settle(&mut self) {
         let o = &mut self.open;
+        // a download leads to its episode
+        if !o.parts.is_empty()
+            && let Some(id) = o.goal.take()
+            && let Some(i) = o.parts.iter().position(|p| p.id == id)
+        {
+            (o.settled, o.season, o.part) = (true, o.parts[i].season, Some(i));
+            if self.page == Page::Title {
+                self.top();
+            }
+            return self.streams();
+        }
         let Some((id, ..)) = o.past.as_ref().filter(|_| !o.settled && !o.parts.is_empty()) else { return };
         o.settled = true;
         let Some(i) = o.parts.iter().position(|p| p.id == *id) else { return };
@@ -535,20 +587,15 @@ impl State {
         }
     }
 
-    /// The source to go on with, and where, when it is in the middle.
-    fn goes_on(&self) -> Option<(usize, u64)> {
+    /// Where it was left, in seconds; 0: it starts from the beginning.
+    fn left_at(&self) -> u64 {
         let o = &self.open;
-        if self.page != Page::Title || self.picks_part() || o.all || self.film.is_some() {
-            return None;
-        }
-        let i = o.sources.as_ref()?.iter().position(|x| x.last && x.how != "outside")?;
         let id = o.part.and_then(|i| o.parts.get(i)).map_or("", |p| &p.id);
-        Some((i, o.past.as_ref().filter(|p| p.0 == id).map_or(0, |p| p.1)))
+        o.past.as_ref().filter(|p| p.0 == id).map_or(0, |p| p.1)
     }
 
     fn card(&self) -> Value {
-        let t = &self.open.of;
-        json!({ "kind": t.kind, "id": t.id, "name": t.name, "year": t.year, "rating": t.rating, "poster": t.poster })
+        card_of(&self.open.of)
     }
 
     /// Of whom watches it is kept how far they came: in this, and with this to go on with.
@@ -570,16 +617,17 @@ impl State {
 
     /// Downloads from source `i`: the film, the episode or the whole season.
     fn get(&mut self, i: usize) {
-        if self.waits(Want::Get) || self.mark(i).is_none() && !self.open.all {
+        let o = &self.open;
+        if self.waits(Want::Get) || !o.sources.as_ref().and_then(|v| v.get(i)).is_some_and(Source::gets) {
             return;
         }
-        let o = &self.open;
         let parts: Vec<_> = match o.part {
             Some(_) if o.all => o.parts.iter().filter(|p| p.season == o.season).collect(),
             at => at.and_then(|i| o.parts.get(i)).into_iter().collect(),
         };
         let parts: Vec<_> = parts.iter().map(|p| json!([p.id, p.season, p.n])).collect();
-        let v = json!({ "do": "download", "of": o.asked, "at": i, "work": self.work(), "parts": parts });
+        let v = json!({ "do": "download", "of": o.asked, "at": i, "work": self.work(), "parts": parts,
+            "card": self.card() });
         self.ask(Want::Get, v);
     }
 
@@ -605,6 +653,8 @@ impl State {
             total: j["total"].as_u64().unwrap_or(0),
             speed: j["speed"].as_f64().unwrap_or(0.0),
             up: j["up"].as_u64().unwrap_or(0),
+            of: title(&j["card"]),
+            id: string(&j["id"]),
         });
         self.downs = downs.collect();
         if self.page == Page::Downs {
@@ -759,8 +809,10 @@ impl State {
         let o = &self.open;
         let id = o.part.and_then(|i| o.parts.get(i)).map_or(&o.of.id, |p| &p.id).clone();
         let kind = o.of.kind.clone();
+        let work = self.work();
         (self.open.sources, self.open.bad) = (None, vec![]);
-        self.ask(Want::Streams, json!({ "do": "streams", "kind": kind, "id": id }));
+        (self.open.rows, self.open.pick) = (vec![], None);
+        self.ask(Want::Streams, json!({ "do": "streams", "kind": kind, "id": id, "work": work }));
     }
 
     /// The picture, if it is there; else `fetch` asks for it.
@@ -832,7 +884,14 @@ impl State {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join("  ·  ");
+                o.long = None;
                 (o.about, o.back) = (string(&v["about"]), string(&v["background"]));
+                let few = |k: &str, n| all(&v[k]).iter().map(string).take(n).collect::<Vec<_>>().join(", ");
+                let (director, cast) = (few("director", 2), few("cast", 5));
+                let director = (!director.is_empty())
+                    .then(|| tf!("Режиссёр: {director}", "Director: {director}", pt: "Direção: {director}"));
+                let cast = (!cast.is_empty()).then(|| tf!("В ролях: {cast}", "Cast: {cast}", pt: "Elenco: {cast}"));
+                o.crew = [director, cast].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
                 if o.of.poster.is_empty() {
                     o.of.poster = string(&v["poster"]);
                 }
@@ -863,6 +922,7 @@ impl State {
                 self.open.sources = Some(all(&v["list"]).iter().map(source).collect());
                 self.open.bad = all(&v["bad"]).iter().map(string).collect();
                 self.open.asked = n;
+                self.sort_sources();
             }
             Want::Addons => {
                 let a = all(&v)
@@ -889,17 +949,22 @@ impl State {
                     n: p["n"].as_u64().unwrap_or(0),
                     name: string(&p["name"]),
                     colour: p["colour"].as_u64().unwrap_or(0) as usize,
+                    face: p["face"].as_u64().unwrap_or(0) as usize,
                 };
                 self.people = all(&v["all"]).iter().map(person).collect();
                 self.room = v["most"].as_u64().unwrap_or(1) as usize;
                 let first = self.me.is_none();
                 self.me = v["now"].as_u64();
-                if want == Want::Sit || first && self.me.is_some() && self.left.is_empty() {
+                if want == Want::Sit {
                     self.enter();
                 } else if self.me.is_none() {
                     self.left.clear(); // whoever sat there is gone: there is no way back
                 }
                 if self.page == Page::People {
+                    // it is asked each time; the keyboard stands on whoever was there the last time
+                    if first && let Some(i) = self.people.iter().position(|p| Some(p.n) == self.me) {
+                        self.at = i;
+                    }
                     self.at = self.at.min(self.count().saturating_sub(1));
                 }
             }
@@ -944,10 +1009,22 @@ fn area(s: &State, (cx, cy): (i32, i32), head: i32) -> RECT {
     let bottom = cy - if s.film.is_some() { px(FILM) } else { 0 };
     match s.page {
         Page::Shelf => RECT { left: px(SIDE), top, right: cx, bottom },
-        Page::Title => RECT { left: px(EDGE + COVER.0 + 28), top: top + px(LIST_Y), right: cx - px(EDGE - 12), bottom },
+        Page::Title => {
+            let panel = if s.chosen().is_some() { px(PANEL.0 + 12) } else { 0 };
+            RECT { left: px(EDGE), top: top + px(LIST_Y), right: cx - px(EDGE - 12) - panel, bottom }
+        }
         Page::People => people::area(cx, top, bottom, s.count()),
         Page::Addons | Page::Downs => RECT { left: px(EDGE), top: top + px(52), right: cx - px(EDGE - 12), bottom },
     }
+}
+/// What is told of the chosen source, right of the list.
+fn panel(a: &RECT, cx: i32) -> RECT {
+    let right = cx - px(EDGE);
+    RECT { left: right - px(PANEL.0), top: a.top, right, bottom: (a.top + px(PANEL.1)).min(a.bottom - px(12)) }
+}
+/// The left edge of what `thumb` moves along is at its end.
+fn rim(s: &State, a: &RECT, cx: i32) -> i32 {
+    if s.chosen().is_some() { a.right } else { cx }
 }
 /// The lists left of the posters.
 fn side_area(a: &RECT) -> RECT {
@@ -968,7 +1045,7 @@ fn side_places(s: &State, a: &RECT, scroll: i32) -> (Vec<(RECT, Entry)>, i32) {
 }
 
 /// Under the control row of a title: its name, facts, what it is about, and the row over the list.
-const LIST_Y: i32 = 236;
+const LIST_Y: i32 = 290;
 
 /// How many cards stand side by side, and the room between them.
 fn columns(width: i32) -> (i32, i32) {
@@ -1190,9 +1267,9 @@ fn shelf(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
         card(s, dc, &r, &t, 10);
         if s.owns() {
             people::draw_part(dc, &r, t.pos, t.len);
-            if on {
-                people::draw_corner(dc, &r, "\u{E711}", s.bin && s.hot == Some(i));
-            }
+        }
+        if on || !s.owns() && s.keeps(&t) {
+            people::draw_corner(dc, &r, s.mark(i).unwrap_or_default(), s.bin && s.hot == Some(i));
         }
         // a few new ones for each frame, or rows that come into view make it stutter
         if !s.said.contains(&t.id) {
@@ -1363,7 +1440,11 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
             let share = part_of(d).map_or(String::new(), |(a, b)| format!("{}%", a.min(b) * 100 / b));
             let watched = s.film.as_ref().is_some_and(|f| f.state != "failed" && (f.total == 0 || f.done < f.total));
             let (icon, about) = match d.state.as_str() {
-                "sent" => ("\u{E753}", t!("В вашем Google Диске", "In your Google Drive", pt: "No seu Google Drive").into()),
+                "sent" => (
+                    "\u{E753}",
+                    t!("В вашем Google Диске  ·  нажмите, чтобы смотреть", "In your Google Drive  ·  click to watch it",
+                        pt: "No seu Google Drive  ·  clique para assistir").into(),
+                ),
                 "done" if !d.error.is_empty() => {
                     let soon = t!("скоро повторим", "will be tried again soon", pt: "vai tentar de novo sozinho");
                     ("\u{E898}", format!("{}  ·  {soon}", d.error))
@@ -1415,19 +1496,21 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
         }
         _ => {
             let Some(x) = s.open.sources.as_ref().and_then(|v| v.get(i)) else { return Default::default() };
-            let (icon, tag) = match x.how.as_str() {
-                "torrent" => ("\u{E768}", "torrent"),
-                "address" => ("\u{E768}", t!("прямая ссылка", "direct", pt: "direto")),
-                _ => ("\u{E8A7}", t!("в браузере", "in the browser", pt: "abre no site")),
+            let icon = match x.how.as_str() {
+                _ if s.open.all => "\u{E896}",
+                "outside" => "\u{E8A7}",
+                "drive" => "\u{E753}",
+                _ if x.own() => "\u{E73E}",
+                _ => "\u{E768}",
             };
-            let icon = if s.open.all && x.how != "outside" { "\u{E896}" } else { icon };
-            let name = if x.name.is_empty() { x.addon.clone() } else { x.name.clone() };
-            let tag = if x.last {
-                format!("{}  ·  {tag}", t!("в прошлый раз", "last time", pt: "usada da última vez"))
-            } else {
-                tag.into()
+            let tag = match x.how.as_str() {
+                _ if x.last => t!("в прошлый раз", "last time", pt: "usada da última vez"),
+                "outside" => t!("в браузере", "in the browser", pt: "abre no site"),
+                _ if x.poor => t!("плохое качество", "poor quality", pt: "qualidade ruim"),
+                _ if s.open.rows.first() == Some(&i) => t!("★ Советуем", "★ Recommended", pt: "★ Recomendada"),
+                _ => "",
             };
-            (icon, name, x.about.clone(), tag)
+            (icon, x.title(), x.facts(), tag.into())
         }
     }
 }
@@ -1451,9 +1534,10 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
         if r.bottom < a.top || r.top > a.bottom {
             continue;
         }
-        let on = s.hot == Some(row) || s.keys && s.at == row;
+        let chosen = s.at == row && s.chosen().is_some();
+        let on = s.hot == Some(row) || s.keys && s.at == row || chosen;
         let up = motion::hover(HOVER + row as i32, on);
-        let edge = (s.keys && s.at == row).then_some(p.accent);
+        let edge = (s.keys && s.at == row || chosen).then_some(p.accent);
         draw::round(dc, &r, draw::corner(8), crate::anim::mix(draw::card(), p.active, up), edge);
         let (icon, name, about, tag) = line(s, i);
         let mark = RECT { left: r.left + px(6), right: r.left + px(50), ..r };
@@ -1473,8 +1557,7 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
         if let Some(g) = s.mark(row) {
             let b = bin(&r);
             right = b.left;
-            let over = if s.page == Page::Title { p.accent } else { tok().bad };
-            draw::glyph(dc, g, b, if s.bin && s.hot == Some(row) { over } else { p.dim }, 16);
+            draw::glyph(dc, g, b, if s.bin && s.hot == Some(row) { tok().bad } else { p.dim }, 16);
         }
         if let Some((done, total)) = s.downs.get(i).filter(|_| s.page == Page::Downs).and_then(part_of) {
             let (left, wide) = (r.left + px(8), r.right - r.left - px(16));
@@ -1488,7 +1571,8 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
         if !tag.is_empty() {
             let f = draw::ui(12, 400);
             let at = RECT { left: right - draw::width(dc, &tag, &f) - px(4), right, ..r };
-            draw::text(dc, &tag, at, p.dim, &f, DT_LEFT | draw::ONE);
+            let ink = if tag.starts_with('★') { p.accent } else { p.dim };
+            draw::text(dc, &tag, at, ink, &f, DT_LEFT | draw::ONE);
             right = at.left - px(14);
         }
         let words = RECT { left: mark.right + px(2), right, ..r };
@@ -1508,24 +1592,47 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
 fn about(s: &mut State, dc: HDC, cx: i32, top: i32) {
     let p = pal();
     let back = s.open.back.clone();
-    // right of the controls over the list, which are not see-through
+    // over the row of controls, which are not see-through
     let wide = (cx - px(EDGE + COVER.0 + 28 + 190)).clamp(0, px(1100));
-    if let Some((bmp, size, k)) = s.picture(&back, Cut::Back(px(1100), px(1100) * 9 / 16)) {
-        blend(dc, bmp, size, &RECT { left: cx - wide, top, right: cx, bottom: top + wide * 9 / 16 }, k);
+    if let Some((bmp, size, k)) = s.picture(&back, Cut::Back(px(1100), px(LIST_Y - 52))) {
+        let bottom = top + wide * px(LIST_Y - 52) / px(1100);
+        blend(dc, bmp, size, &RECT { left: cx - wide, top, right: cx, bottom }, k);
     }
     let of = s.open.of.clone();
-    let cover = RECT { left: px(EDGE), top: top + px(8), right: px(EDGE + COVER.0), bottom: top + px(8 + COVER.1) };
+    let cover = RECT { left: px(EDGE), top: top + px(4), right: px(EDGE + COVER.0), bottom: top + px(4 + COVER.1) };
     card(s, dc, &cover, &of, 12);
-    let o = &s.open;
-    let r = RECT { left: cover.right + px(28), top: top + px(4), right: cx - px(EDGE), bottom: top + px(44) };
+    let o = &mut s.open;
+    let r = RECT { left: cover.right + px(24), top, right: cx - px(EDGE), bottom: top + px(40) };
     draw::text(dc, &of.name, r, p.text, &draw::ui(28, 600), CUT);
     let facts = RECT { top: r.bottom + px(2), bottom: r.bottom + px(24), ..r };
     draw::text(dc, if o.facts.is_empty() { &of.year } else { &o.facts }, facts, p.dim, &draw::ui(14, 400), CUT);
-    let words = RECT { top: facts.bottom + px(10), bottom: facts.bottom + px(10 + 84), ..r };
-    let f = draw::ui(14, 400);
-    draw::text(dc, &o.about, words, p.text, &f, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+    o.cut = None;
+    if !o.about.is_empty() {
+        let f = draw::ui(14, 400);
+        // no line is wider than can be read
+        let words = RECT { top: top + px(96), right: r.right.min(r.left + px(860)), bottom: top + px(96 + 80), ..r };
+        let label = RECT { top: top + px(74), bottom: top + px(94), ..words };
+        draw::text(dc, t!("О чём", "Plot", pt: "Sinopse"), label, p.dim, &draw::ui(12, 600), CUT);
+        let how = DT_LEFT | DT_WORDBREAK;
+        let wide = words.right - words.left;
+        let long = match o.long {
+            Some((w, long)) if w == wide => long,
+            _ => draw::height(dc, &o.about, wide, &f, how) > words.bottom - words.top,
+        };
+        o.long = Some((wide, long));
+        if long {
+            o.cut = Some(RECT { top: label.top, ..words });
+            let all = t!("Читать целиком", "Read all of it", pt: "Ler tudo");
+            draw::text(dc, all, label, p.accent, &draw::ui(12, 600), DT_RIGHT | draw::ONE);
+        }
+        draw::text(dc, &o.about, words, p.text, &f, how | DT_END_ELLIPSIS | DT_EDITCONTROL);
+    }
+    let crew = RECT { top: top + px(184), bottom: top + px(204), ..r };
+    draw::text(dc, &o.crew, crew, p.dim, &draw::ui(13, 400), CUT);
     // over the list
-    let row = RECT { top: top + px(LIST_Y - 46), bottom: top + px(LIST_Y - 12), ..r };
+    let o = &s.open;
+    let row =
+        RECT { left: px(EDGE), top: top + px(LIST_Y - 46), bottom: top + px(LIST_Y - 12), right: r.right - px(190) };
     if s.picks_part() {
         return; // the seasons stand there
     }
@@ -1538,14 +1645,49 @@ fn about(s: &mut State, dc: HDC, cx: i32, top: i32) {
         None if s.waits(Want::Meta) && kind_of(&of.kind) != 0 => return,
         None => (row.left, t!("Где смотреть", "Where to watch", pt: "Onde assistir").into()),
     };
-    let more = o.sources.as_ref().is_some_and(|s| !s.is_empty()) && s.waits(Want::Streams);
-    let text = if more {
+    let n = o.rows.len();
+    let text = if n > 0 && s.waits(Want::Streams) {
         format!("{text}  ·  {}", t!("ищем ещё…", "looking for more…", pt: "procurando mais…"))
+    } else if n > 1 {
+        format!("{text}  ·  {}", tf!("источников: {n}", "{n} sources", pt: "{n} fontes"))
     } else {
         text
     };
-    let row = RECT { right: row.right - if s.goes_on().is_some() { px(250) } else { 0 }, ..row };
     draw::text(dc, &text, RECT { left, ..row }, p.text, &draw::ui(16, 600), CUT);
+}
+
+/// All that is known of the chosen source; the buttons at its foot are placed by `arrange`.
+fn details(x: &Source, dc: HDC, r: &RECT) {
+    let p = pal();
+    draw::round(dc, r, draw::corner(10), draw::card(), None);
+    let foot = r.bottom - px(if x.gets() { 112 } else { 68 });
+    let mut at = RECT { left: r.left + px(18), top: r.top + px(14), right: r.right - px(18), bottom: r.top + px(40) };
+    let mut row = |label: &str, value: &str, head: bool| {
+        if value.is_empty() || at.bottom > foot {
+            return;
+        }
+        if head {
+            draw::text(dc, value, at, p.text, &draw::ui(17, 600), CUT);
+            (at.top, at.bottom) = (at.bottom + px(8), at.bottom + px(30));
+            return;
+        }
+        draw::text(dc, label, at, p.dim, &draw::ui(13, 400), CUT);
+        draw::text(dc, value, RECT { left: at.left + px(92), ..at }, p.text, &draw::ui(13, 400), CUT);
+        (at.top, at.bottom) = (at.bottom, at.bottom + px(22));
+    };
+    row("", &x.title(), true);
+    row(t!("Звук", "Sound", pt: "Áudio"), if x.how == "outside" { "" } else { x.sound() }, false);
+    row(t!("Размер", "Size", pt: "Tamanho"), &x.size(), false);
+    row(t!("Раздача", "People", pt: "Pessoas"), &x.shared().unwrap_or_default(), false);
+    row(t!("Видео", "Video", pt: "Vídeo"), x.codec, false);
+    row(t!("Откуда", "From", pt: "De onde"), &x.addon, false);
+    // in the words of the addon
+    let all = format!("{}\n{}", x.name, x.about);
+    let words = RECT { top: at.top + px(6), bottom: foot, ..at };
+    if words.bottom - words.top >= px(16) {
+        let how = DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL;
+        draw::text(dc, all.trim(), words, p.dim, &draw::ui(12, 400), how);
+    }
 }
 
 /// What stands in an empty list.
@@ -1561,9 +1703,9 @@ fn nothing(s: &State) -> Option<(String, String)> {
         Page::Shelf if s.owns() => Some((
             t!("Ваш список пуст", "Your list is empty", pt: "Sua lista está vazia").into(),
             t!(
-                "Откройте фильм или сериал и нажмите «Мой список»",
-                "Open a film or a series and click My list",
-                pt: "Abra um filme ou uma série e clique em Minha lista"
+                "Нажмите «+» на обложке фильма или сериала",
+                "Click the + on the cover of a film or a series",
+                pt: "Clique no + que aparece na capa de um filme ou série"
             )
             .into(),
         )),
@@ -1583,9 +1725,9 @@ fn nothing(s: &State) -> Option<(String, String)> {
         Page::Downs => Some((
             t!("Загрузок нет", "No downloads", pt: "Nenhum download").into(),
             t!(
-                "Стрелка рядом с источником скачивает фильм",
-                "The arrow next to a source downloads the film",
-                pt: "A seta ao lado de cada fonte baixa o filme"
+                "Откройте фильм, выберите источник и нажмите «Скачать»",
+                "Open a film, choose a source and click Download",
+                pt: "Abra um filme, escolha a fonte e clique em Baixar"
             )
             .into(),
         )),
@@ -1713,9 +1855,12 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
                 RestoreDC(dc, was);
             }
             if max > 0 {
-                let track = thumb(&a, r.right, scroll, max);
+                let track = thumb(&a, rim(s, &a, r.right), scroll, max);
                 draw::round(dc, &track, px(6), p.active, None);
             }
+        }
+        if let Some(x) = s.chosen_source().filter(|_| s.fault().is_none()) {
+            details(x, dc, &panel(&a, r.right));
         }
         if let Some(f) = &s.film {
             film(f, dc, RECT { top: r.bottom - px(FILM), ..r });
@@ -1780,8 +1925,7 @@ fn arrange(h: HWND) {
     for id in [SEARCH, ADDONS, WHO, KINDS, KINDS + 1] {
         show_if(item(h, id), on);
     }
-    let (library, left) =
-        with(|s| (s.library, s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run" | "done")).count()));
+    let left = with(|s| s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run" | "done")).count());
     show_if(item(h, DOWNS), on);
     let (key, folders) = with(|s| (s.drive.key, [s.drive.films.clone(), s.drive.series.clone()]));
     let (here, any) = (page == Page::Downs, folders.iter().any(Option::is_some));
@@ -1790,11 +1934,16 @@ fn arrange(h: HWND) {
     show_if(item(h, FILMS), here && key);
     show_if(item(h, SERIES), here && key);
     show_if(item(h, LEAVE), here && any);
-    show_if(item(h, ALL), page == Page::Title && picks && library);
+    show_if(item(h, ALL), page == Page::Title && picks);
     show_if(item(h, BACK), !on && (page != Page::People || with(|s| !s.left.is_empty())));
     show_if(item(h, WANT), page == Page::Title);
-    let goes_on = with(|s| s.goes_on());
-    show_if(item(h, GO_ON), goes_on.is_some());
+    // what can be done with the chosen source
+    let source = with(|s| {
+        let x = s.chosen_source().filter(|_| s.fault().is_none())?;
+        Some((x.how == "outside", x.gets(), s.open.all, s.left_at()))
+    });
+    show_if(item(h, PLAY), source.is_some_and(|x| !x.2));
+    show_if(item(h, GET), source.is_some_and(|x| x.1));
     show_if(item(h, ADD), page == Page::Addons);
     let lacks = with(|s| !s.waits(Want::Addons) && !s.addons.is_empty() && !s.addons.iter().any(|a| a.subs));
     show_if(item(h, SUBTITLES), page == Page::Addons && lacks);
@@ -1876,8 +2025,8 @@ fn arrange(h: HWND) {
     place(item(h, ADD), right, y, wide(ADD), px(34));
     place(item(h, SUBTITLES), right - px(10) - wide(SUBTITLES), y, wide(SUBTITLES), px(34));
     let row = theme::head(h) + px(BAR + LIST_Y - 46);
-    place(item(h, SEASON), px(EDGE + COVER.0 + 28), row, px(190), px(300));
-    place(item(h, ALL), px(EDGE + COVER.0 + 28 + 200), row, wide(ALL), px(34));
+    place(item(h, SEASON), px(EDGE), row, px(190), px(300));
+    place(item(h, ALL), px(EDGE + 200), row, wide(ALL), px(34));
     if page == Page::Title {
         let label = if with(|s| s.open.mine) {
             t!("\u{E73E}В моём списке", "\u{E73E}In my list", pt: "\u{E73E}Na minha lista")
@@ -1887,22 +2036,35 @@ fn arrange(h: HWND) {
         if text(item(h, WANT)) != label {
             set_text(item(h, WANT), label);
         }
-        place(item(h, WANT), cx - px(EDGE) - wide(WANT), y, wide(WANT), px(34));
+        place(item(h, WANT), cx - px(EDGE) - wide(WANT), row, wide(WANT), px(34));
     }
-    if let Some((_, pos)) = goes_on {
-        let label = if pos > 0 {
+    if let Some((outside, gets, all, pos)) = source {
+        let label = if outside {
+            t!("\u{E8A7}Открыть сайт", "\u{E8A7}Open the site", pt: "\u{E8A7}Abrir no site").into()
+        } else if pos > 0 {
             let at = people::clock(pos);
             tf!("\u{E768}Продолжить с {at}", "\u{E768}Continue at {at}", pt: "\u{E768}Continuar em {at}")
         } else {
-            t!("\u{E768}Из того же источника", "\u{E768}From the same source", pt: "\u{E768}Assistir na mesma fonte")
-                .into()
+            t!("\u{E768}Смотреть", "\u{E768}Watch", pt: "\u{E768}Assistir").into()
         };
-        if text(item(h, GO_ON)) != label {
-            set_text(item(h, GO_ON), &label);
+        if text(item(h, PLAY)) != label {
+            set_text(item(h, PLAY), &label);
         }
-        place(item(h, GO_ON), cx - px(EDGE) - wide(GO_ON), row, wide(GO_ON), px(34));
+        let label = if all {
+            t!("\u{E896}Скачать сезон", "\u{E896}Download season", pt: "\u{E896}Baixar temporada")
+        } else {
+            t!("\u{E896}Скачать", "\u{E896}Download", pt: "\u{E896}Baixar")
+        };
+        if text(item(h, GET)) != label {
+            set_text(item(h, GET), label);
+        }
+        set_kind(item(h, GET), if all { KIND_ACCENT } else { KIND_SEG });
+        let r = panel(&a, cx);
+        let (left, wide) = (r.left + px(14), r.right - r.left - px(28));
+        place(item(h, GET), left, r.bottom - px(14 + 36), wide, px(36));
+        place(item(h, PLAY), left, r.bottom - px(14 + 40) - if gets { px(36 + 8) } else { 0 }, wide, px(40));
     }
-    place(item(h, PARTS), px(EDGE + COVER.0 + 28), row, px(118), px(34));
+    place(item(h, PARTS), px(EDGE), row, px(118), px(34));
     let end = if failed {
         t!("Закрыть", "Dismiss", pt: "Fechar")
     } else {
@@ -1988,7 +2150,7 @@ fn back(h: HWND) {
     let gone = with(|s| {
         if s.page == Page::Title && s.open.part.is_some() {
             let was = s.open.part.take();
-            s.open.all = false;
+            (s.open.all, s.open.rows, s.open.pick) = (false, vec![], None);
             s.wait.retain(|x| x.1 != Want::Streams);
             s.error = None;
             s.top();
@@ -1997,10 +2159,18 @@ fn back(h: HWND) {
             return false;
         }
         let Some((page, at, scroll)) = s.left.pop() else { return false };
-        s.wait.retain(|x| !matches!(x.1, Want::Meta | Want::Streams | Want::Addons | Want::Past));
+        // back at a title, more of its sources may still come
+        let title = s.page == Page::Title;
+        s.wait.retain(|x| match x.1 {
+            Want::Meta | Want::Streams | Want::Past => !title,
+            want => want != Want::Addons,
+        });
         s.error = None;
         s.top();
         (s.page, s.at, s.scroll) = (page, at, scroll);
+        if s.chosen().is_some() {
+            s.sort_sources(); // others may have come meanwhile
+        }
         page == Page::Shelf && (s.titles.is_empty() || s.lists.is_empty()) && !s.waits_shelf()
     });
     unsafe { SetFocus(h) };
@@ -2028,6 +2198,20 @@ fn open_title(h: HWND, t: Title) {
     arrange(h);
 }
 
+/// To the title of a download, where its file is the first source.
+fn open_down(h: HWND, i: usize) {
+    let Some((t, id)) = with(|s| s.downs.get(i).map(|d| (d.of.clone(), d.id.clone()))) else { return };
+    if t.id.is_empty() {
+        return;
+    }
+    let film = kind_of(&t.kind) == 0;
+    // only one title is kept: there is no way back to another
+    with(|s| s.left.retain(|l| l.0 == Page::Shelf));
+    open_title(h, t);
+    with(|s| s.open.goal = (!film).then_some(id));
+}
+
+/// An entry is clicked, or chosen by the keyboard.
 fn choose(h: HWND, i: usize) {
     let page = with(|s| s.page);
     match page {
@@ -2046,12 +2230,14 @@ fn choose(h: HWND, i: usize) {
             });
             arrange(h);
         }
-        Page::Title if with(|s| s.open.all) => with(|s| s.get(i)),
+        Page::Title if with(|s| s.open.all) => {
+            with(|s| s.select(i));
+            download(h);
+        }
         Page::Title => {
             with(|s| {
-                if s.waits(Want::Play) {
-                    return; // clicked twice
-                }
+                s.select(i);
+                let Some(i) = s.chosen().filter(|_| !s.waits(Want::Play)) else { return };
                 let o = &s.open;
                 let name = match o.part.and_then(|i| o.parts.get(i)) {
                     Some(e) => format!("{} {}×{:02}", o.of.name, e.season, e.n),
@@ -2068,25 +2254,31 @@ fn choose(h: HWND, i: usize) {
             let who = with(|s| s.people.get(i).map(|p| p.n));
             match who {
                 Some(n) => drop(with(|s| s.ask(Want::Sit, json!({ "do": "sit", "who": n })))),
-                None => {
-                    let ask = t!("Имя нового профиля:", "Name of the new profile:", pt: "Nome do novo perfil:");
-                    if let Some(n) = prompt(h, ask, "").filter(|n| !n.trim().is_empty()) {
-                        with(|s| s.ask(Want::People, json!({ "do": "join", "name": n })));
-                    }
-                }
+                None => edit_person(h, i),
             }
         }
-        Page::Downs => with(|s| {
-            if let Some(n) = s
-                .downs
-                .get(i)
-                .filter(|d| d.state == "bad" || matches!(d.state.as_str(), "wait" | "done") && !d.error.is_empty())
-                .map(|d| d.n)
-            {
-                s.ask(Want::Get, json!({ "do": "again", "job": n }));
+        Page::Downs => {
+            let ill =
+                |d: &&Down| d.state == "bad" || matches!(d.state.as_str(), "wait" | "done") && !d.error.is_empty();
+            match with(|s| s.downs.get(i).filter(ill).map(|d| d.n)) {
+                Some(n) => drop(with(|s| s.ask(Want::Get, json!({ "do": "again", "job": n })))),
+                None => open_down(h, i),
             }
-        }),
+        }
     }
+}
+
+/// From the chosen source, into the library; without one, to where it is connected.
+fn download(h: HWND) {
+    if !with(|s| s.library) {
+        return open_downs(h);
+    }
+    with(|s| {
+        if let Some(i) = s.chosen() {
+            s.open.pick = Some(i);
+            s.get(i);
+        }
+    });
 }
 
 /// The end of line `i` was clicked.
@@ -2094,17 +2286,19 @@ fn end_of(h: HWND, i: usize) {
     match with(|s| s.page) {
         Page::Addons => remove(h, i),
         Page::Downs => forget(h, i),
-        Page::People => person_menu(h, i),
+        Page::People => edit_person(h, i),
         Page::Shelf => with(|s| {
-            let Some(t) = s.shown.get(i).and_then(|&i| s.titles.get(i)).filter(|_| s.owns()) else { return };
-            let v = if s.own == Some(BEGUN) {
+            let Some(t) = s.shown.get(i).and_then(|&i| s.titles.get(i)) else { return };
+            let v = if !s.owns() {
+                json!({ "do": "want", "card": card_of(t), "on": !s.keeps(t) })
+            } else if s.own == Some(BEGUN) {
                 json!({ "do": "leave", "kind": t.kind, "id": t.id })
             } else {
                 json!({ "do": "want", "card": { "kind": t.kind, "id": t.id }, "on": false })
             };
             s.ask(Want::Own, v);
         }),
-        _ => with(|s| s.get(i)),
+        Page::Title => download(h),
     }
 }
 
@@ -2120,48 +2314,25 @@ fn forget(h: HWND, i: usize) {
     }
 }
 
-fn person_menu(h: HWND, i: usize) {
-    thread_local!(static MENUS: std::cell::OnceCell<[isize; 2]> = const { std::cell::OnceCell::new() });
-    let Some((n, alone)) = with(|s| s.people.get(i).map(|p| (p.n, s.people.len() < 2))) else { return };
-    let all = MENUS.with(|m| {
-        *m.get_or_init(|| {
-            let items = [
-                (RENAME, t!("Переименовать…", "Rename…", pt: "Renomear…")),
-                (COLOUR, t!("Другой цвет", "Another colour", pt: "Trocar a cor")),
-                (0, ""),
-                (PART, t!("Удалить профиль…", "Delete the profile…", pt: "Apagar o perfil…")),
-            ];
-            [popup(&items) as isize, popup(&items[..2]) as isize]
-        })
+/// The window of profile `i`; past the last one it is a new one.
+fn edit_person(h: HWND, i: usize) {
+    let (who, parts) = with(|s| match s.people.get(i) {
+        Some(p) => (p.clone(), s.people.len() > 1),
+        None => {
+            let free = (0..people::COLOURS.len()).find(|c| !s.people.iter().any(|p| p.colour == *c));
+            let face = s.people.len() % (face::FACES - 1) + 1;
+            (Person { colour: free.unwrap_or(0), face, ..Default::default() }, false)
+        }
     });
-    let at = with(|s| {
-        s.menu_of = n;
-        let a = here(h, s);
-        mark_place(s, &a, i)
-    });
-    let mut p = POINT { x: at.left, y: at.bottom + px(4) };
-    let m = all[alone as usize] as HMENU;
-    theme::menu_bg(m);
-    unsafe {
-        ClientToScreen(h, &mut p);
-        TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, h, std::ptr::null());
-    }
-}
-
-fn edit_person(h: HWND, id: usize) {
-    let Some((n, name, colour)) = with(|s| {
-        let p = s.people.iter().find(|p| p.n == s.menu_of)?;
-        Some((p.n, p.name.clone(), p.colour))
-    }) else {
-        return;
-    };
-    let v = match id {
-        RENAME => match prompt(h, t!("Имя профиля:", "Name of the profile:", pt: "Nome do perfil:"), &name) {
-            Some(new) if !new.trim().is_empty() => json!({ "do": "edit", "who": n, "name": new }),
-            _ => return,
-        },
-        COLOUR => json!({ "do": "edit", "who": n, "colour": (colour + 1) % people::COLOURS.len() }),
-        _ => {
+    let (n, name) = (who.n, who.name.clone());
+    let v = match face::edit(h, who, parts) {
+        Some(Said::Save(p)) if name.is_empty() => {
+            json!({ "do": "join", "name": p.name, "colour": p.colour, "face": p.face })
+        }
+        Some(Said::Save(p)) => {
+            json!({ "do": "edit", "who": n, "name": p.name, "colour": p.colour, "face": p.face })
+        }
+        Some(Said::Part) => {
             let sure = tf!("Удалить профиль «{}»? Его список и всё, что он смотрел, исчезнут.",
                 "Delete the profile “{}”? Its list and all it has watched are gone then.",
                 pt: "Apagar o perfil “{}”? A lista e o histórico dele somem junto.", name);
@@ -2171,6 +2342,7 @@ fn edit_person(h: HWND, id: usize) {
             crate::player::forget_person(n);
             json!({ "do": "part", "who": n })
         }
+        None => return,
     };
     with(|s| s.ask(Want::People, v));
 }
@@ -2516,7 +2688,7 @@ fn key(h: HWND, k: u16, held: bool) {
             return end_of(h, with(|s| s.at));
         }
         // D: downloads from the source the keyboard is on
-        0x44 if !held && with(|s| s.page == Page::Title && s.keys) => return end_of(h, with(|s| s.at)),
+        0x44 if !held && with(|s| s.chosen().is_some()) => return download(h),
         // from the first row up to the search
         VK_UP if with(|s| s.page == Page::Shelf && s.at < cols(h, s)) => unsafe {
             SetFocus(item(h, SEARCH));
@@ -2530,13 +2702,15 @@ fn key(h: HWND, k: u16, held: bool) {
         let high = if matches!(s.page, Page::Shelf | Page::People) { card_height() } else { px(LINE) };
         let rows = ((a.bottom - a.top) / high).max(1) as usize;
         // the first press only shows where the keyboard stands
-        if s.keys {
+        if s.keys || s.chosen().is_some() {
             s.at = walk(s.at, s.count(), n, k, rows);
+            s.open.pick = s.chosen();
         }
         (s.keys, s.hot) = (true, None);
         reveal(s, &a);
     });
-    redraw(h);
+    // the buttons are those of the chosen source
+    if with(|s| s.chosen().is_some()) { arrange(h) } else { redraw(h) }
 }
 
 fn cols(h: HWND, s: &State) -> usize {
@@ -2546,6 +2720,23 @@ fn cols(h: HWND, s: &State) -> usize {
         Page::People => people::columns(&a) as usize,
         _ => 1,
     }
+}
+
+thread_local!(static CLICK: std::cell::Cell<(u64, Option<usize>)> = const { std::cell::Cell::new((0, None)) }); // the last source clicked
+
+/// A source is only chosen by a click, and starts by two of them.
+fn click_source(h: HWND, row: usize) {
+    let twice = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64;
+    let now = motion::now();
+    // more may come between the two, and then another one stands there
+    let source = with(|s| s.open.rows.get(row).copied());
+    let (then, last) = CLICK.replace((now, source));
+    if last.is_some() && last == source && now - then <= twice {
+        CLICK.set((0, None));
+        return choose(h, row);
+    }
+    with(|s| s.select(row));
+    arrange(h);
 }
 
 thread_local!(static DRAG: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) }); // where the mark was taken
@@ -2575,12 +2766,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (STOP, "", 0),
                 (WHO, "\u{E77B}", 0),
                 (WANT, "", 0),
-                (GO_ON, "", KIND_ACCENT),
+                (PLAY, "", KIND_ACCENT),
+                (GET, "", 0),
                 (PARTS, t!("\u{E72B}Серии", "\u{E72B}Episodes", pt: "\u{E72B}Episódios"), 0),
             ] {
                 button(h, id, label, kind);
             }
-            unsafe { SetPropW(item(h, STOP), w("wr-card").as_ptr(), 1 as HANDLE) };
+            set_active(item(h, GET), true);
+            for id in [STOP, PLAY, GET] {
+                unsafe { SetPropW(item(h, id), w("wr-card").as_ptr(), 1 as HANDLE) };
+            }
             combo(h, SEASON, &[]);
             match Link::new(h) {
                 Ok(l) => with(|s| s.link = Some(l)),
@@ -2600,7 +2795,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_SIZE if !item(h, SEASON).is_null() => arrange(h),
         WM_GETMINMAXINFO => unsafe {
             DefWindowProcW(h, msg, wp, lp);
-            (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: px(820), y: px(560) };
+            (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: px(820), y: px(640) };
         },
         EVENT => hear(h),
         WM_TIMER if wp == STEP => redraw(h),
@@ -2616,8 +2811,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let taken = with(|s| {
                 let a = here(h, s);
                 let max = most(s, &a);
-                let t = thumb(&a, client(h).0, s.scroll, max);
-                let wide = RECT { left: t.left - px(6), right: client(h).0, ..t };
+                let right = rim(s, &a, client(h).0);
+                let t = thumb(&a, right, s.scroll, max);
+                let wide = RECT { left: t.left - px(6), right, ..t };
                 (max > 0 && s.fault().is_none() && draw::inside(&wide, at)).then(|| at.1 - t.top)
             });
             if taken.is_some() {
@@ -2634,7 +2830,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 pick(h, i);
                 return 0;
             }
-            if let Some(i) = with(|s| hit(h, s, at)) {
+            let plot = |s: &State| {
+                let on = s.page == Page::Title && s.open.cut.is_some_and(|r| draw::inside(&r, at));
+                on.then(|| s.open.about.clone())
+            };
+            if let Some(all) = with(|s| plot(s)) {
+                info(h, &all);
+                return 0;
+            }
+            let row = with(|s| hit(h, s, at));
+            if let Some(i) = row.filter(|_| with(|s| s.chosen().is_some())) {
+                click_source(h, i);
+            } else if let Some(i) = row {
                 let over = with(|s| {
                     s.at = i;
                     let a = here(h, s);
@@ -2671,7 +2878,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_RBUTTONUP if with(|s| s.page == Page::People) => {
             let at = draw::point(lp);
             if let Some(i) = with(|s| hit(h, s, at)) {
-                person_menu(h, i);
+                edit_person(h, i);
             }
         }
         WM_XBUTTONUP if (wp >> 16) & 0xffff == 1 => {
@@ -2742,6 +2949,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                     unsafe { SetFocus(h) };
                 }
+                (ALL, _) if !with(|s| s.library) => open_downs(h),
                 (ALL, _) => {
                     with(|s| {
                         let Some(&i) = s.lines().first() else { return };
@@ -2760,7 +2968,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     unsafe { SetFocus(h) };
                     arrange(h);
                 }
-                (k @ (RENAME | COLOUR | PART), _) => edit_person(h, k),
                 (WANT, _) => {
                     with(|s| {
                         s.open.mine = !s.open.mine;
@@ -2770,11 +2977,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     unsafe { SetFocus(h) };
                     arrange(h);
                 }
-                (GO_ON, _) => {
-                    if let Some((i, _)) = with(|s| s.goes_on()) {
-                        choose(h, i);
-                    }
+                (PLAY, _) => {
+                    let at = with(|s| s.chosen().map(|_| s.at));
+                    at.into_iter().for_each(|i| choose(h, i));
                     unsafe { SetFocus(h) };
+                }
+                (GET, _) => {
+                    unsafe { SetFocus(h) };
+                    download(h);
                 }
                 (ADDONS, _) => {
                     with(|s| {
@@ -2931,6 +3141,18 @@ mod tests {
         assert_eq!((s.count(), s.open.asked), (2, 7));
         s.learn(Want::Streams, 7, json!({ "list": [one("a"), one("b")], "bad": ["c: x"] }));
         assert_eq!((s.count(), s.open.bad.len()), (2, 1));
+        // whoever has gone to one stays there when a better one comes
+        s.select(1);
+        let best = json!({ "addon": "c", "name": "1080p Dublado", "about": "👤 90", "how": "torrent" });
+        s.learn_part(Want::Streams, 7, &json!({ "list": [best] }));
+        assert_eq!((s.open.rows.clone(), s.at, s.chosen()), (vec![2, 0, 1], 2, Some(1)));
+        s.open.pick = None;
+        s.sort_sources();
+        assert_eq!(s.chosen(), Some(2), "else it is the best");
+        // the whole season cannot come from what only opens a site
+        s.open.all = true;
+        s.learn(Want::Streams, 7, json!({ "list": [json!({ "addon": "d", "how": "outside" }), one("a")], "bad": [] }));
+        assert_eq!(s.open.rows, [1]);
     }
 
     #[test]
@@ -2939,6 +3161,9 @@ mod tests {
         let who = |now: Value| json!({ "now": now, "all": [{ "n": 1, "name": "A", "colour": 0 }, { "n": 2, "name": "B", "colour": 1 }], "most": 8 });
         s.learn(Want::People, 1, who(Value::Null));
         assert_eq!((s.page, s.count(), s.me), (Page::People, 3, None), "it is asked");
+        let mut again = State { page: Page::People, ..Default::default() };
+        again.learn(Want::People, 1, who(json!(2)));
+        assert_eq!((again.page, again.at, again.me), (Page::People, 1, Some(2)), "each time");
         s.learn(Want::Sit, 2, who(json!(2)));
         assert_eq!((s.page, s.me), (Page::Shelf, Some(2)));
         let mut begun = film("tt1", "series");
@@ -2984,13 +3209,13 @@ mod tests {
         s.learn(Want::Meta, 1, json!({ "parts": parts }));
         s.learn(Want::Past, 1, past);
         s.open.part = Some(1);
-        assert_eq!(s.goes_on(), None);
+        assert_eq!(s.chosen(), None);
         let one = |last: bool| json!({ "addon": "A", "name": "", "about": "", "how": "torrent", "last": last });
         s.learn(Want::Streams, 2, json!({ "list": [one(false), one(true)], "bad": [] }));
-        assert_eq!(s.goes_on(), Some((1, 90)));
+        assert_eq!((s.chosen(), s.left_at()), (Some(1), 90));
         assert_eq!(s.show()["next"], json!(["t:2:2", 2, 2]));
         s.open.part = Some(2);
-        assert_eq!((s.goes_on(), &s.show()["next"]), (Some((1, 0)), &Value::Null));
+        assert_eq!((s.left_at(), &s.show()["next"]), (0, &Value::Null));
     }
 
     #[test]
