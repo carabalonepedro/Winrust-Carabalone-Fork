@@ -528,6 +528,15 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
                     }
                     SetForegroundWindow(w);
                 }
+                // the only one here: `click` would count those of the other monitors too
+                WM_LBUTTONDOWN if wins.len() == 1 && crate::opt(crate::Opt::OwnMonitor) != 0 => {
+                    if at.is_some() && IsIconic(wins[0]) == 0 {
+                        crate::note_minimize(wins[0]);
+                        ShowWindow(wins[0], SW_MINIMIZE);
+                    } else {
+                        crate::bring(wins[0]);
+                    }
+                }
                 // idle here but maybe open elsewhere: launch, and never touch that monitor's windows
                 WM_LBUTTONDOWN | WM_MBUTTONDOWN if wins.is_empty() && crate::opt(crate::Opt::OwnMonitor) != 0 => {
                     if msg == WM_LBUTTONDOWN {

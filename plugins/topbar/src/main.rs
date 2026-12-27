@@ -347,7 +347,7 @@ pub(crate) const OPTS: [(Opt, &str); 29] = [
     (Opt::MemWidget, "topbar-widget-memory.txt"),
     (Opt::NoStore, "topbar-no-store.txt"),
     (Opt::NoAltHover, "topbar-no-alttab-hover.txt"),
-    (Opt::ClickPreview, "topbar-click-preview.txt"),
+    (Opt::ClickPreview, "topbar-click-preview.txt"), // 0: the menu of the windows instead
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
     (Opt::NoKill, "topbar-no-kill.txt"),
@@ -367,10 +367,16 @@ static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]>
 
 fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
     OPT_VALS.get_or_init(|| {
-        OPTS.map(|(_, f)| {
-            std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()
+        OPTS.map(|(o, f)| {
+            let kept = std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok());
+            kept.unwrap_or(opt_default(o)).into()
         })
     })
+}
+
+/// What an option is until it is changed.
+pub(crate) fn opt_default(o: Opt) -> u32 {
+    matches!(o, Opt::ClickPreview) as u32
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
@@ -399,7 +405,7 @@ unsafe fn win_title(w: HWND) -> String {
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    let _ = if v == opt_default(o) { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
 }
 
 fn uses(name: &str) -> u32 {
@@ -6081,7 +6087,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     }
                 }
                 (Some(&w), false) => close_window(w), // right / middle click
-                // several windows of one app: pick which one (the same list the right-click menu opens with)
+                // several windows of one app: pick which one, by their previews as in Windows or in the right click's menu
                 (Some(_), true) if wins.len() > 1 => {
                     let bar = BAR.load(Relaxed) as HWND;
                     if opt(Opt::ClickPreview) == 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {

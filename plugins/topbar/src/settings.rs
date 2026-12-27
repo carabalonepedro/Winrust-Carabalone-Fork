@@ -521,7 +521,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 confirm: true,
                 ..Row::new(t!("Сбросить всё по умолчанию", "Reset everything to defaults", ja: "すべて初期設定に戻す", pt: "Restaurar tudo ao padrão", zh: "将所有设置恢复默认", es: "Restablecer todo a los valores predeterminados", de: "Alles auf Standard zurücksetzen", fr: "Tout réinitialiser aux valeurs par défaut", tr: "Her şeyi varsayılana sıfırla", tw: "將所有設定重設為預設值", ko: "모든 설정을 기본값으로 초기화"), Kind::Danger, |_| {
                     i18n::style::reset_all();
-                    crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
+                    crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, crate::opt_default(o.0)));
                     crate::set_power_shown(true);
                     crate::set_stick(false);
                     second::set_enabled(true);

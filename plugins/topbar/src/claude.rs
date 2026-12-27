@@ -12,6 +12,8 @@ use std::{
 };
 
 const EVERY_MS: u64 = 3 * 60 * 1000;
+const LIVE_MS: u64 = 60 * 1000; // while Claude Code works
+const CALM_MS: u64 = 60 * 60 * 1000; // after "too many questions" the usual pause is kept even then, for this long
 const FRESH_MS: u64 = 60 * 1000; // opening the panel asks again when the numbers are older
 const RETRY_MS: u64 = 60 * 1000; // after a failure (offline)
 const HOLD_MS: u64 = 2 * 60 * 1000; // after "too many questions", doubled each time in a row
@@ -27,6 +29,10 @@ static HERE: AtomicBool = AtomicBool::new(true); // Claude Code found; looked fo
 static BUSY: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static HOLD: AtomicU64 = AtomicU64::new(0); // not before this, not even for the panel: the service said to wait
+static CALM: AtomicU64 = AtomicU64::new(0); // the usual pause until then
+static WORKED: AtomicU64 = AtomicU64::new(0); // when Claude Code last wrote into its conversations
+static TICK: AtomicU64 = AtomicU64::new(0);
+static WATCHED: AtomicBool = AtomicBool::new(false);
 static AS_OF: AtomicI64 = AtomicI64::new(0); // when the numbers were true, seconds since 1970
 
 /// Why there are no new numbers.
@@ -156,9 +162,75 @@ fn moment(s: &str) -> Option<i64> {
     Some(if zone[i..].starts_with('-') { t + off } else { t - off })
 }
 
+/// The limits have moved since the last question, and the service may be asked again.
+fn due(now: u64, asked: u64, worked: u64, hold: u64, calm: u64) -> bool {
+    worked > asked && now >= asked + LIVE_MS && now >= hold && now >= calm
+}
+
+/// Notes when Claude Code works: it adds every message to a file under `projects`. Only that something changed there is
+/// seen; no conversation is opened. Between changes the thread sleeps.
+fn watch() {
+    if WATCHED.swap(true, Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let on = || winrust_common::motion::now() < TICK.load(Relaxed) + 5000;
+        while on() {
+            if let Some(dir) = config_dir().map(|d| d.join("projects")) {
+                changes(&dir, 60_000, |changed| {
+                    if changed {
+                        WORKED.store(winrust_common::motion::now(), Relaxed);
+                        std::thread::sleep(std::time::Duration::from_secs(5)); // one is as good as a hundred
+                    }
+                    on()
+                });
+            }
+            if on() {
+                std::thread::sleep(std::time::Duration::from_secs(60)); // no such folder yet, or it went away
+            }
+        }
+        WATCHED.store(false, Relaxed); // the widget was turned off
+    });
+}
+
+/// Calls `f` at every change of a file under `dir` (true) and after `wait_ms` without one (false), until it says false or
+/// the folder cannot be watched.
+fn changes(dir: &std::path::Path, wait_ms: u32, mut f: impl FnMut(bool) -> bool) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification,
+            FindFirstChangeNotificationW, FindNextChangeNotification,
+        },
+        System::Threading::WaitForSingleObject,
+    };
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let h = FindFirstChangeNotificationW(path.as_ptr(), 1, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+        if h == INVALID_HANDLE_VALUE {
+            return;
+        }
+        loop {
+            let go = match WaitForSingleObject(h, wait_ms) {
+                WAIT_OBJECT_0 => f(true) && FindNextChangeNotification(h) != 0,
+                WAIT_TIMEOUT => f(false),
+                _ => false,
+            };
+            if !go {
+                break;
+            }
+        }
+        FindCloseChangeNotification(h);
+    }
+}
+
 /// Called once a second while the widget is on: asks again when it is time.
 pub(crate) fn tick(now_ms: u64) {
-    if now_ms < NEXT.load(Relaxed) || BUSY.swap(true, Relaxed) {
+    TICK.store(now_ms, Relaxed);
+    watch();
+    let [asked, worked, hold, calm] = [&ASKED, &WORKED, &HOLD, &CALM].map(|a| a.load(Relaxed));
+    if now_ms < NEXT.load(Relaxed) && !due(now_ms, asked, worked, hold, calm) || BUSY.swap(true, Relaxed) {
         return;
     }
     std::thread::spawn(move || {
@@ -185,6 +257,7 @@ pub(crate) fn tick(now_ms: u64) {
             Err(No(Why::Busy, told)) => {
                 let wait = pause(held, told);
                 HOLD.store(now_ms + wait, Relaxed);
+                CALM.store(now_ms + CALM_MS, Relaxed);
                 wait
             }
             Err(No(w, _)) => {
@@ -407,6 +480,38 @@ mod tests {
         // refused: longer each time, or as long as it says, never for ever
         assert_eq!([0, 1, 2, 3, 9].map(|n| pause(n, 0) / 60_000), [2, 4, 8, 16, 16]);
         assert_eq!((pause(0, 300_000), pause(0, u64::MAX)), (300_000, HOLD_MAX_MS));
+    }
+
+    #[test]
+    fn asks_sooner_while_claude_code_works() {
+        let asked = 1_000_000;
+        assert!(due(asked + LIVE_MS, asked, asked + 1, 0, 0));
+        assert!(!due(asked + LIVE_MS - 1, asked, asked + 1, 0, 0), "not more than once a minute");
+        assert!(!due(asked + LIVE_MS, asked, asked, 0, 0), "nothing was used since");
+        assert!(!due(asked + LIVE_MS, asked, asked + 1, asked + HOLD_MS, 0), "told to wait");
+        assert!(!due(asked + HOLD_MS, asked, asked + 1, 0, asked + CALM_MS), "refused a while ago");
+    }
+
+    #[test]
+    fn sees_a_conversation_grow() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("winrust-claude-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let file = dir.join("project").join("talk.jsonl");
+        std::fs::write(&file, "one\n").unwrap();
+        let mut seen = vec![];
+        changes(&dir, 300, |changed| {
+            if seen.is_empty() && !changed {
+                // quiet: now a message is added, as Claude Code does
+                std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"two\n").unwrap();
+            }
+            seen.push(changed);
+            seen.len() < 50 && (changed || seen.len() == 1)
+        });
+        assert!(seen.contains(&true), "{seen:?}");
+        assert_eq!(seen.last(), Some(&false), "quiet again");
+        changes(&dir.join("none"), 300, |_| panic!("no such folder"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
