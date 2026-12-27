@@ -140,6 +140,14 @@ enum Ask {
     Again {
         job: u64,
     },
+    /// These go to the Drive, and then no longer lie here.
+    Send {
+        jobs: Vec<u64>,
+    },
+    /// Whether all that is downloaded goes there by itself.
+    Auto {
+        on: bool,
+    },
     /// The credential of the program at Google: a file on this disk.
     Key {
         file: PathBuf,
@@ -555,7 +563,9 @@ impl Desk {
             }
             Ask::Download { of, at, work, parts, card, whole } => {
                 self.rests()?;
-                self.queue.drive.needs(if parts.is_empty() { Side::Films } else { Side::Series })?;
+                if !crate::queue::HERE {
+                    self.queue.drive.needs(if parts.is_empty() { Side::Films } else { Side::Series })?;
+                }
                 let of = {
                     let s = self.streams.lock().unwrap();
                     s.all.get(at).filter(|_| s.n == of).map(|x| (x.clone(), s.kind.clone(), s.id.clone()))
@@ -585,12 +595,18 @@ impl Desk {
                     false => parts.into_iter().map(|(id, s, n)| job(id, Some((s, n)))).collect(),
                 };
                 ensure!(self.engine().await?.keeps(), crate::place::theirs(&self.home));
+                self.queue.tidy();
                 let n = self.queue.add(new)?;
                 self.pin().await;
                 ensure!(n > 0, "já está nos downloads ou no Drive");
                 n.into()
             }
-            Ask::Downloads => self.queue.view(),
+            Ask::Downloads => {
+                if self.rests().is_ok() && !self.queue.tidy() {
+                    let _ = self.engine().await;
+                }
+                self.queue.view()
+            }
             Ask::People => self.people.view()?,
             Ask::Sit { who } => {
                 self.people.sit(who)?;
@@ -634,6 +650,16 @@ impl Desk {
                 self.queue.again(job)?;
                 Value::Null
             }
+            Ask::Send { jobs } => {
+                self.rests()?;
+                self.engine().await?;
+                self.queue.send(&jobs)?;
+                Value::Null
+            }
+            Ask::Auto { on } => {
+                self.queue.set_auto(on)?;
+                Value::Null
+            }
             Ask::Key { file } => {
                 self.queue.drive.key(&file)?;
                 self.queue.tell();
@@ -662,6 +688,7 @@ impl Desk {
                     self.queue.clear()?;
                     self.pin().await;
                 }
+                self.queue.stay_all()?;
                 self.queue.drive.leave()?;
                 self.queue.moved();
                 Value::Null
@@ -760,6 +787,7 @@ impl Desk {
             old.stop().await;
         }
         lock = lock.or_else(|| crate::keep::alone(&self.home));
+        let mut new = false;
         let (moved, lock) = match lock {
             None => (Err(anyhow::anyhow!("outra janela do Cine está aberta ou terminando um download")), None),
             Some(lock) => {
@@ -771,6 +799,8 @@ impl Desk {
                         let _ = out.send(json!({ "n": n, "part": { "done": done, "total": total } }));
                     }
                 };
+                let lose = lose && crate::place::lost(&home);
+                new = lose && self.queue.anew()?;
                 let work = tokio::task::spawn_blocking(move || {
                     (crate::place::shift(&home, dir.as_deref(), lose, &stop, &mut tell), Some(lock))
                 });
@@ -778,6 +808,9 @@ impl Desk {
             }
         };
         // the downloads are ours only together with the films
+        if moved.is_err() && new {
+            self.queue.not_anew();
+        }
         let again = self.made(&mut e, lock.and_then(|l| Keep::with(l, &self.home))).await;
         self.queue.moved();
         moved?;
@@ -1015,8 +1048,9 @@ impl Desk {
                 let speed = film.stats().live.map(|l| l.download_speed.mbps).unwrap_or_default();
                 self.tell("playing", title, json!({ "done": done, "total": film.len, "speed": speed }));
                 self.busy.send_replace(!all);
-                // seen to be whole: the library gets it too
-                if all && let Some(j) = job.take_if(|j| self.queue.drive.needs(Side::of(&j.stem)).is_ok()) {
+                // seen to be whole: the library gets it too, when it is to get all there is
+                let goes = |j: &mut Job| self.queue.auto() && self.queue.drive.needs(Side::of(&j.stem)).is_ok();
+                if all && let Some(j) = job.take_if(goes) {
                     let _ = self.queue.add(vec![j]);
                     self.pin().await;
                 }

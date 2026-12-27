@@ -5,7 +5,7 @@ use crate::{
     drive::{Drive, Side, library},
     torrent::Wish,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +24,15 @@ const TRIES: u32 = 8;
 const MANY: usize = 1000;
 /// Of those already in the Drive.
 const SHOWN: usize = 500;
+/// The TV has room for films only on their way to the Drive; a computer keeps them until they are taken away.
+pub const HERE: bool = !cfg!(target_os = "android");
+/// There, with this word in it, all that is downloaded goes to the Drive by itself.
+const SENDS: &str = "envio.txt";
+const ALL: &str = "sozinho";
+/// There: what was whole and is not to be found is downloaded once more.
+const ANEW: &str = "denovo";
+/// There: what was asked for one by one before is not to be sent any more, whoever has the queue.
+const STAYS: &str = "fica";
 const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -102,6 +111,9 @@ pub struct Job {
     /// The files in `enviar`.
     #[serde(default)]
     pub files: Vec<String>,
+    /// The user wants this one in the Drive.
+    #[serde(default)]
+    pub send: bool,
     /// By which sending the first of them goes on, sealed.
     #[serde(default)]
     pub link: Option<String>,
@@ -191,6 +203,16 @@ fn read(home: &Path) -> Result<Vec<Job>> {
     Ok(all)
 }
 
+/// Whole or not at all.
+fn write(home: &Path, all: &[Job]) -> Result<()> {
+    let new = home.join("fila.new");
+    let mut f = std::fs::File::create(&new)?;
+    f.write_all(&serde_json::to_vec(all)?)?;
+    f.sync_all()?;
+    drop(f);
+    Ok(std::fs::rename(new, home.join("fila.json"))?)
+}
+
 /// The torrents that must not go away.
 pub fn pins(home: &Path) -> Result<Vec<String>> {
     Ok(pinned(&read(home)?))
@@ -201,6 +223,26 @@ fn pinned(all: &[Job]) -> Vec<String> {
     let gone = |s| s == State::Sent || s == State::Done && !cfg!(target_os = "android");
     let open = all.iter().filter(|j| !gone(j.state));
     open.filter_map(|j| j.wish.as_ref()).map(|w| w.hash.clone()).collect()
+}
+
+/// What may be sent now.
+struct Goes {
+    all: bool,
+    /// Also those asked for one by one.
+    each: bool,
+    films: bool,
+    series: bool,
+}
+
+impl Goes {
+    /// It could go there.
+    fn has_place(&self, j: &Job) -> bool {
+        j.state == State::Done && if Side::of(&j.stem) == Side::Films { self.films } else { self.series }
+    }
+
+    fn goes(&self, j: &Job) -> bool {
+        (self.all || self.each && j.send) && self.has_place(j)
+    }
 }
 
 pub struct Queue {
@@ -237,24 +279,11 @@ impl Queue {
         if jobs.is_none() {
             let mut all = read(&self.home)?;
             all.iter_mut().filter(|j| j.state == State::Bad).for_each(|j| j.state = State::Wait);
-            // the file was left behind on a disk that is away, say
-            let gone = |f: &String| matches!(self.ready().join(f).try_exists(), Ok(false));
-            for j in all.iter_mut().filter(|j| j.state == State::Done) {
-                if j.files.iter().any(|f| crate::torrent::is_video(f) && gone(f)) {
-                    (j.state, j.done, j.link) = (State::Wait, 0, None);
-                    j.files.clear();
-                } else if !j.files.is_empty() {
-                    // only a subtitle: the film may be in the Drive by now
-                    let first = j.files[0].clone();
-                    j.files.retain(|f| !gone(f));
-                    if j.files.first() != Some(&first) {
-                        j.link = None;
-                    }
-                    if j.files.is_empty() {
-                        j.state = State::Sent;
-                    }
-                }
+            let stays = !self.each();
+            if stays {
+                all.iter_mut().for_each(|j| (j.send, j.link) = (false, None));
             }
+            let sorted = self.sort_out(&mut all) || stays;
             // halves nobody goes on with
             for f in std::fs::read_dir(self.ready()).into_iter().flatten().flatten() {
                 let name = f.file_name();
@@ -263,11 +292,87 @@ impl Queue {
                     let _ = std::fs::remove_file(f.path());
                 }
             }
+            if sorted {
+                write(&self.home, &all)?;
+            }
+            // only once it is written down
+            let _ = std::fs::remove_file(self.home.join(ANEW));
+            let _ = std::fs::remove_file(self.home.join(STAYS));
             *jobs = Some(all);
         }
         drop(jobs);
         self.turn.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// Those that are whole, but whose files are not there. Whether anything changed.
+    fn sort_out(&self, all: &mut Vec<Job>) -> bool {
+        let gone = |f: &String| matches!(self.ready().join(f).try_exists(), Ok(false));
+        // what was left behind on a disk that is away is downloaded once more, and what the user deleted is not
+        let anew = !HERE || self.home.join(ANEW).exists();
+        let there = self.ready().is_dir();
+        let (mut some, mut deleted) = (false, vec![]);
+        for j in all.iter_mut().filter(|j| j.state == State::Done && j.files.iter().any(gone)) {
+            if j.files.iter().any(|f| crate::torrent::is_video(f) && gone(f)) {
+                if anew {
+                    (j.state, j.done, j.link) = (State::Wait, 0, None);
+                    j.files.clear();
+                } else if there {
+                    deleted.push(j.n);
+                } else {
+                    continue;
+                }
+            } else {
+                // only a subtitle: the film may be in the Drive by now
+                if gone(&j.files[0]) {
+                    j.link = None;
+                }
+                j.files.retain(|f| !gone(f));
+                if j.files.is_empty() {
+                    j.state = State::Sent;
+                }
+            }
+            some = true;
+        }
+        for j in all.extract_if(.., |j| deleted.contains(&j.n)) {
+            j.files.iter().for_each(|f| self.away(f)); // its subtitle
+        }
+        some
+    }
+
+    /// What was deleted by hand leaves the list, if it is ours. False: somebody has to take it over for that.
+    pub fn tidy(&self) -> bool {
+        if !HERE {
+            return true;
+        }
+        let mut jobs = self.jobs.lock().unwrap();
+        match jobs.as_mut() {
+            Some(all) => {
+                if self.sort_out(all) {
+                    let _ = write(&self.home, all);
+                }
+                true
+            }
+            None => {
+                let there = self.ready().is_dir();
+                let gone = |f: &String| matches!(self.ready().join(f).try_exists(), Ok(false));
+                let all = read(&self.home).unwrap_or_default();
+                !(there && all.iter().any(|j| j.state == State::Done && j.files.iter().any(gone)))
+            }
+        }
+    }
+
+    /// Before the films are left behind on a disk that is away. Whether it was not said already.
+    pub fn anew(&self) -> Result<bool> {
+        let f = self.home.join(ANEW);
+        let new = !f.exists();
+        std::fs::write(f, "")?;
+        Ok(new)
+    }
+
+    /// That did not come to pass.
+    pub fn not_anew(&self) {
+        let _ = std::fs::remove_file(self.home.join(ANEW));
     }
 
     /// Not ours any more, as the films are not.
@@ -283,8 +388,9 @@ impl Queue {
 
     /// Something is left to do, now or by the one who has it.
     pub fn waits(&self) -> bool {
-        let is = |all: &[Job]| all.iter().any(|j| matches!(j.state, State::Wait | State::Run) || self.can_go(j));
-        library(&self.home)
+        let g = self.goes();
+        let is = |all: &[Job]| all.iter().any(|j| matches!(j.state, State::Wait | State::Run) || g.goes(j));
+        self.may()
             && self
                 .jobs
                 .lock()
@@ -306,13 +412,7 @@ impl Queue {
         let mut jobs = self.jobs.lock().unwrap();
         let all = jobs.as_mut().ok_or_else(|| crate::place::theirs(&self.home))?;
         let r = f(all);
-        // whole or not at all
-        let new = self.home.join("fila.new");
-        let mut f = std::fs::File::create(&new)?;
-        f.write_all(&serde_json::to_vec(all)?)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(new, self.home.join("fila.json"))?;
+        write(&self.home, all)?;
         Ok(r)
     }
 
@@ -359,7 +459,6 @@ impl Queue {
     pub fn remove(&self, these: &[u64]) -> Result<()> {
         let gone = self.change(|all| all.extract_if(.., |j| these.contains(&j.n)).collect::<Vec<_>>())?;
         self.turned();
-        ensure!(!gone.is_empty(), "este download não existe mais");
         for j in gone {
             let _ = std::fs::remove_file(self.part(j.n));
             j.files.iter().for_each(|f| self.away(f));
@@ -402,19 +501,104 @@ impl Queue {
         self.tell();
     }
 
-    fn can_go(&self, j: &Job) -> bool {
-        j.state == State::Done && self.drive.ready(Side::of(&j.stem))
+    fn goes(&self) -> Goes {
+        Goes {
+            all: self.auto(),
+            each: self.each(),
+            films: self.drive.ready(Side::Films),
+            series: self.drive.ready(Side::Series),
+        }
+    }
+
+    /// Something can be downloaded for good.
+    pub fn may(&self) -> bool {
+        HERE || library(&self.home)
+    }
+
+    /// All of it goes to the Drive by itself. Not known, nothing leaves this computer.
+    pub fn auto(&self) -> bool {
+        !HERE || std::fs::read_to_string(self.home.join(SENDS)).is_ok_and(|s| s.trim() == ALL)
+    }
+
+    pub fn set_auto(&self, on: bool) -> Result<()> {
+        std::fs::write(self.home.join(SENDS), if on { ALL } else { "" })?;
+        if !on {
+            self.stay(false)?;
+        }
+        self.moved();
+        Ok(())
+    }
+
+    /// Nothing is under way to the Drive any more, `all`: nor what was asked for one by one.
+    fn stay(&self, all: bool) -> Result<()> {
+        let is = |j: &Job| j.state == State::Done && (all || !j.send);
+        if !HERE || !self.jobs.lock().unwrap().iter().flatten().any(is) {
+            return Ok(());
+        }
+        self.change(|jobs| {
+            for j in jobs.iter_mut().filter(|j| is(j)) {
+                (j.send, j.link, j.up, j.tries, j.after) = (false, None, 0, 0, None);
+                j.error.clear();
+            }
+        })
+    }
+
+    /// The Drive is forgotten: what is here stays, whichever is connected next.
+    /// Also when another window has the queue, or its disk is away.
+    pub fn stay_all(&self) -> Result<()> {
+        if !HERE {
+            return Ok(());
+        }
+        std::fs::write(self.home.join(STAYS), "")?;
+        std::fs::write(self.home.join(SENDS), "")?;
+        if self.jobs.lock().unwrap().is_some() { self.forget() } else { Ok(()) }
+    }
+
+    /// What was asked for one by one counts.
+    fn each(&self) -> bool {
+        !self.home.join(STAYS).exists()
+    }
+
+    /// Writes down that nothing was asked for.
+    fn forget(&self) -> Result<()> {
+        self.change(|jobs| jobs.iter_mut().for_each(|j| j.send = false))?;
+        self.stay(true)?;
+        let _ = std::fs::remove_file(self.home.join(STAYS));
+        Ok(())
+    }
+
+    /// The user still wants it there, as far as it is still a download at all.
+    pub fn wanted(&self, n: u64) -> bool {
+        self.auto() || self.each() && self.jobs.lock().unwrap().iter().flatten().any(|j| j.n == n && j.send)
+    }
+
+    /// These go to the Drive once they are whole.
+    pub fn send(&self, these: &[u64]) -> Result<()> {
+        let is = |j: &Job| these.contains(&j.n) && j.state != State::Sent;
+        let all: Vec<_> =
+            self.jobs.lock().unwrap().iter().flatten().filter(|j| is(j)).map(|j| Side::of(&j.stem)).collect();
+        all.into_iter().try_for_each(|side| self.drive.needs(side))?;
+        if !self.each() {
+            self.forget()?;
+        }
+        self.change(|all| {
+            all.iter_mut().filter(|j| is(j)).for_each(|j| (j.send, j.tries, j.after) = (true, 0, None));
+        })?;
+        self.moved();
+        Ok(())
     }
 
     /// Some of what is here will make room soon.
     pub fn sends(&self) -> bool {
-        self.jobs.lock().unwrap().iter().flatten().any(|j| self.can_go(j))
+        let g = self.goes();
+        self.jobs.lock().unwrap().iter().flatten().any(|j| g.goes(j))
     }
 
     pub fn next_to_send(&self) -> Option<Job> {
+        let g = self.goes();
         let jobs = self.jobs.lock().unwrap();
         let now = Instant::now();
-        jobs.iter().flatten().find(|j| self.can_go(j) && j.after.is_none_or(|t| t <= now)).cloned()
+        jobs.iter().flatten().find(|j| g.goes(j) && j.after.is_none_or(|t| t <= now)).cloned()
     }
 
     /// `link`: a new one, or that the old one is of no use.
@@ -578,15 +762,19 @@ impl Queue {
     }
 
     pub fn view(&self) -> Value {
+        let g = self.goes();
         let jobs = self.jobs.lock().unwrap();
         let theirs = jobs.is_none();
         let other = if theirs { read(&self.home).unwrap_or_default() } else { vec![] };
         let all = jobs.as_ref().unwrap_or(&other).iter().map(|j| {
-            json!({ "n": j.n, "title": j.title, "state": j.state, "error": j.error, "done": j.done, "total": j.total,
-                "speed": j.speed, "up": j.up, "id": j.id, "card": j.shown(),
-                "part": part_of(&j.stem), "whole": j.whole })
+            // of one that stays it does not matter any more what became of sending it
+            let stays = HERE && j.state == State::Done && !g.all && !(g.each && j.send);
+            let (error, up) = if stays { ("", 0) } else { (&*j.error, j.up) };
+            json!({ "n": j.n, "title": j.title, "state": j.state, "error": error, "done": j.done, "total": j.total,
+                "speed": j.speed, "up": up, "id": j.id, "card": j.shown(),
+                "part": part_of(&j.stem), "whole": j.whole, "goes": g.goes(j), "can": g.has_place(j) && !g.goes(j) })
         });
-        json!({ "on": library(&self.home), "drive": self.drive.view(), "jobs": all.collect::<Vec<_>>() })
+        json!({ "on": self.may(), "auto": g.all, "drive": self.drive.view(), "jobs": all.collect::<Vec<_>>() })
     }
 
     pub fn tell(&self) {
@@ -685,9 +873,8 @@ mod tests {
         a.jobs.lock().unwrap().iter_mut().flatten().find(|j| j.n == 1).unwrap().after =
             Some(Instant::now() + AGAIN * 900);
         assert_eq!(a.next().unwrap().n, 2);
-        assert!(a.next().is_none() && !a.waits(), "no library");
+        assert!(a.next().is_none() && a.waits(), "also without a library");
         crate::drive::chosen(&home);
-        assert!(a.waits());
         std::fs::create_dir_all(a.ready().join("Filmes")).unwrap();
         std::fs::write(home.join("f"), "x").unwrap();
         put(&home.join("f"), &a.ready(), "Filmes/2.mkv").unwrap();
@@ -695,6 +882,27 @@ mod tests {
         for _ in 0..TRIES - 1 {
             a.rest(1, Some("não".into()));
         }
+        assert!(!a.sends() && a.next_to_send().is_none(), "it stays here");
+        assert!(a.view()["jobs"].as_array().unwrap().iter().any(|j| j["can"] == true && j["goes"] == false));
+        a.set_auto(true).unwrap();
+        assert!(a.sends() && a.view()["auto"] == true);
+        a.set_auto(false).unwrap();
+        assert!(!a.sends());
+        a.send(&[2]).unwrap();
+        assert!(a.wanted(2) && !a.wanted(1));
+        a.stay_all().unwrap();
+        assert!(!a.wanted(2) && !a.sends());
+        a.send(&[2]).unwrap();
+        // from a window that does not have the queue
+        q().stay_all().unwrap();
+        assert!(!a.wanted(2) && !a.sends());
+        a.send(&[2]).unwrap();
+        assert!(a.wanted(2) && a.each());
+        q().stay_all().unwrap();
+        let c = q();
+        c.own().unwrap();
+        assert!(c.each() && !c.sends(), "nor for the next one that has it");
+        a.send(&[2]).unwrap();
         assert!(a.waits() && a.sends(), "one of them goes to the Drive");
         let b = q();
         assert_eq!(b.view()["jobs"][1]["state"], "bad");
@@ -733,9 +941,28 @@ mod tests {
         assert_eq!(pins(&home).unwrap(), ["a".repeat(40)]);
         b.remove(&[2]).unwrap();
         assert!(!a.ready().join("Filmes").exists() && home.join("f").exists());
-        assert!(b.remove(&[2]).is_err());
+        b.remove(&[2]).unwrap();
         b.clear().unwrap();
         assert!(b.view()["jobs"].as_array().unwrap().is_empty() && pins(&home).unwrap().is_empty());
+        // whole, and then deleted by hand
+        let mut one = Job { n: 7, state: State::Done, files: vec!["Filmes/7.mkv".into()], ..job("7") };
+        one.wish = None;
+        std::fs::write(home.join("fila.json"), serde_json::to_vec(&[one]).unwrap()).unwrap();
+        std::fs::remove_dir_all(b.ready()).unwrap();
+        let one = std::fs::read(home.join("fila.json")).unwrap();
+        let list = |anew| {
+            std::fs::write(home.join("fila.json"), &one).unwrap();
+            let c = q();
+            if anew {
+                assert!(c.anew().unwrap() && !c.anew().unwrap());
+            }
+            c.own().unwrap();
+            c.view()["jobs"].as_array().unwrap().iter().map(|j| j["state"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(list(false), ["done"], "the whole folder is away: perhaps another disk");
+        assert_eq!(list(true), ["wait"], "left behind");
+        std::fs::create_dir_all(b.ready()).unwrap();
+        assert!(list(false).is_empty());
         std::fs::write(home.join("fila.json"), "[{").unwrap();
         assert!(read(&home).unwrap().is_empty() && home.join("fila.ruim").exists());
         std::fs::create_dir(home.join("fila.json")).unwrap();

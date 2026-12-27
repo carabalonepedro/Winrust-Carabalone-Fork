@@ -37,7 +37,7 @@ pub fn place(home: &Path) -> PathBuf {
 }
 
 /// The disk is not plugged in, say.
-fn lost(home: &Path) -> bool {
+pub fn lost(home: &Path) -> bool {
     std::fs::create_dir_all(place(home)).is_err()
 }
 
@@ -62,7 +62,7 @@ pub fn view(home: &Path) -> Value {
 
 /// The same for two names of one file.
 #[cfg(windows)]
-fn identity(f: &Path) -> Option<(u64, u64)> {
+pub(crate) fn identity(f: &Path) -> Option<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
     let f = File::open(f).ok()?;
@@ -72,7 +72,7 @@ fn identity(f: &Path) -> Option<(u64, u64)> {
     (ok && i.nNumberOfLinks > 1).then_some((i.dwVolumeSerialNumber as u64, n))
 }
 #[cfg(unix)]
-fn identity(f: &Path) -> Option<(u64, u64)> {
+pub(crate) fn identity(f: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     f.metadata().ok().filter(|m| m.nlink() > 1).map(|m| (m.dev(), m.ino()))
 }
@@ -381,8 +381,9 @@ mod tests {
         std::fs::write(home.join("fila.json"), "[]").unwrap();
         let never = AtomicBool::new(false);
         let v = view(&home);
-        assert_eq!((v["chosen"].as_bool(), v["n"].as_u64()), (Some(false), Some(1)));
-        assert!(v["films"].as_u64().unwrap() >= 9 << 20);
+        // it is there as a download, and so takes nothing of the room of the films
+        assert_eq!((v["chosen"].as_bool(), v["n"].as_u64(), v["films"].as_u64()), (Some(false), Some(0), Some(0)));
+        assert!(v["downloads"].as_u64().unwrap() >= 9 << 20);
 
         // as between two disks: the names within one can be linked, those of both cannot
         let apart = |a: &Path, b: &Path| {

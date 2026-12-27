@@ -2,7 +2,6 @@
 use crate::{
     addon::Play,
     desk::Desk,
-    drive::library,
     keep::{Full, Keep},
     queue::{Job, put},
     torrent::{Engine, Film, Who},
@@ -143,7 +142,7 @@ impl Desk {
             if *self.busy.borrow() {
                 continue;
             }
-            let job = if library(&self.home) { self.queue.next() } else { None };
+            let job = if self.queue.may() { self.queue.next() } else { None };
             let Some(job) = job else {
                 drop(hands);
                 tokio::select! {
@@ -157,7 +156,7 @@ impl Desk {
                 _ = busy.wait_for(|b| *b) => None,
                 _ = async {
                     // another window may take the Drive away, which is only seen by looking
-                    while self.queue.has(job.n) && library(&self.home) {
+                    while self.queue.has(job.n) && self.queue.may() {
                         let _ = tokio::time::timeout(TICK * 3, turn.changed()).await;
                     }
                 } => None,
@@ -394,8 +393,6 @@ mod tests {
         assert_eq!(list["ok"]["list"][1]["how"], "torrent", "{list}");
         let get = json!({ "do": "download", "of": list["n"], "at": 1, "work": { "name": "Um", "year": "2020-" },
             "parts": [["tt1:1:1", 1, 1], ["tt1:1:2", 1, 2], ["tt1:1:3", 1, 3]] });
-        assert!(ask(get.clone()).await["error"].is_string(), "no library");
-        crate::drive::chosen(&home);
         assert_eq!(ask(get.clone()).await["ok"], 3);
         assert!(ask(get).await["error"].is_string(), "twice");
         let end = Instant::now() + Duration::from_secs(90);
@@ -420,7 +417,7 @@ mod tests {
         let new = dir.join("outro");
         std::fs::create_dir_all(&new).unwrap();
         let v = ask(json!({ "do": "place", "dir": new })).await;
-        assert!(v["error"].is_null() && v["ok"]["chosen"] == true && v["ok"]["n"] == 1, "{v}");
+        assert!(v["error"].is_null() && v["ok"]["chosen"] == true && v["ok"]["n"] == 0, "{v}");
         assert!(!at.exists() && !home.join("filmes/t").exists());
         let at = new.join("WinRust Cine/enviar/Séries/Um (2020)/Temporada 01");
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 4);
@@ -432,8 +429,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 4);
         assert!(ask(json!({ "do": "forget", "job": 2 })).await["error"].is_null());
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 2);
-        // else it would stay to send them
-        std::fs::remove_file(home.join("drive.json")).unwrap();
+        // there is nothing left to do: they stay, and nobody waits for the Drive
         drop((lines, to));
         desk.await.unwrap().unwrap();
         seeder.stop().await;
@@ -498,7 +494,7 @@ mod tests {
         drop(screen);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!b.is_finished(), "its own asking does not end it");
-        std::fs::remove_file(home.join("drive.json")).unwrap();
+        Keep::ask_for(&home);
         ends(b).await;
         std::fs::remove_dir_all(home).unwrap();
     }

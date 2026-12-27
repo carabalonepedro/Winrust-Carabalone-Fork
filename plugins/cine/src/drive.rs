@@ -1059,12 +1059,13 @@ impl Desk {
                 r = drive.send(name, &file, job.link.as_deref(), tell) => r,
                 _ = busy.wait_for(|b| *b) => continue,
                 _ = async {
-                    while self.queue.has(job.n) && drive.stays(side, &root) {
-                        let _ = turn.changed().await;
+                    // another window may change its mind, which is only seen by looking
+                    while self.queue.has(job.n) && self.queue.wanted(job.n) && drive.stays(side, &root) {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), turn.changed()).await;
                     }
                 } => Err(anyhow::anyhow!("")),
             };
-            if !drive.stays(side, &root) {
+            if !drive.stays(side, &root) || self.queue.has(job.n) && !self.queue.wanted(job.n) {
                 // from the beginning, into the folder there is then
                 let _ = self.queue.sending(job.n, 0, Some(None));
                 continue;

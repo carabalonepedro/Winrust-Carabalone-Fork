@@ -146,7 +146,9 @@ pub fn sizes(dir: &Path) -> Vec<(String, u64)> {
         all.insert(f.file_name().to_string_lossy().split('.').next().unwrap_or_default().into());
     }
     all.retain(|hash| is_hash(hash));
-    let size = |hash: &str| within(&dir.join("t").join(hash)).iter().map(|f| size(f)).sum();
+    // one that is kept as a download as well takes no room of its own
+    let size = |f: &PathBuf| if crate::place::identity(f).is_some() { 0 } else { size(f) };
+    let size = |hash: &str| within(&dir.join("t").join(hash)).iter().map(size).sum();
     all.into_iter().map(|hash| (size(&hash), hash)).map(|(n, hash)| (hash, n)).collect()
 }
 

@@ -40,6 +40,9 @@ const WHO: usize = 32;
 const WANT: usize = 33; // onto the own list
 const PLAY: usize = 34; // from the chosen source
 const GET: usize = 35; // it is downloaded from there
+const PICKS: usize = 36; // several downloads are chosen
+const EVERY: usize = 37; // all of them
+const DROP: usize = 38; // these are deleted
 const FIND: usize = 30; // keys only
 const RELOAD: usize = 31;
 
@@ -269,6 +272,10 @@ struct State {
     series: bool,
     /// The kind and the number of the one that is open.
     folder: Option<(String, String)>,
+    /// The numbers of the downloads chosen so far, while several are being chosen.
+    picks: Option<std::collections::HashSet<u64>>,
+    /// The pointer is over the mark of this season.
+    head: Option<usize>,
     cache: Cache,
     /// How far they are on their way to another folder.
     moved: Option<(u64, u64)>,
@@ -276,6 +283,8 @@ struct State {
     drive: Drive,
     /// There is a library to download for.
     library: bool,
+    /// Downloads go to the Drive by themselves.
+    auto: bool,
     wait: Vec<(u64, Want)>,
     error: Option<String>,
     /// Why there is no cine.exe to ask: nothing works any more.
@@ -487,8 +496,8 @@ impl State {
 
     fn sort_downs(&mut self) {
         self.groups = downs::groups(&self.downs);
-        if self.folder().is_none() {
-            self.folder = None;
+        if self.folder().is_none() && self.folder.take().is_some() && self.page == Page::Downs {
+            self.top(); // the covers are another list
         }
         self.group_rows = (0..self.groups.len()).filter(|&i| self.groups[i].series == self.series).collect();
     }
@@ -554,7 +563,18 @@ impl State {
     /// What stands at the end of a line, to be clicked by itself.
     fn mark(&self, row: usize) -> Option<&'static str> {
         match self.page {
-            Page::Addons | Page::Downs => Some("\u{E74D}"),
+            Page::Addons => Some("\u{E74D}"),
+            // more than one thing can be done with it
+            Page::Downs => Some(match self.picks {
+                Some(_) if self.covers() => {
+                    if self.picked(&self.these(row)) {
+                        "\u{E73E}"
+                    } else {
+                        ""
+                    }
+                }
+                _ => self.mark_of(&self.these(row)),
+            }),
             Page::Shelf if self.owns() => Some("\u{E711}"),
             Page::Shelf => {
                 let t = self.titles.get(*self.shown.get(row)?)?;
@@ -563,6 +583,62 @@ impl State {
             Page::People if row < self.people.len() => Some("\u{E712}"),
             _ => None,
         }
+    }
+
+    /// The downloads in this row, by their place: one, or all there are of a title.
+    fn these(&self, row: usize) -> Vec<usize> {
+        if self.covers() {
+            return self.group(row).map_or(vec![], |g| g.all.clone());
+        }
+        self.lines().get(row).map_or(vec![], |&i| vec![i])
+    }
+
+    /// Those of a season of the open series, and the number of it.
+    fn season_of(&self, k: usize) -> Option<(u64, Vec<usize>)> {
+        self.folder()?.seasons(&self.downs).into_iter().nth(k)
+    }
+
+    fn mark_of(&self, these: &[usize]) -> &'static str {
+        match self.picks {
+            Some(_) if self.picked(these) => "\u{E73A}",
+            Some(_) => "\u{E739}",
+            None if self.sendable(these).is_empty() => "\u{E74D}",
+            // more than one thing can be done with it
+            None => "\u{E712}",
+        }
+    }
+
+    fn numbers(&self, these: &[usize]) -> Vec<u64> {
+        these.iter().filter_map(|&i| self.downs.get(i)).map(|d| d.n).collect()
+    }
+
+    /// The numbers of those that could go to the Drive.
+    fn sendable(&self, these: &[usize]) -> Vec<u64> {
+        these.iter().filter_map(|&i| self.downs.get(i)).filter(|d| d.can).map(|d| d.n).collect()
+    }
+
+    /// All of them are chosen.
+    fn picked(&self, these: &[usize]) -> bool {
+        let is = |p: &std::collections::HashSet<u64>| self.numbers(these).iter().all(|n| p.contains(n));
+        !these.is_empty() && self.picks.as_ref().is_some_and(is)
+    }
+
+    /// Chosen, or not any more when all of them were.
+    fn toggle(&mut self, these: &[usize]) {
+        let (all, numbers) = (self.picked(these), self.numbers(these));
+        let picks = self.picks.get_or_insert_default();
+        for n in numbers {
+            if all {
+                picks.remove(&n)
+            } else {
+                picks.insert(n)
+            };
+        }
+    }
+
+    /// All that the page lists.
+    fn every(&self) -> Vec<usize> {
+        if self.covers() { (0..self.count()).flat_map(|i| self.these(i)).collect() } else { self.lines() }
     }
 
     /// It is on the list of whoever sits there.
@@ -730,6 +806,7 @@ impl State {
     fn take_downs(&mut self, v: &Value) {
         let was = self.stood();
         self.library = v["on"] == true;
+        self.auto = v["auto"] == true;
         let d = &v["drive"];
         let of = |f: &Value| f.is_object().then(|| (string(&f["name"]), f["lost"] == true));
         self.drive = Drive {
@@ -749,13 +826,21 @@ impl State {
             total: j["total"].as_u64().unwrap_or(0),
             speed: j["speed"].as_f64().unwrap_or(0.0),
             up: j["up"].as_u64().unwrap_or(0),
+            can: j["can"] == true,
+            goes: j["goes"] == true,
             of: title(&j["card"]),
             id: string(&j["id"]),
             part: j["part"][0].as_u64().zip(j["part"][1].as_u64()),
             whole: j["whole"].as_u64().unwrap_or(0),
         });
         self.downs = downs.collect();
+        if let Some(p) = &mut self.picks {
+            p.retain(|n| self.downs.iter().any(|d| d.n == *n));
+        }
         self.sort_downs();
+        if self.page == Page::Downs && self.count() == 0 {
+            self.picks = None;
+        }
         self.stand(was);
     }
 
@@ -770,6 +855,7 @@ impl State {
     /// A page is entered: its list starts at the top.
     fn top(&mut self) {
         (self.at, self.scroll, self.slide, self.hot) = (0, 0, motion::Chase::NEW, None);
+        (self.picks, self.head) = (None, None);
         motion::forget(|k| k >= HOVER);
     }
 
@@ -1258,6 +1344,27 @@ fn mark_place(s: &State, a: &RECT, i: usize) -> RECT {
     if matches!(shape, Shape::Lines(_)) { bin(&r) } else { people::corner_of(&r) }
 }
 
+/// What is written over line `row`.
+fn head_place(shape: &Shape, a: &RECT, row: usize, scroll: i32) -> RECT {
+    let r = place_of(shape, a, row, scroll);
+    RECT { left: r.left + px(2), top: r.top - px(HEAD - 10), bottom: r.top - px(4), ..r }
+}
+
+/// The season whose name, or the mark at its end, is there.
+fn head_hit(h: HWND, s: &State, at: (i32, i32)) -> Option<usize> {
+    let a = here(h, s);
+    if s.page != Page::Downs || s.covers() || !draw::inside(&a, at) || s.fault().is_some() {
+        return None;
+    }
+    let shape = s.shape();
+    let there = |row| {
+        let r = head_place(&shape, &a, row, s.scroll);
+        // while several are chosen all of it can be clicked
+        draw::inside(&if s.picks.is_some() { r } else { bin(&r) }, at)
+    };
+    s.heads().iter().position(|x| there(x.0))
+}
+
 /// The bin or the arrow at the end of a line.
 fn bin(line: &RECT) -> RECT {
     RECT { left: line.right - px(52), ..*line }
@@ -1422,7 +1529,9 @@ fn covers(s: &mut State, dc: HDC, a: &RECT, scroll: i32) {
             let part = ((bar.right - bar.left) as f64 * n.min(all) as f64 / all as f64) as i32;
             draw::round(dc, &RECT { right: bar.left + part.max(px(5)), ..bar }, px(5), p.accent, None);
         }
-        if on {
+        if s.picks.is_some() {
+            people::draw_corner(dc, &r, s.mark(i).unwrap_or_default(), s.picked(&g.all));
+        } else if on {
             people::draw_corner(dc, &r, s.mark(i).unwrap_or_default(), s.bin && s.hot == Some(i));
         }
         draw::text(dc, &g.of.name, words, p.text, &draw::ui(14, 600), CUT);
@@ -1572,9 +1681,9 @@ fn drive_says(s: &State) -> (String, bool) {
         )
     } else if !d.key {
         (
-            t!("Чтобы скачивать, подключите Google Диск файлом учётных данных (JSON) из Google Cloud.",
-                "To download, connect your Google Drive with the credential file (JSON) from the Google Cloud.",
-                pt: "Para baixar, conecte seu Google Drive com o arquivo de credencial (JSON) do Google Cloud.")
+            t!("Загрузки остаются на этом ПК, пока вы их не удалите. Подключите Google Диск, чтобы отправлять их туда.",
+                "Downloads stay on this PC until you delete them. Connect your Google Drive to be able to send them there.",
+                pt: "Os downloads ficam neste PC até você apagar. Conecte o Google Drive se quiser enviá-los para lá.")
             .into(),
             false,
         )
@@ -1582,6 +1691,14 @@ fn drive_says(s: &State) -> (String, bool) {
         (
             t!("Выберите, куда в Google Диске складывать фильмы и сериалы.", "Choose where in your Google Drive films and series go.",
                 pt: "Escolha onde guardar os filmes e as séries no seu Google Drive.").into(),
+            false,
+        )
+    } else if !s.auto {
+        (
+            t!("Файлы загружаются по одному, даже когда окно закрыто, и остаются на этом ПК, пока вы их не удалите или не отправите в Диск.",
+                "Downloads one after another, also when this window is closed. They stay on this PC until you delete them or send them to the Drive.",
+                pt: "Baixa um de cada vez, mesmo com a janela fechada. Fica neste PC até você apagar ou enviar ao Drive.")
+            .into(),
             false,
         )
     } else {
@@ -1640,8 +1757,13 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
                     tf!("Отправка в Диск: {} из {} МБ", "Sending to the Drive: {} of {} MB", pt: "Enviando ao Drive: {} de {} MB",
                         d.up >> 20, (d.total >> 20).max(d.up >> 20)),
                 ),
-                "done" => (
+                "done" if !d.goes => (
                     "\u{E73E}",
+                    t!("На этом ПК  ·  нажмите, чтобы смотреть", "On this PC  ·  click to watch it",
+                        pt: "Neste PC  ·  clique para assistir").into(),
+                ),
+                "done" => (
+                    "\u{E898}",
                     t!("Загружено, ждёт отправки в Диск", "Downloaded, waits to be sent to the Drive",
                         pt: "Baixado, aguardando o envio ao Drive").into(),
                 ),
@@ -1753,6 +1875,20 @@ fn set_line(s: &State, i: usize) -> (&'static str, String, String, String) {
             folder(&d.series),
             change(d.series.is_some()),
         ),
+        Set::Auto => (
+            "\u{E898}",
+            t!("Отправлять загрузки в Диск", "Send downloads to the Drive", pt: "Enviar downloads automaticamente"),
+            if s.auto {
+                t!("Всё загруженное и досмотренное из сети уходит в Диск и удаляется с этого ПК",
+                    "All that is downloaded, or watched and complete, goes to the Drive and leaves this PC",
+                    pt: "O que terminar de baixar vai para o Drive e sai deste PC, inclusive o que você assistir até carregar inteiro")
+            } else {
+                t!("Загрузки остаются на этом ПК; отправить можно каждую отдельно", "Downloads stay on this PC; each can be sent from its menu",
+                    pt: "Os downloads ficam neste PC; você envia cada um pelo botão \u{201C}…\u{201D}")
+            }
+            .into(),
+            if s.auto { t!("Включено", "On", pt: "Ligado") } else { t!("Выключено", "Off", pt: "Desligado") },
+        ),
         Set::Leave => (
             "\u{E8BB}",
             t!("Отключить Google Диск", "Disconnect Google Drive", pt: "Desconectar o Google Drive"),
@@ -1811,11 +1947,21 @@ fn tiles(s: &State, dc: HDC, a: &RECT, scroll: i32) {
 fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
     let p = pal();
     let shape = s.shape();
-    for (row, name, says) in s.heads() {
-        let r = place_of(&shape, a, row, scroll);
-        let at = RECT { left: r.left + px(2), top: r.top - px(HEAD - 10), bottom: r.top - px(4), ..r };
+    for (k, (row, name, says)) in s.heads().into_iter().enumerate() {
+        let mut at = head_place(&shape, a, row, scroll);
         if at.bottom < a.top || at.top > a.bottom {
             continue;
+        }
+        if let Some((_, of)) = s.season_of(k).filter(|_| s.page == Page::Downs) {
+            let b = bin(&at);
+            let ink = match s.picks {
+                Some(_) if s.picked(&of) => p.accent,
+                None if s.head == Some(k) => tok().bad,
+                _ if s.head == Some(k) => p.text,
+                _ => p.dim,
+            };
+            draw::glyph(dc, s.mark_of(&of), b, ink, 16);
+            at.right = b.left;
         }
         let f = draw::ui(15, 600);
         draw::text(dc, &name, at, p.text, &f, CUT);
@@ -1830,9 +1976,14 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
         let chosen = s.at == row && s.chosen().is_some();
         let on = s.hot == Some(row) || s.keys && s.at == row || chosen;
         let up = motion::hover(HOVER + row as i32, on);
-        let edge = (s.keys && s.at == row || chosen).then_some(p.accent);
+        let picked = s.page == Page::Downs && s.picks.is_some() && s.picked(&[i]);
+        let edge = (s.keys && s.at == row || chosen || picked).then_some(p.accent);
         draw::round(dc, &r, draw::corner(8), crate::anim::mix(draw::card(), p.active, up), edge);
-        let (icon, name, about, tag) = line(s, i);
+        let (icon, name, mut about, tag) = line(s, i);
+        if s.picks.is_some() {
+            // a click does something else now
+            about.truncate(about.find("  ·  ").unwrap_or(about.len()));
+        }
         let mark = RECT { left: r.left + px(6), right: r.left + px(50), ..r };
         if s.page == Page::Title && s.picks_part() {
             let n = s.open.parts[i].n.to_string();
@@ -1850,7 +2001,12 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
         if let Some(g) = s.mark(row) {
             let b = bin(&r);
             right = b.left;
-            draw::glyph(dc, g, b, if s.bin && s.hot == Some(row) { tok().bad } else { p.dim }, 16);
+            let ink = match s.bin && s.hot == Some(row) {
+                _ if picked => p.accent,
+                true if s.picks.is_none() => tok().bad,
+                _ => p.dim,
+            };
+            draw::glyph(dc, g, b, ink, 16);
         }
         let set = if s.page == Page::Setup { s.sets().0.get(i).copied() } else { None };
         if set == Some(Set::Theme) {
@@ -2137,6 +2293,14 @@ fn paint(h: HWND, dc: HDC, r: RECT) {
             if let Some(g) = s.folder() {
                 let f = draw::ui(22, 600);
                 draw::text(dc, &g.of.name, at, p.text, &f, CUT);
+            } else if s.picks.is_some() {
+                let how = if s.series {
+                    t!("Отметьте сериалы: в каждый входят все его серии", "Click the series to choose; each stands for all its episodes",
+                        pt: "Clique nas séries para marcar; cada uma vale por todos os episódios dela")
+                } else {
+                    t!("Отметьте фильмы", "Click the films to choose", pt: "Clique nos filmes para marcar")
+                };
+                draw::text(dc, how, at, p.dim, &draw::ui(14, 400), CUT);
             } else {
                 let (why, bad) = drive_says(s);
                 draw::text(dc, &why, at, if bad { tok().bad } else { p.dim }, &draw::ui(14, 400), CUT);
@@ -2246,15 +2410,23 @@ fn arrange(h: HWND) {
     // most catalogues know films and series only
     let other = with(|s| s.kind == 2 || s.lists.iter().any(|l| l.kind == 2) || s.found().is_some_and(|n| n[2] > 0));
     show_if(item(h, KINDS + 2), on && other);
-    let (here, lacks_drive) = with(|s| (s.covers(), !s.library));
+    let (here, lacks_drive) = with(|s| (s.covers(), s.drive.films.is_none() && s.drive.series.is_none()));
     for id in [SEARCH, WHO] {
         show_if(item(h, id), on);
     }
     for id in [KINDS, KINDS + 1] {
         show_if(item(h, id), on || here);
     }
-    show_if(item(h, SETUP), on || here && lacks_drive);
-    let left = with(|s| s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run" | "done")).count());
+    let chosen = with(|s| s.picks.as_ref().map(|p| p.len()));
+    show_if(item(h, SETUP), on || here && lacks_drive && chosen.is_none());
+    let list = page == Page::Downs && with(|s| s.count() > 0 && s.fault().is_none());
+    show_if(item(h, PICKS), list);
+    show_if(item(h, EVERY), list && chosen.is_some());
+    // the whole series, or what is chosen
+    show_if(item(h, DROP), list && chosen.map_or(!here, |n| n > 0));
+    let left = with(|s| {
+        s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run") || d.state == "done" && d.goes).count()
+    });
     show_if(item(h, DOWNS), on);
     show_if(item(h, ALL), page == Page::Title && picks);
     show_if(item(h, BACK), !on && (page != Page::People || with(|s| !s.left.is_empty())));
@@ -2330,6 +2502,35 @@ fn arrange(h: HWND) {
             set_text(item(h, SETUP), label);
         }
         place(item(h, SETUP), cx - px(EDGE) - wide(SETUP), y, wide(SETUP), px(34));
+    }
+    if list {
+        let every = with(|s| s.picked(&s.every()));
+        let labels = [
+            match chosen {
+                Some(_) => t!("Отмена", "Cancel", pt: "Cancelar").to_string(),
+                None => t!("\u{E762}Выбрать", "\u{E762}Select", pt: "\u{E762}Selecionar").into(),
+            },
+            if every {
+                t!("Снять всё", "Select none", pt: "Desmarcar tudo").into()
+            } else {
+                t!("Выбрать всё", "Select all", pt: "Selecionar tudo").into()
+            },
+            match chosen {
+                Some(n) => tf!("\u{E74D}Удалить: {n}", "\u{E74D}Delete {n}", pt: "\u{E74D}Apagar {n}"),
+                None => t!("\u{E74D}Удалить сериал", "\u{E74D}Delete series", pt: "\u{E74D}Apagar série").into(),
+            },
+        ];
+        let mut right = cx - px(EDGE) - if here && lacks_drive && chosen.is_none() { wide(SETUP) + px(10) } else { 0 };
+        for (id, label) in [PICKS, EVERY, DROP].into_iter().zip(labels) {
+            if id == EVERY && chosen.is_none() {
+                continue;
+            }
+            if text(item(h, id)) != label {
+                set_text(item(h, id), &label);
+            }
+            place(item(h, id), right - wide(id), y, wide(id), px(34));
+            right -= wide(id) + px(10);
+        }
     }
     let right = cx - px(EDGE) - wide(ADD);
     place(item(h, ADD), right, y, wide(ADD), px(34));
@@ -2528,6 +2729,10 @@ fn open_down(h: HWND, i: usize) {
 /// An entry is clicked, or chosen by the keyboard.
 fn choose(h: HWND, i: usize) {
     let page = with(|s| s.page);
+    if with(|s| s.picks.is_some()) {
+        with(|s| s.toggle(&s.these(i)));
+        return arrange(h); // the button tells how many
+    }
     match page {
         Page::Shelf => {
             if let Some(t) = with(|s| s.shown.get(i).and_then(|&i| s.titles.get(i)).cloned()) {
@@ -2612,11 +2817,20 @@ fn change(h: HWND, set: Set) {
             let side = if set == Set::Films { "films" } else { "series" };
             with(|s| s.ask(Want::Drive, json!({ "do": "connect", "side": side })));
         }
+        Set::Auto => {
+            let (on, n) = with(|s| (!s.auto, s.downs.iter().filter(|d| d.state == "done").count()));
+            let sure = tf!("Уже загруженное на этом ПК ({}) тоже уйдёт в Диск и удалится отсюда. Включить?",
+                "What is on this PC already ({}) goes to the Drive too and leaves this PC. Turn it on?",
+                pt: "O que já está baixado neste PC ({}) também vai para o Drive e sai daqui. Ligar?", n);
+            if !on || n == 0 || confirm(h, &sure) {
+                with(|s| s.ask(Want::Drive, json!({ "do": "auto", "on": on })));
+            }
+        }
         Set::Leave => {
             let sure = t!(
-                "Отключить Google Диск? Файлы в нём останутся, но загрузки остановятся.",
-                "Disconnect the Google Drive? The files in it stay, but downloads stop.",
-                pt: "Desconectar o Google Drive? Os arquivos que estão lá ficam, mas os downloads param."
+                "Отключить Google Диск? Файлы в нём останутся, а новые загрузки будут оставаться на этом ПК.",
+                "Disconnect the Google Drive? The files in it stay, and new downloads stay on this PC.",
+                pt: "Desconectar o Google Drive? Os arquivos que estão lá ficam, e os novos downloads ficam neste PC."
             );
             if confirm(h, sure) {
                 with(|s| s.ask(Want::Drive, json!({ "do": "disconnect" })));
@@ -2707,11 +2921,49 @@ fn download(h: HWND) {
     });
 }
 
+/// What can be done with these downloads; `name` is that of all of them.
+fn more_of(h: HWND, these: &[usize], name: &str, at: &RECT) {
+    if with(|s| s.picks.is_some()) {
+        with(|s| s.toggle(these));
+        return arrange(h);
+    }
+    // by their numbers: the list may be another one by the time of the answer
+    let (jobs, goes) = with(|s| (s.numbers(these), s.sendable(these)));
+    if goes.is_empty() {
+        forget(h, jobs, name);
+        return;
+    }
+    let send = t!("Отправить в Google Диск", "Send to the Google Drive", pt: "Enviar ao Google Drive");
+    let gone = t!("Удалить с этого ПК…", "Delete from this PC…", pt: "Apagar deste PC…");
+    match setup::pick_from(h, &[(1, send), (0, ""), (2, gone)], at) {
+        1 => drop(with(|s| s.ask(Want::Get, json!({ "do": "send", "jobs": goes })))),
+        2 => drop(forget(h, jobs, name)),
+        _ => {}
+    }
+}
+
+/// The name of a season, or its mark, was clicked.
+fn head_clicked(h: HWND, k: usize) {
+    let found = with(|s| {
+        let (n, these) = s.season_of(k)?;
+        let row = s.heads().get(k)?.0;
+        let at = bin(&head_place(&s.shape(), &here(h, s), row, s.scroll));
+        Some((these, format!("{}, {}", s.folder()?.of.name, season(n)), at))
+    });
+    if let Some((these, name, at)) = found {
+        more_of(h, &these, &name, &at);
+    }
+}
+
 /// The end of line `i` was clicked.
 fn end_of(h: HWND, i: usize) {
     match with(|s| s.page) {
         Page::Addons => remove(h, i),
-        Page::Downs => forget(h, i),
+        Page::Downs => {
+            let (these, at) = with(|s| (s.these(i), mark_place(s, &here(h, s), i)));
+            let name = with(|s| if s.covers() { s.group(i).map(|g| g.of.name.clone()) } else { None });
+            more_of(h, &these, &name.unwrap_or_default(), &at);
+        }
         Page::People => edit_person(h, i),
         Page::Shelf => with(|s| {
             let Some(t) = s.shown.get(i).and_then(|&i| s.titles.get(i)) else { return };
@@ -2729,43 +2981,48 @@ fn end_of(h: HWND, i: usize) {
     }
 }
 
-/// All there is of a title is taken off the downloads.
-fn forget_all(h: HWND, g: Group) {
-    let left = with(|s| g.all.iter().filter_map(|&i| s.downs.get(i)).any(|d| d.state != "sent"));
-    let (name, n) = (g.of.name, g.all.len());
-    let sure = match (g.series, left) {
-        (false, false) => None,
-        (false, true) => Some(
-            tf!("Убрать «{}» из загрузок? Файл будет удалён.", "Take “{}” off the downloads? Its file is deleted.",
-            pt: "Tirar “{}” dos downloads? O arquivo será apagado.", name),
-        ),
-        (true, false) => Some(tf!("Убрать «{name}» из списка (серий: {n})? Файлы в Диске останутся.",
+/// These are taken off the downloads, `name` being that of all of them; asked first when a file goes with it.
+/// Whether they are.
+fn forget(h: HWND, jobs: Vec<u64>, name: &str) -> bool {
+    let of: Vec<_> = with(|s| {
+        let all = s.downs.iter().filter(|d| jobs.contains(&d.n));
+        all.map(|d| (d.title.clone(), d.state != "sent")).collect()
+    });
+    let (n, left) = (of.len(), of.iter().filter(|x| x.1).count());
+    let sure = match &of[..] {
+        [] => return false,
+        // what is in the Drive only leaves this list
+        [(_, false)] => None,
+        [(title, true)] => Some(tf!("Убрать «{}» из загрузок? Файл будет удалён.",
+            "Take “{}” off the downloads? Its file is deleted.",
+            pt: "Tirar “{}” dos downloads? O arquivo será apagado.", title)),
+        _ if name.is_empty() && left == 0 => Some(tf!("Убрать выбранное из списка ({n})? Файлы в Диске останутся.",
+            "Take the {n} chosen off the list? The files in the Drive stay.",
+            pt: "Tirar os {n} itens marcados da lista? Os arquivos no Drive ficam.")),
+        _ if name.is_empty() => {
+            Some(tf!("Удалить выбранное ({n})? Файлы на этом ПК будут удалены; то, что уже в Диске, останется там.",
+            "Delete the {n} chosen? Their files on this PC are deleted; what is in the Drive already stays there.",
+            pt: "Apagar os {n} itens marcados? Os arquivos deste PC serão apagados; o que já está no Drive fica lá."))
+        }
+        _ if left == 0 => Some(tf!("Убрать «{name}» из списка (серий: {n})? Файлы в Диске останутся.",
             "Take “{name}” off the list ({n} episodes)? The files in the Drive stay.",
             pt: "Tirar “{name}” da lista ({n} episódios)? Os arquivos no Drive ficam.")),
-        (true, true) => Some(tf!("Убрать «{name}» из загрузок (серий: {n})? То, что ещё не в Диске, будет удалено.",
+        _ => Some(tf!("Убрать «{name}» из загрузок (серий: {n})? То, что ещё не в Диске, будет удалено.",
             "Take “{name}” off the downloads ({n} episodes)? What is not in the Drive yet is deleted.",
             pt: "Tirar “{name}” dos downloads ({n} episódios)? O que ainda não foi para o Drive será apagado.")),
     };
-    // by their numbers: the list may be another one by the time of the answer
-    let jobs = with(|s| g.all.iter().filter_map(|&i| s.downs.get(i)).map(|d| d.n).collect::<Vec<_>>());
-    if sure.is_none_or(|s| confirm(h, &s)) {
+    let sure = sure.is_none_or(|s| confirm(h, &s));
+    if sure {
         with(|s| s.ask(Want::Get, json!({ "do": "forget", "jobs": jobs })));
     }
+    sure
 }
 
-fn forget(h: HWND, i: usize) {
-    if with(|s| s.covers()) {
-        return with(|s| s.group(i).cloned()).into_iter().for_each(|g| forget_all(h, g));
-    }
-    let Some(i) = with(|s| s.lines().get(i).copied()) else { return };
-    let Some((n, name, there)) = with(|s| s.downs.get(i).map(|d| (d.n, d.title.clone(), d.state == "sent"))) else {
-        return;
-    };
-    let sure = tf!("Убрать «{}» из загрузок? Файл будет удалён.", "Take “{}” off the downloads? Its file is deleted.",
-        pt: "Tirar “{}” dos downloads? O arquivo será apagado.", name);
-    // what is in the Drive only leaves this list
-    if there || confirm(h, &sure) {
-        with(|s| s.ask(Want::Get, json!({ "do": "forget", "job": n })));
+fn forget_picked(h: HWND) {
+    let jobs: Vec<u64> = with(|s| s.picks.iter().flatten().copied().collect());
+    if forget(h, jobs, "") {
+        with(|s| s.picks = None);
+        arrange(h);
     }
 }
 
@@ -3034,7 +3291,9 @@ fn pointer(h: HWND, lp: LPARAM) {
         let over = hot.is_some_and(|i| s.mark(i).is_some() && draw::inside(&mark_place(s, &a, i), at));
         s.over_side = s.page == Page::Shelf && at.0 < a.left + px(EDGE - 8);
         let side = if s.over_side { side_hit(s, &a, at) } else { None };
-        let new = (hot, over, side) != (s.hot, s.bin, s.side_hot) || s.keys && hot.is_some();
+        let head = head_hit(h, s, at);
+        let new = (hot, over, side, head) != (s.hot, s.bin, s.side_hot, s.head) || s.keys && hot.is_some();
+        s.head = head;
         s.side_hot = side;
         (s.hot, s.bin) = (hot, over);
         if new {
@@ -3122,6 +3381,10 @@ fn scroll_by(h: HWND, by: i32) {
     redraw(h);
 }
 
+fn ctrl() -> bool {
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_CONTROL as i32) < 0 }
+}
+
 fn key(h: HWND, k: u16, held: bool) {
     if side_key(h, k, held) {
         return;
@@ -3148,7 +3411,14 @@ fn key(h: HWND, k: u16, held: bool) {
             let at = with(|s| (s.at < s.count()).then_some(s.at));
             return at.into_iter().for_each(|i| choose(h, i));
         }
+        VK_ESCAPE if with(|s| s.picks.take().is_some()) => return arrange(h),
         VK_ESCAPE | VK_BACK => return back(h),
+        VK_DELETE if with(|s| s.picks.is_some()) => return forget_picked(h),
+        // Ctrl+A
+        0x41 if !held && with(|s| s.page == Page::Downs && s.count() > 0) && ctrl() => {
+            with(|s| s.toggle(&s.every()));
+            return arrange(h);
+        }
         VK_DELETE | VK_APPS
             if with(|s| {
                 s.at < s.count()
@@ -3156,7 +3426,16 @@ fn key(h: HWND, k: u16, held: bool) {
                         || s.page == Page::Shelf && s.owns())
             }) =>
         {
-            return end_of(h, with(|s| s.at));
+            let at = with(|s| s.at);
+            if k == VK_DELETE && with(|s| s.page == Page::Downs) {
+                let (jobs, name) = with(|s| {
+                    let name = if s.covers() { s.group(at).map(|g| g.of.name.clone()) } else { None };
+                    (s.numbers(&s.these(at)), name.unwrap_or_default())
+                });
+                forget(h, jobs, &name);
+                return;
+            }
+            return end_of(h, at);
         }
         // D: downloads from the source the keyboard is on
         0x44 if !held && with(|s| s.chosen().is_some()) => return download(h),
@@ -3236,6 +3515,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (WANT, "", 0),
                 (PLAY, "", KIND_ACCENT),
                 (GET, "", 0),
+                (PICKS, "", 0),
+                (EVERY, "", 0),
+                (DROP, "", 0),
                 (PARTS, t!("\u{E72B}Серии", "\u{E72B}Episodes", pt: "\u{E72B}Episódios"), 0),
             ] {
                 button(h, id, label, kind);
@@ -3306,6 +3588,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 info(h, &all);
                 return 0;
             }
+            if let Some(k) = with(|s| head_hit(h, s, at)) {
+                head_clicked(h, k);
+                return 0;
+            }
             let row = with(|s| hit(h, s, at));
             let theme = with(|s| {
                 let i = row.filter(|&i| s.page == Page::Setup && s.sets().0.get(i) == Some(&Set::Theme))?;
@@ -3348,7 +3634,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         },
         WM_CAPTURECHANGED => DRAG.set(None),
         WM_MOUSELEAVE => {
-            with(|s| (s.hot, s.side_hot) = (None, None));
+            with(|s| (s.hot, s.side_hot, s.head) = (None, None, None));
             redraw(h);
         }
         WM_MOUSEWHEEL => scroll_by(h, -((wp >> 16) as i16 as i32) * px(150) / 120),
@@ -3437,6 +3723,26 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (GET, _) => {
                     unsafe { SetFocus(h) };
                     download(h);
+                }
+                (PICKS, _) => {
+                    with(|s| s.picks = if s.picks.is_some() { None } else { Some(Default::default()) });
+                    unsafe { SetFocus(h) };
+                    arrange(h);
+                }
+                (EVERY, _) => {
+                    with(|s| s.toggle(&s.every()));
+                    unsafe { SetFocus(h) };
+                    arrange(h);
+                }
+                (DROP, _) => {
+                    unsafe { SetFocus(h) };
+                    if with(|s| s.picks.is_some()) {
+                        forget_picked(h);
+                    } else if let Some((name, jobs)) =
+                        with(|s| s.folder().map(|g| (g.of.name.clone(), s.numbers(&g.all))))
+                    {
+                        forget(h, jobs, &name);
+                    }
                 }
                 (SETUP, _) => open_setup(h),
                 (SUBTITLES, _) => {
@@ -3700,6 +4006,39 @@ mod tests {
             json!({ "list": [{ "addon": "A", "name": "", "about": "x\ny", "how": "torrent" }], "bad": [] }),
         );
         assert_eq!((names(&s), s.open.asked), (vec!["A".to_string()], 7));
+    }
+
+    #[test]
+    fn several_downloads_are_chosen() {
+        let mut s = State { page: Page::Downs, series: true, ..Default::default() };
+        let job = |n: u64, se: u64, e: u64| {
+            json!({ "n": n, "id": format!("t:{se}:{e}"), "state": "done", "part": [se, e],
+            "card": film("t", "series") })
+        };
+        let all = |jobs: Vec<Value>| json!({ "on": true, "jobs": jobs });
+        s.take_downs(&all(vec![job(5, 1, 1), job(6, 1, 2), job(7, 2, 1)]));
+        s.picks = Some(Default::default());
+        assert_eq!((s.mark(0), s.every().len()), (Some(""), 3));
+        s.toggle(&s.these(0));
+        assert_eq!((s.mark(0), s.picks.as_ref().unwrap().len()), (Some("\u{E73E}"), 3), "a cover is all of it");
+        s.top();
+        assert!(s.picks.is_none(), "over with the page");
+        s.folder = Some(("series".into(), "t".into()));
+        let (n, first) = s.season_of(0).unwrap();
+        s.toggle(&first);
+        assert_eq!((n, s.picks.clone().unwrap()), (1, [5, 6].into()));
+        assert!(s.picked(&s.these(1)) && !s.picked(&s.these(2)) && !s.picked(&s.every()));
+        // one of them is taken away from the season, then all are chosen
+        s.toggle(&s.these(0));
+        assert!(!s.picked(&first));
+        s.toggle(&s.every());
+        assert!(s.picked(&s.every()));
+        // what is gone is not chosen any more
+        s.take_downs(&all(vec![job(7, 2, 1)]));
+        assert_eq!(s.picks.clone().unwrap(), [7].into());
+        // the open series is gone: what is shown now is not being chosen from
+        s.take_downs(&all(vec![]));
+        assert!(s.picks.is_none() && s.folder.is_none());
     }
 
     #[test]

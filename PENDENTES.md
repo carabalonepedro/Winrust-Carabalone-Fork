@@ -6,6 +6,7 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ### Depois da fork.50
 - **Cine:** página de configurações (tema, Google Drive, pasta e limpeza do cache, complementos, perfis) e Downloads com filmes e séries separados, capas e temporadas.
+- **Cine, depois da fork.51:** o que se baixa fica neste PC até ser apagado, também sem o Google Drive; o envio é pelo botão "…" ou automático, se ligado. **Falta ver:** enviar um filme inteiro por esse botão.
 - **Falta ver na tela:** trocar a pasta do cache com filmes grandes, para outro disco e para um disco externo desligado depois.
 
 ### Depois da fork.49

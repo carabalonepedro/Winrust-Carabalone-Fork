@@ -12,6 +12,10 @@ pub struct Down {
     pub done: u64,
     pub total: u64,
     pub speed: f64,
+    /// It could be sent to the Drive, if the user wants that.
+    pub can: bool,
+    /// It is on its way there.
+    pub goes: bool,
     /// Bytes that are in the Drive.
     pub up: u64,
     /// The title it belongs to, and the number of the film or the episode.
@@ -188,6 +192,10 @@ pub fn badge(downs: &[Down], all: &[usize]) -> Badge {
     }
     if find(&|d| !d.is_whole()).is_some() {
         return say("\u{E823}", t!("В очереди", "In the queue", pt: "Na fila").into(), Tone::Rests, None);
+    }
+    if find(&|d| d.state == "done").is_some() && find(&|d| d.state == "sent").is_some() {
+        let text = t!("На ПК и в Диске", "PC and Drive", pt: "PC e Drive");
+        return say("\u{E73E}", text.into(), Tone::Good, None);
     }
     if find(&|d| d.state == "done").is_some() {
         return say("\u{E73E}", t!("На этом ПК", "On this PC", pt: "Neste PC").into(), Tone::Good, None);

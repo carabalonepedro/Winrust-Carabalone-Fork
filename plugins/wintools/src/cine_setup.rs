@@ -14,6 +14,8 @@ pub enum Set {
     Key,
     Films,
     Series,
+    /// Whether downloads go there by themselves.
+    Auto,
     Leave,
     /// The folder of the films.
     Place,
@@ -37,7 +39,7 @@ pub fn rows(key: bool, folders: bool, chosen: bool) -> (Vec<Set>, Vec<(usize, &'
         all.push(Set::Key);
     }
     if folders {
-        all.push(Set::Leave);
+        all.extend([Set::Auto, Set::Leave]);
     }
     heads.push((all.len(), t!("Кэш фильмов", "Film cache", pt: "Cache de filmes")));
     all.push(Set::Place);
@@ -89,8 +91,8 @@ impl Cache {
         let goes = tf!("удаляется само через {} дн. или сверх {}", "goes by itself after {} days or above {}",
             pt: "some sozinho depois de {} dias ou acima de {}", self.days, size(self.most));
         let kept = (self.downloads > 0).then(|| {
-            tf!("ещё {} в загрузках, они останутся", "{} more in the downloads, which stay",
-                pt: "mais {} nos downloads, que ficam", size(self.downloads))
+            tf!("ещё {} в загрузках: они остаются, пока вы их не удалите", "{} more in the downloads, which stay until you delete them",
+                pt: "mais {} nos downloads, que ficam até você apagar", size(self.downloads))
         });
         let held = if self.n == 0 {
             t!("Пусто", "Empty", pt: "Vazio").into()
@@ -155,6 +157,20 @@ pub fn draw_chips(dc: HDC, line: &RECT, now: usize) {
     }
 }
 
+/// Lets one of these be chosen, under `r` of the window; 0: none.
+pub fn pick_from(h: HWND, items: &[Item], r: &RECT) -> usize {
+    let m = popup(items);
+    crate::theme::menu_bg(m);
+    unsafe {
+        let mut at = POINT { x: r.right, y: r.bottom };
+        windows_sys::Win32::Graphics::Gdi::ClientToScreen(h, &mut at);
+        let how = TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY;
+        let n = TrackPopupMenu(m, how, at.x, at.y, 0, h, std::ptr::null());
+        DestroyMenu(m);
+        n as usize
+    }
+}
+
 /// A folder, `initial` to begin with.
 pub fn pick_folder(owner: HWND, title: &str, initial: &str) -> Option<std::path::PathBuf> {
     use windows::{
@@ -196,6 +212,7 @@ mod tests {
         assert!(has(false, false, Set::Key) && !has(false, false, Set::Films) && !has(false, false, Set::Leave));
         assert!(has(true, false, Set::Key) && has(true, false, Set::Films));
         assert!(!has(true, true, Set::Key) && has(true, true, Set::Leave));
+        assert!(has(true, true, Set::Auto) && !has(true, false, Set::Auto));
         let (all, heads) = rows(true, true, true);
         assert_eq!(
             heads.iter().map(|h| all[h.0]).collect::<Vec<_>>(),
