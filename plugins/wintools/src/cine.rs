@@ -5,17 +5,20 @@ use crate::{
     cine_downs::{self as downs, Down, Group, Tone},
     cine_face::{self as face, Said},
     cine_link::{Cut, EVENT, Key, Link, News, Pixels},
-    cine_offer::{Source, order},
+    cine_offer::{Size, Source, order},
     cine_people::{self as people, Person},
     cine_setup::{self as setup, Cache, Set},
     cine_side::{self as side, BEGUN, Entry, List, MINE},
-    draw,
+    cine_tray as tray, draw,
     gui::*,
     theme,
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, ptr::null_mut};
-use windows_sys::Win32::{Graphics::Gdi::*, UI::Shell::ShellExecuteW};
+use windows_sys::Win32::{
+    Graphics::Gdi::*,
+    UI::Shell::{NIN_BALLOONUSERCLICK, ShellExecuteW},
+};
 use winrust_common::{
     motion,
     style::{pal, tok},
@@ -43,11 +46,18 @@ const GET: usize = 35; // it is downloaded from there
 const PICKS: usize = 36; // several downloads are chosen
 const EVERY: usize = 37; // all of them
 const DROP: usize = 38; // these are deleted
+const SHOP: usize = 39; // where addons are found
+const PAUSE: usize = 40; // no download goes on for now
+/// The list of addons on the site of Stremio itself.
+const CATALOGUE: &str = "https://addons.stremio.com/";
 const FIND: usize = 30; // keys only
 const RELOAD: usize = 31;
 
 const STEP: usize = 1; // timer: a frame of a movement
 const TYPED: usize = 2; // timer: the typing has paused
+const DONE: usize = 3; // timer: nothing is left to do for the icon by the clock
+const BYE: usize = 4; // timer: the engine did not say that it has stopped
+const LAST: u32 = 12_000; // for so long it still tells that all is there
 
 const BAR: i32 = 56; // the row of controls
 const FILM: i32 = 60; // the strip of the film that runs
@@ -102,6 +112,10 @@ enum Want {
     Cache,
     /// They are to lie elsewhere, or to go.
     Place,
+    /// The downloads stop, or go on.
+    Pause,
+    /// They stop, and Cine ends.
+    Quit,
 }
 
 impl Want {
@@ -280,6 +294,11 @@ struct State {
     /// How far they are on their way to another folder.
     moved: Option<(u64, u64)>,
     theme: usize,
+    size: Size,
+    /// Nothing is downloaded for now.
+    paused: bool,
+    /// The window is hidden, and this stands at its icon by the clock.
+    tray: Option<String>,
     drive: Drive,
     /// There is a library to download for.
     library: bool,
@@ -386,6 +405,20 @@ impl State {
         self.wait.retain(|x| x.1 != want);
         self.wait.push((n, want));
         n
+    }
+
+    /// A line of the settings with three choices: they, and which one it is.
+    fn chips(&self, set: Set) -> Option<([&'static str; 3], usize)> {
+        match set {
+            Set::Theme => Some((setup::THEMES(), self.theme)),
+            Set::Size => Some((setup::SIZES(), self.size as usize)),
+            _ => None,
+        }
+    }
+
+    /// Downloads with something left to do.
+    fn undone(&self) -> usize {
+        self.downs.iter().filter(|d| d.is_left()).count()
     }
 
     fn waits(&self, want: Want) -> bool {
@@ -530,7 +563,7 @@ impl State {
     /// More of them have come: whoever has gone to one stays there.
     fn sort_sources(&mut self) {
         let o = &mut self.open;
-        o.rows = order(o.sources.as_deref().unwrap_or_default(), o.all);
+        o.rows = order(o.sources.as_deref().unwrap_or_default(), o.all, self.size);
         if self.page == Page::Title && !self.picks_part() {
             let o = &self.open;
             self.at = o.pick.and_then(|p| o.rows.iter().position(|&i| i == p)).unwrap_or(0);
@@ -602,7 +635,7 @@ impl State {
         match self.picks {
             Some(_) if self.picked(these) => "\u{E73A}",
             Some(_) => "\u{E739}",
-            None if self.sendable(these).is_empty() => "\u{E74D}",
+            None if self.sendable(these).is_empty() && self.failed(these).is_none() => "\u{E74D}",
             // more than one thing can be done with it
             None => "\u{E712}",
         }
@@ -615,6 +648,12 @@ impl State {
     /// The numbers of those that could go to the Drive.
     fn sendable(&self, these: &[usize]) -> Vec<u64> {
         these.iter().filter_map(|&i| self.downs.get(i)).filter(|d| d.can).map(|d| d.n).collect()
+    }
+
+    /// The one download that has failed, if that is what these are: for good, or until it is tried again.
+    fn failed(&self, these: &[usize]) -> Option<usize> {
+        let &[i] = these else { return None };
+        self.downs.get(i).filter(|d| d.is_ill() && d.state != "done").map(|_| i)
     }
 
     /// All of them are chosen.
@@ -807,6 +846,7 @@ impl State {
         let was = self.stood();
         self.library = v["on"] == true;
         self.auto = v["auto"] == true;
+        self.paused = v["paused"] == true;
         let d = &v["drive"];
         let of = |f: &Value| f.is_object().then(|| (string(&f["name"]), f["lost"] == true));
         self.drive = Drive {
@@ -822,6 +862,7 @@ impl State {
             title: string(&j["title"]),
             state: string(&j["state"]),
             error: string(&j["error"]),
+            from: string(&j["from"]),
             done: j["done"].as_u64().unwrap_or(0),
             total: j["total"].as_u64().unwrap_or(0),
             speed: j["speed"].as_f64().unwrap_or(0.0),
@@ -832,6 +873,7 @@ impl State {
             id: string(&j["id"]),
             part: j["part"][0].as_u64().zip(j["part"][1].as_u64()),
             whole: j["whole"].as_u64().unwrap_or(0),
+            paused: self.paused,
         });
         self.downs = downs.collect();
         if let Some(p) = &mut self.picks {
@@ -920,7 +962,7 @@ impl State {
         match want {
             // what is there stays; a later turn of the wheel tries again
             Want::More => self.pause = motion::now() + 5000,
-            Want::Own | Want::Past => {}
+            Want::Own | Want::Past | Want::Pause | Want::Quit => {}
             // the cover and the name are there all the same, and the sources may be too
             Want::Meta if kind_of(&self.open.of.kind) == 0 => {}
             // of a page that was left: asked again when it is come back to
@@ -1176,6 +1218,8 @@ impl State {
                 o.past = Some((string(&v["part"][0]), at("pos"), at("len")));
                 self.settle();
             }
+            // the news of the downloads tell it
+            Want::Pause | Want::Quit => {}
             Want::Cache | Want::Place => {
                 let n = |k: &str| v[k].as_u64().unwrap_or(0);
                 self.cache = Cache {
@@ -1743,6 +1787,7 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
             let share = d.reached().map_or(String::new(), |(a, b)| format!("{}%", a.min(b) * 100 / b));
             let watched = s.film.as_ref().is_some_and(|f| f.state != "failed" && (f.total == 0 || f.done < f.total));
             let (icon, about) = match d.state.as_str() {
+                _ if d.paused && d.is_left() => ("\u{E769}", t!("Пауза", "Paused", pt: "Pausado").into()),
                 "sent" => (
                     "\u{E753}",
                     t!("В вашем Google Диске  ·  нажмите, чтобы смотреть", "In your Google Drive  ·  click to watch it",
@@ -1782,6 +1827,11 @@ fn line(s: &State, i: usize) -> (&'static str, String, String, String) {
                     ("\u{E823}", format!("{}  ·  {soon}", d.error))
                 }
                 _ => ("\u{E823}", t!("В очереди", "In the queue", pt: "Na fila").into()),
+            };
+            let about = if d.from.is_empty() || !matches!(d.state.as_str(), "run" | "wait") {
+                about
+            } else {
+                tf!("{about}  ·  источник сменён: {}", "{about}  ·  source changed: {}", pt: "{about}  ·  trocou de fonte: {}", d.from)
             };
             let name = match d.part {
                 Some((_, n)) => tf!("Серия {}", "Episode {}", pt: "Episódio {}", n),
@@ -1848,6 +1898,20 @@ fn set_line(s: &State, i: usize) -> (&'static str, String, String, String) {
             "\u{E790}",
             t!("Тема", "Theme", pt: "Tema"),
             t!("Только для Cine", "Only for Cine", pt: "Vale só para o Cine").into(),
+            "",
+        ),
+        Set::Size => (
+            "\u{E9A6}",
+            t!("Размер загрузок", "Size of downloads", pt: "Tamanho dos downloads"),
+            match s.size {
+                Size::Best => t!("Первым идёт самый популярный источник, даже если он большой", "The most shared source comes first, even a large one",
+                    pt: "A fonte mais compartilhada, mesmo grande"),
+                Size::Even => t!("Первым идёт лёгкий файл с тем же разрешением и звуком", "A light file comes first, of the same resolution and sound",
+                    pt: "Mais leve, com igual resolução e dublagem"),
+                Size::Small => t!("Первыми идут самые лёгкие, до 1080p", "The lightest come first, up to 1080p",
+                    pt: "Os arquivos mais leves, até 1080p"),
+            }
+            .into(),
             "",
         ),
         Set::Key if d.key => (
@@ -2009,8 +2073,8 @@ fn list(s: &State, dc: HDC, a: &RECT, scroll: i32) {
             draw::glyph(dc, g, b, ink, 16);
         }
         let set = if s.page == Page::Setup { s.sets().0.get(i).copied() } else { None };
-        if set == Some(Set::Theme) {
-            setup::draw_chips(dc, &r, s.theme);
+        if let Some((names, now)) = set.and_then(|x| s.chips(x)) {
+            setup::draw_chips(dc, &r, names, now);
             right = setup::chip(&r, 0).left - px(14);
         }
         let under_way = match s.page {
@@ -2423,10 +2487,11 @@ fn arrange(h: HWND) {
     show_if(item(h, PICKS), list);
     show_if(item(h, EVERY), list && chosen.is_some());
     // the whole series, or what is chosen
-    show_if(item(h, DROP), list && chosen.map_or(!here, |n| n > 0));
-    let left = with(|s| {
-        s.downs.iter().filter(|d| matches!(d.state.as_str(), "wait" | "run") || d.state == "done" && d.goes).count()
-    });
+    let drops = chosen.map_or(!here, |n| n > 0);
+    show_if(item(h, DROP), list && drops);
+    let left = with(|s| s.undone());
+    let pauses = page == Page::Downs && chosen.is_none() && with(|s| left > 0 && s.link.is_some());
+    show_if(item(h, PAUSE), pauses);
     show_if(item(h, DOWNS), on);
     show_if(item(h, ALL), page == Page::Title && picks);
     show_if(item(h, BACK), !on && (page != Page::People || with(|s| !s.left.is_empty())));
@@ -2439,6 +2504,7 @@ fn arrange(h: HWND) {
     show_if(item(h, PLAY), source.is_some_and(|x| !x.2));
     show_if(item(h, GET), source.is_some_and(|x| x.1));
     show_if(item(h, ADD), page == Page::Addons);
+    show_if(item(h, SHOP), page == Page::Addons);
     let lacks = with(|s| !s.waits(Want::Addons) && !s.addons.is_empty() && !s.addons.iter().any(|a| a.subs));
     show_if(item(h, SUBTITLES), page == Page::Addons && lacks);
     show_if(item(h, SEASON), page == Page::Title && picks);
@@ -2522,7 +2588,7 @@ fn arrange(h: HWND) {
         ];
         let mut right = cx - px(EDGE) - if here && lacks_drive && chosen.is_none() { wide(SETUP) + px(10) } else { 0 };
         for (id, label) in [PICKS, EVERY, DROP].into_iter().zip(labels) {
-            if id == EVERY && chosen.is_none() {
+            if id == EVERY && chosen.is_none() || id == DROP && !drops {
                 continue;
             }
             if text(item(h, id)) != label {
@@ -2531,9 +2597,23 @@ fn arrange(h: HWND) {
             place(item(h, id), right - wide(id), y, wide(id), px(34));
             right -= wide(id) + px(10);
         }
+        if pauses {
+            let (icon, name) = if with(|s| s.paused) {
+                ("\u{E768}", t!("Продолжить", "Resume", pt: "Continuar"))
+            } else {
+                ("\u{E769}", t!("Пауза", "Pause", pt: "Pausar"))
+            };
+            let label = format!("{icon}{}", if cx < px(1060) { "" } else { name });
+            if text(item(h, PAUSE)) != label {
+                set_text(item(h, PAUSE), &label);
+            }
+            place(item(h, PAUSE), right - wide(PAUSE), y, wide(PAUSE), px(34));
+        }
     }
     let right = cx - px(EDGE) - wide(ADD);
     place(item(h, ADD), right, y, wide(ADD), px(34));
+    let right = right - px(10) - wide(SHOP);
+    place(item(h, SHOP), right, y, wide(SHOP), px(34));
     place(item(h, SUBTITLES), right - px(10) - wide(SUBTITLES), y, wide(SUBTITLES), px(34));
     let row = theme::head(h) + px(BAR + LIST_Y - 46);
     place(item(h, SEASON), px(EDGE), row, px(190), px(300));
@@ -2806,6 +2886,7 @@ fn choose(h: HWND, i: usize) {
 fn change(h: HWND, set: Set) {
     match set {
         Set::Theme => wear(h, (with(|s| s.theme) + 1) % 3),
+        Set::Size => resize(h, with(|s| (s.size as usize + 1) % 3)),
         Set::Key => {
             let kind =
                 t!("Учётные данные (*.json)|*.json|", "Credential (*.json)|*.json|", pt: "Credencial (*.json)|*.json|");
@@ -2899,6 +2980,26 @@ fn wear(h: HWND, theme: usize) {
     setup::set_theme(h, theme);
 }
 
+fn resize(h: HWND, i: usize) {
+    let size = Size::ALL[i];
+    setup::set_size(size);
+    with(|s| {
+        s.size = size;
+        // those of a title that is come back to
+        s.sort_sources();
+        let o = &s.open;
+        let at = o.pick.and_then(|p| o.rows.iter().position(|&i| i == p)).unwrap_or(0);
+        if !o.rows.is_empty() {
+            s.left.iter_mut().filter(|l| l.0 == Page::Title).for_each(|l| l.1 = at);
+        }
+    });
+    redraw(h);
+}
+
+fn pause(on: bool) {
+    with(|s| s.ask(Want::Pause, json!({ "do": "pause", "on": on })));
+}
+
 fn open_setup(h: HWND) {
     with(|s| {
         s.go(Page::Setup);
@@ -2928,7 +3029,22 @@ fn more_of(h: HWND, these: &[usize], name: &str, at: &RECT) {
         return arrange(h);
     }
     // by their numbers: the list may be another one by the time of the answer
-    let (jobs, goes) = with(|s| (s.numbers(these), s.sendable(these)));
+    let (jobs, goes, failed) = with(|s| (s.numbers(these), s.sendable(these), s.failed(these)));
+    if let Some(i) = failed {
+        let again = t!("Попробовать снова", "Try again", pt: "Tentar de novo");
+        let other = t!("Выбрать другой источник", "Choose another source", pt: "Escolher outra fonte");
+        let gone = t!("Убрать из загрузок…", "Take off the downloads…", pt: "Tirar dos downloads…");
+        match setup::pick_from(h, &[(1, again), (2, other), (0, ""), (3, gone)], at) {
+            1 => drop(with(|s| s.ask(Want::Get, json!({ "do": "again", "job": jobs[0] })))),
+            2 => {
+                let i = with(|s| s.downs.iter().position(|d| d.n == jobs[0])).unwrap_or(i);
+                open_down(h, i);
+            }
+            3 => drop(forget(h, jobs, name)),
+            _ => {}
+        }
+        return;
+    }
     if goes.is_empty() {
         forget(h, jobs, name);
         return;
@@ -3158,10 +3274,134 @@ fn browse(h: HWND, address: &str) {
     }
 }
 
+/// The window goes, and the downloads go on behind an icon by the clock. False: there is no need of that.
+fn hide(h: HWND) -> bool {
+    let Some(tip) = with(|s| (s.link.is_some() && s.undone() > 0).then(|| downs::tray_says(&s.downs))) else {
+        return false;
+    };
+    if tray::others(h) || !tray::put(h, &tip) {
+        return false; // the engine goes on by itself
+    }
+    tray::mark(h, true);
+    unsafe {
+        KillTimer(h, STEP);
+        ShowWindow(h, SW_HIDE);
+    }
+    with(|s| {
+        s.tray = Some(tip);
+        // they are read again when they are seen again
+        s.pics.clear();
+        s.lack.clear();
+    });
+    if setup::first_time("bandeja") {
+        tray::say(
+            h,
+            t!("Cine продолжает загрузку", "Cine goes on downloading", pt: "O Cine continua baixando"),
+            t!("Он здесь, у часов. Нажмите правой кнопкой, чтобы поставить на паузу или выйти.",
+                "It is here, by the clock. Right-click to pause or quit.",
+                pt: "Ele fica aqui, perto do relógio. Clique com o botão direito para pausar ou sair."),
+        );
+    }
+    true
+}
+
+fn show(h: HWND) {
+    if with(|s| s.tray.take()).is_some() {
+        tray::take(h);
+        tray::mark(h, false);
+        unsafe {
+            KillTimer(h, DONE);
+            // a minimized one has no place yet to rise to
+            if IsIconic(h) == 0 {
+                crate::anim::open(h);
+                ShowWindow(h, SW_SHOW);
+            }
+        }
+        arrange(h);
+    }
+    unsafe {
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
+        SetForegroundWindow(h);
+        SetFocus(h);
+    }
+}
+
+/// The icon by the clock tells how far the downloads are. Once all are there it goes, and Cine with it.
+fn follow(h: HWND) {
+    let new = with(|s| {
+        let tip = match &s.dead {
+            Some(_) => t!("Cine остановился: откройте его снова", "Cine has stopped: open it again", pt: "O Cine parou: abra de novo").into(),
+            None => downs::tray_says(&s.downs),
+        };
+        let bad = s.downs.iter().filter(|d| d.state == "bad").count();
+        let done = s.dead.is_none() && s.undone() == 0;
+        let old = s.tray.as_mut().filter(|t| **t != tip)?;
+        old.clone_from(&tip);
+        Some((tip, done, bad))
+    });
+    let Some((tip, done, bad)) = new else { return };
+    tray::tip(h, &tip);
+    unsafe { KillTimer(h, DONE) };
+    if done {
+        let text = if bad > 0 {
+            tf!("Не удалось загрузить: {bad}", "{bad} could not be downloaded", pt: "Não deu para baixar: {bad}")
+        } else {
+            t!("Всё уже можно смотреть", "All of it can be watched now", pt: "Já dá para assistir").into()
+        };
+        tray::say(h, &tip, &text);
+        unsafe { SetTimer(h, DONE, LAST, None) };
+    }
+}
+
+fn tray_menu(h: HWND) {
+    let (n, paused, alive) = with(|s| (s.undone(), s.paused, s.link.is_some()));
+    let downs = tf!("Загрузки: осталось {n}", "Downloads: {n} left", pt: "Ver downloads: faltam {n}");
+    let mut items = vec![(1, t!("Открыть Cine", "Open Cine", pt: "Abrir o Cine")), (2, &*downs)];
+    if alive && n > 0 {
+        let go = if paused {
+            t!("Продолжить загрузки", "Resume downloads", pt: "Continuar downloads")
+        } else {
+            t!("Приостановить загрузки", "Pause downloads", pt: "Pausar downloads")
+        };
+        items.push((3, go));
+    }
+    items.extend([(0, ""), (4, t!("Выйти из Cine", "Quit Cine", pt: "Sair do Cine"))]);
+    match tray::menu(h, &items) {
+        1 => show(h),
+        2 => {
+            show(h);
+            if with(|s| s.page != Page::Downs) {
+                open_downs(h);
+            }
+        }
+        3 => pause(!paused),
+        4 => quit(h),
+        _ => {}
+    }
+}
+
+/// The downloads stop too, and go on when Cine is opened the next time.
+fn quit(h: HWND) {
+    if with(|s| s.link.is_none()) {
+        unsafe { DestroyWindow(h) };
+        return;
+    }
+    tray::take(h);
+    tray::mark(h, false);
+    with(|s| {
+        s.tray = None;
+        s.ask(Want::Quit, json!({ "do": "pause", "on": true }));
+    });
+    unsafe { SetTimer(h, BYE, 3000, None) };
+}
+
 fn hear(h: HWND) {
     let news = with(|s| s.link.as_ref().map(Link::news).unwrap_or_default());
     let mut later: Vec<String> = vec![]; // boxes, once everything is taken in
     let (mut seasons, mut open, mut added, mut seated) = (false, None, false, false);
+    let mut bye = false;
     let only_pictures = news.iter().all(|n| matches!(n, News::Picture(..)));
     for n in news {
         match n {
@@ -3183,6 +3423,7 @@ fn hear(h: HWND) {
             News::Answer(n, got) => with(|s| {
                 let Some(i) = s.wait.iter().position(|x| x.0 == n) else { return };
                 let want = s.wait.remove(i).1;
+                bye |= want == Want::Quit;
                 match got {
                     Ok(v) => {
                         if matches!(want, Want::Play | Want::Drive) {
@@ -3260,9 +3501,14 @@ fn hear(h: HWND) {
     if seated && !text(item(h, SEARCH)).is_empty() {
         set_text(item(h, SEARCH), "");
     }
+    if bye {
+        unsafe { DestroyWindow(h) };
+        return;
+    }
     if only_pictures {
         return redraw(h);
     }
+    follow(h);
     if added {
         with(|s| s.series = s.open.part.is_some());
         open_downs(h);
@@ -3509,6 +3755,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (DOWNS, t!("\u{E896}Загрузки", "\u{E896}Downloads", pt: "\u{E896}Downloads"), 0),
                 (ALL, t!("\u{E896}Скачать сезон", "\u{E896}Download season", pt: "\u{E896}Baixar temporada"), 0),
                 (ADD, t!("\u{E710}Добавить", "\u{E710}Add", pt: "\u{E710}Adicionar"), KIND_ACCENT),
+                (
+                    SHOP,
+                    t!("\u{E774}Каталог Stremio", "\u{E774}Stremio catalogue", pt: "\u{E774}Catálogo do Stremio"),
+                    0,
+                ),
                 (RETRY, t!("Ещё раз", "Try again", pt: "Tentar de novo"), 0),
                 (STOP, "", 0),
                 (WHO, "\u{E77B}", 0),
@@ -3516,6 +3767,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (PLAY, "", KIND_ACCENT),
                 (GET, "", 0),
                 (PICKS, "", 0),
+                (PAUSE, "", 0),
                 (EVERY, "", 0),
                 (DROP, "", 0),
                 (PARTS, t!("\u{E72B}Серии", "\u{E72B}Episodes", pt: "\u{E72B}Episódios"), 0),
@@ -3549,6 +3801,21 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         },
         EVENT => hear(h),
         WM_TIMER if wp == STEP => redraw(h),
+        WM_TIMER if wp == DONE || wp == BYE => unsafe {
+            DestroyWindow(h);
+        },
+        WM_CLOSE if hide(h) => {}
+        tray::SHOW => show(h),
+        tray::CLICK => match lp as u32 & 0xffff {
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(h),
+            WM_RBUTTONUP => tray_menu(h),
+            _ => {}
+        },
+        m if m == tray::anew() => {
+            if let Some(tip) = with(|s| s.tray.clone()) {
+                tray::put(h, &tip);
+            }
+        }
         WM_TIMER if wp == TYPED => {
             unsafe { KillTimer(h, TYPED) };
             if with(|s| s.page == Page::Shelf) {
@@ -3593,13 +3860,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return 0;
             }
             let row = with(|s| hit(h, s, at));
-            let theme = with(|s| {
-                let i = row.filter(|&i| s.page == Page::Setup && s.sets().0.get(i) == Some(&Set::Theme))?;
+            let chip = with(|s| {
+                let i = row.filter(|_| s.page == Page::Setup)?;
+                let set = s.sets().0.get(i).copied().filter(|&x| s.chips(x).is_some())?;
                 let r = place_of(&s.shape(), &here(h, s), i, s.scroll);
-                Some((0..3).find(|&n| draw::inside(&setup::chip(&r, n), at)))
+                Some((set, (0..3).find(|&n| draw::inside(&setup::chip(&r, n), at))))
             });
-            if let Some(chosen) = theme {
-                chosen.into_iter().for_each(|n| wear(h, n));
+            if let Some((set, chosen)) = chip {
+                match chosen {
+                    Some(n) if set == Set::Theme => wear(h, n),
+                    Some(n) => resize(h, n),
+                    None => {}
+                }
                 return 0;
             }
             if let Some(i) = row.filter(|_| with(|s| s.chosen().is_some())) {
@@ -3729,6 +4001,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     unsafe { SetFocus(h) };
                     arrange(h);
                 }
+                (PAUSE, _) => {
+                    pause(!with(|s| s.paused));
+                    unsafe { SetFocus(h) };
+                }
                 (EVERY, _) => {
                     with(|s| s.toggle(&s.every()));
                     unsafe { SetFocus(h) };
@@ -3749,6 +4025,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     with(|s| s.ask(Want::Addons, json!({ "do": "add", "address": OPEN_SUBTITLES })));
                     changed();
                     arrange(h);
+                }
+                (SHOP, _) => {
+                    browse(h, CATALOGUE);
+                    unsafe { SetFocus(h) };
                 }
                 (ADD, _) => {
                     add(h);
@@ -3793,17 +4073,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 _ => {}
             }
         }
-        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        WM_DESTROY => {
+            if with(|s| s.tray.take()).is_some() {
+                tray::take(h);
+            }
+            unsafe { PostQuitMessage(0) }
+        }
         _ => return unsafe { DefWindowProcW(h, msg, wp, lp) },
     }
     0
 }
 
 pub fn run() {
+    if tray::wake() {
+        return;
+    }
     let theme = setup::theme();
     setup::wear(theme);
-    with(|s| s.theme = theme);
-    let h = window("wintools-cine", "Cine", 1180, 800, proc, MAIN, 0);
+    with(|s| (s.theme, s.size) = (theme, setup::size_wanted()));
+    let h = window(tray::CLASS, "Cine", 1180, 800, proc, MAIN, 0);
     unsafe { SetFocus(h) };
     crate::gui::run(h, &[(true, b'F' as u16, FIND), (true, b'E' as u16, FIND), (false, VK_F5, RELOAD)]);
 }
@@ -4056,6 +4344,18 @@ mod tests {
         assert_eq!([go(1, VK_DOWN), go(7, VK_DOWN), go(9, VK_UP)], [5, 9, 5]);
         assert_eq!([go(3, VK_NEXT), go(9, VK_PRIOR), go(5, VK_HOME), go(5, VK_END)], [9, 1, 0, 9]);
         assert_eq!((walk(0, 0, 4, VK_END, 2), walk(3, 9, 1, VK_RIGHT, 2)), (0, 3));
+    }
+
+    #[test]
+    fn what_failed_can_have_another_source() {
+        let mut s = State { page: Page::Downs, ..Default::default() };
+        s.take_downs(&json!({ "on": true, "jobs": [
+            { "n": 1, "title": "Um", "state": "bad", "error": "x", "id": "tt1" },
+            { "n": 2, "title": "Dois", "state": "wait", "from": "B", "id": "tt2" },
+            { "n": 3, "title": "Tres", "state": "wait", "error": "x", "id": "tt3" },
+        ] }));
+        assert_eq!([&[0][..], &[1], &[2], &[0, 1]].map(|x| s.failed(x)), [Some(0), None, Some(2), None]);
+        assert!(s.mark_of(&[0]) != s.mark_of(&[1]) && s.downs[1].from == "B" && s.downs[0].from.is_empty());
     }
 
     #[test]

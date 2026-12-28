@@ -1035,7 +1035,8 @@ impl Desk {
             if *self.busy.borrow() {
                 continue;
             }
-            let Some(job) = self.queue.next_to_send() else {
+            let job = if self.queue.paused() { None } else { self.queue.next_to_send() };
+            let Some(job) = job else {
                 drop(hands);
                 tokio::select! {
                     _ = turn.changed() => {}
@@ -1060,7 +1061,11 @@ impl Desk {
                 _ = busy.wait_for(|b| *b) => continue,
                 _ = async {
                     // another window may change its mind, which is only seen by looking
-                    while self.queue.has(job.n) && self.queue.wanted(job.n) && drive.stays(side, &root) {
+                    while self.queue.has(job.n)
+                        && self.queue.wanted(job.n)
+                        && drive.stays(side, &root)
+                        && !self.queue.paused()
+                    {
                         let _ = tokio::time::timeout(Duration::from_secs(1), turn.changed()).await;
                     }
                 } => Err(anyhow::anyhow!("")),
@@ -1072,6 +1077,8 @@ impl Desk {
             }
             match r {
                 Ok(()) => self.queue.sent(job.n, Some(name)),
+                // it goes on from there
+                Err(_) if self.queue.paused() => continue,
                 Err(e) => self.queue.unsent(job.n, format!("{e:#}")),
             }
             // the film it pointed to may go now

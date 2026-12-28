@@ -1,5 +1,5 @@
 //! The settings of Cine: how it looks, the Google Drive, where films lie on this computer, and the addons.
-use crate::{draw, gui::*};
+use crate::{cine_told::Size, draw, gui::*};
 use windows_sys::Win32::Graphics::Gdi::{DT_CENTER, HDC};
 use winrust_common::{
     style::{self, pal},
@@ -10,6 +10,8 @@ use winrust_common::{
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Set {
     Theme,
+    /// Which sources come first.
+    Size,
     /// The credential at Google.
     Key,
     Films,
@@ -30,6 +32,8 @@ pub enum Set {
 pub fn rows(key: bool, folders: bool, chosen: bool) -> (Vec<Set>, Vec<(usize, &'static str)>) {
     let mut all = vec![Set::Theme];
     let mut heads = vec![(0, t!("Оформление", "Appearance", pt: "Aparência"))];
+    heads.push((all.len(), t!("Загрузки", "Downloads", pt: "Downloads")));
+    all.push(Set::Size);
     heads.push((all.len(), t!("Google Диск", "Google Drive", pt: "Google Drive")));
     if key {
         all.extend([Set::Films, Set::Series]);
@@ -131,22 +135,52 @@ pub fn set_theme(h: HWND, theme: usize) {
     send(h, style::msg(), 0, 0);
 }
 
+/// The engine reads it from there too, for each download.
+pub fn size_wanted() -> Size {
+    winrust_common::shared_file("cine").map_or(Size::default(), |home| Size::of(&home))
+}
+
+pub fn set_size(size: Size) {
+    if let Some(home) = winrust_common::shared_file("cine") {
+        let _ = std::fs::create_dir_all(&home);
+        let _ = std::fs::write(home.join(Size::FILE), size.word());
+    }
+}
+
+/// Whether something was not said yet on this computer; from now on it was.
+pub fn first_time(what: &str) -> bool {
+    let Some(f) = winrust_common::shared_file(&format!("cine/{what}.txt")) else { return false };
+    let new = !f.exists();
+    if new {
+        let _ = std::fs::write(f, "");
+    }
+    new
+}
+
 /// The three choices at the end of their line.
 pub fn chip(line: &RECT, i: usize) -> RECT {
-    let (wide, right) = (px(100), line.right - px(12));
+    let (wide, right) = (px(112), line.right - px(12));
     let left = right - (3 - i as i32) * wide;
     RECT { left, right: left + wide, top: line.top + px(11), bottom: line.bottom - px(11) }
 }
 
-pub fn draw_chips(dc: HDC, line: &RECT, now: usize) {
+pub const THEMES: fn() -> [&'static str; 3] = || {
+    [t!("Авто", "Automatic", pt: "Automático"), t!("Светлая", "Light", pt: "Claro"), t!("Тёмная", "Dark", pt: "Escuro")]
+};
+
+/// In the order of `Size::ALL`.
+pub const SIZES: fn() -> [&'static str; 3] = || {
+    [
+        t!("Лучшая", "Best picture", pt: "Melhor imagem"),
+        t!("Баланс", "Balanced", pt: "Equilibrado"),
+        t!("Экономно", "Save space", pt: "Economizar"),
+    ]
+};
+
+pub fn draw_chips(dc: HDC, line: &RECT, names: [&str; 3], now: usize) {
     let p = pal();
     let all = RECT { right: chip(line, 2).right, ..chip(line, 0) };
     draw::round(dc, &all, draw::corner(8), p.bg, None);
-    let names = [
-        t!("Авто", "Automatic", pt: "Automático"),
-        t!("Светлая", "Light", pt: "Claro"),
-        t!("Тёмная", "Dark", pt: "Escuro"),
-    ];
     for (i, name) in names.into_iter().enumerate() {
         let r = chip(line, i);
         if i == now {
@@ -216,7 +250,7 @@ mod tests {
         let (all, heads) = rows(true, true, true);
         assert_eq!(
             heads.iter().map(|h| all[h.0]).collect::<Vec<_>>(),
-            [Set::Theme, Set::Films, Set::Place, Set::Addons]
+            [Set::Theme, Set::Size, Set::Films, Set::Place, Set::Addons]
         );
         assert!(all.contains(&Set::Home));
     }

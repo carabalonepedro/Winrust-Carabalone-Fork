@@ -49,6 +49,22 @@ pub enum Who {
     Fetch,
 }
 
+/// The source is no good. With `true` there is no use in asking it again; else it may be only for now.
+#[derive(Debug)]
+pub struct Dead(pub String, pub bool);
+
+impl std::fmt::Display for Dead {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Dead {}
+
+pub const NOBODY: &str = "ninguém está compartilhando este arquivo agora";
+/// To find somebody who tells what is in a torrent.
+const LOOK: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 60 });
+
 type Wants = [Option<(String, HashSet<usize>)>; 2];
 
 /// The engine. What it downloads stays for some days with a `Keep`; else it lies in a folder of its own, which goes away
@@ -73,6 +89,8 @@ pub struct Film {
     /// Where it lies, and its subtitles.
     pub dir: PathBuf,
     lens: Vec<(usize, u64)>,
+    /// It is the one that was meant, and not just the largest one there.
+    pub sure: bool,
     /// The subtitles that come with it.
     pub texts: Vec<(usize, String)>,
 }
@@ -96,12 +114,21 @@ fn is_plain(n: &str) -> bool {
     !n.is_empty() && n != "." && n != ".." && !device && !n.chars().any(|c| c.is_control() || r"/\:".contains(c))
 }
 
-fn choose(files: &[(String, u64)], w: &Wish) -> Option<usize> {
+/// The film that is meant, and whether that is sure: else it is only the largest of several.
+fn choose(files: &[(String, u64)], w: &Wish) -> Option<(usize, bool)> {
     let videos = || files.iter().enumerate().filter(|(_, f)| is_video(&f.0));
+    let named =
+        |f: &str| !w.name.is_empty() && f.rsplit('/').next().is_some_and(|n| n.to_lowercase() == w.name.to_lowercase());
     w.file
         .filter(|&i| files.get(i).is_some_and(|f| is_video(&f.0)))
-        .or_else(|| videos().find(|(_, f)| !w.name.is_empty() && f.0.rsplit('/').next() == Some(&w.name)).map(|x| x.0))
-        .or_else(|| videos().max_by_key(|(_, f)| f.1).map(|x| x.0))
+        .or_else(|| videos().find(|(_, f)| named(&f.0)).map(|x| x.0))
+        .map(|i| (i, true))
+        .or_else(|| {
+            let sample = |f: &str| f.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "sample");
+            let (samples, films): (Vec<_>, Vec<_>) = videos().partition(|(_, f)| sample(&f.0));
+            let all = if films.is_empty() { samples } else { films };
+            all.iter().max_by_key(|(_, f)| f.1).map(|x| (x.0, all.len() == 1))
+        })
 }
 
 /// Takes away what a program that was ended by force left behind: a folder nobody holds the lock of.
@@ -184,9 +211,10 @@ impl Engine {
             magnet.extend(url::form_urlencoded::byte_serialize(t.as_bytes()));
         }
         let asked = self.session.add_torrent(AddTorrent::from_url(magnet), only_list());
-        let got = tokio::time::timeout(Duration::from_secs(60), asked)
+        let got = tokio::time::timeout(LOOK, asked)
             .await
-            .context("ninguém está compartilhando este arquivo agora")??;
+            .map_err(|_| Dead(NOBODY.into(), true))?
+            .map_err(|_| Dead(NOBODY.into(), false))?;
         let AddTorrentResponse::ListOnly(l) = got else { anyhow::bail!("este torrent já está aberto") };
         Ok(l)
     }
@@ -196,9 +224,12 @@ impl Engine {
         let turn = self.turn.lock().await;
         // the names are somebody else's: none may lead out of our folder
         let safe = l.info.iter_file_details().all(|f| f.filename.to_vec().iter().all(|n| is_plain(n)));
-        ensure!(safe && l.info.name().is_none_or(|n| is_plain(&n)), "este torrent tem nomes de arquivo suspeitos");
+        ensure!(
+            safe && l.info.name().is_none_or(|n| is_plain(&n)),
+            Dead("este torrent tem nomes de arquivo suspeitos".into(), true)
+        );
         let files = names(&l.info);
-        let file = choose(&files, w).context("este torrent não tem vídeo")?;
+        let (file, sure) = choose(&files, w).ok_or_else(|| Dead("este torrent não tem vídeo".into(), true))?;
         let films = files.iter().filter(|f| is_video(&f.0) && !f.0.to_lowercase().contains("sample")).count();
         let texts = crate::words::of_torrent(&files, file, films);
         let wanted: HashSet<usize> = texts.iter().map(|t| t.0).chain([file]).collect();
@@ -257,7 +288,16 @@ impl Engine {
         drop(turn); // a film that is looked through again takes minutes
         torrent.wait_until_initialized().await?;
         let dir = if self.keep.is_some() { self.dir.join(&w.hash) } else { self.dir.join("t") };
-        Ok(Film { torrent, file, dir, lens, name: name.rsplit('/').next().unwrap_or_default().into(), len, texts })
+        Ok(Film {
+            torrent,
+            file,
+            dir,
+            lens,
+            name: name.rsplit('/').next().unwrap_or_default().into(),
+            len,
+            sure,
+            texts,
+        })
     }
 
     /// Ends what `who` has open, also what was still opening: it rests, or goes when nothing is to stay.
@@ -312,6 +352,21 @@ impl Engine {
                 return;
             }
         }
+    }
+
+    /// Nothing more comes from this one: what there is of it only takes room, unless somebody else needs it.
+    pub async fn let_go(&self, hash: &str) {
+        let Some(k) = &self.keep else { return };
+        let _turn = self.turn.lock().await;
+        let open: Vec<String> = self.wants.lock().unwrap().iter().flatten().map(|x| x.0.clone()).collect();
+        if !k.idle(&open).iter().any(|h| h == hash) {
+            return;
+        }
+        if let Ok(id) = TorrentIdOrHash::parse(hash) {
+            let _ = self.session.delete(id, false).await;
+        }
+        tokio::time::sleep(SETTLE).await;
+        k.forget(hash);
     }
 
     pub async fn stop(&self) {
@@ -504,12 +559,15 @@ mod tests {
         let f = |n: &str, l| (n.to_string(), l);
         let files = [f("a/leia.txt", 900), f("a/e1.mkv", 50), f("a/e2.MKV", 60), f("a/x.exe", 999)];
         let w = |file, name: &str| Wish { hash: String::new(), trackers: vec![], file, name: name.into() };
-        assert_eq!(choose(&files, &w(Some(1), "")), Some(1));
-        assert_eq!(choose(&files, &w(None, "e1.mkv")), Some(1));
+        assert_eq!(choose(&files, &w(Some(1), "")), Some((1, true)));
+        assert_eq!(choose(&files, &w(None, "E1.mkv")), Some((1, true)));
         for odd in [w(None, ""), w(Some(3), ""), w(Some(99), "z")] {
-            assert_eq!(choose(&files, &odd), Some(2));
+            assert_eq!(choose(&files, &odd), Some((2, false)));
         }
         assert_eq!(choose(&files[..1], &w(Some(0), "")), None);
+        let sample = [("a/Sample/x.mkv".to_string(), 9), ("a/x.mkv".to_string(), 5)];
+        assert_eq!(choose(&sample, &w(None, "")), Some((1, true)));
+        assert_eq!(choose(&sample[..1], &w(None, "")), Some((0, true)));
     }
 
     #[test]

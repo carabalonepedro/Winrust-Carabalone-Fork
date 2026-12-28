@@ -1,17 +1,9 @@
 //! What is known of a source. The addons say it in free text, each in its own way ("4K HDR", "👤 86 💾 14.2 GB"): here it
 //! becomes numbers, and by them the best one comes first.
+pub use crate::cine_told::{Dub, Size};
+use crate::cine_told::{FEW, Told};
 use std::cmp::Reverse;
 use winrust_common::{t, tf};
-
-/// How sure it is that Portuguese is spoken in it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
-pub enum Dub {
-    #[default]
-    No,
-    /// Two languages, and nobody says which.
-    Maybe,
-    Sure,
-}
 
 #[derive(Clone, Default)]
 pub struct Source {
@@ -36,53 +28,10 @@ pub struct Source {
     pub people: Option<u32>,
 }
 
-/// Fewer than these and it may stop in the middle.
-const FEW: u32 = 5;
-
 impl Source {
     pub fn new(addon: String, name: String, about: String, how: String) -> Source {
-        let all = format!("{name}\n{about}");
-        let words: Vec<&str> = all.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        let low: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-        let has = |any: &[&str]| low.iter().any(|w| any.contains(&w.as_str()));
-        let pair = |a: &[&str], b: &str| low.windows(2).any(|w| a.contains(&w[0].as_str()) && w[1] == b);
-        let starts = |any: &[&str]| low.iter().any(|w| any.iter().any(|a| w.starts_with(a)));
-        let lines = match () {
-            _ if has(&["2160p", "4k", "uhd"]) => 2160,
-            _ if has(&["1440p", "2k"]) => 1440,
-            _ if has(&["1080p", "1080i", "fullhd", "fhd"]) || pair(&["full"], "hd") => 1080,
-            _ if has(&["720p"]) => 720,
-            _ if has(&["480p", "576p", "360p", "dvdrip"]) => 480,
-            _ => 0,
-        };
-        let hdr = match () {
-            _ if low.iter().any(|w| w.starts_with("hdr") && w != "hdrip") => "HDR",
-            _ if has(&["dovi", "dv"]) || pair(&["dolby"], "vision") => "Dolby Vision",
-            _ => "",
-        };
-        let codec = match () {
-            _ if has(&["av1"]) => "AV1",
-            _ if has(&["hevc", "x265", "h265"]) || pair(&["x", "h"], "265") => "HEVC",
-            _ if has(&["avc", "x264", "h264"]) || pair(&["x", "h"], "264") => "H.264",
-            _ => "",
-        };
-        let poor = starts(&["hdcam", "camrip", "telesync", "telecine", "hdts", "hdtc"])
-            || pair(&["hd"], "cam")
-            || pair(&["cam"], "rip")
-            || has(&["3d", "hsbs"])
-            || pair(&["h", "half"], "sbs")
-            // in small letters these are words, or the end of a file's name
-            || words.iter().any(|w| matches!(*w, "CAM" | "TS"));
-        let dub = match () {
-            _ if starts(&["dublad"]) => Dub::Sure,
-            _ if starts(&["legendad"]) && !has(&["dual"]) => Dub::No,
-            _ if starts(&["portugu"]) || has(&["ptbr"]) || pair(&["pt"], "br") => Dub::Sure,
-            _ if all.contains("🇧🇷") || all.contains("🇵🇹") => Dub::Sure,
-            _ if has(&["dual"]) && !has(&["hindi", "tamil", "telugu"]) => Dub::Maybe,
-            _ => Dub::No,
-        };
-        let people = if how == "torrent" { people(&all) } else { None };
-        let bytes = all.split_once('💾').and_then(|x| size(x.1.trim_start())).or_else(|| anywhere(&all)).unwrap_or(0);
+        let Told { lines, hdr, codec, poor, dub, bytes, people } = Told::new(&name, &about);
+        let people = people.filter(|_| how == "torrent");
         Source { addon, name, about, how, lines, hdr, codec, poor, dub, bytes, people, ..Default::default() }
     }
 
@@ -96,14 +45,25 @@ impl Source {
         matches!(self.how.as_str(), "torrent" | "address")
     }
 
-    /// The lower, the better.
-    fn rank(&self) -> impl Ord + use<> {
-        let alive = match self.people {
+    fn told(&self) -> Told {
+        let Source { lines, hdr, codec, poor, dub, bytes, people, .. } = *self;
+        Told { lines, hdr, codec, poor, dub, bytes, people }
+    }
+
+    /// 0: enough people share it.
+    fn alive(&self) -> u8 {
+        match self.people {
             Some(0) => 2,
             Some(n) if n < FEW => 1,
             _ => 0,
-        };
+        }
+    }
+
+    /// The lower, the better.
+    fn rank(&self, size: Size) -> impl Ord + use<> {
+        let alive = self.alive();
         let picture = match self.lines {
+            1081.. if size == Size::Small => 3,
             1080.. => 0,
             720.. => 1,
             _ => 2,
@@ -111,8 +71,9 @@ impl Source {
         // who does not say stands behind those who do; a direct address needs nobody
         let people = if self.how == "address" { u32::MAX } else { self.people.unwrap_or(1) };
         (
-            (self.how == "outside", !self.own(), self.poor),
-            (if self.own() { 0 } else { alive }, !self.last, Reverse(self.dub), picture),
+            (self.how == "outside", !self.own(), self.poor, self.gets() && self.told().is_odd()),
+            (if self.own() { 0 } else { alive }, !self.last, Reverse(self.dub)),
+            picture,
             (Reverse(people), Reverse(self.lines)),
         )
     }
@@ -180,52 +141,29 @@ impl Source {
 }
 
 /// The best first. `whole`: for a season, which only what can be downloaded is good for.
-pub fn order(all: &[Source], whole: bool) -> Vec<usize> {
+pub fn order(all: &[Source], whole: bool, size: Size) -> Vec<usize> {
     let mut at: Vec<usize> = (0..all.len()).filter(|&i| !whole || all[i].gets()).collect();
-    at.sort_by_cached_key(|&i| all[i].rank());
-    at
-}
-
-/// "14.2 GB", at the very start.
-fn size(s: &str) -> Option<u64> {
-    let end = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')?;
-    let n: f64 = s[..end].replace(',', ".").parse().ok()?;
-    let rest = s[end..].trim_start_matches([' ', '\u{a0}']);
-    let mut c = rest.chars();
-    let by = match c.next()?.to_ascii_uppercase() {
-        'K' => 10,
-        'M' => 20,
-        'G' => 30,
-        'T' => 40,
-        _ => return None,
-    };
-    let rest = c.as_str().strip_prefix('i').unwrap_or(c.as_str());
-    let after = rest.strip_prefix(['B', 'b'])?.chars().next();
-    // so many a second is no size
-    let ends = after.is_none_or(|c| !c.is_alphanumeric() && c != '/');
-    (ends && n < 1e5).then_some((n * (1u64 << by) as f64) as u64)
-}
-
-fn anywhere(s: &str) -> Option<u64> {
-    let mut before = ' ';
-    s.char_indices().find_map(|(i, c)| {
-        let starts = c.is_ascii_digit() && !before.is_alphanumeric() && !matches!(before, '.' | ',');
-        before = c;
-        if starts { size(&s[i..]).filter(|&n| n >= 1 << 20) } else { None }
-    })
-}
-
-fn people(s: &str) -> Option<u32> {
-    let number = |s: &str| {
-        let s = s.trim_start_matches([' ', ':', '\u{fe0f}', '\u{a0}']);
-        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        s[..end].parse().ok()
-    };
-    if let Some(n) = ['👤', '👥', '🌱'].iter().find_map(|&g| number(s.split_once(g)?.1)) {
-        return Some(n);
+    at.sort_by_cached_key(|&i| all[i].rank(size));
+    if size == Size::Best {
+        return at;
     }
-    let low = s.to_ascii_lowercase();
-    ["seeders", "seeds", "seed"].iter().find_map(|w| number(low.split_once(w)?.1))
+    // each kind stays where its best one stands, and within it the light ones come first
+    let kind =
+        |s: &Source| (s.how == "outside", s.own(), s.poor, s.alive(), s.last, s.dub, s.told().is_odd(), s.lines, s.hdr);
+    let mut kinds: Vec<Vec<usize>> = vec![];
+    for i in at {
+        match kinds.iter_mut().find(|k| kind(&all[k[0]]) == kind(&all[i])) {
+            Some(k) => k.push(i),
+            None => kinds.push(vec![i]),
+        }
+    }
+    for k in kinds.iter_mut().filter(|k| !all[k[0]].own()) {
+        let mut worth: Vec<u64> = k.iter().map(|&i| all[i].told().worth()).filter(|&n| n > 0).collect();
+        worth.sort_unstable();
+        let usual = worth.get(worth.len() / 2).copied().unwrap_or(0);
+        k.sort_by_key(|&i| all[i].told().light(all[i].how == "address", usual, size));
+    }
+    kinds.concat()
 }
 
 #[cfg(test)]
@@ -271,7 +209,9 @@ mod tests {
             of("f", "1080p CAM Dublado 👤 999"),
             Source::new("A".into(), "g".into(), String::new(), "outside".into()),
         ];
-        let names = |all: &[Source], whole| order(all, whole).iter().map(|&i| all[i].name.as_str()).collect::<String>();
+        let names = |all: &[Source], whole| {
+            order(all, whole, Size::Best).iter().map(|&i| all[i].name.as_str()).collect::<String>()
+        };
         assert_eq!(names(&all, false), "bcdaefg");
         // what was seen, as long as somebody still shares it
         all[0].last = true;
@@ -283,5 +223,29 @@ mod tests {
         all.push(Source::new("Google Drive".into(), "h".into(), "Um.mkv".into(), "drive".into()));
         assert_eq!(&names(&all, false)[..3], "dhb");
         assert_eq!(names(&all, true), "dbcaef");
+    }
+
+    #[test]
+    fn a_small_one_can_come_first() {
+        let all = [
+            of("a", "2160p 👤 900 💾 20 GB"),
+            of("b", "2160p x265 👤 90 💾 14 GB"),
+            of("c", "1080p 👤 800 💾 8 GB"),
+            of("d", "1080p x265 👤 70 💾 4 GB"),
+            of("e", "1080p 👤 60 💾 2.5 GB"),
+            of("f", "1080p x265 👤 6 💾 3 GB"),
+            of("g", "1080p 👤 99 💾 700 MB"),
+        ];
+        let names = |size| order(&all, false, size).iter().map(|&i| all[i].name.as_str()).collect::<String>();
+        assert_eq!(names(Size::Best), "acgbdef");
+        // too small looks poor, and one shared by few is slow
+        assert_eq!(names(Size::Even), "badcegf");
+        assert_eq!(names(Size::Small), "edcgfba");
+        // the TV does not know AV1
+        let all =
+            [of("a", "1080p AV1 👤 900 💾 2 GB"), of("b", "720p 👤 30 💾 2 GB"), of("c", "1080p HEVC 👤 40 💾 4 GB")];
+        for size in Size::ALL {
+            assert_eq!(order(&all, false, size), [2, 1, 0]);
+        }
     }
 }

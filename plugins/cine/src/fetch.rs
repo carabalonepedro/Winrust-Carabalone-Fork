@@ -3,8 +3,9 @@ use crate::{
     addon::Play,
     desk::Desk,
     keep::{Full, Keep},
-    queue::{Job, put},
-    torrent::{Engine, Film, Who},
+    queue::{Job, Like, put},
+    told::Size,
+    torrent::{Dead, Engine, Film, NOBODY, Who, Wish},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -16,6 +17,21 @@ use std::{
 const TICK: Duration = Duration::from_secs(1);
 /// Nobody sends anything: the next one has its turn.
 const STILL: Duration = Duration::from_secs(5 * 60);
+/// Nothing at all came yet: the source is dead.
+const QUIET: Duration = Duration::from_secs(2 * 60);
+/// So it is after this long also with a part of it here.
+const LOST: Duration = Duration::from_secs(15 * 60);
+/// A turn that took this long: the computer slept, and no source is to blame for that.
+const SLEPT: Duration = Duration::from_secs(15);
+
+/// Whether a torrent is given up: `still` is how long nothing new was whole, `silent` how long nobody has sent anything.
+/// A large piece from slow people takes its time.
+fn is_lost(done: u64, still: Duration, silent: Duration) -> bool {
+    silent >= QUIET && (done == 0 || still >= LOST) || still >= LOST * 4
+}
+
+/// As much as a film may need whose size is not known yet.
+const LARGE: u64 = 8 << 30;
 
 enum End {
     Done(Vec<String>),
@@ -23,6 +39,12 @@ enum End {
     Whole(Film),
     /// Nobody shares it now.
     Later,
+    /// This source is no good (None: it was not even found), and that one takes its place.
+    Other(Option<Like>, Like, Option<Wish>),
+    /// None of so many was any good.
+    Over(String),
+    /// Nobody can be reached at all.
+    Offline(String),
 }
 
 /// The one that is in our language, and else the first.
@@ -142,7 +164,7 @@ impl Desk {
             if *self.busy.borrow() {
                 continue;
             }
-            let job = if self.queue.may() { self.queue.next() } else { None };
+            let job = if self.queue.may() && !self.queue.paused() { self.queue.next() } else { None };
             let Some(job) = job else {
                 drop(hands);
                 tokio::select! {
@@ -152,11 +174,11 @@ impl Desk {
                 continue;
             };
             let r = tokio::select! {
-                r = self.fetch(&job) => Some(r),
+                r = self.attempt(&job) => Some(r),
                 _ = busy.wait_for(|b| *b) => None,
                 _ = async {
                     // another window may take the Drive away, which is only seen by looking
-                    while self.queue.has(job.n) && self.queue.may() {
+                    while self.queue.has(job.n) && self.queue.may() && !self.queue.paused() {
                         let _ = tokio::time::timeout(TICK * 3, turn.changed()).await;
                     }
                 } => None,
@@ -171,14 +193,22 @@ impl Desk {
                 r => r,
             };
             let engine = self.engine.lock().await.clone();
-            if let Some(e) = engine {
+            if let Some(e) = &engine {
                 e.leave(Who::Fetch).await;
             }
+            let dead = match &r {
+                // a torrent makes room for itself, a file from an address does not
+                Some(Ok(End::Other(Some(l), _, None))) => l.hash().map(String::from),
+                _ => None,
+            };
             match r {
                 Some(Ok(End::Done(files))) if self.queue.has(job.n) => self.queue.finish(job.n, files),
                 Some(Ok(End::Done(files))) => {
                     files.iter().for_each(|f| drop(std::fs::remove_file(self.queue.ready().join(f))));
                 }
+                Some(Ok(End::Other(used, to, wish))) => self.queue.swap(job.n, used, to, wish),
+                Some(Ok(End::Over(why))) => self.queue.fail(job.n, why),
+                Some(Ok(End::Offline(why))) => self.queue.hold(job.n, why),
                 Some(Ok(End::Later | End::Whole(_))) => self.queue.rest(job.n, Some(String::new())),
                 // what is sent to the Drive makes room
                 Some(Err(e)) if e.is::<Full>() && self.queue.sends() => self.queue.rest(job.n, Some(String::new())),
@@ -186,41 +216,87 @@ impl Desk {
                 None => self.queue.rest(job.n, None),
             }
             self.pin().await;
+            if let (Some(e), Some(hash)) = (&engine, dead)
+                && e.keep().is_some_and(|k| !k.fits(job.total.max(LARGE), true))
+            {
+                e.let_go(&hash).await;
+            }
+        }
+    }
+
+    /// From the source it has; when that is no good, another one is looked for.
+    async fn attempt(&self, job: &Job) -> Result<End> {
+        let mut used = None;
+        let e = match self.fetch(job, &mut used).await {
+            Err(e) => e,
+            r => return r,
+        };
+        // what is here already would be lost
+        let patience = if job.done > 0 { 6 } else { 3 };
+        if !e.downcast_ref::<Dead>().is_some_and(|d| d.1 || job.tries + 1 >= patience) {
+            return Err(e);
+        }
+        let Ok(shelf) = self.shelf(false).await else { return Err(e) };
+        let (all, _) = shelf.streams(&job.kind, &job.id, |_| ()).await;
+        // none of them can be reached: it is the line that is down, and no source is to blame
+        let mut asked = shelf.addons.iter().filter(|a| a.knows("stream", &job.kind, &job.id)).peekable();
+        let some = asked.peek().is_some() || !shelf.silent.is_empty();
+        if all.is_empty() && some && asked.all(|a| shelf.ill(&a.base).is_some()) {
+            return Ok(End::Offline(format!("{e:#}")));
+        }
+        if job.is_last() {
+            return Ok(End::Over(format!("nenhuma fonte funcionou: {e:#}")));
+        }
+        match job.another(used.as_ref(), &all, Size::of(&self.home)) {
+            Some((to, wish)) => Ok(End::Other(used, to, wish)),
+            None => Err(e),
         }
     }
 
     /// What the addon has for it now. One that was silent when the addons were asked is asked anew.
-    async fn offer(&self, job: &Job) -> Result<Play> {
+    async fn offer(&self, job: &Job) -> Result<(Play, Like)> {
         let mut why = None;
         for again in [false, true] {
             let shelf = self.shelf(again).await?;
             let (all, bad) = shelf.streams(&job.kind, &job.id, |_| ()).await;
-            if let Some(p) = job.like.find(&all).and_then(|s| s.play()) {
-                return Ok(p);
+            let all = job.fitting(all);
+            let found = job.source().find(&all);
+            if let Some((s, p)) = found.and_then(|s| Some((s, s.play()?))) {
+                return Ok((p, job.source().by(s)));
             }
             why = bad.first().or(shelf.silent.first().map(|x| &x.1)).cloned();
             if shelf.silent.is_empty() {
                 break;
             }
         }
-        bail!("{}", why.unwrap_or("esta fonte não tem este título; escolha outra".into()))
+        // an addon that does not answer now may do so later
+        let sure = why.is_none() && job.done == 0;
+        bail!(Dead(why.unwrap_or("esta fonte não tem este título".into()), sure))
     }
 
-    async fn fetch(&self, job: &Job) -> Result<End> {
+    /// `used`: the source it is, once that is known.
+    async fn fetch(&self, job: &Job, used: &mut Option<Like>) -> Result<End> {
         let play = match &job.wish {
             Some(w) if !w.trackers.is_empty() => Play::Torrent(w.clone()),
             // where to ask is not written down; without an answer there is still the open network
             Some(w) => {
                 let mut w = w.clone();
-                if let Ok(Play::Torrent(now)) = self.offer(job).await
+                if let Ok((Play::Torrent(now), _)) = self.offer(job).await
                     && now.hash == w.hash
                 {
                     w.trackers = now.trackers;
                 }
                 Play::Torrent(w)
             }
-            None => self.offer(job).await?,
+            None => {
+                let (play, like) = self.offer(job).await?;
+                *used = Some(like);
+                play
+            }
         };
+        if let Play::Torrent(w) = &play {
+            *used = Some(Like::torrent(&w.hash));
+        }
         let e = self.engine().await?;
         ensure!(e.keeps(), crate::place::theirs(&self.home));
         let ready = self.queue.ready();
@@ -228,8 +304,11 @@ impl Desk {
             Play::Torrent(w) => {
                 self.queue.wish(job.n, &w)?;
                 self.pin().await;
-                let film = e.open(&w, Who::Fetch).await?;
-                let (mut had, mut since) = (0, Instant::now());
+                let mut film = e.open(&w, Who::Fetch).await?;
+                let sure = film.sure || job.kind == "movie";
+                ensure!(sure, Dead("este torrent não diz qual arquivo é o episódio".into(), true));
+                let (mut had, mut before) = (None, job.still);
+                let (mut since, mut heard, mut turn) = (Instant::now(), Instant::now(), Instant::now());
                 loop {
                     let (done, all) = film.there();
                     let speed = film.stats().live.map(|l| l.download_speed.mbps).unwrap_or_default();
@@ -238,10 +317,28 @@ impl Desk {
                         return Ok(End::Whole(film));
                     }
                     ensure!(film.stats().error.is_none(), "não foi possível gravar o filme: veja o espaço no disco");
-                    if done > had {
-                        (had, since) = (done, Instant::now());
+                    // what was there before its turn is no news
+                    if had.is_some_and(|had| done > had) {
+                        (since, before) = (Instant::now(), Duration::ZERO);
                     }
-                    if since.elapsed() > STILL && self.queue.others(job.n) {
+                    had = Some(done);
+                    if speed > 0.005 {
+                        heard = Instant::now();
+                    }
+                    if turn.elapsed() > SLEPT {
+                        (since, heard) = (Instant::now(), Instant::now());
+                    }
+                    turn = Instant::now();
+                    // the film is whole, and nobody has its subtitles
+                    if done >= film.len && heard.elapsed() >= QUIET {
+                        film.texts.clear();
+                        return Ok(End::Whole(film));
+                    }
+                    let still = before + since.elapsed();
+                    ensure!(!is_lost(done, still, heard.elapsed()), Dead(NOBODY.into(), true));
+                    // a large piece may be on its way
+                    if since.elapsed() > STILL && heard.elapsed() >= QUIET && self.queue.others(job.n) {
+                        self.queue.stood(job.n, still);
                         return Ok(End::Later);
                     }
                     tokio::time::sleep(TICK).await;
@@ -254,9 +351,9 @@ impl Desk {
                 let (mut at, mut had) = (Instant::now(), None);
                 let shelf = self.shelf(false).await?;
                 let named = shelf.addons.iter().map(|a| (a.manifest.name.as_str(), a.base.as_str()));
-                let from = maker(named, |n| job.like.is_of(n));
+                let from = maker(named, |n| job.source().is_of(n));
                 let ours = crate::addon::is_of(&a, from.into_iter());
-                ensure!(crate::addon::is_open(&a) || ours, "endereço de filme recusado");
+                ensure!(crate::addon::is_open(&a) || ours, Dead("endereço de filme recusado".into(), true));
                 let web = shelf.web;
                 web.film(&a, &part, |done, total| {
                     let Some(before) = had else {
@@ -277,7 +374,10 @@ impl Desk {
                     }
                     Ok(())
                 })
-                .await?;
+                .await
+                .map_err(|e| {
+                    if e.is::<Full>() || e.is::<std::io::Error>() { e } else { Dead(format!("{e:#}"), false).into() }
+                })?;
                 let path = url::Url::parse(&a).map(|u| u.path().to_string()).unwrap_or_default();
                 let end = ending(&path).filter(|e| crate::torrent::is_video(&format!("x.{e}"))).unwrap_or("mkv".into());
                 let to = format!("{}.{end}", job.stem);
@@ -286,7 +386,7 @@ impl Desk {
                 std::fs::rename(part, whole)?;
                 Ok(End::Done(vec![to]))
             }
-            Play::Outside(_) => bail!("este só abre no site do serviço"),
+            Play::Outside(_) => bail!(Dead("este só abre no site do serviço".into(), true)),
             Play::Own(_) => bail!("este já foi baixado"),
         }
     }
@@ -354,6 +454,93 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_torrent_is_given_up() {
+        let m = |n: u64| Duration::from_secs(n * 60);
+        assert!(is_lost(0, m(2), m(2)) && !is_lost(0, m(1), m(1)));
+        assert!(!is_lost(0, m(6), m(0)), "its first piece is on its way");
+        assert!(!is_lost(9, m(30), m(0)) && is_lost(0, m(60), m(0)), "but not for ever");
+        assert!(!is_lost(9, m(14), m(14)) && is_lost(9, m(15), m(15)), "with a part of it here there is more patience");
+    }
+
+    /// The chosen source has the first episode only at an address that fails, and does not have the second one; for the
+    /// third there is a torrent nobody shares, and no other source.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_source_goes_on() {
+        let dir = std::env::temp_dir().join(format!("cine-other-{}", crate::serve::token()));
+        let home = dir.join("casa");
+        std::fs::create_dir_all(&home).unwrap();
+        let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::fs::write(home.join("complementos.txt"), format!("{base}/manifest.json\n")).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut b = vec![0; 4096];
+                let n = s.read(&mut b).await.unwrap_or(0);
+                let ask = String::from_utf8_lossy(&b[..n]).into_owned();
+                let one = |name: &str, at: &str| json!({ "name": name, "url": format!("{base}/{at}") });
+                let dead = json!({ "name": "1080p", "infoHash": "a".repeat(40), "fileIdx": 0 });
+                let (code, body) = match ask.split(' ').nth(1).unwrap_or_default() {
+                    "/manifest.json" => (
+                        200,
+                        json!({ "id": "a", "name": "P", "types": ["series"], "resources": ["stream"] }).to_string(),
+                    ),
+                    w if w.ends_with("1.json") => {
+                        (200, json!({ "streams": [one("1080p", "no.mp4"), one("720p", "yes.mp4")] }).to_string())
+                    }
+                    w if w.ends_with("2.json") => (200, json!({ "streams": [one("720p", "yes.mp4")] }).to_string()),
+                    w if w.ends_with("3.json") => (200, json!({ "streams": [dead] }).to_string()),
+                    "/yes.mp4" => (200, "filme".repeat(1000)),
+                    _ => (404, String::new()),
+                };
+                let kind = if body.starts_with("filme") { "video/mp4" } else { "application/json" };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all((head + &body).as_bytes()).await;
+            }
+        });
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (from, to) = split(theirs);
+        let desk = tokio::spawn(run(home.clone(), false, BufReader::new(from), to));
+        let (from, mut to) = split(ours);
+        let mut lines = BufReader::new(from).lines();
+        for v in [
+            json!({ "n": 1, "do": "streams", "kind": "series", "id": "tt1:1:1" }),
+            json!({ "n": 2, "do": "download", "of": 1, "at": 0, "work": { "name": "Um", "year": "2020" },
+                "parts": [["tt1:1:1", 1, 1], ["tt1:1:2", 1, 2], ["tt1:1:3", 1, 3]] }),
+        ] {
+            to.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+            loop {
+                let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                if r["n"] == v["n"] && r["part"].is_null() {
+                    assert!(r["error"].is_null(), "{r}");
+                    break;
+                }
+            }
+        }
+        let wait = async {
+            loop {
+                let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let Some(jobs) = r["down"]["jobs"].as_array() else { continue };
+                let of = |n: u64| jobs.iter().find(|j| j["n"] == n).cloned().unwrap_or_default();
+                if of(1)["state"] == "done" && of(2)["state"] == "done" && of(3)["error"] == NOBODY {
+                    break [of(1), of(2), of(3)];
+                }
+            }
+        };
+        let all = tokio::time::timeout(Duration::from_secs(90), wait).await.expect("it goes on");
+        assert!(all[0]["from"] == "P" && all[1]["from"] == "P" && all[2]["from"].is_null(), "{all:?}");
+        assert_eq!(all[2]["state"], "wait", "there may be somebody later");
+        // else it would go on without a window
+        to.write_all(b"{\"n\":33,\"do\":\"forget\",\"job\":3}\n").await.unwrap();
+        while !lines.next_line().await.unwrap().unwrap().contains("\"n\":33") {}
+        drop((lines, to));
+        desk.await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_addon_cannot_pass_for_another() {
         let of = |all: &[(&'static str, &'static str)]| maker(all.iter().copied(), |n| n == "X");
         assert_eq!(of(&[("Y", "http://192.168.0.5"), ("X", "https://x.y")]), Some("https://x.y"));
@@ -393,7 +580,12 @@ mod tests {
         assert_eq!(list["ok"]["list"][1]["how"], "torrent", "{list}");
         let get = json!({ "do": "download", "of": list["n"], "at": 1, "work": { "name": "Um", "year": "2020-" },
             "parts": [["tt1:1:1", 1, 1], ["tt1:1:2", 1, 2], ["tt1:1:3", 1, 3]] });
+        assert!(ask(json!({ "do": "pause", "on": true })).await["error"].is_null());
         assert_eq!(ask(get.clone()).await["ok"], 3);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let v = ask(json!({ "do": "downloads" })).await;
+        assert!(v["ok"]["paused"] == true && v["ok"]["jobs"][0]["state"] == "wait", "{v}");
+        assert!(ask(json!({ "do": "pause", "on": false })).await["error"].is_null());
         assert!(ask(get).await["error"].is_string(), "twice");
         let end = Instant::now() + Duration::from_secs(90);
         loop {

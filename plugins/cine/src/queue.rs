@@ -3,17 +3,19 @@
 use crate::{
     addon::{Play, Stream},
     drive::{Drive, Side, library},
+    told::{FEW, Size, Told},
     torrent::Wish,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cmp::Reverse,
     io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -33,6 +35,8 @@ const ALL: &str = "sozinho";
 const ANEW: &str = "denovo";
 /// There: what was asked for one by one before is not to be sent any more, whoever has the queue.
 const STAYS: &str = "fica";
+/// So many sources are tried for one title, the chosen one among them.
+const SOURCES: usize = 4;
 const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -63,6 +67,32 @@ impl Like {
     pub fn new(addon: &str, s: &Stream) -> Self {
         let hash = if let Some(Play::Torrent(w)) = s.play() { w.hash } else { String::new() };
         Self { addon: addon.into(), group: s.group().into(), name: s.name.clone(), about: s.about().into(), hash }
+    }
+
+    pub fn torrent(hash: &str) -> Self {
+        Self { hash: hash.into(), ..Default::default() }
+    }
+
+    /// Of a torrent.
+    pub fn hash(&self) -> Option<&str> {
+        Some(&*self.hash).filter(|h| !h.is_empty())
+    }
+
+    /// Another offer of the same addon.
+    pub fn by(&self, s: &Stream) -> Self {
+        Self::new(&self.addon, s)
+    }
+
+    /// The same source: a torrent is one whatever it is called.
+    fn is(&self, o: &Like) -> bool {
+        if self.hash.is_empty() { self == o } else { self.hash == o.hash }
+    }
+
+    /// The same offer, seen at another time: how many share it changes.
+    fn looks(&self, o: &Like) -> bool {
+        let told = |l: &Like| Told { people: None, ..Told::new(&l.name, &l.about) };
+        let same = |a: &Like, b: &Like| (&a.addon, &a.group, &a.name) == (&b.addon, &b.group, &b.name);
+        self.is(o) || self.hash.is_empty() && o.hash.is_empty() && same(self, o) && told(self) == told(o)
     }
 
     pub fn is_of(&self, addon: &str) -> bool {
@@ -98,7 +128,14 @@ pub struct Job {
     pub whole: u64,
     /// Where it goes in the library, without its ending.
     pub stem: String,
+    /// As the user chose it.
     pub like: Like,
+    /// The one that took its place, as nothing came from it.
+    #[serde(default)]
+    pub now: Option<Like>,
+    /// Those that were no good.
+    #[serde(default)]
+    pub gone: Vec<Like>,
     /// Once it is known; a direct address is asked for anew each time.
     pub wish: Option<Wish>,
     pub state: State,
@@ -125,6 +162,9 @@ pub struct Job {
     /// The most there was: past it, a failure is a new one.
     #[serde(skip)]
     pub best: u64,
+    /// For how long nothing has come, over all its turns.
+    #[serde(skip)]
+    pub still: Duration,
     #[serde(skip)]
     pub tries: u32,
     #[serde(skip)]
@@ -132,6 +172,82 @@ pub struct Job {
 }
 
 impl Job {
+    /// Where it comes from now.
+    pub fn source(&self) -> &Like {
+        self.now.as_ref().unwrap_or(&self.like)
+    }
+
+    /// Those among which its source may be looked for again. An offer that only has the same name may be another one: it
+    /// must not have been no good before, nor lack the sound the user chose.
+    pub fn fitting(&self, all: Vec<(String, Stream)>) -> Vec<(String, Stream)> {
+        let dub = Told::new(&self.like.name, &self.like.about).dub;
+        let sounds = |s: &Stream| Told::new(&s.name, s.about()).dub >= dub;
+        let good = |l: &Like| !self.gone.iter().any(|g| g.is(l));
+        // of those that belong together some may lack the sound, and say so
+        let kin =
+            |l: &Like| !l.group.is_empty() && (&l.addon, &l.group) == (&self.source().addon, &self.source().group);
+        let better = all.iter().any(|(addon, s)| {
+            let l = Like::new(addon, s);
+            sounds(s) && kin(&l) && good(&l)
+        });
+        let fits = |(addon, s): &(String, Stream)| {
+            let l = Like::new(addon, s);
+            self.source().is(&l) || good(&l) && (sounds(s) || kin(&l) && !better)
+        };
+        all.into_iter().filter(fits).collect()
+    }
+
+    /// So many were no good that this one is the last.
+    pub fn is_last(&self) -> bool {
+        self.gone.len() + 1 >= SOURCES
+    }
+
+    /// The best one to take the place of `used`: like the one the user chose, and first of all from the same addon. What
+    /// was chosen dubbed stays dubbed, and none is much larger.
+    pub fn another(&self, used: Option<&Like>, all: &[(String, Stream)], size: Size) -> Option<(Like, Option<Wish>)> {
+        let of = Told::new(&self.like.name, &self.like.about);
+        let step = |n: u32| [480, 720, 1080, 1440, 2160].iter().filter(|&&x| x <= n).count();
+        let most = if size == Size::Small { 1080 } else { u32::MAX };
+        let want = step(if of.lines == 0 { 1080 } else { of.lines.min(most) });
+        let all = all.iter().filter_map(|(addon, s)| {
+            let wish = match s.play()? {
+                Play::Torrent(w) => Some(w),
+                Play::Address(_) => None,
+                _ => return None,
+            };
+            let like = Like::new(addon, s);
+            if used.into_iter().chain(&self.gone).any(|g| g.is(&like)) {
+                return None;
+            }
+            // of a whole season the largest file would be taken, which may be another episode
+            if self.kind != "movie" && wish.as_ref().is_some_and(|w| w.file.is_none() && w.name.is_empty()) {
+                return None;
+            }
+            let t = Told::new(&s.name, s.about());
+            let people = if wish.is_some() { t.people } else { None };
+            // a TV may not be able to show it
+            let more =
+                t.lines > of.lines.max(1080) || !t.hdr.is_empty() && of.hdr.is_empty() || t.is_odd() && !of.is_odd();
+            let bad = t.poor && !of.poor
+                || t.dub < of.dub
+                || people == Some(0)
+                || of.bytes > 0 && t.bytes / 2 > of.bytes
+                || more && !HERE;
+            if bad {
+                return None;
+            }
+            let have = step(t.lines);
+            let rank = (
+                (t.is_odd() && !of.is_odd(), people.is_some_and(|n| n < FEW), *addon != self.like.addon),
+                (t.dub != of.dub, more, want.abs_diff(have), have > want),
+                t.light(wish.is_none(), of.worth(), size),
+                Reverse(if wish.is_some() { people.unwrap_or(1) } else { u32::MAX }),
+            );
+            Some((rank, like, wish))
+        });
+        all.min_by_key(|x| x.0).map(|x| (x.1, x.2))
+    }
+
     /// Those of earlier versions have no card: the number of a series is that of its episode without the end.
     fn shown(&self) -> Value {
         if self.card.is_object() {
@@ -164,17 +280,23 @@ fn dated(name: &str, year: &str) -> String {
     if is { format!("{} ({year})", plain(name)) } else { format!("{} ", plain(name)).trim_end().into() }
 }
 
+const FINE: &str = " 2160p";
+
 /// As the library on the TV reads it. `part`: season and episode.
 pub fn stem(name: &str, year: &str, part: Option<(u64, u64)>, about: &str) -> String {
     let title = dated(name, year);
     match part {
         Some((s, e)) => format!("Séries/{title}/Temporada {s:02}/{} S{s:02}E{e:02}", plain(name)),
         None => {
-            let about = about.to_lowercase();
-            let fine = about.contains("2160p") || about.split(|c: char| !c.is_alphanumeric()).any(|w| w == "4k");
-            format!("Filmes/{title}{}", if fine { " 2160p" } else { "" })
+            format!("Filmes/{title}{}", fine(about))
         }
     }
+}
+
+fn fine(about: &str) -> &'static str {
+    let about = about.to_lowercase();
+    let is = about.contains("2160p") || about.split(|c: char| !c.is_alphanumeric()).any(|w| w == "4k");
+    if is { FINE } else { "" }
 }
 
 /// Season and episode, from what `stem` made of them.
@@ -256,6 +378,7 @@ pub struct Queue {
     moved: Mutex<Instant>,
     /// The number last given: none is given twice.
     last: AtomicU64,
+    paused: AtomicBool,
     out: mpsc::UnboundedSender<Value>,
 }
 
@@ -269,6 +392,7 @@ impl Queue {
             turn,
             moved: Mutex::new(Instant::now()),
             last: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
             out,
         }
     }
@@ -278,7 +402,10 @@ impl Queue {
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.is_none() {
             let mut all = read(&self.home)?;
-            all.iter_mut().filter(|j| j.state == State::Bad).for_each(|j| j.state = State::Wait);
+            all.iter_mut().filter(|j| j.state == State::Bad).for_each(|j| {
+                j.state = State::Wait;
+                j.gone.clear();
+            });
             let stays = !self.each();
             if stays {
                 all.iter_mut().for_each(|j| (j.send, j.link) = (false, None));
@@ -420,13 +547,18 @@ impl Queue {
     pub fn add(&self, new: Vec<Job>) -> Result<usize> {
         self.touch();
         let mut gone = vec![];
+        let one = new.len() == 1;
         let n = self.change(|all| {
             let mut n = 0;
             for mut j in new {
                 all.retain(|o| {
-                    let stays = (&o.kind, &o.id) != (&j.kind, &j.id) || o.state != State::Bad;
+                    // one that has trouble makes way only for another source that was chosen for it alone
+                    let ill = matches!(o.state, State::Wait | State::Run) && !o.error.is_empty();
+                    let failed = o.state == State::Bad || one && ill && !o.source().looks(&j.like);
+                    let stays = (&o.kind, &o.id) != (&j.kind, &j.id) || !failed;
                     if !stays {
                         gone.push(o.n);
+                        j.send |= o.send;
                     }
                     stays
                 });
@@ -482,7 +614,9 @@ impl Queue {
                 (j.tries, j.after) = (0, None);
                 if j.state == State::Bad {
                     j.state = State::Wait;
+                    j.gone.clear();
                 }
+                j.still = Duration::ZERO;
                 j.error.clear();
             }
         })?;
@@ -513,6 +647,16 @@ impl Queue {
     /// Something can be downloaded for good.
     pub fn may(&self) -> bool {
         HERE || library(&self.home)
+    }
+
+    /// Nothing is downloaded or sent for now. Forgotten with this program.
+    pub fn paused(&self) -> bool {
+        self.paused.load(Relaxed)
+    }
+
+    pub fn pause(&self, on: bool) {
+        self.paused.store(on, Relaxed);
+        self.moved();
     }
 
     /// All of it goes to the Drive by itself. Not known, nothing leaves this computer.
@@ -712,7 +856,7 @@ impl Queue {
                 *self.moved.lock().unwrap() = Instant::now();
             }
             if done > j.best {
-                (j.best, j.tries) = (done, 0);
+                (j.best, j.tries, j.still) = (done, 0, Duration::ZERO);
             }
             (j.done, j.total, j.speed) = (done, total, speed);
         }
@@ -751,6 +895,52 @@ impl Queue {
         self.tell();
     }
 
+    /// Nothing has come for so long, all in all.
+    pub fn stood(&self, n: u64, still: Duration) {
+        self.jobs.lock().unwrap().iter_mut().flatten().filter(|j| j.n == n).for_each(|j| j.still = still);
+    }
+
+    /// `used` was no good: it begins anew from another source, at once.
+    pub fn swap(&self, n: u64, used: Option<Like>, to: Like, wish: Option<Wish>) {
+        let _ = self.change(|all| {
+            let Some(i) = all.iter().position(|j| j.n == n) else { return };
+            // the name tells how fine the picture is
+            let was = &all[i].stem;
+            let new = was.strip_suffix(FINE).unwrap_or(was).to_string() + fine(&format!("{} {}", to.name, to.about));
+            let taken = all.iter().any(|o| o.n != n && o.stem.to_lowercase() == new.to_lowercase());
+            let j = &mut all[i];
+            if j.stem.starts_with("Filmes/") && !taken {
+                j.stem = new;
+            }
+            let used = used.unwrap_or_else(|| j.source().clone());
+            j.gone.push(used);
+            (j.now, j.wish, j.state) = (Some(to), wish, State::Wait);
+            (j.done, j.total, j.best, j.tries, j.after, j.still) = (0, 0, 0, 0, None, Duration::ZERO);
+            j.error.clear();
+        });
+        let _ = std::fs::remove_file(self.part(n));
+        self.tell();
+    }
+
+    /// It waits until there is a line again, however long that takes.
+    pub fn hold(&self, n: u64, why: String) {
+        self.rest(n, Some(String::new()));
+        let _ = self.change(|all| {
+            all.iter_mut().filter(|j| j.n == n).for_each(|j| {
+                (j.error, j.after, j.still) = (why.clone(), Some(Instant::now() + AGAIN * 3), Duration::ZERO)
+            });
+        });
+        self.tell();
+    }
+
+    /// It is given up until the user says otherwise. The others go on.
+    pub fn fail(&self, n: u64, why: String) {
+        let _ = self.change(|all| {
+            all.iter_mut().filter(|j| j.n == n).for_each(|j| (j.state, j.error) = (State::Bad, why.clone()));
+        });
+        self.tell();
+    }
+
     /// On the TV it is with the films, as these lie on the card.
     pub fn ready(&self) -> PathBuf {
         crate::place::place(&self.home).join(if cfg!(target_os = "android") { "filmes/enviar" } else { "enviar" })
@@ -772,9 +962,9 @@ impl Queue {
             let (error, up) = if stays { ("", 0) } else { (&*j.error, j.up) };
             json!({ "n": j.n, "title": j.title, "state": j.state, "error": error, "done": j.done, "total": j.total,
                 "speed": j.speed, "up": up, "id": j.id, "card": j.shown(),
-                "part": part_of(&j.stem), "whole": j.whole, "goes": g.goes(j), "can": g.has_place(j) && !g.goes(j) })
+                "part": part_of(&j.stem), "whole": j.whole, "from": j.now.as_ref().map(|l| &l.addon), "goes": g.goes(j), "can": g.has_place(j) && !g.goes(j) })
         });
-        json!({ "on": self.may(), "auto": g.all, "drive": self.drive.view(), "jobs": all.collect::<Vec<_>>() })
+        json!({ "on": self.may(), "paused": self.paused(), "auto": g.all, "drive": self.drive.view(), "jobs": all.collect::<Vec<_>>() })
     }
 
     pub fn tell(&self) {
@@ -850,6 +1040,124 @@ mod tests {
         assert_eq!(at(&[offer("4K", "", "", 'b'), offer("1080p", "", "", 'c')]), Some(1));
         assert_eq!(at(&[offer("4K", "", "", 'b')]), None);
         assert_eq!(at(&[("B".into(), first.1.clone())]), None, "another addon");
+    }
+
+    #[test]
+    fn another_source_takes_the_place_of_a_dead_one() {
+        let of = |addon: &str, name: &str, about: &str, hash: char| {
+            let v = json!({ "name": name, "title": about, "infoHash": hash.to_string().repeat(40), "fileIdx": 0 });
+            (addon.to_string(), serde_json::from_value::<Stream>(v).unwrap())
+        };
+        let first = of("A", "1080p Dublado", "👤 90 💾 2 GB", 'a');
+        let mut j = Job { kind: "series".into(), like: Like::new("A", &first.1), ..Default::default() };
+        let all = [
+            first,
+            of("B", "1080p Dublado", "👤 500 💾 2 GB", 'b'),
+            of("A", "1080p", "👤 900 💾 2 GB", 'c'),
+            of("A", "1080p Dublado", "👤 0 💾 2 GB", 'd'),
+            of("A", "1080p Dublado", "👤 80 💾 9 GB", 'e'),
+            of("A", "720p Dublado", "👤 30 💾 1 GB", 'f'),
+            of("A", "1080p Dublado", "👤 2 💾 2 GB", '1'),
+            of("A", "CAM Dublado", "👤 99 💾 2 GB", '2'),
+        ];
+        let mut order = String::new();
+        let mut used = j.like.clone();
+        while let Some((l, w)) = j.another(Some(&used), &all, Size::Best) {
+            assert_eq!(w.unwrap().hash, l.hash);
+            order += &l.hash[..1];
+            j.gone.push(std::mem::replace(&mut used, l));
+        }
+        assert_eq!(order, "fb1", "dubbed, not much larger, shared by somebody; few come last");
+        // by its name alone it is not found among those without the sound
+        j.now = Some(used);
+        let named = |about: &str, hash| offer("1080p Dublado", about, "", hash);
+        let texts = vec![offer("1080p", "", "", '4'), named("", '5'), named("👤 1", 'a')];
+        assert_eq!(j.fitting(texts).len(), 1, "one lacks the sound, the other was no good");
+        // nobody says which episode of it is meant
+        let vague = [offer("1080p Dublado", "👤 80", "", '3')];
+        assert!(j.another(None, &vague, Size::Best).is_none());
+        j.kind = "movie".into();
+        assert!(j.another(None, &vague, Size::Best).is_some());
+    }
+
+    #[test]
+    fn a_small_one_is_taken_when_that_is_wanted() {
+        let j = Job {
+            kind: "movie".into(),
+            like: Like::new("A", &offer("1080p", "👤 90 💾 8 GB", "", 'a').1),
+            ..Default::default()
+        };
+        let all = [
+            offer("1080p", "👤 900 💾 9 GB", "", 'b'),
+            offer("1080p x265", "👤 50 💾 4 GB", "", 'c'),
+            offer("1080p", "👤 60 💾 3 GB", "", 'd'),
+            offer("1080p x265", "👤 6 💾 3 GB", "", 'e'),
+        ];
+        let first = |size| j.another(Some(&j.like), &all, size).unwrap().0.hash[..1].to_string();
+        assert_eq!([Size::Best, Size::Even, Size::Small].map(first), ["b", "c", "d"]);
+        let odd = [offer("1080p AV1", "👤 900 💾 4 GB", "", 'f'), offer("1080p", "👤 3 💾 8 GB", "", '1')];
+        assert_eq!(j.another(None, &odd, Size::Even).unwrap().0.hash[..1], *"1", "a TV may not know it");
+    }
+
+    #[test]
+    fn what_lacks_the_sound_is_the_last_resort() {
+        let dubbed = offer("1080p Dublado", "", "g", 'a');
+        let mut j = Job { like: Like::new(&dubbed.0, &dubbed.1), ..Default::default() };
+        j.like.hash.clear();
+        let (plain, other) = (offer("1080p", "", "g", 'b'), offer("720p Dublado", "", "g", 'c'));
+        assert_eq!(j.fitting(vec![plain.clone(), other.clone()]).len(), 1);
+        assert_eq!(j.fitting(vec![plain]).len(), 1);
+        // how many share it is not what it is
+        let at = |about: &str| Like { hash: String::new(), ..Like::new("A", &offer("x", about, "", 'a').1) };
+        assert!(at("👤 8 💾 2 GB").looks(&at("👤 9 💾 2 GB")) && !at("💾 3 GB").looks(&at("💾 2 GB")));
+    }
+
+    #[test]
+    fn a_job_changes_its_source() {
+        let home = std::env::temp_dir().join(format!("cine-swap-{}", crate::serve::token()));
+        std::fs::create_dir_all(&home).unwrap();
+        let q = Queue::new(&home, mpsc::unbounded_channel().0);
+        q.own().unwrap();
+        let like = |c: char, name: &str| Like::new("B", &offer(name, "", "", c).1);
+        q.add(vec![Job {
+            id: "1".into(),
+            stem: "Filmes/Um 2160p".into(),
+            like: like('a', "4K"),
+            ..Default::default()
+        }])
+        .unwrap();
+        let at = |f: &dyn Fn(&Job)| f(&q.jobs.lock().unwrap().as_ref().unwrap()[0]);
+        std::fs::create_dir_all(q.ready()).unwrap();
+        std::fs::write(q.part(1), "x").unwrap();
+        q.progress(1, 5, 10, 0.0);
+        q.stood(1, Duration::from_secs(9));
+        at(&|j| assert!(!j.still.is_zero()));
+        q.swap(1, None, like('b', "1080p"), None);
+        at(&|j| {
+            assert_eq!((j.stem.as_str(), j.state, j.done, j.best), ("Filmes/Um", State::Wait, 0, 0));
+            assert!(j.gone == [j.like.clone()] && j.source().name == "1080p" && j.still.is_zero() && !j.is_last());
+        });
+        assert!(!q.part(1).exists() && q.view()["jobs"][0]["from"] == "B");
+        q.swap(1, None, like('c', "4K"), None);
+        q.swap(1, None, like('d', "4K"), None);
+        at(&|j| assert!(j.is_last() && j.stem == "Filmes/Um 2160p"));
+        q.fail(1, "não".into());
+        assert!(q.next().is_none() && q.view()["jobs"][0]["state"] == "bad");
+        q.again(1).unwrap();
+        at(&|j| assert!(j.gone.is_empty() && j.state == State::Wait));
+        let one =
+            |l: char| Job { id: "1".into(), stem: "Filmes/Um".into(), like: like(l, "1080p"), ..Default::default() };
+        assert_eq!(q.add(vec![one('e')]).unwrap(), 0, "it goes on as it is");
+        for _ in 0..TRIES * 2 {
+            q.hold(1, "sem conexão".into());
+        }
+        at(&|j| assert!(j.state == State::Wait && j.error == "sem conexão" && j.tries == 0, "the line was down"));
+        q.change(|all| all[0].send = true).unwrap();
+        assert_eq!(q.add(vec![one('d')]).unwrap(), 0, "the same source");
+        assert_eq!(q.add(vec![one('e'), Job { id: "2".into(), ..one('e') }]).unwrap(), 1, "a season leaves it alone");
+        assert_eq!(q.add(vec![one('e')]).unwrap(), 1, "the source chosen now is taken");
+        assert!(q.jobs.lock().unwrap().as_ref().unwrap().iter().any(|j| j.n == 3 && j.now.is_none() && j.send));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

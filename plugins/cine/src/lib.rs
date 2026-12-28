@@ -12,5 +12,6 @@ pub mod place;
 pub mod queue;
 pub mod serve;
 pub mod shelf;
+pub mod told;
 pub mod torrent;
 pub mod words;

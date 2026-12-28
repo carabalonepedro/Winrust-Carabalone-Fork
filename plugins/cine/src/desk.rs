@@ -144,6 +144,10 @@ enum Ask {
     Send {
         jobs: Vec<u64>,
     },
+    /// Nothing is downloaded or sent until it is taken back, or this program ends.
+    Pause {
+        on: bool,
+    },
     /// Whether all that is downloaded goes there by itself.
     Auto {
         on: bool,
@@ -323,7 +327,7 @@ pub async fn run(
     // what is to be downloaded goes on without a window, until another one takes it over
     // the one that had them may be letting go of them right now
     for _ in 0..40 {
-        if !desk.queue.waits() || desk.engine.lock().await.as_ref().is_some_and(|e| e.keeps()) {
+        if !desk.queue.waits() || desk.queue.paused() || desk.engine.lock().await.as_ref().is_some_and(|e| e.keeps()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -341,7 +345,8 @@ pub async fn run(
     // a film may have held them up until now
     desk.queue.touch();
     let end = End::new();
-    while mine && desk.queue.waits() && !Keep::asked_for(&desk.home) && !end.asked() && desk.queue.still() < ALONE {
+    let goes_on = || desk.queue.waits() && !desk.queue.paused();
+    while mine && goes_on() && !Keep::asked_for(&desk.home) && !end.asked() && desk.queue.still() < ALONE {
         let at = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(300)).await;
         // the computer slept: that is not the time in which nothing came
@@ -654,6 +659,10 @@ impl Desk {
                 self.rests()?;
                 self.engine().await?;
                 self.queue.send(&jobs)?;
+                Value::Null
+            }
+            Ask::Pause { on } => {
+                self.queue.pause(on);
                 Value::Null
             }
             Ask::Auto { on } => {

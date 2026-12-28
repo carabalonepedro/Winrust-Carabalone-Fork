@@ -11,6 +11,9 @@ mod cine_offer;
 mod cine_people;
 mod cine_setup;
 mod cine_side;
+#[path = "../../cine/src/told.rs"]
+mod cine_told;
+mod cine_tray;
 mod dolby;
 mod draw;
 mod gui;

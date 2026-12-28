@@ -9,6 +9,8 @@ pub struct Down {
     pub title: String,
     pub state: String,
     pub error: String,
+    /// The addon it comes from since the chosen source was no good; else empty.
+    pub from: String,
     pub done: u64,
     pub total: u64,
     pub speed: f64,
@@ -25,11 +27,18 @@ pub struct Down {
     pub part: Option<(u64, u64)>,
     /// How many episodes the season has; 0: not known.
     pub whole: u64,
+    /// Nothing goes on for now.
+    pub paused: bool,
 }
 
 impl Down {
     fn sends(&self) -> bool {
         self.state == "done" && self.up > 0
+    }
+
+    /// Something is left to do for it.
+    pub fn is_left(&self) -> bool {
+        matches!(self.state.as_str(), "wait" | "run") || self.state == "done" && self.goes
     }
 
     pub fn is_whole(&self) -> bool {
@@ -179,6 +188,9 @@ pub fn badge(downs: &[Down], all: &[usize]) -> Badge {
     let find = |f: &dyn Fn(&Down) -> bool| all.iter().map(|&i| &downs[i]).find(|d| f(d));
     let of = |d: &Down| d.percent().map_or(String::new(), |n| format!(" {n}%"));
     let say = |glyph, text: String, tone, part| Badge { glyph, text, tone, part };
+    if find(&|d| d.paused && d.is_left()).is_some() {
+        return say("\u{E769}", t!("Пауза", "Paused", pt: "Pausado").into(), Tone::Rests, None);
+    }
     if let Some(d) = find(&|d| d.state == "run") {
         let text = t!("Загрузка", "Downloading", pt: "Baixando").to_string() + &of(d);
         return say("\u{E896}", text, Tone::Busy, d.reached());
@@ -201,6 +213,27 @@ pub fn badge(downs: &[Down], all: &[usize]) -> Badge {
         return say("\u{E73E}", t!("На этом ПК", "On this PC", pt: "Neste PC").into(), Tone::Good, None);
     }
     say("\u{E753}", t!("В Диске", "In the Drive", pt: "No Drive").into(), Tone::Good, None)
+}
+
+/// What goes on, for the icon by the clock.
+pub fn tray_says(downs: &[Down]) -> String {
+    let left: Vec<&Down> = downs.iter().filter(|d| d.is_left()).collect();
+    let n = left.len();
+    if n == 0 {
+        return t!("Загрузки завершены", "Downloads are finished", pt: "Downloads concluídos").into();
+    }
+    if left[0].paused {
+        return tf!("Пауза  ·  осталось: {n}", "Paused  ·  {n} left", pt: "Pausado  ·  faltam {n}");
+    }
+    let part = |d: &Down| d.percent().map_or(String::new(), |n| format!("  ·  {n}%"));
+    let now = if let Some(d) = left.iter().find(|d| d.state == "run") {
+        tf!("Загрузка: {}{}", "Downloading: {}{}", pt: "Baixando: {}{}", d.title, part(d))
+    } else if let Some(d) = left.iter().find(|d| d.sends()) {
+        tf!("Отправка: {}{}", "Sending: {}{}", pt: "Enviando: {}{}", d.title, part(d))
+    } else {
+        return tf!("В очереди: {n}", "In the queue: {n}", pt: "Na fila: {n}");
+    };
+    if n == 1 { now } else { tf!("{now}\nещё {}", "{now}\n{} more", pt: "{now}\nmais {} na fila", n - 1) }
 }
 
 #[cfg(test)]
@@ -233,6 +266,21 @@ mod tests {
         assert!(series_says(&all, &g[0]).contains("1 1/2"));
         // those without a title do not end up together
         assert_eq!(groups(&[Down::default(), Down::default()]).len(), 2);
+    }
+
+    #[test]
+    fn the_icon_tells_what_goes_on() {
+        let mut all: Vec<_> = ["sent", "done", "bad"].iter().map(|s| down(1, "movie", "a", None, s)).collect();
+        let none = tray_says(&all);
+        all.push(down(2, "movie", "b", None, "wait"));
+        let queue = tray_says(&all);
+        assert!(queue != none && queue.contains('1'), "{queue}");
+        all.push(Down { title: "Um".into(), done: 1, total: 4, ..down(3, "movie", "c", None, "run") });
+        let now = tray_says(&all);
+        assert!(now.contains("Um  ·  25%") && now.contains('\n'), "{now}");
+        all.iter_mut().for_each(|d| d.paused = true);
+        assert!(tray_says(&all).contains('2') && badge(&all, &[3]).glyph == "\u{E769}");
+        assert!(badge(&all, &[1]).glyph != "\u{E769}", "nothing is left to do for it");
     }
 
     #[test]

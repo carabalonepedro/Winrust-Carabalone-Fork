@@ -4,6 +4,11 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Depois da fork.52
+- **Cine:** "Tamanho dos downloads" nas configurações e ícone na bandeja enquanto baixa sem janela, com pausar e sair. **Falta ver:** o ícone na barra real, do Windows e do WinRust. A nossa barra não mostra os balões de aviso, só o ícone e o texto dele.
+- **Cine:** um download sem ninguém compartilhando troca de fonte sozinho (até 4), e o que falhou tem "Escolher outra fonte" no botão "…". **Falta ver:** uma temporada de verdade com um episódio sem fonte, e o mesmo na TV, cujo app precisa ser refeito com este motor.
+- **Cine:** botão "Catálogo do Stremio" nos complementos, que abre o site no navegador. A lista não vem dentro do Cine: os termos do Stremio não dão essa licença.
+
 ### Depois da fork.50
 - **Cine:** página de configurações (tema, Google Drive, pasta e limpeza do cache, complementos, perfis) e Downloads com filmes e séries separados, capas e temporadas.
 - **Cine, depois da fork.51:** o que se baixa fica neste PC até ser apagado, também sem o Google Drive; o envio é pelo botão "…" ou automático, se ligado. **Falta ver:** enviar um filme inteiro por esse botão.
