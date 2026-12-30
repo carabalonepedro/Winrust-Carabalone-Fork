@@ -454,6 +454,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 } else {
                     t!("не установлен", "not installed", pt: "não está instalado", es: "no está instalado", de: "nicht installiert", fr: "non installé")
                 }),
+                toggle(crate::weather::label(), crate::weather::wanted(), tb(|| {
+                    flip(Opt::NoWeather);
+                    crate::widgets::poll();
+                })),
                 head(t!("Обои", "Wallpaper", pt: "Papel de parede", es: "Fondo de pantalla")),
                 toggle(t!("Новая картинка каждый день", "A new picture every day", pt: "Uma imagem nova todo dia", es: "Una imagen nueva cada día"), crate::opt(Opt::DailyWallpaper) != 0, tb(|| {
                     flip(Opt::DailyWallpaper);

@@ -12,10 +12,11 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Hit {
-    Tab(u8),  // 0 memory, 1 processor, 2 Claude, 3 Tailscale, 4 ChatGPT
+    Tab(u8),  // 0 memory, 1 processor, 2 Claude, 3 Tailscale, 4 ChatGPT, 5 weather
     Part(u8), // a slice and its row: 0..3 programs, 4 the others; on Claude's and ChatGPT's tab a window of theirs; on Tailscale's a device
     Open,     // the task manager
     Link,     // Tailscale: connect or disconnect; Claude and ChatGPT: sign in
+    City,
 }
 
 pub(crate) const SIZE: (i32, i32) = (440, 608);
@@ -392,6 +393,9 @@ fn tabs() -> Vec<(u8, &'static str, i32, i32)> {
     if crate::tailscale::wanted() || fly::PREVIEW.load(Relaxed) {
         v.push((3, "Tailscale", 100));
     }
+    if weather::wanted() || TAB.get() == weather::TAB {
+        v.push((weather::TAB, weather::label(), 80));
+    }
     in_a_row(v)
 }
 
@@ -566,6 +570,12 @@ fn button() -> RECT {
 
 pub(crate) fn rects() -> Vec<(RECT, Hit)> {
     let mut v: Vec<(RECT, Hit)> = tabs().iter().map(|&(id, _, x, w)| (r(x, 20, x + w, 52), Hit::Tab(id))).collect();
+    if TAB.get() == weather::TAB {
+        if !fly::PREVIEW.load(Relaxed) {
+            v.push((weather::city_button(), Hit::City));
+        }
+        return v;
+    }
     if TAB.get() == 3 {
         let n = crate::tailscale::net().unwrap_or_default();
         if n.state != crate::tailscale::State::Away {
@@ -609,7 +619,7 @@ pub(crate) fn ring_at(x: i32, y: i32) -> Option<Hit> {
     let s = sc(100) as f32 / 100.0;
     let (dx, dy) = (x as f32 / s - CENTER.0 as f32, y as f32 / s - CENTER.1 as f32);
     let d = dx.hypot(dy);
-    if TAB.get() == 3 {
+    if matches!(TAB.get(), 3 | weather::TAB) {
         return None;
     }
     if ai() {
@@ -640,6 +650,7 @@ pub(crate) fn click(h: Hit) -> bool {
             look();
         }
         Hit::Tab(_) => {}
+        Hit::City => {}
         Hit::Link if gpt() => crate::chatgpt::sign_in(),
         Hit::Link if ai() => crate::claude::sign_in(),
         Hit::Link => crate::tailscale::press(),
@@ -807,6 +818,9 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
     }
     .or(PIN.get());
     HELD.store(hot.is_some(), Relaxed);
+    if tab == weather::TAB {
+        return weather::paint(dc, over == Some(Hit::City));
+    }
     if tab == 3 {
         return tailscale_tab(dc, over);
     }

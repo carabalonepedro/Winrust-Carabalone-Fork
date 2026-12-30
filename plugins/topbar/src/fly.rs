@@ -2801,6 +2801,10 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 crate::quick::media(j);
             }
         }
+        Act::Use(crate::usage::Hit::City) => {
+            close();
+            weather::choose_city(BAR.load(Relaxed) as HWND);
+        }
         Act::Use(h) => {
             if crate::usage::click(h) {
                 close();
@@ -4734,6 +4738,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             crate::usage::click(crate::usage::Hit::Tab(crate::usage::beside(wp as u16 == VK_LEFT)));
             InvalidateRect(hw, null(), 0);
             repaint_bar();
+        }
+        WM_KEYDOWN
+            if k == Kind::Use
+                && wp as u16 == VK_RETURN
+                && crate::usage::tab() == weather::TAB
+                && !PREVIEW.load(Relaxed) =>
+        {
+            run_act(Act::Use(crate::usage::Hit::City), weather::city_button(), 0);
         }
         WM_KEYDOWN if k == Kind::Start && !hub() && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view

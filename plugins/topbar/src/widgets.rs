@@ -21,7 +21,7 @@ static OWN: Mutex<Vec<Gauge>> = Mutex::new(Vec::new()); // the built-in ones, le
 /// A built-in one: a ring and a number, and the usage panel behind it.
 #[derive(Clone, PartialEq)]
 struct Gauge {
-    key: i32, // GAUGE_MEM, GAUGE_CPU, the one between (Claude), GAUGE_GPT or GAUGE_TS
+    key: i32,
     name: &'static str,
     pct: Option<i32>,
     note: Option<String>, // said in place of the percentage
@@ -30,6 +30,7 @@ struct Gauge {
 impl Gauge {
     fn text(&self) -> String {
         match (&self.note, self.pct) {
+            (Some(n), _) if self.key == GAUGE_WEATHER => n.clone(),
             (Some(n), _) => format!("{} {n}", self.name),
             (None, Some(p)) => format!("{} {p}%", self.name),
             (None, None) => format!("{} —", self.name),
@@ -89,6 +90,10 @@ fn own() -> Vec<Gauge> {
             _ => 0,
         };
         v.push(Gauge { key: GAUGE_TS, name: "Tailscale", pct: Some(pct), note: Some(tailscale::short(&n)) });
+    }
+    if weather::wanted() {
+        weather::tick();
+        v.push(Gauge { key: GAUGE_WEATHER, name: weather::label(), pct: None, note: Some(weather::summary()) });
     }
     v
 }
@@ -162,14 +167,19 @@ static SLOTS: Mutex<(i32, Vec<i32>)> = Mutex::new((0, Vec::new()));
 /// Pill widths for these texts: whole digit cells, and never smaller than a pill has already been in this run, so a value
 /// that gains or loses a digit (or a mod that rewrites its text) cannot resize anything on the bar.
 fn slots(dc: HDC, f: HFONT, t: &[String]) -> Vec<i32> {
-    let own = OWN.lock().unwrap().len();
+    let own = OWN.lock().unwrap();
     let cell = unsafe { text_size(dc, f, "0").0.max(1) };
     let mut g = SLOTS.lock().unwrap();
     if g.0 != cell || g.1.len() != t.len() {
         *g = (cell, vec![0; t.len()]); // another scale or face, or another set of widgets: measure afresh
     }
     for (i, s) in t.iter().enumerate() {
-        let want = unsafe { text_size(dc, f, &sample(s)).0 } + 2 * sc(PAD) + if i < own { sc(RING) } else { 0 };
+        let measure = |s: &str| unsafe { text_size(dc, f, s).0 };
+        let want = if own.get(i).is_some_and(|g| g.key == GAUGE_WEATHER) {
+            weather::samples().into_iter().map(measure).max().unwrap_or(0).max(measure(s))
+        } else {
+            measure(&sample(s)) + if i < own.len() { sc(RING) } else { 0 }
+        } + 2 * sc(PAD);
         let want = (want + cell - 1) / cell * cell; // a digit more is a whole cell, never half of one
         if want > g.1[i] {
             g.1[i] = want;
@@ -228,6 +238,7 @@ pub(crate) fn tab(key: i32) -> u8 {
         GAUGE_CPU => 1,
         GAUGE_TS => 3,
         GAUGE_GPT => 4,
+        GAUGE_WEATHER => weather::TAB,
         _ => 2,
     }
 }
@@ -235,6 +246,7 @@ pub(crate) fn tab(key: i32) -> u8 {
 pub(crate) fn tip(key: i32) -> String {
     match key {
         GAUGE_TS => tailscale::tip(),
+        GAUGE_WEATHER => weather::tip(),
         GAUGE_MEM => t!("Память: что её занимает", "Memory: see what uses it", pt: "Memória: veja quem está usando", es: "Memoria: qué la usa", de: "Speicher: was ihn belegt", fr: "Mémoire : ce qui l’utilise").into(),
         GAUGE_CPU => t!("Процессор: что его занимает", "Processor: see what uses it", pt: "Processador: veja quem está usando", es: "Procesador: qué lo usa", de: "Prozessor: was ihn belegt", fr: "Processeur : ce qui l’utilise").into(),
         _ => {
@@ -272,6 +284,11 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, hot: i32) {
         }
         let full = g.note.is_none() && g.pct.is_some_and(|v| v >= 90);
         let ink = if full { bad() } else { mix(mix(p.dim, p.text, 0.35), p.text, lit) };
+        if g.key == GAUGE_WEATHER {
+            SelectObject(dc, f_txt);
+            text(dc, s, rc, ink, DT_CENTER);
+            continue;
+        }
         let share = glide(g.key, g.pct.unwrap_or(0) as f32 / 100.0);
         // an AI's limit has its colour all the way, not only at the end
         let ring = if matches!(tab(g.key), 2 | 4) { usage::heat(share) } else { ink };
