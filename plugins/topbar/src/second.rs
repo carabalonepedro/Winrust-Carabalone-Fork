@@ -405,7 +405,7 @@ unsafe fn paint(hwnd: HWND) {
                 let isz = icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12)));
                 let ix = x + sc(8);
                 if !ic.is_null() {
-                    DrawIconEx(dc, ix, mid - isz / 2 - sc(1), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                    draw_icon(dc, ix, mid - isz / 2 - sc(1), ic, isz, isz);
                 }
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let tc = if act || att {
@@ -439,7 +439,7 @@ unsafe fn paint(hwnd: HWND) {
             } else {
                 let isz = icon_px().min(bw - sc(6));
                 if !ic.is_null() {
-                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                    draw_icon(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz);
                 }
                 if !away && !b.wins.is_empty() {
                     let pw = if act { sc(18) } else { sc(6) };
@@ -476,7 +476,7 @@ unsafe fn paint(hwnd: HWND) {
             }
             let bounds = tray_icon_bounds(cr, kept.len(), k);
             let size = bounds.right - bounds.left;
-            DrawIconEx(dc, bounds.left, bounds.top, t[i].icon, size, size, 0, null_mut(), DI_NORMAL);
+            draw_icon(dc, bounds.left, bounds.top, t[i].icon, size, size);
         }
     });
 

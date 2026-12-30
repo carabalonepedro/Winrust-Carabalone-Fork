@@ -75,7 +75,8 @@ unsafe fn load_card_icon(w: HWND) -> HICON {
     } else if exe.is_empty() || is_host(&exe) || is_wintools(&exe) {
         null_mut()
     } else {
-        item_icon(&exe, sc(48))
+        let own = relaunch_icon(w, &exe).map_or(null_mut(), |(file, i)| exe_icon(&file, i, sc(48))); // a browser profile's
+        if own.is_null() { item_icon(&exe, sc(48)) } else { own }
     };
     if !shell_icon.is_null() {
         return shell_icon;
@@ -205,7 +206,7 @@ pub(crate) unsafe fn paint(
         let ic = if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic };
         let x = close_rect(c);
         let (left, shown) = (c.left + sc(PAD), on || pointed);
-        DrawIconEx(mem, left, (x.top + x.bottom - sc(16)) / 2, ic, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
+        draw_icon(mem, left, (x.top + x.bottom - sc(16)) / 2, ic, sc(16), sc(16));
         let mut b = [0u16; 256];
         let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
         let end = if shown { x.left - sc(4) } else { x.right };
@@ -226,7 +227,7 @@ pub(crate) unsafe fn paint(
         let a = ids.get(k).and_then(Option::as_ref).map_or_else(|| preview_area(c), |thumb| thumb.destination);
         let s = sc(48).min(a.right - a.left).min(a.bottom - a.top);
         if s > 0 {
-            DrawIconEx(mem, (a.left + a.right - s) / 2, (a.top + a.bottom - s) / 2, ic, s, s, 0, null_mut(), DI_NORMAL);
+            draw_icon(mem, (a.left + a.right - s) / 2, (a.top + a.bottom - s) / 2, ic, s, s);
         }
     }
     SelectObject(mem, of);

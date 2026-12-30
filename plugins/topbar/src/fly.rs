@@ -3962,17 +3962,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     let tile = r(14, 12, 48, 46);
                     fill(dc, tile, mix(pal().bg, pal().accent, 0.16), sc(10));
                     if !ic.is_null() {
-                        DrawIconEx(
-                            dc,
-                            tile.left + sc(5),
-                            tile.top + sc(5),
-                            *ic,
-                            sc(24),
-                            sc(24),
-                            0,
-                            null_mut(),
-                            DI_NORMAL,
-                        );
+                        draw_icon(dc, tile.left + sc(5), tile.top + sc(5), *ic, sc(24), sc(24));
                     } else {
                         SelectObject(dc, f_glyph); // no app icon (Style, Language): the menu's own symbol
                         text(dc, glyph, tile, pal().accent, DT_CENTER);
@@ -4017,17 +4007,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     // plain text rows: a window's own icon is the only picture; the current choice gets an accent dot
                     let mut lx = rc.left + sc(14);
                     if !it.icon.is_null() {
-                        DrawIconEx(
-                            dc,
-                            lx,
-                            (rc.top + rc.bottom) / 2 - sc(8),
-                            it.icon,
-                            sc(16),
-                            sc(16),
-                            0,
-                            null_mut(),
-                            DI_NORMAL,
-                        );
+                        draw_icon(dc, lx, (rc.top + rc.bottom) / 2 - sc(8), it.icon, sc(16), sc(16));
                         lx += sc(26);
                     }
                     let mut rx = rc.right - sc(14);
@@ -4278,16 +4258,13 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             let px = icon_px();
                             let ic = app_icon(&app.path);
                             if !ic.is_null() {
-                                DrawIconEx(
+                                draw_icon(
                                     dc,
                                     (tile.left + tile.right - px) / 2,
                                     (tile.top + tile.bottom - px) / 2,
                                     ic,
                                     px,
                                     px,
-                                    0,
-                                    null_mut(),
-                                    DI_NORMAL,
                                 );
                             }
                             text(
@@ -4380,17 +4357,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                                 }
                             });
                             if !ic.is_null() {
-                                DrawIconEx(
-                                    dc,
-                                    rc.left + sc(13),
-                                    (rc.top + rc.bottom - px) / 2,
-                                    ic,
-                                    px,
-                                    px,
-                                    0,
-                                    null_mut(),
-                                    DI_NORMAL,
-                                ); // at its loaded size: no stretching
+                                draw_icon(dc, rc.left + sc(13), (rc.top + rc.bottom - px) / 2, ic, px, px); // at its loaded size: no stretching
                             }
                         }
                         text(
@@ -4436,17 +4403,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         let px = icon_px();
                         let ic = app_icon(&file.path);
                         if !ic.is_null() {
-                            DrawIconEx(
-                                dc,
-                                rc.left + sc(10),
-                                (rc.top + rc.bottom - px) / 2,
-                                ic,
-                                px,
-                                px,
-                                0,
-                                null_mut(),
-                                DI_NORMAL,
-                            );
+                            draw_icon(dc, rc.left + sc(10), (rc.top + rc.bottom - px) / 2, ic, px, px);
                         }
                         let left = rc.left + sc(20) + px;
                         SelectObject(dc, f_semi);

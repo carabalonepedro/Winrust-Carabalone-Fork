@@ -759,7 +759,7 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         // 20 logical px, or 16 where 20 would fall between the sizes apps draw: 16 logical px, the small-icon size apps make theirs for: any other size gets resampled and blurs
                         let r = tray::overflow_icon_bounds(n, cols);
                         let size = r.right - r.left;
-                        DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                        draw_icon(dc, r.left, r.top, ti.icon, size, size);
                     }
                 }
             });
@@ -1950,7 +1950,42 @@ unsafe fn reload_icons() {
     refresh_buttons();
 }
 
-/// Icon of a running window for its bar button: its exe's icon at the exact size (cached), else what the window reports.
+/// DrawIconEx now and then fails for no reason of ours (seen with a healthy icon, no error code) and draws nothing: the bar
+/// then showed a hole until its next repaint. The very next call works.
+pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, ic: HICON, w: i32, h: i32) {
+    until_done(|| DrawIconEx(dc, x, y, ic, w, h, 0, null_mut(), DI_NORMAL) != 0);
+}
+
+/// Up to three tries; an icon that is really gone must not hold the bar.
+fn until_done(mut f: impl FnMut() -> bool) -> bool {
+    (0..3).any(|_| f())
+}
+
+/// "C:\...\Edge Profile.ico,0" -> (file, index), as windows and shortcuts name an icon. Only a file on a drive: a network
+/// path could hold up the bar.
+fn icon_ref(s: &str) -> Option<(String, i32)> {
+    let s = expand_env(s.trim());
+    let (file, i) = match s.rsplit_once(',').map(|(f, i)| (f, i.trim().parse::<i32>())) {
+        Some((f, Ok(i))) => (f, i),
+        _ => (s.as_str(), 0),
+    };
+    let file = file.trim().trim_matches('"');
+    file.get(1..3).is_some_and(|x| x == r":\").then(|| (file.to_string(), i))
+}
+
+/// The icon a window of `exe` asks the taskbar to show for it (a browser profile's own, with its picture), as (file, index).
+/// None for the exe's own first icon: the shell draws that one sharper at every size.
+unsafe fn relaunch_icon(w: HWND, exe: &str) -> Option<(String, i32)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const REMOTE: u32 = 4; // DRIVE_REMOTE: a mapped drive that is away could hold up the bar as well
+    let (file, i) = icon_ref(&win_prop(w, RELAUNCH_ICON))?;
+    let own = i == 0 && file.to_lowercase() == exe;
+    let here = !own && GetDriveTypeW(wide(&file[..3]).as_ptr()) != REMOTE && std::path::Path::new(&file).is_file();
+    here.then_some((file, i))
+}
+
+/// Icon of a running window for its bar button: the one the window asks for, its exe's icon at the exact size (cached),
+/// else what the window reports.
 /// Apps run by a generic host (Store apps in ApplicationFrameHost, Java games in javaw, scripts in python...) would all
 /// get the host's icon: those keep the window's own icon.
 unsafe fn win_icon(w: HWND) -> HICON {
@@ -1975,6 +2010,16 @@ unsafe fn win_icon(w: HWND) -> HICON {
             }
         }
         return own(w);
+    }
+    if let Some((file, i)) = relaunch_icon(w, &exe)
+        && let Ok(changed) = std::fs::metadata(&file).and_then(|m| m.modified())
+    {
+        // the browser writes the same file again when the profile's picture changes
+        let key = format!("{file},{i},{changed:?}");
+        let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(key).or_insert_with(|| exe_icon(&file, i, icon_px())));
+        if !ic.is_null() {
+            return ic;
+        }
     }
     let ic = EXE_ICONS.with_borrow_mut(|m| {
         *m.entry(exe.clone()).or_insert_with(|| {
@@ -2189,24 +2234,36 @@ unsafe fn lnk_aumid(lnk: &[u16]) -> String {
 
 /// The AppUserModelID a window carries (Store apps, installed web apps), "" if none.
 unsafe fn win_aumid(h: HWND) -> String {
-    use windows::{
-        Win32::{
-            Foundation::{HWND as WHWND, PROPERTYKEY},
-            System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc},
-            UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
-        },
-        core::GUID,
+    win_prop(h, APP_ID).to_lowercase()
+}
+
+// what a window tells the taskbar about itself: PKEY_AppUserModel_*
+const RELAUNCH_COMMAND: u32 = 2;
+const RELAUNCH_ICON: u32 = 3;
+const APP_ID: u32 = 5;
+
+const fn app_key(pid: u32) -> windows::Win32::Foundation::PROPERTYKEY {
+    windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid,
+    }
+}
+
+/// One of the texts above, "" if the window does not carry it.
+unsafe fn win_prop(h: HWND, pid: u32) -> String {
+    use windows::Win32::{
+        Foundation::HWND as WHWND,
+        System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc},
+        UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
     };
     (|| -> Option<String> {
         let ps: IPropertyStore = SHGetPropertyStoreForWindow(WHWND(h)).ok()?;
-        let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 }; // PKEY_AppUserModel_ID
-        let p = PropVariantToStringAlloc(&ps.GetValue(&key).ok()?).ok()?;
+        let p = PropVariantToStringAlloc(&ps.GetValue(&app_key(pid)).ok()?).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s
     })()
     .unwrap_or_default()
-    .to_lowercase()
 }
 
 /// Taskbar pins the user removed from our bar: Windows still lists them in `FavoritesResolve`, they must not come back.
@@ -4288,7 +4345,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let isz = (icon_px().min(l.bw - sc(6)) as f32) as i32;
             if !ic.is_null() {
                 let mid = mid + (sc(1) as f32 * tp).round() as i32;
-                DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                draw_icon(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz);
             }
             badge(dc, cx - isz / 2, mid - isz / 2, isz, badge_of(b));
             if !b.wins.is_empty() {
@@ -4335,7 +4392,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             if !ti.icon.is_null() {
                 let r = tray::main_icon_bounds(cr, y);
                 let size = r.right - r.left;
-                DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                draw_icon(dc, r.left, r.top, ti.icon, size, size);
             }
         }
     });
@@ -4751,17 +4808,7 @@ unsafe fn paint(hwnd: HWND) {
                     let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32) as i32;
                     let ix = x + sc(8);
                     if !ic.is_null() {
-                        DrawIconEx(
-                            dc,
-                            ix,
-                            mid - isz / 2 - sc(1) + (sc(1) as f32 * tp).round() as i32,
-                            ic,
-                            isz,
-                            isz,
-                            0,
-                            null_mut(),
-                            DI_NORMAL,
-                        );
+                        draw_icon(dc, ix, mid - isz / 2 - sc(1) + (sc(1) as f32 * tp).round() as i32, ic, isz, isz);
                     }
                     badge(dc, ix, mid - isz / 2 - sc(1) + (sc(1) as f32 * tp).round() as i32, isz, badge_of(b));
                     let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
@@ -4798,16 +4845,13 @@ unsafe fn paint(hwnd: HWND) {
                     // squeezes a little on click, lifts a pixel on hover; the size itself never changes
                     let isz = (icon_px().min(bw - sc(6)).min(bot - top - sc(4)) as f32) as i32;
                     if !ic.is_null() {
-                        DrawIconEx(
+                        draw_icon(
                             dc,
                             x + (bw - isz) / 2,
                             mid - isz / 2 - sc(2) + (sc(1) as f32 * tp).round() as i32,
                             ic,
                             isz,
                             isz,
-                            0,
-                            null_mut(),
-                            DI_NORMAL,
                         );
                     }
                     badge(
@@ -4891,7 +4935,7 @@ unsafe fn paint(hwnd: HWND) {
                 if !ti.icon.is_null() {
                     let r = tray::main_icon_bounds(cr, x);
                     let size = r.right - r.left;
-                    DrawIconEx(dc, r.left, r.top, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                    draw_icon(dc, r.left, r.top, ti.icon, size, size);
                 }
             }
         });
@@ -5286,6 +5330,11 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                 match PINS.with_borrow(|p| p.iter().position(|x| !lnk.is_empty() && wstr_of(&x.lnk) == lnk)) {
                     Some(p) => unpin(p),
                     None if lnk.is_empty() && manager.is_some() => pin_exe(&launch, ""),
+                    None if lnk.is_empty()
+                        && let Some(own) = wins.first().and_then(|&w| relaunch(w, &exe)) =>
+                    {
+                        pin_exe_as(&exe, &own.args, Some(&own))
+                    }
                     None if lnk.is_empty() => {
                         let mut args = proc_args(first_pid);
                         if is_wintools(&exe.to_lowercase()) && (args.contains("://") || args.trim_end().ends_with(" -"))
@@ -5520,10 +5569,62 @@ fn proc_args(pid: u32) -> String {
     rest.trim().to_string()
 }
 
+/// How a window wants to be pinned (a browser profile): its own arguments, AppUserModelID and icon.
+struct Relaunch {
+    args: String,
+    aumid: String,
+    icon: Option<(String, i32)>,
+}
+
+/// None if the window does not say, or names another program than the one it runs.
+unsafe fn relaunch(w: HWND, exe: &str) -> Option<Relaunch> {
+    let args = relaunch_args(&expand_env(&win_prop(w, RELAUNCH_COMMAND)), exe)?;
+    Some(Relaunch { args, aumid: win_prop(w, APP_ID), icon: relaunch_icon(w, exe) })
+}
+
+/// The arguments of a command line that starts `exe` (lower-case), None for another program.
+fn relaunch_args(cmd: &str, exe: &str) -> Option<String> {
+    let cmd = cmd.trim();
+    let (file, args) = match cmd.strip_prefix('"') {
+        Some(r) => r.split_once('"')?,
+        None => cmd.split_at_checked(exe.len())?,
+    };
+    let whole = args.is_empty() || args.starts_with(' ');
+    (!exe.is_empty() && whole && file.to_lowercase() == exe).then(|| args.trim().to_string())
+}
+
+/// Writes a shortcut to `exe`, with what the window it is made from says about itself.
+unsafe fn save_lnk(lnk: &[u16], exe: &str, args: &str, own: Option<&Relaunch>) -> Option<()> {
+    use windows::Win32::{System::Com::StructuredStorage::PROPVARIANT, UI::Shell::PropertiesSystem::IPropertyStore};
+    let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    sl.SetPath(PCWSTR(wide(exe).as_ptr())).ok()?;
+    if !args.is_empty() {
+        sl.SetArguments(PCWSTR(wide(args).as_ptr())).ok()?;
+    }
+    if let Some(i) =
+        wintools_aumid(exe, args).and_then(|id| WINTOOLS.iter().position(|t| id.strip_prefix("winrust.") == Some(*t)))
+    {
+        sl.SetIconLocation(PCWSTR(wide(exe).as_ptr()), i as i32).ok()?;
+    }
+    if let Some((file, i)) = own.and_then(|o| o.icon.as_ref()) {
+        sl.SetIconLocation(PCWSTR(wide(file).as_ptr()), *i).ok()?;
+    }
+    if let Some(id) = own.map(|o| o.aumid.as_str()).filter(|id| !id.is_empty()) {
+        let ps: IPropertyStore = sl.cast().ok()?;
+        ps.SetValue(&app_key(APP_ID), &PROPVARIANT::from(id)).ok()?;
+        ps.Commit().ok()?;
+    }
+    sl.cast::<IPersistFile>().ok()?.Save(PCWSTR(lnk.as_ptr()), true).ok()
+}
+
 /// Pins an app: a shortcut to its exe (with `args`) in the folder where Windows keeps taskbar pins.
 /// A dropped .lnk is copied as it is, so its arguments (browser profile) and icon stay. Already pinned (same target and
 /// arguments) = nothing.
 unsafe fn pin_exe(path: &str, args: &str) {
+    pin_exe_as(path, args, None)
+}
+
+unsafe fn pin_exe_as(path: &str, args: &str, own: Option<&Relaunch>) {
     let mut is_lnk = path.to_lowercase().ends_with(".lnk");
     // targets are compared with exe_of(), which is lower-case
     let mut exe = if is_lnk { lnk_target(&wide(path)) } else { path.to_lowercase() };
@@ -5562,23 +5663,7 @@ unsafe fn pin_exe(path: &str, args: &str) {
         return;
     };
     let lnk = wide(&file.to_string_lossy());
-    let ok = if is_lnk && std::fs::copy(path, &file).is_ok() {
-        Some(())
-    } else {
-        (|| -> Option<()> {
-            let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-            sl.SetPath(PCWSTR(wide(exe).as_ptr())).ok()?;
-            if !args.is_empty() {
-                sl.SetArguments(PCWSTR(wide(&args).as_ptr())).ok()?;
-            }
-            if let Some(i) = wintools_aumid(exe, &args)
-                .and_then(|id| WINTOOLS.iter().position(|t| id.strip_prefix("winrust.") == Some(*t)))
-            {
-                sl.SetIconLocation(PCWSTR(wide(exe).as_ptr()), i as i32).ok()?;
-            }
-            sl.cast::<IPersistFile>().ok()?.Save(PCWSTR(lnk.as_ptr()), true).ok()
-        })()
-    };
+    let ok = if is_lnk && std::fs::copy(path, &file).is_ok() { Some(()) } else { save_lnk(&lnk, exe, &args, own) };
     if ok.is_some() {
         // pinned again: no longer on the unpinned list
         let line = key_line(&(exe.to_string(), args.to_lowercase()));
@@ -5589,11 +5674,12 @@ unsafe fn pin_exe(path: &str, args: &str) {
             );
         }
         let icon = lnk_icon(&lnk, exe);
+        let aumid = lnk_aumid(&lnk).to_lowercase(); // as load_pin_files reads it at the next start
         PINS.with_borrow_mut(|p| {
             p.push(Pin {
                 lnk,
                 target: exe.to_string(),
-                aumid: wintools_aumid(exe, &args).unwrap_or_default(),
+                aumid: if aumid.is_empty() { wintools_aumid(exe, &args).unwrap_or_default() } else { aumid },
                 args,
                 icon,
                 file_manager: manager.is_some(),
@@ -6933,6 +7019,113 @@ mod native_start_tests {
         assert!(super::start_wanted(10_000, 9_900, true)); // both opened
         assert!(!super::start_wanted(10_000, 9_900, false)); // ours was closed by this press
         assert!(super::start_wanted(10_000, 5_000, false)); // nothing to do with that press
+    }
+}
+
+#[cfg(test)]
+mod window_icon_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_draw_is_tried_again_but_not_for_ever() {
+        let mut n = 0;
+        assert!(until_done(|| {
+            n += 1;
+            n == 2
+        }));
+        assert_eq!(n, 2);
+        let mut n = 0;
+        assert!(!until_done(|| {
+            n += 1;
+            false
+        }));
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn icon_places() {
+        let ico = r"C:\Users\a\Edge Profile.ico";
+        assert_eq!(icon_ref(&format!("{ico},0")), Some((ico.into(), 0)));
+        assert_eq!(icon_ref(&format!("\"{ico}\",-5")), Some((ico.into(), -5)));
+        assert_eq!(icon_ref(ico), Some((ico.into(), 0)));
+        assert_eq!(icon_ref(r"C:\a,b\c.ico"), Some((r"C:\a,b\c.ico".into(), 0)));
+        assert_eq!(icon_ref(r"\\server\x.ico,0"), None);
+        assert_eq!(icon_ref(""), None);
+    }
+
+    #[test]
+    fn only_the_windows_own_program_is_pinned() {
+        let exe = r"c:\edge\msedge.exe";
+        let args = |cmd: &str| relaunch_args(cmd, exe);
+        let work = r#"--profile-directory="Profile 1""#;
+        assert_eq!(args(&format!(r#""C:\Edge\msedge.exe" {work}"#)).as_deref(), Some(work));
+        assert_eq!(args(r"C:\Edge\msedge.exe --x").as_deref(), Some("--x"));
+        assert_eq!(args(r"C:\Edge\msedge.exe").as_deref(), Some(""));
+        assert_eq!(args(r"C:\Edge\msedge.exe2 --x"), None);
+        assert_eq!(args(r#""C:\Edge\msedge_proxy.exe" --app-id=1"#), None);
+        assert_eq!(args(""), None);
+        assert_eq!(relaunch_args("", ""), None);
+    }
+
+    /// A window that is never shown stands in for a browser profile's.
+    #[test]
+    fn a_profile_window_keeps_its_icon_and_its_pin() {
+        use windows::Win32::{
+            Foundation::HWND as WHWND,
+            System::Com::StructuredStorage::PROPVARIANT,
+            UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+        };
+        let dir = std::env::temp_dir().join(format!("winrust-profile-pin-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let make = || {
+                let (class, no) = (wide("STATIC"), null_mut());
+                CreateWindowExW(0, class.as_ptr(), null(), WS_POPUP, 0, 0, 9, 9, no, no, no, null())
+            };
+            let (work, plain) = (make(), make());
+            let icon = expand_env(r"%windir%\explorer.exe");
+            let exe = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
+            let args = r#"--profile-directory="Profile 1""#;
+            let ps: IPropertyStore = SHGetPropertyStoreForWindow(WHWND(work)).unwrap();
+            for (k, v) in [
+                (RELAUNCH_COMMAND, format!("\"{exe}\" {args}")),
+                (RELAUNCH_ICON, format!("{icon},0")),
+                (APP_ID, "Test.Profile1".into()),
+            ] {
+                ps.SetValue(&app_key(k), &PROPVARIANT::from(v.as_str())).unwrap();
+            }
+            assert_eq!(relaunch_icon(work, &exe), Some((icon.clone(), 0)));
+            assert_eq!(relaunch_icon(work, &icon.to_lowercase()), None); // the program's own icon
+            assert_eq!(relaunch_icon(plain, &exe), None);
+            let gone = make();
+            let ps2: IPropertyStore = SHGetPropertyStoreForWindow(WHWND(gone)).unwrap();
+            let dead = dir.join("none.ico").to_string_lossy().into_owned();
+            ps2.SetValue(&app_key(RELAUNCH_ICON), &PROPVARIANT::from(dead.as_str())).unwrap();
+            assert_eq!(relaunch_icon(gone, &exe), None);
+            drop(ps2);
+            DestroyWindow(gone);
+            assert!(relaunch(plain, &exe).is_none());
+            let (a, b) = (win_icon(work), win_icon(plain));
+            assert!(!a.is_null() && a != b);
+            assert_eq!(win_icon(work), a); // kept, not loaded at every look
+
+            let own = relaunch(work, &exe).unwrap();
+            let file = dir.join("Work.lnk");
+            save_lnk(&wide(&file.to_string_lossy()), &exe, &own.args, Some(&own)).unwrap();
+            let pins = load_pin_files(vec![file], None, false);
+            assert_eq!((pins[0].target.as_str(), pins[0].args.as_str()), (exe.as_str(), args));
+            assert_eq!(pins[0].aumid, win_aumid(work)); // so its window goes to this pin and not to another profile's
+            assert!(!pins[0].icon.is_null());
+            pins.iter().for_each(|p| {
+                DestroyIcon(p.icon);
+            });
+            drop(ps);
+            DestroyWindow(work);
+            DestroyWindow(plain);
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
