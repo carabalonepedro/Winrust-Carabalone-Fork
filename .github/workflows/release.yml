@@ -57,6 +57,16 @@ jobs:
       - name: Build winrust-mcp
         run: cargo build --release -p winrust-mcp
 
+      - name: Build winrust-mcp for Linux and WSL
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release -p winrust-mcp --target x86_64-unknown-linux-musl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
       - name: Test workspace
         run: cargo test --release --workspace
 
@@ -105,7 +115,8 @@ jobs:
             Copy-Item release-unsigned/WinRust-fork.exe release-final/WinRust-fork.exe
             Copy-Item release-unsigned/winrust-mcp.exe release-final/winrust-mcp.exe
           }
-          $hashes = Get-ChildItem release-final/*.exe | ForEach-Object {
+          Copy-Item target/x86_64-unknown-linux-musl/release/winrust-mcp release-final/winrust-mcp-linux # not a Windows program: SignPath does not sign it
+          $hashes = Get-ChildItem release-final/*.exe, release-final/winrust-mcp-linux | ForEach-Object {
             $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
             "$h *$($_.Name)"
           }
@@ -140,6 +151,7 @@ jobs:
           gh release create "$env:TAG" `
             release-final/WinRust-fork.exe `
             release-final/winrust-mcp.exe `
+            release-final/winrust-mcp-linux `
             release-final/SHA256SUMS.txt `
             --title "WinRust Carabalone Fork $env:TAG" `
             --notes "$notes" `

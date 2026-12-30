@@ -4,6 +4,9 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Depois da fork.54
+- **Ponte para IA:** cada versão passa a trazer também o `winrust-mcp-linux`, para o WSL. **Falta ver:** o arquivo baixado do primeiro release que o tiver.
+
 ### Depois da fork.53
 - **Barra:** cada perfil do Edge (e de outros navegadores que informam isso) aparece com o próprio ícone, também nas miniaturas; antes só o perfil fixado aparecia certo. "Fixar na barra" numa janela de perfil guarda o perfil, o ícone e a identificação dela, e não mais o comando com que o navegador foi aberto. **Falta ver:** fixar o perfil de trabalho na barra real. Numa janela recém-aberta o ícone pode levar alguns segundos para trocar. **Limite:** um perfil fixado pela barra antes desta versão não guarda a identificação e continua juntando as janelas dos outros perfis: desafixe e fixe de novo. Um site instalado como app ainda fixa o navegador inteiro.
 - **Barra:** um ícone que o Windows deixa de desenhar (`DrawIconEx` falha às vezes, sem erro) é desenhado de novo na hora; antes ficava um buraco até o próximo redesenho. **Falta ver:** se o Edge parou de piscar.
