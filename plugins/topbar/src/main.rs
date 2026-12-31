@@ -73,6 +73,7 @@ mod tray;
 mod traydrag; // clicking and carrying the tray icons
 mod usage; // what uses the memory, the processor and Claude's limits
 mod volume; // the card that answers the wheel and the volume keys
+mod weather;
 mod widgets; // the mods' widgets on the bar
 mod wmi;
 mod workspaces;
@@ -226,6 +227,7 @@ const GAUGE_MEM: i32 = -20; // the gauges: each opens the usage panel on its own
 const GAUGE_CPU: i32 = -22;
 const GAUGE_TS: i32 = -23; // Tailscale
 const GAUGE_GPT: i32 = -24; // ChatGPT
+const GAUGE_WEATHER: i32 = -25;
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
 const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
@@ -331,8 +333,9 @@ pub(crate) enum Opt {
     NoTailscale,
     OwnWinAccent,
     ChatGptWidget,
+    NoWeather,
 }
-pub(crate) const OPTS: [(Opt, &str); 29] = [
+pub(crate) const OPTS: [(Opt, &str); 30] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -362,6 +365,7 @@ pub(crate) const OPTS: [(Opt, &str); 29] = [
     (Opt::NoTailscale, "topbar-no-tailscale.txt"), // 1: no Tailscale widget, and the bar does not connect it
     (Opt::OwnWinAccent, "topbar-own-windows-accent.txt"), // 1: Windows keeps an accent colour of its own
     (Opt::ChatGptWidget, "topbar-widget-chatgpt.txt"), // 1: ChatGPT's usage limits, with Codex's login
+    (Opt::NoWeather, "topbar-no-weather.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -1009,7 +1013,7 @@ unsafe fn tip_text(h: i32) -> String {
             Link::Offline => t!("Нет подключения к сети", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into(),
         },
         VOL_I => vol_tip(),
-        GAUGE_GPT..=GAUGE_MEM => widgets::tip(h),
+        GAUGE_WEATHER..=GAUGE_MEM => widgets::tip(h),
         BAT_I => match BAT.get() {
             (p, true) if p >= 0 => tf!("Батарея {p}%, заряжается", "Battery {p}%, plugged in", pt: "Bateria {p}%, na tomada", es: "Batería {p}%, enchufada"),
             (p, false) if p >= 0 => tf!("Батарея {p}%", "Battery {p}%", pt: "Bateria {p}%", es: "Batería {p}%"),
@@ -6101,7 +6105,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
-        GAUGE_GPT..=GAUGE_MEM => fly::usage(widgets::tab(h), tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
+        GAUGE_WEATHER..=GAUGE_MEM => fly::usage(widgets::tab(h), tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
@@ -6247,7 +6251,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
             WIFI_I => l.sys.0 + sc(58),
             VOL_I => l.sys.0 + sc(90),
             BAT_I => l.sys.0 + sc(130),
-            GAUGE_GPT..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
+            GAUGE_WEATHER..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
             t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
             i => l.btn_pos(i) + l.btn_width(i) / 2,
         }
@@ -6709,7 +6713,7 @@ fn main() {
                         fly_toggle();
                         FHOT.set(1);
                     }
-                    "mem" | "cpu" | "claude" | "chatgpt" | "tailscale" => {
+                    "mem" | "cpu" | "claude" | "chatgpt" | "tailscale" | "weather" => {
                         if p == "claude" {
                             claude::tick(now_ms()); // the widget may be off here
                             for _ in 0..50 {
@@ -6734,6 +6738,7 @@ fn main() {
                                 "cpu" => 1,
                                 "claude" => 2,
                                 "chatgpt" => 4,
+                                "weather" => weather::TAB,
                                 _ => 3,
                             },
                             GetSystemMetrics(SM_CXSCREEN) / 2,
