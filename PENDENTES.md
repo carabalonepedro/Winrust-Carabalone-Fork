@@ -4,6 +4,9 @@ O que foi pedido e ainda não está feito, com o que já se sabe de cada item. A
 
 ## Para conferir na tela
 
+### Depois da fork.56
+- **Barra (Clima):** seletor de cidade refeito inline no próprio painel de uso (tema claro/escuro, atalhos de teclado e sem janela modal Win32) e busca trocada para OpenStreetMap Nominatim (suporta cidade/estado em formatos como `posse -goias`, `posse-go`, nomes com apóstrofo e CEP com ou sem hífen); previsão via Open-Meteo por coordenadas, com leitura/gravação fora da thread da janela. **Falta ver:** abrir o seletor na barra real, buscar `posse -goias` e um CEP, conferir o cursor piscando e a atualização imediata na barra após escolher a cidade, além das 6 abas juntas no painel de uso em 100 % e 125 %. **Limite:** a busca depende da API pública do Nominatim (limite de requisições por segundo) e só dispara ao apertar Enter ou clicar em Buscar.
+
 ### Depois da fork.54
 - **Ponte para IA:** cada versão passa a trazer também o `winrust-mcp-linux`, para o WSL. **Falta ver:** o arquivo baixado do primeiro release que o tiver.
 

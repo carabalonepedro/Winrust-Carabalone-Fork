@@ -124,6 +124,20 @@ pub(crate) fn poll() -> bool {
     poll_mods() | changed
 }
 
+/// Updates the cached weather pill immediately and repaints the bar if it is alive.
+pub(crate) fn refresh_weather() {
+    let summary = weather::summary();
+    let mut own = OWN.lock().unwrap();
+    if let Some(g) = own.iter_mut().find(|g| g.key == GAUGE_WEATHER) {
+        g.note = Some(summary);
+    }
+    drop(own);
+    let bar = crate::BAR.load(Relaxed) as HWND;
+    if !bar.is_null() {
+        unsafe { InvalidateRect(bar, null(), 0) };
+    }
+}
+
 /// Reads the file again when it changed; true when the texts did.
 fn poll_mods() -> bool {
     let Some(f) = file() else { return false };

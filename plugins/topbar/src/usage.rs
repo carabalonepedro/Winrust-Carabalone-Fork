@@ -17,6 +17,10 @@ pub(crate) enum Hit {
     Open,     // the task manager
     Link,     // Tailscale: connect or disconnect; Claude and ChatGPT: sign in
     City,
+    CityInput,
+    CityBack,
+    CitySearch,
+    CityPick(u8),
 }
 
 pub(crate) const SIZE: (i32, i32) = (440, 608);
@@ -304,6 +308,28 @@ pub(crate) fn opened(hw: HWND) {
 
 pub(crate) fn closed() {
     RUN.fetch_add(1, Relaxed);
+    WIN.store(0, Relaxed);
+    weather::close_picker();
+}
+
+pub(crate) fn notify() {
+    let hw = WIN.load(Relaxed);
+    if hw != 0 {
+        unsafe { PostMessageW(hw as HWND, WM_TIMER, 2, 0) };
+    }
+}
+
+pub(crate) fn set_caret_timer(on: bool) {
+    let hw = WIN.load(Relaxed);
+    if hw != 0 {
+        unsafe {
+            if on {
+                SetTimer(hw as HWND, 7, 530, None);
+            } else {
+                KillTimer(hw as HWND, 7);
+            }
+        }
+    }
 }
 
 // ---------- the network's last minute (the quick panel draws it) ----------
@@ -394,7 +420,7 @@ fn tabs() -> Vec<(u8, &'static str, i32, i32)> {
         v.push((3, "Tailscale", 100));
     }
     if weather::wanted() || TAB.get() == weather::TAB {
-        v.push((weather::TAB, weather::label(), 80));
+        v.push((weather::TAB, weather::label(), 68));
     }
     in_a_row(v)
 }
@@ -571,9 +597,7 @@ fn button() -> RECT {
 pub(crate) fn rects() -> Vec<(RECT, Hit)> {
     let mut v: Vec<(RECT, Hit)> = tabs().iter().map(|&(id, _, x, w)| (r(x, 20, x + w, 52), Hit::Tab(id))).collect();
     if TAB.get() == weather::TAB {
-        if !fly::PREVIEW.load(Relaxed) {
-            v.push((weather::city_button(), Hit::City));
-        }
+        v.extend(weather::rects());
         return v;
     }
     if TAB.get() == 3 {
@@ -645,12 +669,14 @@ pub(crate) fn ring_at(x: i32, y: i32) -> Option<Hit> {
 pub(crate) fn click(h: Hit) -> bool {
     match h {
         Hit::Tab(t) if t != TAB.get() => {
+            weather::close_picker();
             TAB.set(t);
             fresh();
             look();
         }
         Hit::Tab(_) => {}
-        Hit::City => {}
+        Hit::City => weather::open_picker(),
+        Hit::CityInput | Hit::CityBack | Hit::CitySearch | Hit::CityPick(_) => weather::picker_click(h),
         Hit::Link if gpt() => crate::chatgpt::sign_in(),
         Hit::Link if ai() => crate::claude::sign_in(),
         Hit::Link => crate::tailscale::press(),
@@ -809,7 +835,7 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
         let on = motion::level(700_150 + *id as i32, *id == tab);
         let h = motion::hover(700_160 + *id as i32, over == Some(Hit::Tab(*id)));
         SelectObject(dc, fnt(14, if *id == tab { 600 } else { 400 }, false));
-        text(dc, name, r(*x, 20, x + w, 52), mix(p.dim, p.text, on.max(h)), DT_CENTER);
+        text(dc, name, r(*x, 20, x + w, 52), mix(p.dim, p.text, on.max(h)), DT_CENTER | DT_END_ELLIPSIS);
     }
 
     let hot = match over {
@@ -819,7 +845,7 @@ pub(crate) unsafe fn paint(dc: HDC, over: Option<Hit>) {
     .or(PIN.get());
     HELD.store(hot.is_some(), Relaxed);
     if tab == weather::TAB {
-        return weather::paint(dc, over == Some(Hit::City));
+        return weather::paint(dc, over);
     }
     if tab == 3 {
         return tailscale_tab(dc, over);

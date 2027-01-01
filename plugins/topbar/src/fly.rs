@@ -1039,8 +1039,14 @@ pub(crate) fn usage(tab: u8, x: i32) {
     unsafe { repaint_bar() };
 }
 
+fn weather_picking(k: Kind) -> bool {
+    k == Kind::Use && crate::usage::tab() == weather::TAB && weather::picking()
+}
+
 pub fn has_text_input() -> bool {
-    matches!(FLY.get(), Some(Kind::Start)) || FLY.get() == Some(Kind::Wifi) && PASS.with_borrow(|pass| pass.is_some())
+    matches!(FLY.get(), Some(Kind::Start))
+        || FLY.get() == Some(Kind::Wifi) && PASS.with_borrow(|pass| pass.is_some())
+        || FLY.get().is_some_and(weather_picking)
 }
 
 pub fn any_open() -> bool {
@@ -2800,10 +2806,6 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             if crate::quick::MEDIA.lock().unwrap().is_some() {
                 crate::quick::media(j);
             }
-        }
-        Act::Use(crate::usage::Hit::City) => {
-            close();
-            weather::choose_city(BAR.load(Relaxed) as HWND);
         }
         Act::Use(h) => {
             if crate::usage::click(h) {
@@ -4734,18 +4736,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             );
             InvalidateRect(hw, null(), 0);
         }
+        WM_KEYDOWN if weather_picking(k) => {
+            if weather::picker_key(wp as u16) {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
         WM_KEYDOWN if k == Kind::Use && matches!(wp as u16, VK_LEFT | VK_RIGHT) => {
             crate::usage::click(crate::usage::Hit::Tab(crate::usage::beside(wp as u16 == VK_LEFT)));
             InvalidateRect(hw, null(), 0);
             repaint_bar();
-        }
-        WM_KEYDOWN
-            if k == Kind::Use
-                && wp as u16 == VK_RETURN
-                && crate::usage::tab() == weather::TAB
-                && !PREVIEW.load(Relaxed) =>
-        {
-            run_act(Act::Use(crate::usage::Hit::City), weather::city_button(), 0);
         }
         WM_KEYDOWN if k == Kind::Start && !hub() && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
@@ -4759,7 +4758,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_CHAR => {
             let c = wp as u32;
-            if k == Kind::Cal && c != 27 {
+            if weather_picking(k) {
+                weather::picker_char(hw, c);
+            } else if k == Kind::Use && crate::usage::tab() == weather::TAB && c == 13 && !PREVIEW.load(Relaxed) {
+                weather::open_picker();
+            } else if k == Kind::Cal && c != 27 {
                 // typing in the calendar goes to the reminder field
                 REM_PAST.set(false);
                 match c {

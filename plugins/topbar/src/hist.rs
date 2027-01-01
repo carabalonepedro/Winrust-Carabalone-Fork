@@ -35,14 +35,10 @@ fn format(name: &str) -> u32 {
     unsafe { RegisterClipboardFormatW(w.as_ptr()) }
 }
 
-/// WM_CLIPBOARDUPDATE: keeps the new text, unless the copying app asked clipboard history not to keep it.
-pub unsafe fn on_update(bar: HWND) {
-    let private =
-        ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "Clipboard Viewer Ignore"]
-            .iter()
-            .any(|f| IsClipboardFormatAvailable(format(f)) != 0);
-    if private || IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || OpenClipboard(bar) == 0 {
-        return;
+/// Reads CF_UNICODETEXT from the clipboard safely bounded by GlobalSize.
+pub(crate) unsafe fn read_text(bar: HWND) -> Option<String> {
+    if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || OpenClipboard(bar) == 0 {
+        return None;
     }
     let h = GetClipboardData(CF_UNICODETEXT);
     let mut s = None;
@@ -55,7 +51,19 @@ pub unsafe fn on_update(bar: HWND) {
         }
     }
     CloseClipboard();
-    if let Some(s) = s {
+    s
+}
+
+/// WM_CLIPBOARDUPDATE: keeps the new text, unless the copying app asked clipboard history not to keep it.
+pub unsafe fn on_update(bar: HWND) {
+    let private =
+        ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "Clipboard Viewer Ignore"]
+            .iter()
+            .any(|f| IsClipboardFormatAvailable(format(f)) != 0);
+    if private {
+        return;
+    }
+    if let Some(s) = read_text(bar) {
         HIST.with_borrow_mut(|v| push(v, s));
     }
 }
