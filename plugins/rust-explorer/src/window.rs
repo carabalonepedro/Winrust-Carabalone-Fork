@@ -211,6 +211,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                 }
                 ui::TAB_CLOSE => tab_close_at(h, lp as usize),
+                ui::TAB_REORDER => tab_reorder(h, (lp as usize) >> 16, (lp as usize) & 0xFFFF),
+                ui::TAB_TEAR => tab_tear(h, lp as usize),
                 ui::PART_MENU => arrow_menu(h, lp as usize),
                 ui::RAIL_GO if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::MAPDRIVE) => {
                     map_drive_dialog(h)

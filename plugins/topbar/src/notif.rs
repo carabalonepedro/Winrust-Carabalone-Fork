@@ -68,10 +68,16 @@ fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
             let _ =
                 windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
+        let before = wpn_stamp();
         if let (Some(f), Ok(l)) = (f, UserNotificationListener::Current()) {
             f(&l);
         }
-        *LIST.lock().unwrap() = read().ok().flatten();
+        let next = read().ok().flatten();
+        let after = wpn_stamp();
+        if let Some(v) = next {
+            *LIST.lock().unwrap() = Some(v);
+        }
+        note_read(before, after, motion::now());
         BUSY.store(false, Relaxed);
     });
 }
@@ -141,20 +147,52 @@ fn fresh(seen: &mut Option<Vec<u32>>, now: &[Note]) -> Vec<Note> {
     old.map(|o| now.iter().filter(|n| !o.contains(&n.id)).cloned().collect()).unwrap_or_default()
 }
 
-/// Asking Windows for the list costs some 50 ms of processor time each time, so it is asked only for 10 s after Windows
-/// wrote to its notification database, and once a minute in any case.
+#[derive(Default)]
+struct PollSnap {
+    /// Post-read WPN WAL stamp: comparing against post-read stops our own listener read from re-waking the watcher.
+    stamp: Option<Vec<u8>>,
+    asked_at: u64,
+    /// Allow at most one trailing recheck if the WAL changed mid-read (an arrival may have overlapped our read).
+    recheck: bool,
+    /// Backoff interval when idle (60 s floor, backs off to 120 s when stamp is unavailable).
+    floor_ms: u64,
+}
+
+static LAST_SNAP: Mutex<Option<PollSnap>> = Mutex::new(None);
+
+fn wpn_stamp() -> Option<Vec<u8>> {
+    wpn::path().and_then(|p| wpn::stamp(&p))
+}
+
+fn snap_due(snap: Option<&PollSnap>, current: &Option<Vec<u8>>, now: u64) -> bool {
+    let Some(s) = snap else { return true };
+    if s.recheck && now.saturating_sub(s.asked_at) >= 4_000 {
+        return true;
+    }
+    if current.is_some() && *current != s.stamp {
+        return true;
+    }
+    let floor = s.floor_ms.max(60_000);
+    now.saturating_sub(s.asked_at) >= floor
+}
+
+fn note_read(before: Option<Vec<u8>>, after: Option<Vec<u8>>, now: u64) {
+    let mut g = LAST_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_recheck = g.as_ref().is_some_and(|s| s.recheck);
+    // WPN can rewrite its WAL during our own read: remember the post-read stamp so that write is consumed.
+    // Allow ONE trailing recheck if the stamp changed mid-read, but never re-arm a recheck from a recheck.
+    let mid_read_change = before.is_some() && after.is_some() && before != after;
+    let recheck = mid_read_change && !prev_recheck;
+    let floor_ms = if after.is_none() { 120_000 } else { 60_000 };
+    *g = Some(PollSnap { stamp: after, asked_at: now, recheck, floor_ms });
+}
+
+/// Asking Windows for the list costs ~50 ms of CPU, so we only poll when the WPN WAL changed independently of our own
+/// reads, on a single trailing recheck after a mid-read WAL change, or at the 60 s safety floor.
 fn due() -> bool {
-    static LAST: Mutex<Option<(Option<Vec<u8>>, u64, u64)>> = Mutex::new(None); // the file then, when it changed, when the list was asked for
-    let (file, now) = (wpn::path().and_then(|p| wpn::stamp(&p)), motion::now());
-    let mut last = LAST.lock().unwrap();
-    let (changed, asked) = match &*last {
-        Some((f, c, a)) if *f == file => (*c, *a),
-        Some((_, _, a)) => (now, *a),
-        None => (now, 0),
-    };
-    let go = now.saturating_sub(changed) < 10_000 || now.saturating_sub(asked) >= 60_000;
-    *last = Some((file, changed, if go { now } else { asked }));
-    go
+    let (file, now) = (wpn_stamp(), motion::now());
+    let g = LAST_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    snap_due(g.as_ref(), &file, now)
 }
 
 /// Looks for new notifications and tells the bar; nothing pops up over a game, a presentation or in quiet hours.
@@ -171,7 +209,11 @@ pub fn poll() {
             let _ =
                 windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        if let Ok(Some(v)) = read() {
+        let before = wpn_stamp();
+        let res = read();
+        let after = wpn_stamp();
+        note_read(before, after, motion::now());
+        if let Ok(Some(v)) = res {
             let new = fresh(&mut SEEN.lock().unwrap(), &v);
             *LIST.lock().unwrap() = Some(v);
             let mut quns = 0;
@@ -314,5 +356,22 @@ mod tests {
     #[test]
     fn toast_lines_become_one() {
         assert_eq!(super::one_line(&["Title".into(), "two\r\n lines".into(), String::new()]), "Title two lines");
+    }
+
+    #[test]
+    fn post_read_stamp_consumes_own_wal_echo_and_allows_one_recheck() {
+        use super::{PollSnap, snap_due};
+        let a = Some(vec![1u8, 2]);
+        let b = Some(vec![3u8, 4]);
+        // Unchanged after read: not due before the 60 s floor.
+        let s = PollSnap { stamp: b.clone(), asked_at: 10_000, recheck: false, floor_ms: 60_000 };
+        assert!(!snap_due(Some(&s), &b, 14_000));
+        assert!(snap_due(Some(&s), &b, 70_000));
+        // Independent change wakes immediately.
+        assert!(snap_due(Some(&s), &a, 10_500));
+        // Single trailing recheck fires after 4 s.
+        let r = PollSnap { stamp: b.clone(), asked_at: 10_000, recheck: true, floor_ms: 60_000 };
+        assert!(!snap_due(Some(&r), &b, 11_000));
+        assert!(snap_due(Some(&r), &b, 14_000));
     }
 }

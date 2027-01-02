@@ -357,18 +357,50 @@ pub fn set_efficiency(pid: u32, on: bool) -> bool {
         control: u32,
         state: u32,
     }
-    with_proc(pid, PROCESS_SET_INFORMATION, |h| unsafe {
-        let t = Throttle { version: 1, control: 1 /*EXECUTION_SPEED*/, state: on as u32 };
+    static BEFORE: std::sync::Mutex<Vec<(u32, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+    let creation_time = |h: HANDLE| -> u64 {
+        use winapi::shared::minwindef::FILETIME;
+        let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe { std::mem::zeroed() };
+        if unsafe { winapi::um::processthreadsapi::GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0 {
+            ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64
+        } else {
+            0
+        }
+    };
+    // Querying the old priority is optional. Sandboxed processes may grant only SET.
+    let apply = |h| unsafe {
+        // control = 0 when turning off: Windows resumes managing throttling
+        let t = Throttle { version: 1, control: on as u32 /*EXECUTION_SPEED*/, state: on as u32 };
         let a = SetProcessInformation(
             h,
             4, /*ProcessPowerThrottling*/
             &t as *const _ as *const _,
             std::mem::size_of::<Throttle>() as u32,
         ) != 0;
-        let b = SetPriorityClass(h, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) != 0;
+        let ct = creation_time(h);
+        let class = if on {
+            let cur = GetPriorityClass(h);
+            if cur != 0 && cur != IDLE_PRIORITY_CLASS && ct != 0 {
+                let mut map = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+                map.retain(|&(p, _, _)| p != pid);
+                if map.len() >= 256 {
+                    map.remove(0);
+                }
+                map.push((pid, ct, cur));
+            }
+            IDLE_PRIORITY_CLASS
+        } else {
+            let mut map = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .position(|&(p, t0, _)| p == pid && (ct == 0 || t0 == ct))
+                .map_or(NORMAL_PRIORITY_CLASS, |i| map.swap_remove(i).2)
+        };
+        let b = SetPriorityClass(h, class) != 0;
         a || b
-    })
-    .unwrap_or(false)
+    };
+    with_proc(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, apply)
+        .or_else(|| with_proc(pid, PROCESS_SET_INFORMATION, apply))
+        .unwrap_or(false)
 }
 
 /// Локальное время: (год, месяц, день, час, минута, секунда).

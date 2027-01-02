@@ -952,10 +952,144 @@ fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
 }
 
+fn start_copy_dir() -> PathBuf {
+    appdata_file("topbar-start")
+}
+
+fn is_in_dir(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    path.parent().is_some_and(|parent| norm(parent) == norm(dir))
+}
+
+fn is_lnk_in(path: &str, dir: &std::path::Path) -> bool {
+    path.to_lowercase().ends_with(".lnk") && is_in_dir(std::path::Path::new(path), dir)
+}
+
+fn free_copy_path(src: &std::path::Path, dir: &std::path::Path) -> PathBuf {
+    let stem = src.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("App");
+    let first = dir.join(format!("{stem}.lnk"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999 {
+        let cand = dir.join(format!("{stem} ({n}).lnk"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
+}
+
+fn copy_to_start_dir(src: &std::path::Path, start_dir: &std::path::Path) -> Option<String> {
+    if !src.is_file() {
+        return None;
+    }
+    std::fs::create_dir_all(start_dir).ok()?;
+    let dst = free_copy_path(src, start_dir);
+    std::fs::copy(src, &dst).ok()?;
+    Some(dst.to_string_lossy().into_owned())
+}
+
+fn same_shortcut(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if !a.is_file() || !b.is_file() {
+        return false;
+    }
+    let ka = unsafe { crate::pin_key(&wide(&a.to_string_lossy())) };
+    let kb = unsafe { crate::pin_key(&wide(&b.to_string_lossy())) };
+    if !ka.0.is_empty() && !kb.0.is_empty() {
+        return ka == kb;
+    }
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(ba), Ok(bb)) => !ba.is_empty() && ba == bb,
+        _ => false,
+    }
+}
+
+fn find_pinned_index(
+    list: &[String],
+    path: &str,
+    pin_dir: &std::path::Path,
+    start_dir: &std::path::Path,
+) -> Option<usize> {
+    if let Some(i) = list.iter().position(|p| p.eq_ignore_ascii_case(path)) {
+        return Some(i);
+    }
+    if is_lnk_in(path, pin_dir) {
+        let src = std::path::Path::new(path);
+        return list.iter().position(|p| is_lnk_in(p, start_dir) && same_shortcut(src, std::path::Path::new(p)));
+    }
+    None
+}
+
+fn toggle_in_list(
+    list: &mut Vec<String>,
+    path: &str,
+    pin_dir: &std::path::Path,
+    start_dir: &std::path::Path,
+) -> Option<String> {
+    if let Some(i) = find_pinned_index(list, path, pin_dir, start_dir) {
+        let removed = list.remove(i);
+        if is_lnk_in(&removed, start_dir) {
+            let _ = std::fs::remove_file(&removed);
+        }
+        return None;
+    }
+    let stored = if is_lnk_in(path, pin_dir) {
+        copy_to_start_dir(std::path::Path::new(path), start_dir).unwrap_or_else(|| path.to_string())
+    } else {
+        path.to_string()
+    };
+    list.push(stored.clone());
+    Some(stored)
+}
+
+fn detach_in_list(list: &mut [String], lnk_path: &str, start_dir: &std::path::Path) -> bool {
+    let mut changed = false;
+    for entry in list.iter_mut() {
+        if entry.eq_ignore_ascii_case(lnk_path)
+            && let Some(copy) = copy_to_start_dir(std::path::Path::new(lnk_path), start_dir)
+        {
+            *entry = copy;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn repair_list(
+    list: &mut [String],
+    pin_dir: &std::path::Path,
+    start_dir: &std::path::Path,
+    backup_dir: &std::path::Path,
+) -> bool {
+    let mut changed = false;
+    for entry in list.iter_mut() {
+        if !is_lnk_in(entry, pin_dir) {
+            continue;
+        }
+        let p = std::path::Path::new(entry.as_str());
+        let src = if p.is_file() {
+            Some(p.to_path_buf())
+        } else {
+            p.file_name().map(|n| backup_dir.join(n)).filter(|b| b.is_file())
+        };
+        if let Some(src) = src
+            && let Some(copy) = copy_to_start_dir(&src, start_dir)
+        {
+            *entry = copy;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn pinned_load() {
-    let next: Vec<String> = std::fs::read_to_string(pin_file())
+    let mut next: Vec<String> = std::fs::read_to_string(pin_file())
         .map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
         .unwrap_or_default();
+    if repair_list(&mut next, &crate::pin_dir(), &start_copy_dir(), &appdata_file(r"topbar-taskband\backup")) {
+        let _ = std::fs::write(pin_file(), next.join("\n"));
+    }
     let mut g = PINNED.lock().unwrap();
     if *g != next {
         *g = next;
@@ -973,8 +1107,9 @@ fn pin_path(path: &str) -> String {
 }
 
 pub fn start_pinned(path: &str) -> bool {
+    pinned_load();
     let path = pin_path(path);
-    PINNED.lock().unwrap().iter().any(|p| p.eq_ignore_ascii_case(&path))
+    find_pinned_index(&PINNED.lock().unwrap(), &path, &crate::pin_dir(), &start_copy_dir()).is_some()
 }
 
 /// Files dropped on the open Start panel are added to it; the panel stays open and the new row pulses.
@@ -1006,8 +1141,8 @@ pub fn start_pin(path: &str) -> bool {
     if start_pinned(path) {
         return false;
     }
-    start_toggle(path);
-    JUST.set((path.to_string(), unsafe { now_ms() }));
+    let stored = start_toggle_inner(path).unwrap_or_else(|| path.to_string());
+    JUST.set((stored, unsafe { now_ms() }));
     true
 }
 
@@ -1066,16 +1201,29 @@ pub fn note(s: &str) {
     NOTE.set(s.to_string());
 }
 
-/// Adds the app to the Start panel, or removes it when it is already there.
-pub fn start_toggle(path: &str) {
+fn start_toggle_inner(path: &str) -> Option<String> {
+    pinned_load();
     let path = pin_path(path);
     let mut p = PINNED.lock().unwrap();
-    match p.iter().position(|x| x.eq_ignore_ascii_case(&path)) {
-        Some(i) => drop(p.remove(i)),
-        None => p.push(path),
-    }
+    let added = toggle_in_list(&mut p, &path, &crate::pin_dir(), &start_copy_dir());
     PINNED_GEN.set(PINNED_GEN.get().wrapping_add(1));
     let _ = std::fs::write(pin_file(), p.join("\n"));
+    added
+}
+
+/// Adds the app to the Start panel, or removes it when it is already there.
+pub fn start_toggle(path: &str) {
+    let _ = start_toggle_inner(path);
+}
+
+/// Before unpinning a TaskBar `.lnk`, copies it into Start's own folder if Start still points to it.
+pub(crate) fn detach_taskbar_pin(lnk_path: &str) {
+    pinned_load();
+    let mut p = PINNED.lock().unwrap();
+    if detach_in_list(&mut p, lnk_path, &start_copy_dir()) {
+        PINNED_GEN.set(PINNED_GEN.get().wrapping_add(1));
+        let _ = std::fs::write(pin_file(), p.join("\n"));
+    }
 }
 
 static EXE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -2365,6 +2513,10 @@ fn opening_opacity(now: u64) -> f32 {
     motion::enter(now.saturating_sub(T0.get()) as f32 / motion::MEDIUM)
 }
 
+fn fly_peak_alpha() -> f32 {
+    if winrust_common::style::mica_enabled() && !style().square() && !style().glass() { 234.0 } else { 255.0 }
+}
+
 /// One frame of a flyout fade: opening rises up from the bar while fading in, closing fades out while sinking back down.
 unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
@@ -2372,7 +2524,7 @@ unsafe fn anim_step(hw: HWND) {
     if hw == g {
         let t = motion::progress(gt0, 0.0, motion::OUT);
         let q = motion::leave(t);
-        SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
+        SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * fly_peak_alpha()) as u8, LWA_ALPHA);
         SetWindowPos(
             hw,
             null_mut(),
@@ -2389,7 +2541,7 @@ unsafe fn anim_step(hw: HWND) {
         }
     } else if hw == FH.get() {
         let p = opening_opacity(now);
-        SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
+        SetLayeredWindowAttributes(hw, 0, (p * fly_peak_alpha()) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
         SetWindowPos(
             hw,
@@ -2602,6 +2754,10 @@ pub fn toggle(k: Kind) {
         FIN_TOP.set(at_top());
         T0.set(now_ms());
         winrust_common::round_corners(hw, w, h, rr(16), false);
+        winrust_common::style::set_blur(
+            hw,
+            winrust_common::style::mica_enabled() && !style().square() && !style().glass(),
+        );
         FH.set(hw);
         FLY.set(Some(k));
         begin_state_reads(hw, k);
@@ -5035,9 +5191,12 @@ mod tests {
         assert_eq!(flip_layout("vs code"), "мы сщву");
     }
 
+    static START_PANEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn wheel_only_scrolls_the_start_flyout() {
         use super::*;
+        let _guard = START_PANEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE,
@@ -5091,6 +5250,16 @@ mod tests {
     /// window behind it (CreateWindowExW failed) does not turn the button into a close-only no-op.
     #[test]
     fn win_button_always_opens_start() {
+        let _guard = START_PANEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::close_now();
+                super::PREVIEW.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset;
+        super::PREVIEW.store(true, std::sync::atomic::Ordering::Relaxed); // another test taking focus must not close Start mid-test
         unsafe {
             SetProcessDPIAware();
             init(GetModuleHandleW(null()));
@@ -5171,5 +5340,107 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+}
+
+#[cfg(test)]
+mod start_pin_copy_tests {
+    use super::*;
+
+    fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("winrust-start-copy-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pin = base.join("TaskBar");
+        let start = base.join("topbar-start");
+        let backup = base.join("backup");
+        std::fs::create_dir_all(&pin).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        (base, pin, start, backup)
+    }
+
+    #[test]
+    fn taskbar_pin_copied_for_start_survives_unpin_and_keeps_original_on_remove() {
+        let (base, pin, start, _) = temp_dirs("survive");
+        let src = pin.join("Odysseus.lnk");
+        std::fs::write(&src, b"lnk-odysseus").unwrap();
+        let src_s = src.to_string_lossy().to_string();
+
+        let mut list = Vec::new();
+        let stored = toggle_in_list(&mut list, &src_s, &pin, &start).unwrap();
+        assert!(is_lnk_in(&stored, &start));
+        assert_eq!(std::fs::read(&stored).unwrap(), b"lnk-odysseus");
+        // Recognizing the copy from the taskbar button avoids duplicating on a second toggle.
+        assert_eq!(find_pinned_index(&list, &src_s, &pin, &start), Some(0));
+
+        // Removing from Start while still pinned removes only the copy, never the taskbar pin.
+        assert_eq!(toggle_in_list(&mut list, &src_s, &pin, &start), None);
+        assert!(list.is_empty());
+        assert!(!std::path::Path::new(&stored).exists());
+        assert!(src.is_file());
+
+        // Adding again and then unpinning the taskbar shortcut keeps Start's copy intact.
+        let stored2 = toggle_in_list(&mut list, &src_s, &pin, &start).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        assert!(std::path::Path::new(&stored2).is_file());
+        assert_eq!(std::fs::read(&stored2).unwrap(), b"lnk-odysseus");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_profiles_keep_distinct_copies_and_free_names() {
+        let (base, pin, start, _) = temp_dirs("profiles");
+        let p1 = pin.join("Edge.lnk");
+        let p2 = pin.join("Edge (2).lnk");
+        std::fs::write(&p1, b"edge-profile-1").unwrap();
+        std::fs::write(&p2, b"edge-profile-2").unwrap();
+        let (s1, s2) = (p1.to_string_lossy().to_string(), p2.to_string_lossy().to_string());
+
+        let mut list = Vec::new();
+        let c1 = toggle_in_list(&mut list, &s1, &pin, &start).unwrap();
+        assert_eq!(find_pinned_index(&list, &s1, &pin, &start), Some(0));
+        assert_eq!(find_pinned_index(&list, &s2, &pin, &start), None);
+        let c2 = toggle_in_list(&mut list, &s2, &pin, &start).unwrap();
+        assert_ne!(c1, c2);
+        assert_eq!(list.len(), 2);
+        assert_eq!(find_pinned_index(&list, &s2, &pin, &start), Some(1));
+
+        // Same stem collision produces "Edge (2).lnk" cleanly when another "Edge.lnk" exists.
+        let extra_src = pin.join("Edge.lnk");
+        std::fs::write(&extra_src, b"edge-profile-3").unwrap();
+        let free = free_copy_path(&extra_src, &start);
+        assert!(free.to_string_lossy().ends_with("Edge (3).lnk"), "{free:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_taskbar_entry_is_detached_on_unpin_and_broken_entry_recovers_from_backup() {
+        let (base, pin, start, backup) = temp_dirs("legacy");
+        let live = pin.join("LiveApp.lnk");
+        std::fs::write(&live, b"live-bytes").unwrap();
+        let live_s = live.to_string_lossy().to_string();
+
+        let mut list = vec![live_s.clone()];
+        assert!(detach_in_list(&mut list, &live_s, &start));
+        std::fs::remove_file(&live).unwrap();
+        assert!(is_lnk_in(&list[0], &start));
+        assert_eq!(std::fs::read(&list[0]).unwrap(), b"live-bytes");
+
+        // Broken TaskBar entry recovers from topbar-taskband\backup\<name>.lnk
+        let missing = pin.join("Odysseus.lnk");
+        let bk = backup.join("Odysseus.lnk");
+        std::fs::write(&bk, b"backup-odysseus").unwrap();
+        let mut broken = vec![missing.to_string_lossy().to_string()];
+        assert!(repair_list(&mut broken, &pin, &start, &backup));
+        assert!(is_lnk_in(&broken[0], &start));
+        assert_eq!(std::fs::read(&broken[0]).unwrap(), b"backup-odysseus");
+
+        // Non-copy Start menu entry is never deleted from disk when removed from Start.
+        let sm = base.join("StartMenuApp.lnk");
+        std::fs::write(&sm, b"start-menu").unwrap();
+        let sm_s = sm.to_string_lossy().to_string();
+        let mut sm_list = vec![sm_s.clone()];
+        assert_eq!(toggle_in_list(&mut sm_list, &sm_s, &pin, &start), None);
+        assert!(sm.is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

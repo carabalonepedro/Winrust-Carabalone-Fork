@@ -50,12 +50,15 @@ mod chatgpt; // the ChatGPT limits widget
 mod claude; // the Claude limits widget
 mod clip;
 mod daily; // a new wallpaper every day (Bing's image of the day)
+mod devbat; // wireless peripheral battery (Bluetooth PnP + Logitech HID++ + DualSense + Arctis)
 mod file_manager;
 mod fly;
 mod guard; // closes the shell processes the task manager was asked to block
 mod hist;
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod lang;
+mod liquid; // Optional Rust Glass (wgpu Liquid Glass) theme, lazy-loaded only when Style::Liquid is chosen
+mod mixer; // built-in per-app Volume Mixer flyout replacing SndVol.exe
 mod notes;
 mod notif; // notifications under the calendar
 mod openbot; // OpenBot's floating island, which the notch frames
@@ -66,6 +69,7 @@ mod run;
 mod second; // a bar on every other monitor
 mod settings;
 mod shot;
+mod snapview; // translucent edge & corner snap preview overlay while dragging windows
 mod status;
 mod symbols;
 mod tailscale; // the Tailscale widget, and its connection at sign-in
@@ -76,6 +80,7 @@ mod usage; // what uses the memory, the processor and Claude's limits
 mod volume; // the card that answers the wheel and the volume keys
 mod weather;
 mod widgets; // the mods' widgets on the bar
+mod winkeys; // Win+Arrows, Win+M, Win+Shift+M, Win+Home window management without Explorer
 mod wmi;
 mod workspaces;
 use windows::{
@@ -221,6 +226,8 @@ const SYS_VOL: i32 = 22; // the volume glyph
 const SYS_BAT_W: i32 = 22; // the battery itself
 const SYS_BAT_PCT: i32 = 40; // the percentage next to it
 const SYS_BAT: i32 = SYS_BAT_W + 8 + SYS_BAT_PCT; // 70: the battery and the percentage
+const SYS_DEVBAT: i32 = 52; // per connected Bluetooth / HID++ peripheral: icon + pct%
+const DEVBAT_I: i32 = -26; // hover/click target for connected peripheral batteries
 const SYS_END: i32 = 2; // air after the last icon, inside the pill
 const CLOCK_PAD: i32 = 10; // air on each side of the clock block
 const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block hug its edges
@@ -251,6 +258,11 @@ pub(crate) const TASK_MANAGER: u32 = WM_APP + 22; // posted by the keyboard hook
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
 const WIN_SYMBOLS: u32 = WM_APP + 24;
+const WIN_ARROW: u32 = WM_APP + 25; // Win+Left/Right/Up/Down without Explorer (wp = 0..3)
+const WIN_MIN_ALL: u32 = WM_APP + 26; // Win+M
+const WIN_RESTORE_ALL: u32 = WM_APP + 27; // Win+Shift+M
+const WIN_HOME: u32 = WM_APP + 28; // Win+Home
+const SNAP_TIMER: usize = 0x534E; // 16 ms drag preview refresh while moving a window
 const WORKSPACE_TIMER: usize = 0x574B;
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc (wp 1) or Win+Shift+S (wp 0)
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (Ctrl, Shift and Alt+PrtSc are Windows' then); refreshed by the bar
@@ -336,8 +348,9 @@ pub(crate) enum Opt {
     ChatGptWidget,
     NoWeather,
     KeepAwake,
+    NoDeviceBattery,
 }
-pub(crate) const OPTS: [(Opt, &str); 31] = [
+pub(crate) const OPTS: [(Opt, &str); 32] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -369,6 +382,7 @@ pub(crate) const OPTS: [(Opt, &str); 31] = [
     (Opt::ChatGptWidget, "topbar-widget-chatgpt.txt"), // 1: ChatGPT's usage limits, with Codex's login
     (Opt::NoWeather, "topbar-no-weather.txt"),
     (Opt::KeepAwake, "topbar-keep-awake.txt"), // 0: off, 1: keep screen & PC awake, 2: keep PC awake
+    (Opt::NoDeviceBattery, "topbar-no-device-battery.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -510,8 +524,16 @@ fn bar_h() -> i32 {
 }
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
+fn devbat_shown() -> Vec<devbat::Dev> {
+    if vert() {
+        return Vec::new();
+    }
+    devbat::list().into_iter().take(3).collect()
+}
+
 fn sys_w() -> i32 {
-    sc(SYS_LANG + SYS_WIFI + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { SYS_BAT } else { 0 })
+    let devs = devbat_shown().len() as i32;
+    sc(SYS_LANG + SYS_WIFI + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { SYS_BAT } else { 0 } + devs * SYS_DEVBAT)
 }
 /// Width and height of `s` in the font `f` of `dc`.
 unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
@@ -1019,9 +1041,20 @@ unsafe fn tip_text(h: i32) -> String {
         GAUGE_WEATHER..=GAUGE_MEM => widgets::tip(h),
         BAT_I => match BAT.get() {
             (p, true) if p >= 0 => tf!("Батарея {p}%, заряжается", "Battery {p}%, plugged in", pt: "Bateria {p}%, na tomada", es: "Batería {p}%, enchufada"),
-            (p, false) if p >= 0 => tf!("Батарея {p}%", "Battery {p}%", pt: "Bateria {p}%", es: "Batería {p}%"),
+            (p, false) if p >= 0 => tf!("Батарея {p}%", "Battery {p}%", pt: "Bateria {p}%", es: "Bateria {p}%"),
             _ => String::new(),
         },
+        DEVBAT_I => devbat::list()
+            .into_iter()
+            .map(|d| {
+                if d.charging {
+                    tf!("{} · {}% (заряжается)", "{} · {}% (charging)", pt: "{} · {}% (carregando)", d.name, d.pct)
+                } else {
+                    format!("{} · {}%", d.name, d.pct)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         t if t > TAPP && t < TAPP + 100 => bar_idx().get((t - TAPP - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|i| i.tip.clone()))).unwrap_or_default(),
         i if i >= 1 => {
             let (wins, pin) = BTNS.with_borrow(|b| b.get(i as usize).map(|b| (b.wins.clone(), b.pin))).unwrap_or_default();
@@ -1598,43 +1631,113 @@ unsafe fn may_fix_drift() -> bool {
     ok
 }
 
+/// Trim outer rectangle so visible bounds do not overlap any reserved edge of `work`.
+fn trim_reserved_edges(outer: [i32; 4], visible: [i32; 4], screen: [i32; 4], work: [i32; 4]) -> [i32; 4] {
+    let mut n = outer;
+    if work[0] > screen[0] && visible[0] < work[0] {
+        n[0] += work[0] - visible[0];
+    }
+    if work[1] > screen[1] && visible[1] < work[1] {
+        n[1] += work[1] - visible[1];
+    }
+    if work[2] < screen[2] && visible[2] > work[2] {
+        n[2] -= visible[2] - work[2];
+    }
+    if work[3] < screen[3] && visible[3] > work[3] {
+        n[3] -= visible[3] - work[3];
+    }
+    n
+}
+
+/// Closes a 1-2 px transparent bottom gap left by maximized Chromium/Electron windows above a fixed bottom bar (#5020).
+fn fit_reserved_edges(
+    outer: [i32; 4],
+    visible: [i32; 4],
+    screen: [i32; 4],
+    work: [i32; 4],
+    style: u32,
+    chromium_on_fixed_bar: impl FnOnce() -> Option<[i32; 4]>,
+) -> [i32; 4] {
+    if work[3] < screen[3]
+        && outer[..3] == work[..3]
+        && visible[..3] == work[..3]
+        && style & (WS_CAPTION | WS_THICKFRAME | WS_POPUP) == WS_THICKFRAME
+        && (0..=2).contains(&(outer[3] - work[3]))
+        && (1..=2).contains(&(outer[3] - visible[3]))
+        && let Some(client) = chromium_on_fixed_bar()
+        && client[..3] == work[..3]
+        && client[3] <= work[3]
+        && client[3] <= visible[3]
+        && (1..=2).contains(&(outer[3] - client[3]))
+    {
+        let mut fitted = outer;
+        fitted[3] = work[3] + (outer[3] - client[3]);
+        return fitted;
+    }
+    trim_reserved_edges(outer, visible, screen, work)
+}
+
+/// Chromium's OnWindowPosChanging replaces a combined move and resize with its expected maximized bounds.
+/// Request a size-only change for the bottom inset.
+fn fit_position_flags(outer: [i32; 4], next: [i32; 4]) -> u32 {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if next[..3] == outer[..3] && next[3] > outer[3] { flags | SWP_NOMOVE } else { flags }
+}
+
+unsafe fn chromium_client_screen_rect(h: HWND) -> Option<[i32; 4]> {
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+    if !String::from_utf16_lossy(&cls[..n]).starts_with("Chrome_WidgetWin_") {
+        return None;
+    }
+    let mut cr: RECT = zeroed();
+    if GetClientRect(h, &mut cr) == 0 {
+        return None;
+    }
+    let mut tl = POINT { x: cr.left, y: cr.top };
+    let mut br = POINT { x: cr.right, y: cr.bottom };
+    if ClientToScreen(h, &mut tl) == 0 || ClientToScreen(h, &mut br) == 0 {
+        return None;
+    }
+    Some([tl.x, tl.y, br.x, br.y])
+}
+
 /// A window that was already maximized keeps its old height when the work area shrinks: trim it (size only, no restore).
 unsafe extern "system" fn fit_maximized(h: HWND, lp: isize) -> i32 {
     let want = &*(lp as *const RECT);
+    let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
     // the work area belongs to one monitor: a window maximized on another one would be cut to a sliver
-    if IsWindowVisible(h) == 0
-        || IsZoomed(h) == 0
-        || MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != MonitorFromRect(want, MONITOR_DEFAULTTONEAREST)
-    {
+    if IsWindowVisible(h) == 0 || IsZoomed(h) == 0 || mon != MonitorFromRect(want, MONITOR_DEFAULTTONEAREST) {
         return 1;
     }
     let mut r: RECT = zeroed();
-    GetWindowRect(h, &mut r);
-    let f = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER); // a maximized window overhangs by its border
-    let n = RECT {
-        left: r.left.max(want.left - f),
-        top: r.top.max(want.top - f),
-        right: r.right.min(want.right + f),
-        bottom: r.bottom.min(want.bottom + f),
+    if GetWindowRect(h, &mut r) == 0 {
+        return 1;
+    }
+    let mut vis: RECT = r;
+    let _ = DwmGetWindowAttribute(h, 9, &mut vis as *mut _ as *mut _, size_of::<RECT>() as u32);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let screen = if GetMonitorInfoW(mon, &mut mi) != 0 {
+        [mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom]
+    } else {
+        [want.left, want.top, want.right, want.bottom]
     };
-    if (n.left, n.top, n.right, n.bottom) != (r.left, r.top, r.right, r.bottom) && n.right > n.left && n.bottom > n.top
-    {
-        // FRAMECHANGED: WinUI and WebView2 apps (WhatsApp) can keep laying out for the old size after a resize from outside,
-        // leaving a blank band until they are restored and maximized again; a frame change makes them measure again
-        SetWindowPos(
-            h,
-            null_mut(),
-            n.left,
-            n.top,
-            n.right - n.left,
-            n.bottom - n.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-        work_log(&format!(
-            "ajustada a janela maximizada {h:?}: {:?} -> {:?}",
-            (r.left, r.top, r.right, r.bottom),
-            (n.left, n.top, n.right, n.bottom)
-        ));
+    let outer = [r.left, r.top, r.right, r.bottom];
+    let visible = [vis.left, vis.top, vis.right, vis.bottom];
+    let work = [want.left, want.top, want.right, want.bottom];
+    let style = GetWindowLongW(h, GWL_STYLE) as u32;
+    let fitted = fit_reserved_edges(outer, visible, screen, work, style, || {
+        (!i18n::style::autohide()).then(|| chromium_client_screen_rect(h)).flatten()
+    });
+    if fitted != outer && fitted[2] > fitted[0] && fitted[3] > fitted[1] {
+        // FRAMECHANGED when trimming (WinUI/WebView2 re-layout), size-only NOMOVE when closing Chromium's 1-2px gap.
+        let mut flags = fit_position_flags(outer, fitted);
+        if flags & SWP_NOMOVE == 0 {
+            flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        }
+        SetWindowPos(h, null_mut(), fitted[0], fitted[1], fitted[2] - fitted[0], fitted[3] - fitted[1], flags);
+        work_log(&format!("ajustada a janela maximizada {h:?}: {outer:?} -> {fitted:?}"));
     }
     fit_normal(h);
     1
@@ -1752,7 +1855,30 @@ unsafe fn exe_of(h: HWND) -> String {
     exe
 }
 
-unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+thread_local! {
+    /// Top-level windows observed via WinEvents (recovers windows hidden from EnumWindows, #5527).
+    static TRACKED_WINS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_tracked_window(w: HWND) {
+    if w.is_null() {
+        return;
+    }
+    TRACKED_WINS.with_borrow_mut(|v| {
+        if !v.contains(&w) {
+            if v.len() >= 512 {
+                v.retain(|&h| unsafe { IsWindow(h) != 0 });
+            }
+            v.push(w);
+        }
+    });
+}
+
+fn forget_tracked_window(w: HWND) {
+    TRACKED_WINS.with_borrow_mut(|v| v.retain(|&h| h != w));
+}
+
+unsafe fn is_app_window(h: HWND) -> bool {
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
     let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
     DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
@@ -1760,17 +1886,45 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
     let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
-    if IsWindowVisible(h) != 0
+    IsWindowVisible(h) != 0
         && GetWindow(h, GW_OWNER).is_null()
         && cloaked == 0
         && !ours
         && GetWindowTextLengthW(h) > 0
         && app_style(ex)
         && !skipped
-    {
+}
+
+unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+    if is_app_window(h) {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
+}
+
+/// Discovers app windows via EnumWindows plus Z-order walk and WinEvent-tracked handles (#5527).
+unsafe fn collect_app_windows() -> Vec<HWND> {
+    let mut wins: Vec<HWND> = Vec::new();
+    EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM);
+    // Some apps hide top-level windows from EnumWindows; walk Z-order and tracked WinEvent handles to recover them.
+    let mut cur = GetTopWindow(null_mut());
+    let mut steps = 0usize;
+    while !cur.is_null() && steps < 2048 {
+        if !wins.contains(&cur) && is_app_window(cur) {
+            wins.push(cur);
+        }
+        cur = GetWindow(cur, GW_HWNDNEXT);
+        steps += 1;
+    }
+    TRACKED_WINS.with_borrow_mut(|tracked| {
+        tracked.retain(|&h| IsWindow(h) != 0);
+        for &h in tracked.iter() {
+            if !wins.contains(&h) && is_app_window(h) {
+                wins.push(h);
+            }
+        }
+    });
+    wins
 }
 
 /// Extended styles of a window that gets a button: not a tool window unless it asks for one (WS_EX_APPWINDOW), and never a
@@ -2206,7 +2360,7 @@ unsafe fn save_pin_order() {
 
 /// What makes two pins the same app: the target exe and its arguments, or the app id of a Store app (no file target).
 /// ("", "") when neither is known.
-unsafe fn pin_key(lnk: &[u16]) -> (String, String) {
+pub(crate) unsafe fn pin_key(lnk: &[u16]) -> (String, String) {
     let target = lnk_target(lnk);
     if !target.is_empty() {
         return (target, lnk_args(lnk).to_lowercase());
@@ -2545,8 +2699,7 @@ pub(crate) fn refresh_buttons() {
             load_pins();
         }
     }
-    let mut wins: Vec<HWND> = Vec::new();
-    unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
+    let wins = unsafe { collect_app_windows() };
     BTNS.set(build_buttons(wins));
 }
 
@@ -3468,14 +3621,17 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.sys.0 {
         let d = x - l.sys.0;
         let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
+        let bat_end = lw + ww + sc(SYS_VOL) + if BAT.get().0 >= 0 { sc(SYS_BAT) } else { 0 };
         return if d < lw {
             LANG
         } else if d < lw + ww {
             WIFI_I
         } else if d < lw + ww + sc(SYS_VOL) {
             VOL_I
-        } else if BAT.get().0 >= 0 {
+        } else if BAT.get().0 >= 0 && d < bat_end {
             BAT_I
+        } else if !devbat_shown().is_empty() {
+            DEVBAT_I
         } else {
             NONE
         };
@@ -3628,8 +3784,9 @@ unsafe fn bar_step(hwnd: HWND) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     let (px, py) = bar_pos();
-    // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game
-    SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown { 0 } else { SWP_NOZORDER });
+    // on top of the other topmost windows only when it comes back; sliding away or a snip overlay must not raise the bar
+    let z = bar_zorder_flag(shown, capture_overlay_active());
+    SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | z);
     if p != target {
         motion::frame(hwnd, 5);
     } else {
@@ -3640,7 +3797,24 @@ unsafe fn bar_step(hwnd: HWND) {
     }
 }
 
-/// True when the foreground window covers the whole primary monitor (game, F11 video, presentation).
+/// True while WinRust's snipping overlay or Windows' own Snipping Tool capture overlay is active (#5609).
+unsafe fn capture_overlay_active() -> bool {
+    if clip::running() {
+        return true;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_null() || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+        return false;
+    }
+    let exe = exe_of(fg);
+    let name = exe.rsplit('\\').next().unwrap_or("");
+    matches!(name, "screenclippinghost.exe" | "snippingtool.exe")
+}
+
+/// Never raise the bar over an active screen-capture overlay.
+fn bar_zorder_flag(raise: bool, capture_active: bool) -> u32 {
+    if raise && !capture_active { 0 } else { SWP_NOZORDER }
+}
 /// A maximized window does not: the bar's reserved strip keeps it below the bar.
 unsafe fn fullscreen_now(bar: HWND) -> bool {
     fullscreen_monitors(bar).iter().any(|m| (m[0], m[1]) == (0, 0))
@@ -4223,6 +4397,11 @@ unsafe extern "system" fn win_event(
     if id != 0 || child != 0 || w.is_null() {
         return; // only whole windows (not carets, cursors, parts of controls)
     }
+    if ev == 0x8001 {
+        forget_tracked_window(w);
+    } else if matches!(ev, 0x0003 | 0x0016 | 0x0017 | 0x8000 | 0x8002 | 0x800C | 0x8018) {
+        note_tracked_window(w);
+    }
     if ev == 0x8001 || (ev == 0x8003 && IsWindowVisible(w) == 0) {
         sw_remove_window(w); // EVENT_OBJECT_DESTROY / HIDE (including apps that close to the tray)
     }
@@ -4272,6 +4451,7 @@ unsafe fn view_sig() -> u64 {
         uncombine(),
         GetForegroundWindow() as usize,
         BAT.get(),
+        devbat_shown(),
         VOL.get(),
         WIFI.get(),
         INET.get(),
@@ -4701,9 +4881,16 @@ pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: 
     UpdateLayeredWindow(hwnd, null_mut(), null(), &size, dc, &from, 0, &blend, ULW_ALPHA) != 0
 }
 
-/// The background's alpha for the chosen bar opacity.
+/// The background's alpha for the chosen bar opacity (or soft native Acrylic translucency when Mica is active).
 pub(crate) fn bar_alpha() -> u8 {
-    (255 * i18n::style::bar_opacity() as u32 / 100) as u8
+    if style().glass() {
+        return 255;
+    }
+    let op = i18n::style::bar_opacity();
+    if op == 100 && i18n::style::mica_enabled() && !style().square() {
+        return 220; // ~86% alpha over native Windows Acrylic blur (~0 MB extra RAM)
+    }
+    (255 * op as u32 / 100) as u8
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -4718,8 +4905,10 @@ unsafe fn paint(hwnd: HWND) {
     let dc = CreateCompatibleDC(wdc);
     let (bmp, bits) = back_buffer(wdc, cr.right, h, alpha < 255);
     let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    // Optional Rust Glass (wgpu) backdrop when Style::Liquid is selected; otherwise cached GDI bg_layer (+ native DWM blur)
+    if !liquid::paint_bg(hwnd, dc, cr.right, h) {
+        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    }
     let bg = background(bits, cr.right, h);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
@@ -4955,8 +5144,8 @@ unsafe fn paint(hwnd: HWND) {
         glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
         let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
         let (tg, pg) = (
-            hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)),
-            press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)),
+            hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I | DEVBAT_I) || fly::is_open(fly::Kind::Quick)),
+            press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)).max(press_t(DEVBAT_I)),
         );
         if tg > 0.01 || pg > 0.0 {
             fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().active, pg), sc(8));
@@ -5010,6 +5199,24 @@ unsafe fn paint(hwnd: HWND) {
             ); // terminal nub
             SelectObject(dc, f_txt);
             text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        }
+        let devs = devbat_shown();
+        if !devs.is_empty() {
+            let mut dx = xv + sc(SYS_VOL) + if pct >= 0 { sc(SYS_BAT) } else { sc(4) };
+            for d in &devs {
+                let col = if d.charging {
+                    good()
+                } else if d.pct <= 15 {
+                    bad()
+                } else {
+                    pal().text
+                };
+                SelectObject(dc, f_glyph);
+                text(dc, d.glyph, cell(dx, sc(18)), col, DT_CENTER);
+                SelectObject(dc, f_small);
+                text(dc, &format!("{}%", d.pct), cell(dx + sc(18), sc(SYS_DEVBAT - 18)), col, DT_LEFT);
+                dx += sc(SYS_DEVBAT);
+            }
         }
 
         // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
@@ -5501,7 +5708,7 @@ unsafe fn next_monitor(w: HWND) {
     bring(w);
 }
 
-fn pin_dir() -> PathBuf {
+pub(crate) fn pin_dir() -> PathBuf {
     appdata_file(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
 }
 
@@ -5540,7 +5747,9 @@ unsafe fn unpin(i: usize) {
         let _ = std::fs::create_dir_all(appdata_file("topbar-taskband"));
         let _ = std::fs::write(unpinned_file(), t);
     }
-    let _ = std::fs::remove_file(String::from_utf16_lossy(&p.lnk[..n]));
+    let lnk_path = String::from_utf16_lossy(&p.lnk[..n]);
+    fly::detach_taskbar_pin(&lnk_path);
+    let _ = std::fs::remove_file(&lnk_path);
     DestroyIcon(p.icon);
 }
 
@@ -5908,16 +6117,19 @@ unsafe extern "system" fn snap_proc(
         // the drag starts: its size, so that the end can tell a move (magnet) from a resize (left alone)
         let r = frame(w);
         DRAG_SIZE.set((r.right - r.left, r.bottom - r.top));
+        snapview::start_drag(w);
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() {
+            SetTimer(bar, SNAP_TIMER, 16, None);
+        }
         return;
+    }
+    snapview::end_drag();
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() {
+        KillTimer(bar, SNAP_TIMER);
     }
     if IsWindowVisible(w) == 0 || IsZoomed(w) != 0 {
-        return;
-    }
-    if stick() && !edge_snap(w) {
-        let r = frame(w);
-        if DRAG_SIZE.get() == (r.right - r.left, r.bottom - r.top) {
-            magnet_window(w, r);
-        }
         return;
     }
     if GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME == 0 {
@@ -5931,14 +6143,33 @@ unsafe extern "system" fn snap_proc(
     if GetMonitorInfoW(mon, &mut mi) == 0 {
         return;
     }
-    let (m, a) = (mi.rcMonitor, mi.rcWork);
-    let half = (a.right - a.left) / 2;
-    if pt.y <= m.top + 1 {
-        ShowWindow(w, SW_MAXIMIZE);
-    } else if pt.x <= m.left + 1 {
-        SetWindowPos(w, null_mut(), a.left, a.top, half, a.bottom - a.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    } else if pt.x >= m.right - 2 {
-        SetWindowPos(w, null_mut(), a.left + half, a.top, half, a.bottom - a.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    let m = [mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom];
+    let work = [mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom];
+    if let Some(target) = snapview::hit_target((pt.x, pt.y), m) {
+        let mut prev: RECT = zeroed();
+        GetWindowRect(w, &mut prev);
+        match target {
+            snapview::SnapTarget::Maximize => ShowWindow(w, SW_MAXIMIZE),
+            snapview::SnapTarget::Slot(slot) => {
+                winkeys::note_snapped(w, slot, Some(prev));
+                winkeys::place_visible(w, winkeys::slot_rect(slot, work));
+                1
+            }
+        };
+        return;
+    }
+    // Dragging a previously snapped window away restores its pre-snap size (#2974).
+    let r = frame(w);
+    if DRAG_SIZE.get() == (r.right - r.left, r.bottom - r.top) {
+        if let Some((ow, oh)) = winkeys::take_saved_size(w) {
+            let mut wr: RECT = zeroed();
+            GetWindowRect(w, &mut wr);
+            SetWindowPos(w, null_mut(), wr.left, wr.top, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+            return;
+        }
+        if stick() {
+            magnet_window(w, r);
+        }
     }
 }
 
@@ -5963,17 +6194,6 @@ pub(crate) fn stick() -> bool {
 pub(crate) fn set_stick(on: bool) {
     STICK.store(on as u8, Relaxed);
     let _ = std::fs::write(stick_file(), if on { "1" } else { "0" });
-}
-
-/// Would the edge snap above take this drop (the pointer on a screen edge)?
-unsafe fn edge_snap(w: HWND) -> bool {
-    let mut pt: POINT = zeroed();
-    GetCursorPos(&mut pt);
-    let mut mi: MONITORINFO = zeroed();
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
-        && GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME != 0
-        && (pt.y <= mi.rcMonitor.top + 1 || pt.x <= mi.rcMonitor.left + 1 || pt.x >= mi.rcMonitor.right - 2)
 }
 
 /// The window's visible frame (without the invisible resize borders Windows 10/11 add around it).
@@ -6108,7 +6328,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
-        VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
+        VOL_I if !left => mixer::toggle(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), VOL_I)),
+        VOL_I | BAT_I | DEVBAT_I => fly::toggle_click(fly::Kind::Quick),
         GAUGE_WEATHER..=GAUGE_MEM => fly::usage(widgets::tab(h), tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), h)),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK => {
@@ -6255,6 +6476,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
             WIFI_I => l.sys.0 + sc(58),
             VOL_I => l.sys.0 + sc(90),
             BAT_I => l.sys.0 + sc(130),
+            DEVBAT_I => l.sys.1 - sc(26),
             GAUGE_WEATHER..=GAUGE_MEM => l.wid.0 + widgets::centre(h),
             t if (TAPP..TAPP + 100).contains(&t) => l.apps.0 + (t - TAPP) * sc(24) + sc(12),
             i => l.btn_pos(i) + l.btn_width(i) / 2,
@@ -6382,6 +6604,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WIN_X => start_menu(),
         WIN_SYMBOLS => {
             symbols::show(hwnd);
+        }
+        WIN_ARROW => {
+            let dir = match wp {
+                0 => winkeys::Arrow::Left,
+                1 => winkeys::Arrow::Right,
+                2 => winkeys::Arrow::Up,
+                _ => winkeys::Arrow::Down,
+            };
+            winkeys::win_arrow(dir);
+        }
+        WIN_MIN_ALL => winkeys::minimize_all(),
+        WIN_RESTORE_ALL => winkeys::restore_minimized(),
+        WIN_HOME => winkeys::win_home(),
+        WM_TIMER if wp == SNAP_TIMER => {
+            if !snapview::tick() {
+                KillTimer(hwnd, SNAP_TIMER);
+            }
         }
         WIN_V => {
             let (x, w) = bar_x_w();
@@ -6628,6 +6867,7 @@ fn main() {
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
             winrust_common::eco::restore_left_behind(); // a killed bar left programs in efficiency mode
+            winrust_common::calm::wake_all();
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
             set_work_area(RECT {
@@ -6807,6 +7047,7 @@ fn main() {
         fly::init(GetModuleHandleW(null()));
         // (what only the panels and the widgets need starts once the bar is on screen, below)
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs: the Game profile, or every day
+        thread::spawn(|| winrust_common::calm::auto_loop(winrust_common::audio::playing)); // EcoQoS + lower memory priority for minimized apps
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());
         let class = wide("topbar");
@@ -6962,6 +7203,7 @@ fn main() {
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         work_log(&format!("a barra subiu: {opened} ms até abrir, {} ms até aparecer", process_age()));
         tailscale::start();
+        devbat::start();
         thread::spawn(fly::load_apps);
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
@@ -7005,6 +7247,8 @@ fn main() {
             DispatchMessageW(&m);
         }
         winrust_common::eco::stop(); // closed by the user: nothing stays in efficiency mode
+        winrust_common::calm::wake_all();
+        liquid::stop();
     }
 }
 
@@ -7733,7 +7977,7 @@ mod opacity_tests {
 
 #[cfg(test)]
 mod fullscreen_hold_tests {
-    use super::keeps_fullscreen;
+    use super::*;
 
     #[test]
     fn work_on_another_monitor_keeps_the_fullscreen_one() {
@@ -7741,5 +7985,21 @@ mod fullscreen_hold_tests {
         assert!(keeps_fullscreen(false, true, true)); // the desktop spans every screen
         assert!(keeps_fullscreen(true, false, true));
         assert!(!keeps_fullscreen(false, false, true)); // another window brought up over it
+    }
+
+    #[test]
+    fn chromium_bottom_gap_closes_once_with_size_only_flag() {
+        const SCREEN: [i32; 4] = [0, 0, 2560, 1600];
+        const WORK: [i32; 4] = [0, 0, 2560, 1516];
+        const VISIBLE: [i32; 4] = [0, 0, 2560, 1515];
+        const ELECTRON: u32 = 0x1507_0000;
+        let base = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let next = fit_reserved_edges(WORK, VISIBLE, SCREEN, WORK, ELECTRON, || Some(VISIBLE));
+        assert_eq!(next, [0, 0, 2560, 1517]);
+        assert_eq!(fit_position_flags(WORK, next), base | SWP_NOMOVE);
+        assert_eq!(fit_reserved_edges(next, WORK, SCREEN, WORK, ELECTRON, || Some(WORK)), next);
+        assert_eq!(fit_reserved_edges(WORK, VISIBLE, SCREEN, WORK, ELECTRON, || None), WORK);
+        assert_eq!(bar_zorder_flag(true, true), SWP_NOZORDER);
+        assert_eq!(bar_zorder_flag(true, false), 0);
     }
 }

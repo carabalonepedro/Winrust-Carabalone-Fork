@@ -692,6 +692,25 @@ fn hosts_path() -> PathBuf {
     PathBuf::from(env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\drivers\etc\hosts")
 }
 
+fn read_hosts(path: &Path) -> io::Result<String> {
+    fs::read(path).map(|b| b.into_iter().map(|x| x as char).collect())
+}
+
+fn write_hosts(path: &Path, text: &str) -> io::Result<()> {
+    let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    // Protection tools sometimes mark hosts read-only: clear temporarily and restore afterwards.
+    let Some(was) = fs::metadata(path).ok().map(|m| m.permissions()).filter(|p| p.readonly()) else {
+        return fs::write(path, bytes);
+    };
+    let mut open = was.clone();
+    #[allow(clippy::permissions_set_readonly_false)] // Windows read-only attribute
+    open.set_readonly(false);
+    fs::set_permissions(path, open)?;
+    let done = fs::write(path, bytes);
+    let _ = fs::set_permissions(path, was);
+    done
+}
+
 /// Task paths (`\Folder\Name`) from `schtasks /query /fo csv /nh`: the first column, quoted.
 fn parse_task_names(csv: &str) -> Vec<String> {
     let mut v: Vec<String> = csv
@@ -814,9 +833,37 @@ fn plan(g: Group) {
 struct Log(File);
 
 impl Log {
-    fn line(&mut self, s: &str) -> Result<(), String> {
-        writeln!(self.0, "{s}").and_then(|_| self.0.flush()).map_err(|e| e.to_string())
+    fn mark(&mut self) -> Result<u64, String> {
+        use std::io::{Seek, SeekFrom};
+        self.0.seek(SeekFrom::End(0)).map_err(|e| e.to_string())
     }
+    fn line(&mut self, s: &str) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom};
+        self.0
+            .seek(SeekFrom::End(0))
+            .and_then(|_| writeln!(self.0, "{s}"))
+            .and_then(|_| self.0.flush())
+            .map_err(|e| e.to_string())
+    }
+    fn rollback(&mut self, pos: u64) {
+        use std::io::{Seek, SeekFrom};
+        if let Err(e) = self.0.set_len(pos).and_then(|_| self.0.seek(SeekFrom::Start(pos))).and_then(|_| self.0.flush())
+        {
+            eprintln!("undo log rollback failed: {e}");
+        }
+    }
+}
+
+/// Exclusive per-group lock file so overlapping `--apply` and `--undo` calls cannot interleave undo history.
+fn acquire_group_lock(undo: &Path) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = undo.with_extension("lock");
+    if let Some(dir) = lock.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    OpenOptions::new().create(true).write(true).truncate(false).share_mode(0).open(&lock).map_err(|e| {
+        tf!("Другая операция debloat уже выполняется ({e})", "Another debloat operation is already running ({e})", pt: "Outra operação do debloat já está em execução ({e})")
+    })
 }
 
 /// The left-margin marker of an apply line: six columns in every language, so the text after it starts in the same column.
@@ -841,9 +888,14 @@ fn apply_services(list: &[(&str, &str)], log: &mut Log) -> Result<u32, String> {
                 tf!("пропуск {0}: уже отключена", "skip   {0}: already disabled", ja: "スキップ {0}: すでに無効です", pt: "ignorar {0}: já está desativado", zh: "跳过   {0}：已禁用", es: "omite  {0}: ya deshabilitado", de: "überspr. {0}: bereits deaktiviert", fr: "ignoré   {0} : déjà désactivé", tr: "atla   {0}: zaten kapalı", svc)
             ),
             Some(mode) => {
+                let pos = log.mark()?;
                 log.line(&format!("svc|{svc}|{mode}"))?; // log BEFORE changing
                 let ok = winrust_common::svc::set_start(svc, "disabled");
-                winrust_common::svc::stop(svc);
+                if ok {
+                    winrust_common::svc::stop(svc);
+                } else {
+                    log.rollback(pos);
+                }
                 failed += !ok as u32;
                 println!(
                     "{}",
@@ -876,8 +928,12 @@ fn apply_regs(list: &[(&str, &str, u32, &str)], log: &mut Log) -> Result<u32, St
             Val::Dword(d) => d.to_string(),
             Val::Missing => "-".into(),
         };
+        let pos = log.mark()?;
         log.line(&format!("reg|{key}|{value}|{old}"))?;
         let ok = reg_set(key, value, *data);
+        if !ok {
+            log.rollback(pos);
+        }
         failed += !ok as u32;
         println!(
             "{}",
@@ -897,8 +953,12 @@ fn apply_updaters(log: &mut Log) -> Result<u32, String> {
             );
             continue;
         }
+        let pos = log.mark()?;
         log.line(&format!("task|{t}"))?;
         let ok = run("schtasks.exe", &["/change", "/tn", &t, "/disable"]).0;
+        if !ok {
+            log.rollback(pos);
+        }
         failed += !ok as u32;
         println!(
             "{}",
@@ -916,6 +976,7 @@ fn apply_updaters(log: &mut Log) -> Result<u32, String> {
             tf!("пропуск {WINGET_TASK}: уже есть", "skip   {WINGET_TASK}: already there", ja: "スキップ {WINGET_TASK}: すでにあります", pt: "ignorar {WINGET_TASK}: já existe", zh: "跳过   {WINGET_TASK}：已存在", es: "omite  {WINGET_TASK}: ya existe", de: "überspr. {WINGET_TASK}: bereits vorhanden", fr: "ignoré   {WINGET_TASK} : déjà présent", tr: "atla   {WINGET_TASK}: zaten var")
         );
     } else {
+        let pos = log.mark()?;
         log.line(&format!("newtask|{WINGET_TASK}"))?;
         // as the signed-in user (winget is a per-user app), elevated so installers do not ask; no window (conhost --headless)
         let user = env::var(winrust_common::reg::SID_ENV)
@@ -930,6 +991,9 @@ fn apply_updaters(log: &mut Log) -> Result<u32, String> {
              Register-ScheduledTask -TaskPath '\\WinRust\\' -TaskName 'Update apps' -Action $a -Trigger $t -Settings $s -Principal $p -Force -ErrorAction Stop | Out-Null"
         );
         let ok = ps(&script).0;
+        if !ok {
+            log.rollback(pos);
+        }
         failed += !ok as u32;
         println!(
             "{}",
@@ -941,7 +1005,7 @@ fn apply_updaters(log: &mut Log) -> Result<u32, String> {
 
 fn apply_dns(log: &mut Log) -> Result<u32, String> {
     let path = hosts_path();
-    let text = fs::read_to_string(&path).unwrap_or_default();
+    let text = read_hosts(&path).unwrap_or_default();
     if text.contains(HOSTS_BEGIN) {
         println!(
             "{}",
@@ -949,9 +1013,13 @@ fn apply_dns(log: &mut Log) -> Result<u32, String> {
         );
         return Ok(0);
     }
+    let pos = log.mark()?;
     log.line("hosts|block")?;
     let new = format!("{}\r\n\r\n{}", text.trim_end_matches(['\r', '\n']), hosts_block());
-    let ok = fs::write(&path, new.trim_start_matches(['\r', '\n'])).is_ok();
+    let ok = write_hosts(&path, new.trim_start_matches(['\r', '\n'])).is_ok();
+    if !ok && !read_hosts(&path).is_ok_and(|now| now.contains(HOSTS_BEGIN)) {
+        log.rollback(pos);
+    }
     let _ = run("ipconfig.exe", &["/flushdns"]);
     println!(
         "{}",
@@ -961,11 +1029,14 @@ fn apply_dns(log: &mut Log) -> Result<u32, String> {
 }
 
 fn apply(g: Group) -> Result<(), String> {
-    take_over(g)?;
     let path = undo_path(g);
+    let _lock = acquire_group_lock(&path)?;
+    take_over(g)?;
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir).map_err(|e| tf!("не удалось создать {}: {e} (запустите от администратора)", "cannot create {}: {e} (run as admin)", ja: "{} を作成できません: {e} (管理者として実行してください)", pt: "não foi possível criar {}: {e} (execute como administrador)", zh: "无法创建 {}：{e}（请以管理员身份运行）", es: "no se puede crear {}: {e} (ejecuta como administrador)", de: "{} kann nicht erstellt werden: {e} (als Administrator ausführen)", fr: "impossible de créer {} : {e} (exécutez en tant qu’administrateur)", tr: "{} oluşturulamadı: {e} (yönetici olarak aç)", dir.display()))?;
-    let f = OpenOptions::new().create(true).append(true).open(&path).map_err(
+    // Open with write(true) (not append(true)) so set_len() in Log::rollback has FILE_WRITE_DATA on Windows;
+    // _lock holds an exclusive lock on the group, and Log::line seeks to EOF before writing.
+    let f = OpenOptions::new().create(true).write(true).truncate(false).open(&path).map_err(
         |e| tf!("{}: {e}", "{}: {e}", ja: "{}: {e}", pt: "{}: {e}", zh: "{}: {e}", fr: "{} : {e}", path.display()),
     )?;
     let mut log = Log(f);
@@ -1107,7 +1178,10 @@ fn restore_entry(entry: UndoEntry<'_>) -> bool {
         UndoEntry::DefenderExclusion { kind, value } => restore_defender_exclusion(kind, value, ps),
         UndoEntry::HostsBlock => {
             let path = hosts_path();
-            let ok = fs::read_to_string(&path).is_ok_and(|text| fs::write(&path, strip_block(&text)).is_ok());
+            let ok = read_hosts(&path).is_ok_and(|text| {
+                let new = strip_block(&text);
+                new == text || write_hosts(&path, &new).is_ok() // without the block there is nothing to undo
+            });
             let _ = run("ipconfig.exe", &["/flushdns"]);
             ok
         }
@@ -1166,8 +1240,9 @@ fn undo_journal(
 }
 
 fn undo(g: Group) -> Result<(), String> {
-    take_over(g)?;
     let path = undo_path(g);
+    let _lock = acquire_group_lock(&path)?;
+    take_over(g)?;
     undo_journal(&path, fs::read_to_string(&path), restore_entry)
 }
 
@@ -1433,5 +1508,21 @@ mod tests {
         let files: std::collections::HashSet<_> = gs.iter().map(|g| g.file()).chain([Group::Base.file()]).collect();
         assert_eq!(files.len(), 8);
         assert_eq!(Group::parse("x"), None);
+    }
+
+    #[test]
+    fn log_rollback_truncates_failed_entry() {
+        let p = std::env::temp_dir().join(format!("debloat-rollback-test-{}.txt", std::process::id()));
+        let _ = fs::remove_file(&p);
+        let f = OpenOptions::new().create(true).write(true).truncate(false).open(&p).unwrap();
+        let mut log = Log(f);
+        log.line("svc|GoodSvc|auto").unwrap();
+        let pos = log.mark().unwrap();
+        log.line("svc|BadSvc|auto").unwrap();
+        log.rollback(pos);
+        drop(log);
+        let body = fs::read_to_string(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert_eq!(body, "svc|GoodSvc|auto\n");
     }
 }

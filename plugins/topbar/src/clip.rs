@@ -20,6 +20,10 @@ use windows_sys::Win32::{
 pub static DONE: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+pub fn running() -> bool {
+    BUSY.load(Relaxed)
+}
+
 struct St {
     orig: HBITMAP,
     dim: HBITMAP,

@@ -18,7 +18,9 @@ mod common;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
-    Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES},
+    Security::{
+        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, RevertToSelf, SECURITY_ATTRIBUTES,
+    },
     Storage::FileSystem::*,
     System::{IO::DeviceIoControl, Ioctl::*, Pipes::*},
 };
@@ -197,7 +199,31 @@ impl Index {
 }
 const SHOW: usize = 100;
 
+/// Best-effort `IoPriorityHintVeryLow` on a file/volume handle so background scans & snapshot I/O stay out of foreground work.
+fn set_very_low_io_priority(h: HANDLE) {
+    #[repr(C, align(8))]
+    struct IoPriorityHintInfo {
+        hint: u32,
+        _pad: u32,
+    }
+    const FILE_IO_PRIORITY_HINT_INFO: i32 = 12;
+    const IO_PRIORITY_HINT_VERY_LOW: u32 = 0;
+    let info = IoPriorityHintInfo { hint: IO_PRIORITY_HINT_VERY_LOW, _pad: 0 };
+    unsafe {
+        let _ = windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+            h,
+            FILE_IO_PRIORITY_HINT_INFO,
+            (&info as *const IoPriorityHintInfo).cast(),
+            size_of::<IoPriorityHintInfo>() as u32,
+        );
+    }
+}
+
 fn open_volume(drive: char) -> Result<HANDLE, String> {
+    open_volume_with(drive, false)
+}
+
+fn open_volume_with(drive: char, low_io: bool) -> Result<HANDLE, String> {
     let path: Vec<u16> = format!("\\\\.\\{drive}:").encode_utf16().chain([0]).collect();
     let h = unsafe {
         CreateFileW(
@@ -215,6 +241,9 @@ fn open_volume(drive: char) -> Result<HANDLE, String> {
             "cannot open {drive}: (error {}). Run from an elevated (admin) shell; volume must be NTFS.",
             unsafe { GetLastError() }
         ));
+    }
+    if low_io {
+        set_very_low_io_priority(h);
     }
     Ok(h)
 }
@@ -329,7 +358,7 @@ struct Shared {
 
 /// Applies journal changes to the shared index. Returns only when the journal can no longer be followed.
 fn tail(drive: char, sh: &Mutex<Shared>) {
-    let h = match open_volume(drive) {
+    let h = match open_volume_with(drive, true) {
         Ok(h) => h,
         Err(e) => return eprintln!("{e}"),
     };
@@ -339,6 +368,7 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
         let g = sh.lock().unwrap();
         (g.jid, g.usn)
     };
+    let mut saved_usn = usn;
     loop {
         let rd = READ_USN_JOURNAL_DATA_V0 {
             StartUsn: usn,
@@ -368,18 +398,25 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
         }
         let b = &buf[..n as usize];
         usn = i64::from_le_bytes(b[..8].try_into().unwrap());
-        let mut g = sh.lock().unwrap();
-        if b.len() > 8 {
-            records(b, |frn, parent, reason, name| {
-                if reason & USN_REASON_FILE_DELETE != 0 {
-                    g.idx.remove(frn);
-                } else {
-                    g.idx.insert(frn, parent, &name);
-                }
-            });
-            g.dirty = true;
+        {
+            let mut g = sh.lock().unwrap();
+            if b.len() > 8 {
+                records(b, |frn, parent, reason, name| {
+                    if reason & USN_REASON_FILE_DELETE != 0 {
+                        g.idx.remove(frn);
+                    } else {
+                        g.idx.insert(frn, parent, &name);
+                    }
+                });
+                g.dirty = true;
+            }
+            g.usn = usn;
         }
-        g.usn = usn;
+        // Save once the journal advances 16 MB so restarts stay inside the 32 MB journal window.
+        if usn.saturating_sub(saved_usn) >= SAVE_STEP {
+            save(drive, sh);
+            saved_usn = usn;
+        }
     }
 }
 
@@ -397,7 +434,7 @@ fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
         backoff = next_backoff(backoff, t0.elapsed());
         thread::sleep(Duration::from_secs(backoff)); // never spin or hammer a resetting disk
         loop {
-            match open_volume(drive).and_then(|h| {
+            match open_volume_with(drive, true).and_then(|h| {
                 // cursor first, then scan: nothing is missed
                 let r = journal(h).and_then(|j| scan(h).map(|idx| (idx, j)));
                 unsafe { CloseHandle(h) };
@@ -424,14 +461,31 @@ fn index_path(drive: char) -> Option<PathBuf> {
     Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("rs-search").join(format!("index-{drive}.bin")))
 }
 
-/// The saved index and the journal position to resume from, if it still fits this volume's journal.
+fn read_snapshot_sequential(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(path)?;
+    let mut bytes = Vec::with_capacity(f.metadata().map(|m| m.len() as usize).unwrap_or(0));
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Whether a snapshot belongs to this volume. Even if the journal has run past `usn`, serve the saved names immediately
+/// while `tail` returns and `maintain` rebuilds in the background instead of stalling startup for minutes.
+/// Position 0 would go unnoticed because Windows resumes from the first remaining record.
+fn good_to_start(jid: u64, usn: i64, j: &USN_JOURNAL_DATA_V0) -> bool {
+    jid == j.UsnJournalID && usn <= j.NextUsn && (usn >= j.FirstUsn || usn > 0)
+}
+
+/// The saved index and the journal position to resume from.
 fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
-    let (idx, jid, usn) = Index::read_from(&fs::read(index_path(drive)?).ok()?)?;
-    (jid == j.UsnJournalID && usn >= j.FirstUsn && usn <= j.NextUsn).then_some((idx, usn))
+    let (idx, jid, usn) = Index::read_from(&read_snapshot_sequential(&index_path(drive)?).ok()?)?;
+    good_to_start(jid, usn, j).then_some((idx, usn))
 }
 
 /// Writes the snapshot (temp file + rename, so a crash never leaves a torn file) if anything changed.
 fn save(drive: char, sh: &Mutex<Shared>) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     let Some(path) = index_path(drive) else { return };
     let mut g = sh.lock().unwrap();
     if !g.dirty {
@@ -439,7 +493,14 @@ fn save(drive: char, sh: &Mutex<Shared>) {
     }
     let tmp = path.with_extension("tmp");
     let r = fs::create_dir_all(path.parent().unwrap()).and_then(|_| {
-        let mut w = BufWriter::new(File::create(&tmp)?);
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(&tmp)?;
+        set_very_low_io_priority(f.as_raw_handle() as HANDLE);
+        let mut w = BufWriter::new(f);
         g.idx.write_to(&mut w, g.jid, g.usn)?;
         w.flush()?;
         fs::rename(&tmp, &path)
@@ -451,6 +512,7 @@ fn save(drive: char, sh: &Mutex<Shared>) {
 }
 
 const SAVE_EVERY: Duration = Duration::from_secs(600);
+const SAVE_STEP: i64 = 16 << 20;
 
 fn full_path(idx: &Index, drive: char, mut rec: u32) -> String {
     let mut parts = Vec::new();
@@ -496,7 +558,166 @@ fn contains_ci(name: &str, t: &str) -> bool {
 }
 
 /// Ranked paths (exact name, then name starts with first term, then the rest; shorter names first) and total hit count.
+const TEXT_EXTS: &[&str] = &[
+    "txt", "md", "rs", "toml", "json", "yaml", "yml", "csv", "xml", "html", "htm", "css", "js", "ts", "tsx", "jsx",
+    "py", "c", "h", "cpp", "hpp", "cs", "java", "go", "sql", "ini", "cfg", "conf", "log", "ps1", "bat", "cmd", "sh",
+    "rtf", "svg", "env",
+];
+
+fn is_text_candidate(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else { return false };
+    TEXT_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+fn decode_text_bytes(bytes: &[u8], rtf: bool) -> Option<String> {
+    let raw = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        String::from_utf16_lossy(&u16s)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)).collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        if bytes.iter().take(4096).any(|&b| b == 0) {
+            return None; // binary file
+        }
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    if !rtf {
+        return Some(raw);
+    }
+    // Strip simple RTF control words (\word123) and braces so `text:` matches human text inside .rtf (#4094).
+    let mut out = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '{' | '}' => {}
+            '\\' => {
+                if let Some(&n) = it.peek() {
+                    if n.is_ascii_alphabetic() {
+                        while it.peek().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+                            it.next();
+                        }
+                        if it.peek() == Some(&'-') {
+                            it.next();
+                        }
+                        while it.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                            it.next();
+                        }
+                        if it.peek() == Some(&' ') {
+                            it.next();
+                        }
+                    } else {
+                        it.next();
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+fn is_cloud_placeholder(path: &str) -> bool {
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS)) != 0
+}
+
+fn file_matches_text(path: &str, text_terms: &[String]) -> bool {
+    const MAX_READ: u64 = 4 << 20;
+    if is_cloud_placeholder(path) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else { return false };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_READ {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else { return false };
+    let rtf = path.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("rtf")) && bytes.starts_with(b"{\\rtf");
+    let Some(text) = decode_text_bytes(&bytes, rtf) else { return false };
+    let low = text.to_lowercase();
+    text_terms.iter().all(|t| low.contains(t.as_str()))
+}
+
+struct PipeImpersonation;
+impl Drop for PipeImpersonation {
+    fn drop(&mut self) {
+        unsafe { RevertToSelf() };
+    }
+}
+
+fn split_text_terms(terms: &[String]) -> (Vec<&String>, Vec<String>) {
+    let mut name_terms: Vec<&String> = Vec::new();
+    let mut text_terms: Vec<String> = Vec::new();
+    for t in terms {
+        if let Some(rest) = t.strip_prefix("text:") {
+            if !rest.is_empty() {
+                text_terms.push(rest.to_string());
+            }
+        } else {
+            name_terms.push(t);
+        }
+    }
+    (name_terms, text_terms)
+}
+
+/// Collects non-junk text-file path candidates under the index lock so file I/O runs unlocked.
+fn collect_text_candidates(idx: &Index, drive: char, name_terms: &[&String]) -> Vec<String> {
+    let mut cands: Vec<(usize, u32)> = idx.par_filter_map(|rec, n| {
+        if !is_text_candidate(n) || !name_terms.iter().all(|t| contains_ci(n, t)) {
+            return None;
+        }
+        Some((n.len(), rec))
+    });
+    const PRE_CAP: usize = 16_000;
+    if cands.len() > PRE_CAP {
+        cands.select_nth_unstable(PRE_CAP - 1);
+        cands.truncate(PRE_CAP);
+    }
+    let mut paths: Vec<(usize, String)> = cands
+        .into_iter()
+        .filter_map(|(_, rec)| {
+            let p = full_path(idx, drive, rec);
+            (!winrust_common::search::is_junk(&p)).then_some((p.len(), p))
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.truncate(600);
+    paths.into_iter().map(|(_, p)| p).collect()
+}
+
+fn filter_text_candidates(paths: Vec<String>, text_terms: &[String], pipe: Option<HANDLE>) -> (Vec<String>, usize) {
+    let _guard = if let Some(h) = pipe {
+        // The service runs as LOCAL SYSTEM: impersonate the pipe client before touching file contents.
+        if unsafe { ImpersonateNamedPipeClient(h) } == 0 {
+            return (Vec::new(), 0);
+        }
+        Some(PipeImpersonation)
+    } else {
+        None
+    };
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut out = Vec::new();
+    for p in paths {
+        if Instant::now() >= deadline || out.len() >= SHOW {
+            break;
+        }
+        if file_matches_text(&p, text_terms) {
+            out.push(p);
+        }
+    }
+    let n = out.len();
+    (out, n)
+}
+
 fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
+    let (name_terms, text_terms) = split_text_terms(terms);
+    if !text_terms.is_empty() {
+        let cands = collect_text_candidates(idx, drive, &name_terms);
+        return filter_text_candidates(cands, &text_terms, None);
+    }
     // Shortcuts (.lnk) are candidates first: Start Menu entries are how apps get found, and a plain
     // name-length cut could drop "Google Chrome.lnk" behind hundreds of chrome_*.pak files.
     let mut hits: Vec<(u8, u8, usize, u32)> = idx.par_filter_map(|rec, n| {
@@ -544,8 +765,7 @@ fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
 
 const START_MENU: &str = "\\start menu\\programs\\";
 
-fn render(idx: &Index, drive: char, terms: &[String]) -> String {
-    let (paths, total) = query(idx, drive, terms);
+fn format_hits(paths: Vec<String>, total: usize) -> String {
     let mut out = paths.join("\n");
     if !out.is_empty() {
         out.push('\n');
@@ -554,6 +774,28 @@ fn render(idx: &Index, drive: char, terms: &[String]) -> String {
         out += &format!("... {} more\n", total - SHOW);
     }
     out
+}
+
+fn render(idx: &Index, drive: char, terms: &[String]) -> String {
+    let (paths, total) = query(idx, drive, terms);
+    format_hits(paths, total)
+}
+
+fn render_for_pipe(idx: &Mutex<Shared>, drive: char, terms: &[String], pipe: HANDLE) -> String {
+    let (name_terms, text_terms) = split_text_terms(terms);
+    if !text_terms.is_empty() {
+        let cands = {
+            let guard = idx.lock().unwrap();
+            collect_text_candidates(&guard.idx, drive, &name_terms)
+        };
+        let (paths, total) = filter_text_candidates(cands, &text_terms, Some(pipe));
+        return format_hits(paths, total);
+    }
+    let (paths, total) = {
+        let guard = idx.lock().unwrap();
+        query(&guard.idx, drive, terms)
+    };
+    format_hits(paths, total)
 }
 
 /// Pipe security: only SYSTEM, Administrators and `allow` (a user SID) get access. None = Windows' default for a pipe
@@ -625,7 +867,7 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
             if let Ok(n) = f.read(&mut buf) {
                 let terms = split_terms(&String::from_utf8_lossy(&buf[..n]));
                 if !terms.is_empty() {
-                    let out = render(&idx.lock().unwrap().idx, drive, &terms);
+                    let out = render_for_pipe(&idx, drive, &terms, pipe);
                     let _ = f.write_all(out.as_bytes());
                     let _ = f.sync_all(); // FlushFileBuffers: wait until the client has read the reply
                 }
@@ -1249,5 +1491,23 @@ mod tests {
         let b = next_backoff(b, Duration::from_secs(5));
         assert_eq!(b, 120);
         assert_eq!(next_backoff(b, Duration::from_secs(60)), 15);
+    }
+
+    #[test]
+    fn a_snapshot_the_journal_has_run_past_answers_until_the_drive_is_scanned() {
+        let j = USN_JOURNAL_DATA_V0 { UsnJournalID: 7, FirstUsn: 100, NextUsn: 900, ..unsafe { std::mem::zeroed() } };
+        assert!([100, 500, 900].iter().all(|usn| good_to_start(7, *usn, &j)));
+        assert!(good_to_start(7, 99, &j));
+        assert!(!good_to_start(7, 0, &j));
+        assert!(!good_to_start(7, 901, &j) && !good_to_start(8, 500, &j));
+    }
+
+    #[test]
+    fn text_search_decodes_utf8_utf16_rtf_and_skips_binary() {
+        assert_eq!(decode_text_bytes(b"Contrato Posse GO", false).as_deref(), Some("Contrato Posse GO"));
+        let rtf = br"{\rtf1\ansi\b Posse\b0  Goias}";
+        let decoded = decode_text_bytes(rtf, true).unwrap();
+        assert!(decoded.contains("Posse") && decoded.contains("Goias"), "{decoded}");
+        assert!(decode_text_bytes(&[0, 1, 2, 3, 0], false).is_none());
     }
 }

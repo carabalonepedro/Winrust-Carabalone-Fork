@@ -4,6 +4,7 @@
 // double click, F: fit <-> 100%    1: 100%    R / Shift+R: turn right / left    Del: to the Recycle Bin    Esc: close
 // shortcuts: files sorted by plain case-insensitive name (no "2 before 10" ordering), only the shown picture is decoded
 // (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per size.
+mod crop;
 mod decode;
 use std::{
     cell::RefCell,
@@ -31,6 +32,7 @@ use winrust_common::{frame, motion};
 
 pub const EXTS: [&str; 11] = ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "avif"];
 const WM_IMG: u32 = WM_APP + 1; // lparam = Box<(u32, Result<Img, String>)>
+const WM_CROP_DONE: u32 = WM_APP + 2; // lparam = Box<(u32, Result<PathBuf, String>)>
 const CAP: i32 = 40; // the strip with the picture's name, which also moves the window
 const FRAME: usize = 1;
 
@@ -58,6 +60,8 @@ struct App {
     way: f64,     // the next picture comes from the right (1), the one before from the left (-1)
     since: u64,
     small: Option<(i32, i32, Vec<u8>)>, // the picture scaled down to the size it is shown at, kept until that changes
+    cropping: Option<crop::CropRect>,
+    crop_drag: Option<(f64, f64)>,
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -88,6 +92,7 @@ fn open(hwnd: HWND, path: &Path) {
 fn load(hwnd: HWND) {
     let Some(path) = APP.with_borrow_mut(|a| {
         (a.zoom, a.off) = (None, (0.0, 0.0));
+        (a.cropping, a.crop_drag) = (None, None);
         a.note = "...".into();
         a.files.get(a.idx).cloned()
     }) else {
@@ -136,7 +141,15 @@ fn title(hwnd: HWND) {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let size = img.as_ref().map_or(String::new(), |i| format!("  {}x{}", i.w, i.h));
             let zoom = view(a, rc.right as f64, rc.bottom as f64).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
-            let head = format!("{name}    {} / {}{size}{zoom}", a.idx + 1, a.files.len()).replace("  ", "   ");
+            let crop_hint = a.cropping.map_or(String::new(), |c| {
+                winrust_common::tf!(
+                    "  [Обрезка {:.1}° · Enter: сохранить · Esc: отмена · [/]: угол]",
+                    "  [Crop {:.1}° · Enter: save · Esc: cancel · [/]: angle]",
+                    pt: "  [Recorte {:.1}° · Enter: salvar · Esc: cancelar · [/]: ângulo]",
+                    c.angle_deg
+                )
+            });
+            let head = format!("{name}    {} / {}{size}{zoom}{crop_hint}", a.idx + 1, a.files.len()).replace("  ", "   ");
             (format!("{name} - {}", winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")), head)
         }
         _ => { let s: String = winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器").into(); (s.clone(), s) }
@@ -196,6 +209,34 @@ unsafe fn paint(hwnd: HWND) {
                 SetBrushOrgEx(mem, 0, 0, null_mut());
                 StretchDIBits(mem, x as i32, y as i32, dw, dh, 0, 0, sw, sh, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
                 frame::veil(mem, RECT { top, ..rc }, pal.bg, come);
+                if let Some(c) = a.cropping {
+                    let c = c.normalized();
+                    let cr = RECT {
+                        left: (x + c.x0 * dw as f64).round() as i32,
+                        top: (y + c.y0 * dh as f64).round() as i32,
+                        right: (x + c.x1 * dw as f64).round() as i32,
+                        bottom: (y + c.y1 * dh as f64).round() as i32,
+                    };
+                    let pen = CreatePen(PS_SOLID, 2, pal.accent);
+                    let old_p = SelectObject(mem, pen);
+                    let old_b = SelectObject(mem, GetStockObject(NULL_BRUSH));
+                    Rectangle(mem, cr.left, cr.top, cr.right, cr.bottom);
+                    // Rule-of-thirds grid lines
+                    let grid_pen = CreatePen(PS_SOLID, 1, pal.dim);
+                    SelectObject(mem, grid_pen);
+                    for k in 1..3 {
+                        let gx = cr.left + (cr.right - cr.left) * k / 3;
+                        let gy = cr.top + (cr.bottom - cr.top) * k / 3;
+                        MoveToEx(mem, gx, cr.top, null_mut());
+                        LineTo(mem, gx, cr.bottom);
+                        MoveToEx(mem, cr.left, gy, null_mut());
+                        LineTo(mem, cr.right, gy);
+                    }
+                    SelectObject(mem, old_p);
+                    SelectObject(mem, old_b);
+                    DeleteObject(pen);
+                    DeleteObject(grid_pen);
+                }
             } else {
                 let t = if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里", es: "Abre una imagen con este programa o suéltala aquí", de: "Öffnen Sie ein Bild mit diesem Programm oder ziehen Sie eines hierher", fr: "Ouvrez une image avec ce programme ou déposez-la ici", tr: "Bu programla bir resim aç veya buraya sürükle", tw: "使用此程式開啟圖片，或將圖片拖曳至此") } else { a.note.as_str() };
                 text(t, a.font, pal.dim, RECT { top, ..rc }, DT_CENTER);
@@ -254,7 +295,10 @@ unsafe fn fonts(dpi: i32) {
 /// The frame's colours follow the look.
 unsafe fn look(hwnd: HWND) {
     let dark = !winrust_common::style::style().light() as i32;
-    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as _, 4) };
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as _, 4);
+        winrust_common::style::set_mica(hwnd, winrust_common::style::mica_enabled());
+    };
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -275,6 +319,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return r;
         }
         match msg {
+            WM_CROP_DONE => {
+                let (g, res) = *Box::from_raw(lp as *mut (u32, Result<PathBuf, String>));
+                if g == GEN.load(Relaxed) {
+                    match res {
+                        Ok(dest) => open(hwnd, &dest),
+                        Err(e) => {
+                            APP.with_borrow_mut(|a| a.note = e);
+                            InvalidateRect(hwnd, null(), 0);
+                            title(hwnd);
+                        }
+                    }
+                }
+                0
+            }
             WM_TIMER if wp == FRAME => {
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -324,8 +382,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: (lp >> 16) as i16 as i32 };
                 ScreenToClient(hwnd, &mut p);
+                let delta = (wp >> 16) as i16;
+                // In crop mode with Shift held, wheel adjusts free-angle rotation by 0.5 deg per notch.
+                let rotated = GetKeyState(VK_SHIFT as i32) < 0
+                    && APP.with_borrow_mut(|a| {
+                        if let Some(c) = a.cropping.as_mut() {
+                            c.angle_deg = (c.angle_deg + if delta > 0 { 0.5 } else { -0.5 }).clamp(-45.0, 45.0);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if rotated {
+                    InvalidateRect(hwnd, null(), 0);
+                    title(hwnd);
+                    return 0;
+                }
                 let (cw, ch) = client();
-                let k = if (wp >> 16) as i16 > 0 { 1.15 } else { 1.0 / 1.15 };
+                let k = if delta > 0 { 1.15 } else { 1.0 / 1.15 };
                 APP.with_borrow_mut(|a| {
                     if let (Some(i), Some((z, x, y))) = (&a.img, view(a, cw, ch)) {
                         let z2 = (z * k).clamp(0.02, 32.0);
@@ -345,15 +419,41 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONDOWN => {
                 SetCapture(hwnd);
-                APP.with_borrow_mut(|a| a.drag = Some(((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32)));
+                let (mx, my) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                let (cw, ch) = client();
+                APP.with_borrow_mut(|a| {
+                    if a.cropping.is_some()
+                        && let (Some(img), Some((z, x, y))) = (a.img.as_ref(), view(a, cw, ch))
+                    {
+                        let u = ((mx as f64 - x) / (img.w as f64 * z)).clamp(0.0, 1.0);
+                        let v = ((my as f64 - y) / (img.h as f64 * z)).clamp(0.0, 1.0);
+                        a.crop_drag = Some((u, v));
+                        if let Some(c) = a.cropping.as_mut() {
+                            (c.x0, c.y0, c.x1, c.y1) = (u, v, u, v);
+                        }
+                    } else {
+                        a.drag = Some((mx, my));
+                    }
+                });
+                InvalidateRect(hwnd, null(), 0);
                 0
             }
             WM_MOUSEMOVE => {
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                let (mx, my) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                let (cw, ch) = client();
                 let moved = APP.with_borrow_mut(|a| {
+                    if let (Some((u0, v0)), Some(img), Some((z, x, y))) = (a.crop_drag, a.img.as_ref(), view(a, cw, ch))
+                    {
+                        let u = ((mx as f64 - x) / (img.w as f64 * z)).clamp(0.0, 1.0);
+                        let v = ((my as f64 - y) / (img.h as f64 * z)).clamp(0.0, 1.0);
+                        if let Some(c) = a.cropping.as_mut() {
+                            (c.x0, c.y0, c.x1, c.y1) = (u0, v0, u, v);
+                        }
+                        return true;
+                    }
                     let Some((px, py)) = a.drag else { return false };
-                    a.off = (a.off.0 + (x - px) as f64, a.off.1 + (y - py) as f64);
-                    a.drag = Some((x, y));
+                    a.off = (a.off.0 + (mx - px) as f64, a.off.1 + (my - py) as f64);
+                    a.drag = Some((mx, my));
                     true
                 });
                 if moved {
@@ -363,8 +463,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONUP => {
                 ReleaseCapture();
-                APP.with_borrow_mut(|a| a.drag = None);
+                APP.with_borrow_mut(|a| {
+                    a.drag = None;
+                    a.crop_drag = None;
+                });
                 0
+            }
+            WM_MBUTTONDOWN => {
+                // One-handed mouse control: middle click toggles fit <-> 100% (#5548).
+                APP.with_borrow_mut(|a| (a.zoom, a.off) = (a.zoom.is_none().then_some(1.0), (0.0, 0.0)));
+                InvalidateRect(hwnd, null(), 0);
+                title(hwnd);
+                0
+            }
+            WM_XBUTTONDOWN => {
+                // Side mouse buttons navigate prev / next picture one-handed (#5548).
+                let btn = (wp >> 16) as u16;
+                if btn == 1 {
+                    go(hwnd, |i, _| i.saturating_sub(1));
+                } else if btn == 2 {
+                    go(hwnd, |i, n| (i + 1).min(n.saturating_sub(1)));
+                }
+                1
             }
             WM_LBUTTONDBLCLK => {
                 APP.with_borrow_mut(|a| (a.zoom, a.off) = (a.zoom.is_none().then_some(1.0), (0.0, 0.0)));
@@ -375,7 +495,63 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_KEYDOWN => {
                 match wp as u16 {
                     VK_ESCAPE => {
-                        DestroyWindow(hwnd);
+                        let cancelled = APP.with_borrow_mut(|a| {
+                            a.crop_drag = None;
+                            a.cropping.take().is_some()
+                        });
+                        if cancelled {
+                            InvalidateRect(hwnd, null(), 0);
+                            title(hwnd);
+                        } else {
+                            DestroyWindow(hwnd);
+                        }
+                    }
+                    k if k == b'C' as u16 => {
+                        APP.with_borrow_mut(|a| {
+                            if a.img.is_some() {
+                                a.cropping = if a.cropping.is_some() { None } else { Some(crop::CropRect::default()) };
+                                a.crop_drag = None;
+                            }
+                        });
+                        InvalidateRect(hwnd, null(), 0);
+                        title(hwnd);
+                    }
+                    VK_OEM_4 | VK_OEM_6 => {
+                        let step = if wp as u16 == VK_OEM_4 { -0.5 } else { 0.5 };
+                        let changed = APP.with_borrow_mut(|a| {
+                            if let Some(c) = a.cropping.as_mut() {
+                                c.angle_deg = (c.angle_deg + step).clamp(-45.0, 45.0);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if changed {
+                            InvalidateRect(hwnd, null(), 0);
+                            title(hwnd);
+                        }
+                    }
+                    VK_RETURN => {
+                        let job = APP.with_borrow_mut(|a| {
+                            let (Some(c), Some(img), Some(orig)) = (a.cropping, a.img.as_ref(), a.files.get(a.idx))
+                            else {
+                                return None;
+                            };
+                            a.note = winrust_common::t!("Сохранение...", "Saving...", pt: "Salvando...").into();
+                            Some((c, decode::Img { w: img.w, h: img.h, bgra: img.bgra.clone() }, orig.clone()))
+                        });
+                        if let Some((c, img, orig)) = job {
+                            title(hwnd);
+                            let g = GEN.load(Relaxed);
+                            let (h, bg) = (hwnd as isize, back());
+                            std::thread::spawn(move || {
+                                decode::com_init();
+                                let out = crop::apply_crop(&img, c, bg);
+                                let dest = crop::cropped_path(&orig);
+                                let res = crop::save_wic(&out, &dest).map(|()| dest).map_err(|e| e.message());
+                                PostMessageW(h as HWND, WM_CROP_DONE, 0, Box::into_raw(Box::new((g, res))) as isize);
+                            });
+                        }
                     }
                     VK_RIGHT | VK_SPACE | VK_NEXT => go(hwnd, |i, n| (i + 1).min(n.saturating_sub(1))),
                     VK_LEFT | VK_BACK | VK_PRIOR => go(hwnd, |i, _| i.saturating_sub(1)),

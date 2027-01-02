@@ -5,12 +5,13 @@ use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         Media::Audio::{
-            DEVICE_STATE_ACTIVE, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
-            eCommunications, eConsole, eMultimedia, eRender,
+            AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow, IAudioSessionControl2, IAudioSessionManager2,
+            IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eAll, eCapture, eCommunications, eConsole, eMultimedia,
+            eRender,
         },
-        System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ},
+        System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ},
     },
-    core::{GUID, HRESULT, PCWSTR},
+    core::{GUID, HRESULT, Interface, PCWSTR},
 };
 
 fn enumerator() -> Option<IMMDeviceEnumerator> {
@@ -63,6 +64,58 @@ pub fn devices(mic: bool) -> Vec<Dev> {
 /// The default device's name ("—" without one).
 pub fn default_name(mic: bool) -> String {
     default_device(mic).map_or("—".into(), |d| dev_name(&d))
+}
+
+/// Active playback audio sessions across all active render endpoints. Each pair is `(on_default_device, session)`.
+/// The caller initializes COM.
+pub fn render_sessions(default: Option<IMMDevice>) -> Vec<(bool, IAudioSessionControl2)> {
+    let default_id = default.as_ref().and_then(dev_id);
+    let Some(e) = enumerator() else { return vec![] };
+    let Ok(col) = (unsafe { e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }) else { return vec![] };
+    let mut out = Vec::new();
+    for d in 0..unsafe { col.GetCount() }.unwrap_or(0) {
+        let Ok(dev) = (unsafe { col.Item(d) }) else { continue };
+        let on_default = default_id.is_some() && dev_id(&dev) == default_id;
+        let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else { continue };
+        let Ok(list) = (unsafe { mgr.GetSessionEnumerator() }) else { continue };
+        for i in 0..unsafe { list.GetCount() }.unwrap_or(0) {
+            if let Ok(s) = unsafe { list.GetSession(i) }.and_then(|s| s.cast::<IAudioSessionControl2>()) {
+                out.push((on_default, s));
+            }
+        }
+    }
+    out
+}
+
+/// The processes that play or record sound now, on any device. None: Windows did not say.
+pub fn playing() -> Option<std::collections::HashSet<u32>> {
+    struct ComUninit(bool);
+    impl Drop for ComUninit {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        }
+    }
+    unsafe {
+        let _com = ComUninit(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        let devices = enumerator()?.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE).ok()?;
+        let mut pids = std::collections::HashSet::new();
+        for d in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(dev) = devices.Item(d) else { continue };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(sessions) = mgr.GetSessionEnumerator() else { continue };
+            for i in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(s) = sessions.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else {
+                    continue;
+                };
+                if s.GetState() == Ok(AudioSessionStateActive) {
+                    pids.extend(s.GetProcessId().ok());
+                }
+            }
+        }
+        Some(pids)
+    }
 }
 
 // The system's own switch of the default device. It has no documented API: this is the COM class Windows' sound panel and every

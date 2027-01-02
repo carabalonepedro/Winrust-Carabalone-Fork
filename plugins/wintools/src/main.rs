@@ -7,6 +7,7 @@ mod devices;
 mod disks;
 mod dolby;
 mod draw;
+mod elevate;
 mod events;
 mod gui;
 mod hub;
@@ -40,10 +41,10 @@ fn main() {
     let tool = args.next().and_then(|a| a.into_string().ok()).unwrap_or_default();
     let rest: Vec<std::ffi::OsString> = args.collect();
     let mut file = rest.first().map(std::path::PathBuf::from);
+    let mut rest_str: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     // started by Windows in place of one of its own programs (IFEO): the first argument is that program
-    let tool = if tool.to_lowercase().ends_with(".exe") {
-        let args: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        match redirect::route(&tool, &args) {
+    let tool = if !elevate::is_relaunch(&tool, &rest_str) && tool.to_lowercase().ends_with(".exe") {
+        match redirect::route(&tool, &rest_str) {
             redirect::To::Tool(t, f) => {
                 file = f.map(Into::into);
                 t.to_string()
@@ -53,6 +54,10 @@ fn main() {
     } else {
         tool
     };
+    if elevate::maybe_elevate(&tool, &rest_str) {
+        return;
+    }
+    elevate::strip_sentinel(&tool, &mut rest_str);
     if let Some(i) = TOOLS.iter().position(|&t| t == tool) {
         gui::ICON.store(i + 1, std::sync::atomic::Ordering::Relaxed);
         // separate taskbar buttons, each with its own icon

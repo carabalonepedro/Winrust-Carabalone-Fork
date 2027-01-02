@@ -56,7 +56,7 @@ members = [
 ]
 # Stay separate projects with their own target\ and Cargo.lock, because they need panic = "unwind" (the profile below is
 # shared by every member): rust-search's service threads must not take the process down, chrome-rs catches panics per page.
-exclude = ["plugins/rust-search", "plugins/chrome-rs", "plugins/cine"]
+exclude = ["plugins/rust-search", "plugins/chrome-rs", "plugins/cine", "vendor/rust-glass"]
 
 [profile.release]
 opt-level = "s"
@@ -67,6 +67,9 @@ strip = true
 
 [profile.release.package.rs-du]
 opt-level = 3 # MFT parsing: speed over size, as before the workspace
+
+[profile.release.package.rust-glass]
+opt-level = 3 # Optional Liquid Glass theme: fast per-frame rendering when selected
 
 [[test]]
 name = "explorer-service-settings"

@@ -1246,21 +1246,82 @@ fn start_file() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("topbar-start.txt")
 }
 
+fn taskbar_pin_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+}
+
+fn start_copy_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("topbar-start")
+}
+
+fn is_lnk_in(path: &str, dir: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    path.to_lowercase().ends_with(".lnk") && std::path::Path::new(path).parent().is_some_and(|p| norm(p) == norm(dir))
+}
+
+fn free_copy_path(src: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    let stem = src.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("App");
+    let first = dir.join(format!("{stem}.lnk"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999 {
+        let cand = dir.join(format!("{stem} ({n}).lnk"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
+}
+
 fn start_pins() -> Vec<String> {
     fs::read_to_string(start_file())
         .map(|s| s.lines().filter(|l| !l.is_empty()).map(String::from).collect())
         .unwrap_or_default()
 }
 
+fn find_start_pin(v: &[String], p: &str) -> Option<usize> {
+    if let Some(i) = v.iter().position(|x| x.eq_ignore_ascii_case(p)) {
+        return Some(i);
+    }
+    let pin_dir = taskbar_pin_dir();
+    let copy_dir = start_copy_dir();
+    if is_lnk_in(p, &pin_dir)
+        && let Ok(src) = fs::read(p)
+        && !src.is_empty()
+    {
+        return v.iter().position(|x| is_lnk_in(x, &copy_dir) && fs::read(x).ok().as_deref() == Some(src.as_slice()));
+    }
+    None
+}
+
 fn start_pinned(p: &str) -> bool {
-    start_pins().iter().any(|x| x.eq_ignore_ascii_case(p))
+    find_start_pin(&start_pins(), p).is_some()
 }
 
 fn start_toggle(p: &str) {
     let mut v = start_pins();
-    match v.iter().position(|x| x.eq_ignore_ascii_case(p)) {
-        Some(i) => drop(v.remove(i)),
-        None => v.push(p.to_string()),
+    let copy_dir = start_copy_dir();
+    match find_start_pin(&v, p) {
+        Some(i) => {
+            let removed = v.remove(i);
+            if is_lnk_in(&removed, &copy_dir) {
+                let _ = fs::remove_file(&removed);
+            }
+        }
+        None => {
+            let stored = if is_lnk_in(p, &taskbar_pin_dir())
+                && std::path::Path::new(p).is_file()
+                && fs::create_dir_all(&copy_dir).is_ok()
+            {
+                let dst = free_copy_path(std::path::Path::new(p), &copy_dir);
+                if fs::copy(p, &dst).is_ok() { dst.to_string_lossy().into_owned() } else { p.to_string() }
+            } else {
+                p.to_string()
+            };
+            v.push(stored);
+        }
     }
     let _ = fs::write(start_file(), v.join("\n"));
 }

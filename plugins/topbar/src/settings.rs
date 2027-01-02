@@ -172,6 +172,9 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Auto => {
             t!("Цинк и уголь, как в Windows", "Zinc and Ember, following Windows", pt: "Zinco e Brasa, seguindo o Windows")
         }
+        Liquid => {
+            t!("Liquid Glass (Rust Glass)", "Liquid Glass (Rust Glass)", pt: "Liquid Glass (Rust Glass)")
+        }
     }
 }
 
@@ -219,9 +222,12 @@ pub(crate) unsafe fn relook(moved: bool) {
     InvalidateRect(bar, null(), 0);
 }
 
-/// Bar transparency. Below 100 % only the background fades: the bar is then drawn with per-pixel alpha (see `present`).
+/// Bar transparency & native DWM Mica/Acrylic blur (~0 MB extra RAM) or optional Rust Glass GPU sync.
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
-    layer(hwnd, i18n::style::bar_opacity() < 100);
+    crate::liquid::sync();
+    let use_blur = !style().glass() && !style().square() && i18n::style::mica_enabled();
+    layer(hwnd, crate::bar_alpha() < 255);
+    i18n::style::set_blur(hwnd, use_blur);
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
@@ -234,11 +240,21 @@ unsafe fn rows(s: usize) -> Vec<Row> {
     match s {
         0 => {
             let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题", es: "Tema", de: "Design", fr: "Thème", tr: "Tema", tw: "佈景主題", ko: "테마"))];
-            for (k, &s) in ALL.iter().enumerate().rev().take(3).chain(ALL.iter().enumerate().take(ALL.len() - 3)) {
+            // Auto, Brasa, Zinco first, then Liquid Glass alternative, then the rest
+            let order = [12usize, 11, 10, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            for k in order {
+                let s = ALL[k];
+                let hint = if s.beta() {
+                    "BETA"
+                } else if s.glass() {
+                    "GPU ~130 MB"
+                } else {
+                    ""
+                };
                 v.push(radio(style_name(s), s == st::chosen(), move || {
                     st::set_style(s);
                     relook(false);
-                }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
+                }).swatch(PALS[k].accent).hint(hint));
             }
             v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色", es: "Colores sobre el tema", de: "Farben über dem Design", fr: "Couleurs personnalisées par-dessus le thème", tr: "Temanın üstüne renk ekle", tw: "覆蓋於佈景主題上的色彩", ko: "테마 색상 사용자 지정")));
             let names = [
@@ -274,6 +290,14 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 st::set_bar_opacity(v);
                 relook(false);
             }));
+            v.push(toggle(
+                t!("Нативное стекло Windows (Mica / Acrylic)", "Native Windows glass (Mica / Acrylic)", pt: "Vidro nativo do Windows (Mica / Acrylic)"),
+                st::mica_enabled(),
+                || {
+                    st::set_mica_enabled(!st::mica_enabled());
+                    relook(false);
+                },
+            ));
             v.push(toggle(t!("Прозрачный фон превью окон", "Transparent preview background", ja: "プレビューの背景を透過", pt: "Fundo transparente nas prévias", zh: "透明预览背景"), opt(Opt::PreviewGlass) != 0, || flip(Opt::PreviewGlass)));
             v
         }
@@ -426,6 +450,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 toggle(t!("Все значки трея на панели", "Every tray icon on the bar", ja: "すべてのトレイ アイコンをバーに表示", pt: "Todos os ícones da bandeja na barra", zh: "所有托盘图标都显示在任务栏上"), st::tray_all(), tb(|| st::set_tray_all(!st::tray_all()))),
                 // this window stays one right click on the bar away
                 toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮", es: "Engranaje de configuración", de: "Zahnrad für Einstellungen", fr: "Engrenage des paramètres", tr: "Ayar dişlisi", tw: "設定齒輪圖示", ko: "설정 톱니바퀴"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开", es: "también con clic derecho en la barra", de: "auch per Rechtsklick auf die Leiste", fr: "également par clic droit sur la barre", tr: "çubuğun sağ tık menüsünde de var", tw: "在工作列上按右鍵也可開啟", ko: "작업 표시줄을 우클릭해도 열 수 있습니다")),
+                toggle(t!("Заряд беспроводных устройств", "Wireless peripheral battery", pt: "Bateria de periféricos sem fio"), crate::opt(Opt::NoDeviceBattery) == 0, tb(|| {
+                    flip(Opt::NoDeviceBattery);
+                    crate::devbat::on_opt_change(crate::opt(Opt::NoDeviceBattery) != 0);
+                })).hint(t!("Bluetooth и приёмники Logitech", "Bluetooth and Logitech receivers", pt: "Bluetooth e receptores Logitech")),
                 head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件", tr: "Araçlar", tw: "小工具", ko: "위젯")),
                 toggle(t!("Загрузка процессора", "Processor load", ja: "CPU 使用率", pt: "Uso do processador", zh: "处理器占用", es: "Carga del procesador", de: "Prozessorauslastung", fr: "Charge du processeur", tr: "İşlemci yükü", tw: "處理器使用率", ko: "CPU 사용량"), crate::opt(Opt::CpuWidget) != 0, tb(|| {
                     flip(Opt::CpuWidget);
@@ -803,6 +831,7 @@ unsafe fn frame(h: HWND) {
     set(36, p.text);
     set(34, mix(p.bg, p.text, 0.1));
     set(33, if style().square() { 1 } else { 2 });
+    i18n::style::set_mica(h, i18n::style::mica_enabled());
 }
 
 /// The content height in logical px.

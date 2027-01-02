@@ -21,12 +21,13 @@ pub enum Style {
     Win7,     // BETA: Aero-like glass blue
     Win11Light,
     Win11Dark,
-    Zinco, // cool light grey, graphite accent
-    Brasa, // warm charcoal, ember accent
-    Auto,  // Zinco or Brasa, whichever matches Windows' light / dark mode (the default). `style()` never returns it
+    Zinco,  // cool light grey, graphite accent
+    Brasa,  // warm charcoal, ember accent
+    Auto,   // Zinco or Brasa, whichever matches Windows' light / dark mode (the default). `style()` never returns it
+    Liquid, // Optional Rust Glass (wgpu Liquid Glass) theme; lazy-loaded only when selected
 }
 
-pub const ALL: [Style; 13] = [
+pub const ALL: [Style; 14] = [
     Style::Normal,
     Style::Terminal,
     Style::Dock,
@@ -40,6 +41,7 @@ pub const ALL: [Style; 13] = [
     Style::Zinco,
     Style::Brasa,
     Style::Auto,
+    Style::Liquid,
 ];
 
 impl Style {
@@ -58,6 +60,7 @@ impl Style {
             Style::Zinco => "zinco",
             Style::Brasa => "brasa",
             Style::Auto => "auto",
+            Style::Liquid => "liquid",
         }
     }
     /// No text (no file yet) follows Windows between Zinco and Brasa; an unknown name (a hand edit) is the normal style.
@@ -79,6 +82,10 @@ impl Style {
     /// The fork's own pair, drawn from exact tokens instead of mixes.
     pub fn own(self) -> bool {
         matches!(self, Style::Zinco | Style::Brasa)
+    }
+    /// Optional Rust Glass (wgpu Liquid Glass) shader theme.
+    pub fn glass(self) -> bool {
+        self == Style::Liquid
     }
     pub fn mono(self) -> bool {
         self == Style::Terminal
@@ -473,7 +480,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 13] = [
+pub const PALS: [Pal; 14] = [
     // normal: graphite with the Apple system blue
     Pal {
         bg: rgb(22, 22, 24),
@@ -577,6 +584,16 @@ pub const PALS: [Pal; 13] = [
     ZINCO,
     BRASA,
     BRASA, // Auto: only for the swatch in the settings list
+    // Liquid Glass (Rust Glass): translucent cool charcoal with crisp frost accent
+    Pal {
+        bg: rgb(24, 26, 32),
+        line: rgb(62, 68, 82),
+        hover: rgb(42, 46, 56),
+        active: rgb(54, 60, 74),
+        accent: rgb(110, 190, 255),
+        text: rgb(246, 248, 252),
+        dim: rgb(172, 180, 196),
+    },
 ];
 
 const fn hex(v: u32) -> u32 {
@@ -898,6 +915,78 @@ pub fn set_bar_opacity(v: u8) {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, v.to_string());
     }
+}
+
+fn mica_file() -> Option<PathBuf> {
+    crate::shared_file("mica.txt")
+}
+
+static MICA: AtomicU8 = AtomicU8::new(u8::MAX);
+static MICA_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Native Windows 11 Mica / Acrylic glass (~0 MB extra RAM). On by default; stored in `%LOCALAPPDATA%\WinRust\mica.txt`.
+pub fn mica_enabled() -> bool {
+    let now = now_ms();
+    if MICA.load(Relaxed) == u8::MAX || now.saturating_sub(MICA_AT.load(Relaxed)) > 1000 {
+        let on = mica_file().and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0");
+        MICA.store(on as u8, Relaxed);
+        MICA_AT.store(now, Relaxed);
+    }
+    MICA.load(Relaxed) != 0
+}
+
+pub fn set_mica_enabled(on: bool) {
+    MICA.store(on as u8, Relaxed);
+    MICA_AT.store(now_ms(), Relaxed);
+    if let Some(f) = mica_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// Applies Windows 11 native Mica (`DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW`) to a top-level window (~0 MB RAM).
+/// Safe no-op on Windows 10 or older builds where attribute 38 is unsupported.
+pub unsafe fn set_mica(hwnd: windows_sys::Win32::Foundation::HWND, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMSBT_NONE: i32 = 1;
+    const DWMSBT_MAINWINDOW: i32 = 2; // Mica
+    let val = if on && !style().square() { DWMSBT_MAINWINDOW } else { DWMSBT_NONE };
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &val as *const i32 as *const _, 4) };
+}
+
+/// Applies a plain native DWM blur behind a translucent window without acrylic tint (`false` disables it).
+pub unsafe fn set_blur(hwnd: windows_sys::Win32::Foundation::HWND, on: bool) {
+    unsafe { set_accent(hwnd, if on { 3 } else { 0 }, 0, 0) };
+}
+
+unsafe fn set_accent(hwnd: windows_sys::Win32::Foundation::HWND, state: u32, flags: u32, color: u32) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    #[repr(C)]
+    struct Accent {
+        state: u32,
+        flags: u32,
+        color: u32,
+        anim: u32,
+    }
+    #[repr(C)]
+    struct Data {
+        attr: u32,
+        data: *mut Accent,
+        size: usize,
+    }
+    type Swca = unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND, *mut Data) -> i32;
+    let u: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+    let Some(f) =
+        (unsafe { GetProcAddress(GetModuleHandleW(u.as_ptr()), c"SetWindowCompositionAttribute".as_ptr().cast()) })
+    else {
+        return;
+    };
+    let f: Swca = unsafe { std::mem::transmute(f) };
+    let mut a = Accent { state, flags, color, anim: 0 };
+    let mut d = Data { attr: 19 /* WCA_ACCENT_POLICY */, data: &mut a, size: std::mem::size_of::<Accent>() };
+    unsafe { f(hwnd, &mut d) };
 }
 
 /// A saved look (a "template"): the style, the user's colours and the bar's opacity. One per line of
@@ -1243,6 +1332,8 @@ mod tests {
         }
         assert_eq!(Style::parse(" Tiling\r\n"), Style::Tiling);
         assert_eq!(Style::parse(""), Style::Auto);
+        assert_eq!(Style::parse("liquid"), Style::Liquid);
+        assert!(Style::Liquid.glass() && !Style::Brasa.glass());
         assert_eq!(Style::parse("neon"), Style::Normal);
         assert_eq!(PALS.len(), ALL.len());
     }

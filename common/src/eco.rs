@@ -26,7 +26,7 @@ use windows_sys::Win32::{
     },
 };
 
-const TICK: Duration = Duration::from_secs(5);
+pub(crate) const TICK: Duration = Duration::from_secs(5);
 /// How often the window in front is looked at while something is held.
 const FRONT_TICK: Duration = Duration::from_millis(500);
 /// How often what Windows refused to give back is tried again.
@@ -35,7 +35,7 @@ const RETRY: Duration = Duration::from_secs(60);
 const DAILY_FOR: Duration = Duration::from_secs(60);
 
 /// Never touched: what keeps sound, the screen, voice chat and streaming smooth, and the shell itself.
-const KEEP: &[&str] = &[
+pub(crate) const KEEP: &[&str] = &[
     "system",
     "registry",
     "smss.exe",
@@ -271,7 +271,7 @@ pub fn held_count() -> usize {
 }
 
 /// Used over half a core on average (both in 100 ns units).
-fn hog(cpu_delta: u64, time_delta: u64) -> bool {
+pub(crate) fn hog(cpu_delta: u64, time_delta: u64) -> bool {
     cpu_delta > time_delta / 2
 }
 
@@ -594,7 +594,7 @@ fn power(h: HANDLE) -> Option<(u32, u32)> {
     (ok != 0).then_some((s.ControlMask, s.StateMask))
 }
 
-fn set_power(h: HANDLE, (control, state): (u32, u32)) -> bool {
+pub(crate) fn set_power(h: HANDLE, (control, state): (u32, u32)) -> bool {
     let s = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: control,

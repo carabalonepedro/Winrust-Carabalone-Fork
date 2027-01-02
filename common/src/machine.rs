@@ -31,6 +31,7 @@ const KEY: &str = r"HKLM\SOFTWARE\WinRust\rtaskmgr";
 /// Switches of the task manager's Speed page, read by the bar.
 pub const AUTO_PURGE: &str = "AutoPurge";
 pub const DAILY: &str = "DailyEfficiency";
+pub const CALM: &str = "QuietBackground";
 const PROFILE: &str = "Profile";
 const OLD_PURGE: &str = r"WinRust\autopurge.txt";
 

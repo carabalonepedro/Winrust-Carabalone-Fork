@@ -41,7 +41,7 @@ pub fn off() -> u32 {
 }
 
 pub const CAP_H: i32 = 44; // the tabs' strip: it moves the window
-pub const CHROME_H: i32 = 120;
+pub const CHROME_H: i32 = 148; // Windows 11 3-row chrome: Tabs -> Nav + Address/Search -> Command bar
 pub const STATUS_H: i32 = 36;
 pub const PAD: i32 = 32; // between the rail, the content and the window's edge
 /// Chrome and rail -> window: wp = what was clicked (below), lp = its index. The buttons send commands instead.
@@ -52,6 +52,8 @@ pub const RAIL_GO: usize = 3; // a row of the rail
 pub const PART_GO: usize = 4; // a part of the path
 pub const PART_MENU: usize = 5; // its arrow: the folders in it
 pub const PANE_FRONT: usize = 6; // the keyboard went to the other pane
+pub const TAB_REORDER: usize = 7; // lp = (from << 16) | to
+pub const TAB_TEAR: usize = 8; // lp = tab index torn off into a new window
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 
 // what the pointer is over / what a click does
@@ -143,6 +145,16 @@ fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct TabDrag {
+    from: usize,
+    x0: i32,
+    y0: i32,
+    moved: bool,
+    slot: usize,
+    outside: bool,
+}
+
 thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // eased hover per element: (0..1, last update)
@@ -150,6 +162,16 @@ thread_local! {
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
     static BRUSH: Cell<(isize, u32)> = const { Cell::new((0, 0)) }; // address box background
+    static TAB_DRAG: Cell<Option<TabDrag>> = const { Cell::new(None) };
+}
+
+fn tab_gap(tabs: &[RECT], x: i32) -> usize {
+    for (i, t) in tabs.iter().enumerate() {
+        if x < (t.left + t.right) / 2 {
+            return i;
+        }
+    }
+    tabs.len()
 }
 
 pub fn init_scale() {
@@ -231,6 +253,7 @@ pub fn dark_title(h: HWND) {
         set(35, pal().bg as i32); // caption
         set(36, pal().text as i32); // caption text
         set(34, pal().line as i32); // border
+        winrust_common::style::set_mica(h, winrust_common::style::mica_enabled());
     }
 }
 
@@ -1174,16 +1197,19 @@ fn layout(cw: i32, n: usize) -> Layout {
         .collect();
     let px = tabs.last().map_or(sc(8), |t| t.right + sc(4));
     let plus = rc(px, ty0, px + sc(32), ty1);
-    let (y0, y1, bs, step) = (sc(60), sc(108), sc(36), sc(38));
-    let (b0, b1) = (sc(66), sc(102));
+    // Row 2: Navigation + wide Address pill + Search. Row 3: Command bar (Windows 11 3-row chrome in our Brasa/Zinco style).
+    let (y0, y1, bs, step) = (sc(48), sc(90), sc(36), sc(38));
+    let (b0, b1) = (sc(51), sc(87));
+    let (cy0, cy1) = (sc(104), sc(140));
     let (home, drives) = ST
         .with(|s| s.try_borrow().map_or((false, false), |s| (s.place == Place::Home && !searching(), s.place.is_pc())));
     let m = sc(PAD).min(cw / 20);
     let (left, right) = (m, cw - m);
     let none = rc(0, 0, 0, 0);
     if home {
-        let disk = if settled(cw) >= sc(660) { rc(right - sc(210), y0, right, y1) } else { none };
-        let pill = rc(left, y0, if disk.right > 0 { disk.left - sc(24) } else { right }, y1);
+        let (hy0, hy1) = (sc(66), sc(114));
+        let disk = if settled(cw) >= sc(660) { rc(right - sc(210), hy0, right, hy1) } else { none };
+        let pill = rc(left, hy0, if disk.right > 0 { disk.left - sc(24) } else { right }, hy1);
         return Layout {
             tabs,
             close,
@@ -1199,23 +1225,36 @@ fn layout(cw: i32, n: usize) -> Layout {
         };
     }
     let btn = |i: i32| rc(left + i * step, b0, left + i * step + bs, b1);
-    let mut kinds = if drives { vec![] } else { vec![NEW, SORT, VIEW, GRID] };
-    kinds.push(MORE);
-    // the file buttons only while the path keeps a usable width
-    if settled(cw) >= sc(1060) && !drives {
-        kinds.splice(0..0, (0..5).map(|i| CMD + i));
-    }
-    let n = kinds.len() as i32;
-    let acts: Vec<(i32, RECT)> = kinds
+    let pill = rc(btn(2).right + sc(12), y0, right.max(btn(2).right + sc(60)), y1);
+    let search = rc(pill.right - sc(44), y0, pill.right, y1);
+
+    // Row 3 right side: Sort, List, Grid, More
+    let mut right_kinds = if drives { vec![] } else { vec![SORT, VIEW, GRID] };
+    right_kinds.push(MORE);
+    let rn = right_kinds.len() as i32;
+    let mut acts: Vec<(i32, RECT)> = right_kinds
         .into_iter()
         .enumerate()
         .map(|(i, k)| {
-            let x = right - (n - i as i32) * step + (step - bs);
-            (k, rc(x, b0, x + bs, b1))
+            let x = right - (rn - i as i32) * step + (step - bs);
+            (k, rc(x, cy0, x + bs, cy1))
         })
         .collect();
-    let pill = rc(btn(2).right + sc(12), y0, acts[0].1.left - sc(12), y1);
-    let search = rc(pill.right - sc(44), y0, pill.right, y1);
+    // Row 3 left side: New folder + Cut, Copy, Paste, Rename, Delete (stops cleanly before right group)
+    let left_limit = acts.first().map_or(right, |(_, r)| r.left - sc(12));
+    if !drives {
+        let mut x = left;
+        for (idx, k) in std::iter::once(NEW).chain((0..5).map(|i| CMD + i)).enumerate() {
+            if idx == 1 {
+                x += sc(8); // visual group gap between New and file actions
+            }
+            if x + bs > left_limit {
+                break;
+            }
+            acts.push((k, rc(x, cy0, x + bs, cy1)));
+            x += step;
+        }
+    }
     Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), pill, search, acts, disk: none, home }
 }
 
@@ -1480,6 +1519,21 @@ unsafe fn paint_chrome(hwnd: HWND) {
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, rad, hot == PLUS);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().text, DT_CENTER);
+
+    // Tab drag insertion indicator
+    if let Some(d) = TAB_DRAG.get().filter(|d| d.moved && !d.outside)
+        && !l.tabs.is_empty()
+    {
+        let ix =
+            if d.slot < l.tabs.len() { l.tabs[d.slot].left - sc(2) } else { l.tabs[l.tabs.len() - 1].right + sc(1) };
+        fill(dc, rc(ix, sc(8), ix + sc(2).max(2), sc(36)), pal().accent, sc(2));
+    }
+
+    // Crisp 1 px hairline separating Row 2 (Navigation + Address) from Row 3 (Command bar)
+    if !l.home {
+        fill(dc, rc(0, sc(96), cr.right, sc(96) + 1), pal().line, 0);
+        fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0);
+    }
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
@@ -1806,6 +1860,19 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_MOUSEMOVE => {
+            if let Some(mut d) = TAB_DRAG.get() {
+                if !d.moved && ((x - d.x0).abs() > sc(6) || (y - d.y0).abs() > sc(6)) {
+                    d.moved = true;
+                }
+                if d.moved {
+                    let l = layout_now();
+                    d.outside = y < -sc(18) || y > sc(CAP_H + 34);
+                    d.slot = tab_gap(&l.tabs, x);
+                    TAB_DRAG.set(Some(d));
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+                return 0;
+            }
             let k = match hit(&layout_now(), x, y) {
                 NONE => path_hit(x, y),
                 k => k,
@@ -1818,6 +1885,28 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             };
             TrackMouseEvent(&mut tme);
             if HOT.replace(k) != k {
+                InvalidateRect(h, ptr::null(), 0);
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some(d) = TAB_DRAG.take() {
+                ReleaseCapture();
+                if d.moved {
+                    let n = ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len()));
+                    if d.outside && n > 1 {
+                        PostMessageW(GetParent(h), WM_UI, TAB_TEAR, d.from as isize);
+                    } else if !d.outside {
+                        let to = if d.slot > d.from { d.slot - 1 } else { d.slot }.min(n.saturating_sub(1));
+                        if to != d.from {
+                            PostMessageW(GetParent(h), WM_UI, TAB_REORDER, ((d.from << 16) | to) as isize);
+                        }
+                    }
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if TAB_DRAG.take().is_some() {
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
@@ -1853,9 +1942,14 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             } else if k >= CLOSE {
                 PostMessageW(GetParent(h), WM_UI, TAB_CLOSE, (k - CLOSE) as isize);
             } else {
-                // a middle click on a tab closes it
+                // a middle click on a tab closes it; left click selects and arms tab drag-to-reorder / tear-off
+                let idx = (k - TAB) as usize;
                 let act = if m == WM_MBUTTONDOWN { TAB_CLOSE } else { TAB_SHOW };
-                PostMessageW(GetParent(h), WM_UI, act, (k - TAB) as isize);
+                PostMessageW(GetParent(h), WM_UI, act, idx as isize);
+                if m == WM_LBUTTONDOWN {
+                    TAB_DRAG.set(Some(TabDrag { from: idx, x0: x, y0: y, moved: false, slot: idx, outside: false }));
+                    SetCapture(h);
+                }
             }
         }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {

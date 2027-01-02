@@ -326,7 +326,7 @@ impl Deflater {
                 break;
             }
             cand = nxt;
-            chain -= 1;
+            chain = chain.saturating_sub(1); // a long match may already have reduced it to zero
         }
         if best < 4 && !(best == 3 && best_d <= 4096) { (0, 0) } else { (best as u32, best_d as u32) }
     }
@@ -796,15 +796,20 @@ impl Prepared {
 }
 
 /// Reads and compresses one file (the caller keeps these small: it all sits in memory).
+#[cfg(test)]
 pub fn prepare(name: String, path: &Path) -> io::Result<Prepared> {
-    let raw = fs::read(path)?;
+    Ok(prepare_bytes(name, path, fs::read(path)?))
+}
+
+/// Compress one worker's bounded input or store it unchanged.
+pub fn prepare_bytes(name: String, path: &Path, raw: Vec<u8>) -> Prepared {
     let time = dos_time(path);
     let crc = crc32(0, &raw);
     let data = deflate(&raw);
     if raw.is_empty() || data.len() >= raw.len() {
-        return Ok(Prepared { name, time, method: 0, crc, usize: raw.len() as u64, data: raw });
+        return Prepared { name, time, method: 0, crc, usize: raw.len() as u64, data: raw };
     }
-    Ok(Prepared { name, time, method: 8, crc, usize: raw.len() as u64, data })
+    Prepared { name, time, method: 8, crc, usize: raw.len() as u64, data }
 }
 
 struct Cd {
@@ -1670,6 +1675,19 @@ mod tests {
         assert_eq!(split_zip(&z), Some((z.clone(), String::new())));
         assert_eq!(split_zip(&d), None);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_matches_stop_at_the_reduced_chain_budget() {
+        // Newest first, two improving long matches reduce the budget from 16 to 3 to 0.
+        // The older, longer match must not be visited after the budget is exhausted.
+        let mut data = vec![0; 4 * 256];
+        let mut encoder = Deflater::new();
+        for (i, len) in [(0, 192), (256, 160), (512, 128)] {
+            data[i + len] = 1;
+            encoder.ins(&data, i);
+        }
+        assert_eq!(encoder.search(&data, 768), (160, 512));
     }
 
     /// By hand: `cargo test -p rust-explorer --release zipx::tests::bench -- --ignored --nocapture`. Ours against the zip crate (miniz_oxide) on the repo's sources.

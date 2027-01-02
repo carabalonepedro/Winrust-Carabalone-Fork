@@ -2071,6 +2071,43 @@ fn tab_close_at(h: HWND, i: usize) {
     }
 }
 
+/// Reorders tab `from` to slot `to` while preserving which tab is active (#1153).
+fn tab_reorder(h: HWND, from: usize, to: usize) {
+    let tab = ST.with_borrow_mut(|st| {
+        if from >= st.tabs.len() || to >= st.tabs.len() || from == to {
+            return None;
+        }
+        let item = st.tabs.remove(from);
+        st.tabs.insert(to, item);
+        st.active = if st.active == from {
+            to
+        } else if from < st.active && st.active <= to {
+            st.active - 1
+        } else if to <= st.active && st.active < from {
+            st.active + 1
+        } else {
+            st.active
+        };
+        Some(st.tab)
+    });
+    if let Some(tab) = tab {
+        ui::other_tabs();
+        tab_text(tab, 0, "", false);
+        unsafe { InvalidateRect(h, ptr::null(), 0) };
+    }
+}
+
+/// Tears tab `i` off into a new rust-explorer window and closes the tab here (#1153).
+fn tab_tear(h: HWND, i: usize) {
+    let dir = ST.with_borrow(|st| (st.tabs.len() > 1).then(|| st.tabs.get(i).cloned()).flatten());
+    let Some(dir) = dir else { return };
+    if let Ok(exe) = std::env::current_exe()
+        && std::process::Command::new(exe).arg(&dir).spawn().is_ok()
+    {
+        tab_close_at(h, i);
+    }
+}
+
 fn toggle_view(h: HWND) {
     if showing_drives() {
         return;

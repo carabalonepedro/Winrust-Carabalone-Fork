@@ -26,6 +26,7 @@ pub enum Id {
     MemNow,
     MemAuto,
     Daily,
+    Calm,
     Shell,
     Updaters,
     Defender,
@@ -36,12 +37,13 @@ pub enum Id {
     Vbs,
 }
 
-pub const ALL: [Id; 13] = [
+pub const ALL: [Id; 14] = [
     Id::Game,
     Id::Work,
     Id::MemNow,
     Id::MemAuto,
     Id::Daily,
+    Id::Calm,
     Id::Shell,
     Id::Updaters,
     Id::Defender,
@@ -60,6 +62,7 @@ impl Id {
             Id::MemNow => "memnow",
             Id::MemAuto => "memauto",
             Id::Daily => "daily",
+            Id::Calm => "calm",
             Id::Shell => "shell",
             Id::Updaters => "updaters",
             Id::Defender => "defender",
@@ -89,6 +92,9 @@ impl Id {
             }
             Id::Daily => {
                 t!("Режим эффективности на каждый день", "Everyday efficiency mode", ja: "普段の効率モード", pt: "Modo eficiência no dia a dia", zh: "日常效率模式", es: "Modo de eficiencia diario", de: "Effizienzmodus im Alltag", fr: "Mode efficacité au quotidien", tr: "Günlük verimlilik modu", tw: "日常效率模式")
+            }
+            Id::Calm => {
+                t!("Успокаивать свёрнутые программы", "Quiet background programs", ja: "最小化したプログラムを静かにする", pt: "Silenciar programas minimizados", zh: "静默后台已最小化程序", es: "Calmar programas minimizados", de: "Minimierte Programme beruhigen", fr: "Calmer les programmes réduits", tr: "Simge durumundaki programları sakinleştir", tw: "靜默最小化的背景程式")
             }
             Id::Shell => {
                 t!("Не запускать лишние процессы оболочки", "Block unneeded shell processes", ja: "不要なシェル プロセスをブロック", pt: "Bloquear processos de shell desnecessários", zh: "阻止不需要的外壳进程", es: "Bloquear procesos del shell innecesarios", de: "Unnötige Shell-Prozesse blockieren", fr: "Bloquer les processus shell inutiles", tr: "Gereksiz kabuk işlemlerini engelle", tw: "封鎖不需要的殼層處理程序")
@@ -132,6 +138,9 @@ impl Id {
             }
             Id::Daily => {
                 t!("Фоновая программа, которая минуту подряд занимает больше половины ядра, уступает той, с которой вы работаете, и возвращается к обычной скорости, когда вы её открываете. Компиляторы, WSL, браузеры, звонки и музыка не трогаются. Ничего не закрывается.", "A background program that uses over half a core for a minute gives way to the one you are using, and gets its normal speed back when you open it. Compilers, WSL, browsers, calls and music are left alone. Nothing is closed.", ja: "1 分間続けてコアの半分以上を使うバックグラウンドのプログラムは、使用中のプログラムに処理を譲り、開くと通常の速度に戻ります。コンパイラ、WSL、ブラウザー、通話、音楽は対象外です。何も終了しません。", pt: "Um programa em segundo plano que usa mais de meio núcleo por um minuto cede a vez ao que você está usando e volta à velocidade normal quando você o abre. Compiladores, WSL, navegadores, chamadas e música ficam de fora. Nada é fechado.", zh: "后台程序连续一分钟占用超过半个核心时，会让位于你正在使用的程序，打开它后恢复正常速度。编译器、WSL、浏览器、通话和音乐不受影响。不会关闭任何程序。", es: "Un programa en segundo plano que usa más de medio núcleo durante un minuto cede el paso al que estás usando y recupera su velocidad normal cuando lo abres. No se tocan compiladores, WSL, navegadores, llamadas ni música. No se cierra nada.", de: "Ein Hintergrundprogramm, das eine Minute lang mehr als einen halben Kern nutzt, lässt dem gerade benutzten den Vortritt und läuft wieder normal, sobald Sie es öffnen. Compiler, WSL, Browser, Anrufe und Musik bleiben unberührt. Nichts wird geschlossen.", fr: "Un programme en arrière-plan qui utilise plus d’un demi-cœur pendant une minute cède la place à celui que vous utilisez et retrouve sa vitesse normale quand vous l’ouvrez. Les compilateurs, WSL, les navigateurs, les appels et la musique ne sont pas concernés. Rien n’est fermé.", tr: "Bir dakika boyunca yarım çekirdekten fazla kullanan arka plan programı, kullandığınız programa öncelik verir ve onu açtığınızda normal hızına döner. Derleyicilere, WSL'ye, tarayıcılara, aramalara ve müziğe dokunulmaz. Hiçbir şey kapatılmaz.", tw: "背景程式連續一分鐘使用超過半個核心時，會讓位給您正在使用的程式，開啟後恢復正常速度。編譯器、WSL、瀏覽器、通話與音樂不受影響。不會關閉任何程式。")
+            }
+            Id::Calm => {
+                t!("Программы, у которых свёрнуты все окна, получают режим эффективности и пониженный приоритет памяти (Windows сначала забирает память у них), а при развороте сразу возвращают обычную скорость. Программы со звуком, высокой нагрузкой и терминалы не трогаются.", "Programs with all windows minimized get efficiency mode and a lower memory priority (Windows reclaims memory from them first), and return to full speed as soon as restored. Programs playing or recording audio, working hard, or terminals are left alone.", pt: "Programas com todas as janelas minimizadas recebem modo eficiência e menor prioridade de memória (o Windows libera memória deles primeiro), voltando à velocidade total ao restaurar. Áudio, terminais e apps ocupados não são tocados.")
             }
             Id::Shell => {
                 t!("Меню «Пуск» Windows, виджеты и Связь с телефоном не запускаются (их заменяет topbar). Уведомления и ввод текста не трогаются.", "The Windows Start menu, widgets and Phone Link do not start (topbar replaces them). Notifications and text input are not touched.", ja: "Windows のスタート メニュー、ウィジェット、スマートフォン連携は起動しません (topbar が代わりを務めます)。通知とテキスト入力には影響しません。", pt: "O menu Iniciar do Windows, os widgets e o Phone Link não iniciam (a topbar os substitui). Notificações e entrada de texto não são afetadas.", zh: "Windows 开始菜单、小组件和手机连接不会启动（由 topbar 取代）。通知和文本输入不受影响。", es: "No se inician el menú Inicio de Windows, los widgets ni Vínculo móvil (la topbar los reemplaza). No se tocan las notificaciones ni la entrada de texto.", de: "Das Windows-Startmenü, Widgets und Phone Link starten nicht (topbar ersetzt sie). Benachrichtigungen und Texteingabe bleiben unberührt.", fr: "Le menu Démarrer de Windows, les widgets et Phone Link ne démarrent pas (la topbar les remplace). Les notifications et la saisie de texte ne sont pas affectées.", tr: "Windows Başlat menüsü, widget'lar ve Telefon Bağlantısı açılmaz (yerlerini topbar alır). Bildirimlere ve metin girişine dokunulmaz.", tw: "Windows 開始功能表、小工具與手機連結將不會啟動（由 topbar 取代）。通知與文字輸入不受影響。")
@@ -238,9 +247,10 @@ pub fn state(id: Id, is_admin: bool) -> State {
             Some(l) => State::Info(tf!("свободно {}, кэш {}", "free {}, cache {}", ja: "空き {}、キャッシュ {}", pt: "livre {}, cache {}", zh: "可用 {}，缓存 {}", es: "libre {}, caché {}", de: "frei {}, Cache {}", fr: "libre {}, cache {}", tr: "boş {}, önbellek {}", tw: "可用 {}，快取 {}", crate::ui::fmt_mem(l.free), crate::ui::fmt_mem(l.standby))),
             None => State::Unavailable(t!("нет права SeProfileSingleProcess", "no SeProfileSingleProcess right", ja: "SeProfileSingleProcess 権限がありません", pt: "sem o direito SeProfileSingleProcess", zh: "缺少 SeProfileSingleProcess 权限", es: "falta el privilegio SeProfileSingleProcess", de: "Recht SeProfileSingleProcess fehlt", fr: "droit SeProfileSingleProcess manquant", tr: "SeProfileSingleProcess yetkisi yok", tw: "缺少 SeProfileSingleProcess 權限").into()),
         },
-        Id::MemAuto | Id::Daily if !topbar_installed() => State::Unavailable(t!("нужна панель topbar", "needs the topbar", ja: "topbar が必要です", pt: "requer a topbar", zh: "需要 topbar", es: "necesita la topbar", de: "erfordert topbar", fr: "nécessite la topbar", tr: "topbar gerekiyor", tw: "需要 topbar").into()),
+        Id::MemAuto | Id::Daily | Id::Calm if !topbar_installed() => State::Unavailable(t!("нужна панель topbar", "needs the topbar", ja: "topbar が必要です", pt: "requer a topbar", zh: "需要 topbar", es: "necesita la topbar", de: "erfordert topbar", fr: "nécessite la topbar", tr: "topbar gerekiyor", tw: "需要 topbar").into()),
         Id::MemAuto => on(winrust_common::mem::auto_on()),
         Id::Daily => on(DAILY.load(Relaxed)),
+        Id::Calm => on(winrust_common::calm::auto_on()),
         Id::Shell if !topbar_installed() => State::Unavailable(t!("нужна панель topbar (без неё не будет меню «Пуск»)", "needs the topbar (no Start menu without it)", ja: "topbar が必要です (なければスタート メニューがありません)", pt: "requer a topbar (sem ela não há menu Iniciar)", zh: "需要 topbar（没有它就没有开始菜单）", es: "necesita la topbar (sin ella no hay menú Inicio)", de: "erfordert topbar (ohne sie gibt es kein Startmenü)", fr: "nécessite la topbar (sans elle, le menu Démarrer est indisponible)", tr: "topbar gerekiyor (onsuz Başlat menüsü yok)", tw: "需要 topbar（否則將沒有開始功能表）").into()),
         Id::Shell => on(shell_blocked()),
         _ => match (id.debloat_group(), debloat_exe()) {
@@ -294,14 +304,22 @@ fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
                 tf!("освобождено {}", "{} freed", ja: "{} 解放", pt: "{} liberados", zh: "已释放 {}", es: "{} liberados", de: "{} freigegeben", fr: "{} libérés", tr: "{} boşaltıldı", tw: "已釋放 {}", crate::ui::fmt_mem(freed)),
             )
         }
-        Id::MemAuto | Id::Daily => {
-            machine::set(if id == Id::Daily { machine::DAILY } else { machine::AUTO_PURGE }, on)?;
+        Id::MemAuto | Id::Daily | Id::Calm => {
+            let key = match id {
+                Id::Daily => machine::DAILY,
+                Id::Calm => machine::CALM,
+                _ => machine::AUTO_PURGE,
+            };
+            machine::set(key, on)?;
             if on {
                 Ok(t!("включено (работает, пока запущена панель)", "on (works while the bar runs)", ja: "オン (バーの実行中に動作)", pt: "ligado (funciona enquanto a barra estiver em execução)", zh: "开（仅在 topbar 运行时有效）", es: "activado (funciona mientras la barra esté en marcha)", de: "an (wirkt, solange die Leiste läuft)", fr: "activé (fonctionne tant que la barre est active)", tr: "açık (çubuk çalışırken etkili)", tw: "開啟（於 topbar 執行期間生效）").into())
             } else {
                 // the bar gives the programs their speed back at its next look; without a bar nobody would
                 if id == Id::Daily && winrust_common::proc::pids("topbar.exe").is_empty() {
                     winrust_common::eco::restore_left_behind();
+                }
+                if id == Id::Calm {
+                    winrust_common::calm::wake_all();
                 }
                 Ok(t!("выключено", "off", ja: "オフ", pt: "desligado", zh: "关", es: "desactivado", de: "aus", fr: "désactivé", tr: "kapalı", tw: "關閉").into())
             }
@@ -334,6 +352,7 @@ pub fn undo_all() -> Vec<String> {
             Id::Work | Id::MemNow => false, // одна запись о профиле на оба; очистка — разовое действие
             Id::MemAuto => winrust_common::mem::auto_on(),
             Id::Daily => winrust_common::eco::daily_on(),
+            Id::Calm => winrust_common::calm::auto_on(),
             Id::Shell => SHELL_EXES.iter().any(|e| debugger(e).is_some_and(|d| ours(&d))),
             _ => id.debloat_group().is_some_and(debloat_applied),
         };

@@ -207,6 +207,7 @@ pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = run("schtasks", &["/delete", "/tn", "reshell", "/f"]);
     let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
     let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
+    winrust_common::calm::wake_all();
     soft("PowerShell", profile_uninstall());
     let bar = bar_dir().join("topbar.exe");
     accent_restore(&bar);

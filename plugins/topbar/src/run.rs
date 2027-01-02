@@ -328,6 +328,44 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+            // Win+Arrows, Win+M, Win+Shift+M, Win+Home without Explorer
+            if !EXPLORER_UP.load(Relaxed) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
+                let arrow = match k.vkCode as u16 {
+                    VK_LEFT if !held(VK_SHIFT) => Some(0usize),
+                    VK_RIGHT if !held(VK_SHIFT) => Some(1),
+                    VK_UP if !held(VK_SHIFT) => Some(2),
+                    VK_DOWN if !held(VK_SHIFT) => Some(3),
+                    _ => None,
+                };
+                if let Some(dir) = arrow {
+                    if down0 {
+                        WIN_ALONE.store(false, Relaxed);
+                        keybd_event(0xE8, 0, 0, 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        PostMessageW(BAR.load(Relaxed) as HWND, WIN_ARROW, dir, 0);
+                    }
+                    return 1;
+                }
+                if k.vkCode == b'M' as u32 {
+                    if down0 {
+                        WIN_ALONE.store(false, Relaxed);
+                        keybd_event(0xE8, 0, 0, 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        let msg = if held(VK_SHIFT) { WIN_RESTORE_ALL } else { WIN_MIN_ALL };
+                        PostMessageW(BAR.load(Relaxed) as HWND, msg, 0, 0);
+                    }
+                    return 1;
+                }
+                if k.vkCode == VK_HOME as u32 && !held(VK_SHIFT) {
+                    if down0 {
+                        WIN_ALONE.store(false, Relaxed);
+                        keybd_event(0xE8, 0, 0, 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        PostMessageW(BAR.load(Relaxed) as HWND, WIN_HOME, 0, 0);
+                    }
+                    return 1;
+                }
+            }
             // Win+X: our power-user menu (the one Start's right click opens); Explorer's needs its own taskbar, which is hidden
             if k.vkCode == b'X' as u32
                 && (held(VK_LWIN) || held(VK_RWIN))
