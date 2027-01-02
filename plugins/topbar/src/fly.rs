@@ -39,6 +39,7 @@ enum Act {
     NetOff,  // the connected network's Disconnect button (shown on hover)
     Ctx(u8), // an item of the Wi-Fi panel's right-click menu
     Settings(&'static str),
+    Awake, // keep PC / display awake (replaces PowerToys Awake)
     Menu(u8),
     MenuClose(u8), // the × of a closable menu row
     CalPrev,
@@ -1872,6 +1873,10 @@ fn more(tile: u8) -> Option<Act> {
     }
 }
 
+fn awake_rect(w: i32, h: i32) -> RECT {
+    r(w - 194, h - 46, w - 58, h - 10)
+}
+
 fn rects(k: Kind) -> Vec<(RECT, Act)> {
     let (w, h) = size(k);
     match k {
@@ -1903,6 +1908,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 v.push((r(60, y, w - 54, y + 40), Act::BrightSlide));
             }
             v.push((r(24, y + 41, w - 24, y + 39 + OUTPUT_H), Act::Outputs));
+            v.push((awake_rect(w, h), Act::Awake));
             v.push((r(w - 50, h - 46, w - 14, h - 10), Act::Settings("ms-settings:")));
             v
         }
@@ -2832,6 +2838,9 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             open(&wide(u));
             close();
         }
+        Act::Awake => {
+            crate::awake::toggle();
+        }
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
         Act::Store => {
             if open_store() {
@@ -3464,10 +3473,27 @@ unsafe fn paint(hw: HWND, k: Kind) {
             SelectObject(dc, f_txt);
             text(
                 dc,
-                t!("Кнопки можно перетаскивать", "Drag the buttons to reorder them", pt: "Arraste os botões para mudar a ordem", es: "Arrastra los botones para ordenarlos", de: "Schalter zum Ordnen ziehen", fr: "Glissez les boutons pour les ordonner"),
-                r(left, h - 46, w - 60, h - 10),
+                t!("Кнопки можно перетаскивать", "Drag the buttons to reorder them", pt: "Arraste para reordenar", es: "Arrastra para ordenar", de: "Zum Ordnen ziehen", fr: "Glissez pour ordonner"),
+                r(left, h - 46, w - 202, h - 10),
                 pal().dim,
-                DT_LEFT,
+                DT_LEFT | DT_END_ELLIPSIS,
+            );
+            let awake_rc = awake_rect(w, h);
+            let awake_on = crate::awake::active();
+            let awake_lit = motion::level(713_199, awake_on);
+            let awake_bg = mix(card, pal().accent, awake_lit);
+            let awake_hv = mix(awake_bg, pal().text, if awake_on { 0.1 } else { 0.06 });
+            g(Act::Awake, awake_rc, awake_bg, awake_hv, sc(16));
+            let awake_ink = mix(pal().dim, on_accent(), awake_lit);
+            SelectObject(dc, f_glyph);
+            text(dc, "\u{EA80}", r(w - 188, h - 46, w - 164, h - 10), awake_ink, DT_CENTER);
+            SelectObject(dc, if awake_on { f_semi } else { f_txt });
+            text(
+                dc,
+                crate::awake::short(),
+                r(w - 162, h - 46, w - 64, h - 10),
+                mix(pal().text, on_accent(), awake_lit),
+                DT_LEFT | DT_END_ELLIPSIS,
             );
             let gear = r(w - 50, h - 46, w - 14, h - 10);
             g(Act::Settings("ms-settings:"), gear, pal().bg, pal().hover, sc(16));

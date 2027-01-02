@@ -44,6 +44,7 @@ fn pal() -> &'static winrust_common::style::Pal {
     if ON_BAR.get() { winrust_common::style::bar_pal() } else { winrust_common::style::pal() }
 }
 mod accent; // Windows' accent colour follows ours
+mod awake; // keeps the PC / screen awake via SetThreadExecutionState (replaces PowerToys Awake)
 mod badges;
 mod chatgpt; // the ChatGPT limits widget
 mod claude; // the Claude limits widget
@@ -334,8 +335,9 @@ pub(crate) enum Opt {
     OwnWinAccent,
     ChatGptWidget,
     NoWeather,
+    KeepAwake,
 }
-pub(crate) const OPTS: [(Opt, &str); 30] = [
+pub(crate) const OPTS: [(Opt, &str); 31] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -366,6 +368,7 @@ pub(crate) const OPTS: [(Opt, &str); 30] = [
     (Opt::OwnWinAccent, "topbar-own-windows-accent.txt"), // 1: Windows keeps an accent colour of its own
     (Opt::ChatGptWidget, "topbar-widget-chatgpt.txt"), // 1: ChatGPT's usage limits, with Codex's login
     (Opt::NoWeather, "topbar-no-weather.txt"),
+    (Opt::KeepAwake, "topbar-keep-awake.txt"), // 0: off, 1: keep screen & PC awake, 2: keep PC awake
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -2898,6 +2901,7 @@ fn refresh_status() {
     if opt(Opt::DailyWallpaper) != 0 {
         daily::tick(unsafe { now_ms() });
     }
+    awake::sync();
     if n.is_multiple_of(3) {
         guard::poll();
     }
@@ -6590,6 +6594,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_DESTROY => {
+            awake::release();
             lang::stop();
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;

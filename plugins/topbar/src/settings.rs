@@ -458,6 +458,15 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     flip(Opt::NoWeather);
                     crate::widgets::poll();
                 })),
+                toggle(crate::awake::label(), crate::awake::active(), tb(|| {
+                    crate::awake::toggle();
+                }))
+                .hint(t!(
+                    "не даёт ПК и экрану засыпать (замена PowerToys Awake)",
+                    "keeps the PC and screen awake (replaces PowerToys Awake)",
+                    pt: "impede o PC e a tela de suspender (substitui o PowerToys Awake)",
+                    es: "mantiene el PC y la pantalla activos (reemplaza PowerToys Awake)"
+                )),
                 head(t!("Обои", "Wallpaper", pt: "Papel de parede", es: "Fondo de pantalla")),
                 toggle(t!("Новая картинка каждый день", "A new picture every day", pt: "Uma imagem nova todo dia", es: "Una imagen nueva cada día"), crate::opt(Opt::DailyWallpaper) != 0, tb(|| {
                     flip(Opt::DailyWallpaper);

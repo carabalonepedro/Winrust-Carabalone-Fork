@@ -3,8 +3,16 @@
 //! is always running, so it does the closing. This replaces the old IFEO "Debugger" trick, which antivirus flags.
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-const SHELL_EXES: [&str; 4] =
-    ["StartMenuExperienceHost.exe", "Widgets.exe", "WidgetService.exe", "PhoneExperienceHost.exe"];
+const SHELL_EXES: [&str; 8] = [
+    "StartMenuExperienceHost.exe",
+    "Widgets.exe",
+    "WidgetBoard.exe",
+    "WidgetService.exe",
+    "PhoneExperienceHost.exe",
+    "CrossDeviceResume.exe",
+    "AppActions.exe",
+    "MicrosoftStartFeedProvider.exe",
+];
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -63,6 +71,10 @@ mod tests {
     #[test]
     fn only_the_listed_shell_processes() {
         assert!(super::blocked("widgets.exe") && super::blocked("StartMenuExperienceHost.exe"));
-        assert!(!super::blocked("explorer.exe") && !super::blocked("topbar.exe"));
+        assert!(super::blocked("WidgetBoard.exe") && super::blocked("CrossDeviceResume.exe"));
+        assert!(super::blocked("AppActions.exe") && super::blocked("MicrosoftStartFeedProvider.exe"));
+        assert!(
+            !super::blocked("ShellAppRuntime.exe") && !super::blocked("explorer.exe") && !super::blocked("topbar.exe")
+        );
     }
 }

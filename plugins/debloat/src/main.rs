@@ -287,6 +287,19 @@ fn ntfs_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
     ]
 }
 
+fn bg_services() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "CDPSvc",
+            t!("Платформа подключённых устройств (синхронизация с телефоном)", "Connected Devices Platform (phone/cross-device sync)", pt: "Plataforma de Dispositivos Conectados (continuidade/celular)", es: "Plataforma de dispositivos conectados"),
+        ),
+        (
+            "SysMain",
+            t!("Предзагрузка приложений в память (Superfetch, лишняя на SSD)", "SysMain / Superfetch (unnecessary background reads on SSDs)", pt: "SysMain / Superfetch (pré-carregamento desnecessário em SSD)", es: "SysMain / Superfetch (precarga innecesaria en SSD)"),
+        ),
+    ]
+}
+
 fn bg_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
     vec![
         (
@@ -306,6 +319,30 @@ fn bg_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
             "StartupDelayInMSec",
             0,
             t!("автозагрузка без задержки ~10 с после входа", "startup apps without the ~10 s delay after sign-in", ja: "サインイン後のスタートアップ アプリの約 10 秒の遅延をなくす", pt: "apps de inicialização sem o atraso de ~10 s após entrar", zh: "登录后启动应用不再延迟约 10 秒", es: "apps de inicio sin la espera de ~10 s tras iniciar sesión", de: "Autostart-Apps ohne die Verzögerung von ca. 10 s nach der Anmeldung", fr: "Applications au démarrage sans le délai d’environ 10 s après la connexion", tr: "oturum açılışındaki yaklaşık 10 sn gecikme olmadan başlangıç uygulamaları", tw: "登入後開機啟動應用程式不再延遲約 10 秒"),
+        ),
+        (
+            r"HKLM\SYSTEM\CurrentControlSet\Services\CDPUserSvc",
+            "Start",
+            4,
+            t!("шаблон службы подключённых устройств отключён", "Connected Devices Platform user service template disabled", pt: "template do serviço de usuário de Dispositivos Conectados desativado", es: "plantilla del servicio de usuario de dispositivos conectados deshabilitada"),
+        ),
+        (
+            r"HKLM\SYSTEM\CurrentControlSet\Services\CloudBackupRestoreSvc",
+            "Start",
+            4,
+            t!("шаблон службы резервного копирования в облако Microsoft отключён", "Microsoft cloud settings backup service template disabled", pt: "template do serviço de backup na nuvem Microsoft desativado", es: "plantilla del servicio de copia en la nube de Microsoft deshabilitada"),
+        ),
+        (
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System",
+            "EnableCdp",
+            0,
+            t!("без продолжения работы между устройствами", "no Cross-Device / Connected Devices experiences", pt: "sem continuidade entre dispositivos (CrossDevice)", es: "sin experiencias entre dispositivos"),
+        ),
+        (
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration",
+            "IsResumeAllowed",
+            0,
+            t!("без процесса CrossDeviceResume в фоне", "no CrossDeviceResume background process", pt: "sem o processo CrossDeviceResume em segundo plano", es: "sin el proceso CrossDeviceResume en segundo plano"),
         ),
     ]
 }
@@ -630,7 +667,7 @@ fn written_by_us(e: &UndoEntry<'_>) -> bool {
     const OLD_TASKS: [&str; 2] = [r"\onedrive standalone update task", r"\onedrive reporting task"]; // until v0.8
     match e {
         UndoEntry::Service { name, mode } => {
-            *mode != "disabled" && services().iter().chain(&upd_services()).any(|s| s.0 == *name)
+            *mode != "disabled" && services().iter().chain(&upd_services()).chain(&bg_services()).any(|s| s.0 == *name)
         }
         UndoEntry::Registry { key, value, previous } => [regs(), ntfs_regs(), bg_regs(), edge_regs()]
             .iter()
@@ -716,7 +753,7 @@ fn plan(g: Group) {
         Group::Base => (services(), regs()),
         Group::Updaters => (upd_services(), vec![]),
         Group::Ntfs => (vec![], ntfs_regs()),
-        Group::Background => (vec![], bg_regs()),
+        Group::Background => (bg_services(), bg_regs()),
         Group::Edge => (vec![], edge_regs()),
         _ => (vec![], vec![]),
     };
@@ -937,7 +974,7 @@ fn apply(g: Group) -> Result<(), String> {
         Group::Updaters => apply_updaters(&mut log)?,
         Group::Ntfs => apply_regs(&ntfs_regs(), &mut log)?,
         Group::Dns => apply_dns(&mut log)?,
-        Group::Background => apply_regs(&bg_regs(), &mut log)?,
+        Group::Background => apply_services(&bg_services(), &mut log)? + apply_regs(&bg_regs(), &mut log)?,
         Group::Edge => apply_regs(&edge_regs(), &mut log)?,
         Group::Defender | Group::Vbs => {
             return Err(t!("в этой сборке доступны только --undo и --status", "only --undo and --status are available in this build", pt: "nesta versão só --undo e --status estão disponíveis").into());
@@ -1325,7 +1362,7 @@ mod tests {
         // the native start mode agrees with what sc.exe (the old way) reports, for every service debloat touches.
         // sc.exe translates the field name (START_TYPE is TIPO_INICIO on a Spanish Windows) but not the value
         // ("2   AUTO_START"), so the line is found by its value: a number, then the mode.
-        for (svc, _) in services().into_iter().chain(upd_services()) {
+        for (svc, _) in services().into_iter().chain(upd_services()).chain(bg_services()) {
             let (ok, out) = run("sc.exe", &["qc", svc]);
             let line = out
                 .lines()
